@@ -98,6 +98,12 @@ importers:
       '@aws-sdk/client-s3':
         specifier: 3.1114.0
         version: 3.1114.0
+      '@aws-sdk/client-secrets-manager':
+        specifier: 3.1114.0
+        version: 3.1114.0
+      '@aws-sdk/credential-provider-web-identity':
+        specifier: 3.972.75
+        version: 3.972.75
       '@ltm/capabilities':
         specifier: workspace:*
         version: link:../../packages/capabilities

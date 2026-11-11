@@ -16,10 +16,16 @@ import {
   type ClientIntegrationPorts,
 } from "./client-integrations.js";
 import { HttpWechatPlatformBroker } from "./wechat-platform.js";
+import { ElmPayPhotoPayments } from "./elmpay-photo-payments.js";
+import { ElmPayWebhook } from "./elmpay-webhook.js";
+import type { ElmPayCredentials } from "./elmpay-credentials.js";
 import { configuredBrowserOidc, type BrowserOidcPublicConfiguration } from "./browser-oidc.js";
 
 export type AppEnvironment = "local" | "development" | "test" | "staging" | "production";
 export type DeploymentProfile = "single-node" | "distributed";
+export type ApiConfigurationStage = "api_configuration" | "evidence_trust" | "privacy_signature" |
+  "wechat_identity" | "wechat_platform" | "upload" | "elmpay_credentials";
+type ReportConfigurationStage = (stage: ApiConfigurationStage) => void;
 
 export interface ApiConfiguration {
   readonly appEnvironment: AppEnvironment;
@@ -66,7 +72,10 @@ const GENERAL_GATEWAY_AUTHORITY_IDENTITY = /(?:^|[:._-])(?:integration[-_]?gatew
 export function loadApiConfiguration(
   environment: NodeJS.ProcessEnv,
   productRoot: string,
+  elmPayCredentials?: () => Promise<ElmPayCredentials>,
+  reportStage?: ReportConfigurationStage,
 ): ApiConfiguration {
+  reportStage?.("evidence_trust");
   for (const name of FORBIDDEN_VERIFIER_SECRETS) {
     if ((environment[name]?.trim().length ?? 0) > 0) {
       throw new DomainError(
@@ -75,6 +84,7 @@ export function loadApiConfiguration(
       );
     }
   }
+  reportStage?.("api_configuration");
   const appEnvironment = enumValue(
     environment.APP_ENV?.trim().toLowerCase() || "local",
     "APP_ENV",
@@ -132,6 +142,7 @@ export function loadApiConfiguration(
       "LTM_DATABASE_PATH is incompatible with the distributed PostgreSQL profile",
     );
   }
+  reportStage?.("evidence_trust");
   const trustedEvidenceKeys = parseTrustedEvidenceKeys(
     environment.LTM_EVIDENCE_TRUST_KEYS_JSON,
     appEnvironment,
@@ -139,6 +150,7 @@ export function loadApiConfiguration(
   if (appEnvironment === "production" && trustedEvidenceKeys.length === 0) {
     throw new DomainError("CONFIGURATION_INVALID", "Production requires LTM_EVIDENCE_TRUST_KEYS_JSON");
   }
+  reportStage?.("api_configuration");
   const metricsTokenSha256 = optionalDigest(environment.LTM_METRICS_TOKEN_SHA256, "LTM_METRICS_TOKEN_SHA256");
   if (appEnvironment === "production" && metricsTokenSha256 === undefined) {
     throw new DomainError("CONFIGURATION_INVALID", "Production requires LTM_METRICS_TOKEN_SHA256");
@@ -155,13 +167,15 @@ export function loadApiConfiguration(
       environment.LTM_SANDBOX_STEP_UP_HEADER !== "false") {
     throw new DomainError("CONFIGURATION_INVALID", "LTM_SANDBOX_STEP_UP_HEADER must be true or false");
   }
-  const clientIntegrations = configuredClientIntegrations(environment, appEnvironment);
+  const clientIntegrations = configuredClientIntegrations(environment, appEnvironment, elmPayCredentials, reportStage);
+  reportStage?.("privacy_signature");
   const consentPolicyOptions = loadConsentPolicyRuntimeOptions({
     environment,
     applicationEnvironment: appEnvironment,
     evidenceEnvironment: EVIDENCE_ENVIRONMENT[appEnvironment],
     productRoot,
   });
+  reportStage?.("api_configuration");
   const browserOidcConfiguration = configuredBrowserOidc(
     environment,
     appEnvironment,
@@ -210,6 +224,8 @@ export function loadApiConfiguration(
 function configuredClientIntegrations(
   environment: NodeJS.ProcessEnv,
   appEnvironment: AppEnvironment,
+  elmPayCredentials?: () => Promise<ElmPayCredentials>,
+  reportStage?: ReportConfigurationStage,
 ): ClientIntegrationPorts {
   const wechatUrl = environment.LTM_WECHAT_IDENTITY_BROKER_URL?.trim();
   const wechatTokenFile = environment.LTM_WECHAT_IDENTITY_TOKEN_FILE?.trim();
@@ -219,13 +235,16 @@ function configuredClientIntegrations(
   const uploadUrl = environment.LTM_UPLOAD_BROKER_URL?.trim();
   const uploadTokenFile = environment.LTM_UPLOAD_BROKER_TOKEN_FILE?.trim();
   if ((wechatUrl === undefined) !== (wechatTokenFile === undefined)) {
+    reportStage?.("wechat_identity");
     throw new DomainError("CONFIGURATION_INVALID", "WeChat identity broker URL and workload token file must be configured together");
   }
   if ((uploadUrl === undefined) !== (uploadTokenFile === undefined)) {
+    reportStage?.("upload");
     throw new DomainError("CONFIGURATION_INVALID", "Upload broker URL and workload token file must be configured together");
   }
   if ((wechatPlatformUrl === undefined) !== (wechatPlatformTokenFile === undefined) ||
       (wechatPlatformUrl === undefined) !== (customerServiceOriginsValue === undefined)) {
+    reportStage?.("wechat_platform");
     throw new DomainError(
       "CONFIGURATION_INVALID",
       "WeChat platform broker URL, workload token file, and customer-service allowed origins must be configured together",
@@ -233,22 +252,25 @@ function configuredClientIntegrations(
   }
   if (appEnvironment === "production" &&
       (wechatUrl === undefined || wechatPlatformUrl === undefined || uploadUrl === undefined)) {
+    reportStage?.(wechatUrl === undefined ? "wechat_identity" : wechatPlatformUrl === undefined ? "wechat_platform" : "upload");
     throw new DomainError(
       "CONFIGURATION_INVALID",
       "Full-commercial production requires the WeChat identity, WeChat platform, and resumable upload brokers",
     );
   }
   const allowInsecureLoopback = appEnvironment !== "production";
-  return {
-    ...(wechatUrl === undefined || wechatTokenFile === undefined ? {} : {
-      wechatIdentity: new HttpWechatIdentityBroker({
+  reportStage?.("elmpay_credentials");
+  const elmPay = configuredElmPay(environment, appEnvironment, elmPayCredentials);
+  reportStage?.("wechat_identity");
+  const wechatIdentity = wechatUrl === undefined || wechatTokenFile === undefined ? undefined :
+      new HttpWechatIdentityBroker({
         baseUrl: wechatUrl,
         workloadTokenFile: wechatTokenFile,
         allowInsecureLoopback,
-      }),
-    }),
-    ...(wechatPlatformUrl === undefined || wechatPlatformTokenFile === undefined || customerServiceOriginsValue === undefined ? {} : {
-      wechatPlatform: new HttpWechatPlatformBroker({
+      });
+  reportStage?.("wechat_platform");
+  const wechatPlatform = wechatPlatformUrl === undefined || wechatPlatformTokenFile === undefined || customerServiceOriginsValue === undefined
+    ? undefined : new HttpWechatPlatformBroker({
         baseUrl: wechatPlatformUrl,
         workloadTokenFile: wechatPlatformTokenFile,
         customerServiceAllowedOrigins: commaList(
@@ -256,16 +278,61 @@ function configuredClientIntegrations(
           "LTM_WECHAT_CUSTOMER_SERVICE_ALLOWED_ORIGINS",
         ),
         allowInsecureLoopback,
-      }),
-    }),
-    ...(uploadUrl === undefined || uploadTokenFile === undefined ? {} : {
-      resumableUploads: new HttpResumableUploadBroker({
+      });
+  reportStage?.("upload");
+  const resumableUploads = uploadUrl === undefined || uploadTokenFile === undefined ? undefined :
+      new HttpResumableUploadBroker({
         baseUrl: uploadUrl,
         workloadTokenFile: uploadTokenFile,
         allowInsecureLoopback,
-      }),
-    }),
+      });
+  return {
+    requireElmPayPhotoCheckout: appEnvironment === "production" || appEnvironment === "staging",
+    ...elmPay,
+    ...(wechatIdentity === undefined ? {} : { wechatIdentity }),
+    ...(wechatPlatform === undefined ? {} : { wechatPlatform }),
+    ...(resumableUploads === undefined ? {} : { resumableUploads }),
   };
+}
+
+function configuredElmPay(environment: NodeJS.ProcessEnv, appEnvironment: AppEnvironment,
+  loadCredentials?: () => Promise<ElmPayCredentials>):
+  Pick<ClientIntegrationPorts, "elmPayPhotoPayments" | "elmPayWebhook"> {
+  const names = {
+    apiOrigin: "LTM_ELMPAY_API_ORIGIN",
+    checkoutOrigin: "LTM_ELMPAY_CHECKOUT_ORIGIN",
+    projectId: "LTM_ELMPAY_PROJECT_ID",
+    returnRouteId: "LTM_ELMPAY_RETURN_ROUTE_ID",
+  } as const;
+  const fileNames = {
+    tokenFile: "LTM_ELMPAY_ACCESS_TOKEN_FILE",
+    certFile: "LTM_ELMPAY_CLIENT_CERT_FILE",
+    keyFile: "LTM_ELMPAY_CLIENT_KEY_FILE",
+  } as const;
+  const caFile = environment.LTM_ELMPAY_CA_FILE?.trim();
+  const tenantId = environment.LTM_ELMPAY_WEBHOOK_TENANT_ID;
+  const keysJson = environment.LTM_ELMPAY_WEBHOOK_KEYS_JSON;
+  const fileConfigured = Object.values(fileNames).some(name => environment[name] !== undefined) || caFile !== undefined;
+  if (loadCredentials && fileConfigured) throw new DomainError("CONFIGURATION_INVALID", "ElmPay requires a single credential source");
+  if (!loadCredentials && !fileConfigured && !Object.values(names).some(name => environment[name] !== undefined) &&
+      caFile === undefined && tenantId === undefined && keysJson === undefined) return {};
+  const config = Object.fromEntries(Object.entries(names).map(([key, name]) =>
+    [key, requiredEnvironment(environment[name], name, 4096)])) as Record<keyof typeof names, string>;
+  const files = loadCredentials ? undefined : Object.fromEntries(Object.entries(fileNames).map(([key, name]) =>
+    [key, requiredEnvironment(environment[name], name, 4096)])) as Record<keyof typeof fileNames, string>;
+  if (files && [...Object.values(files), ...(caFile ? [caFile] : [])].some(path => !isAbsolute(path))) {
+    throw new DomainError("CONFIGURATION_INVALID", "ElmPay credential files must use absolute paths");
+  }
+  const webhook = tenantId !== undefined || keysJson !== undefined || appEnvironment === "production" || appEnvironment === "staging"
+    ? new ElmPayWebhook(
+      requiredEnvironment(tenantId, "LTM_ELMPAY_WEBHOOK_TENANT_ID", 128),
+      config.projectId,
+      requiredEnvironment(keysJson, "LTM_ELMPAY_WEBHOOK_KEYS_JSON", 4096),
+    )
+    : undefined;
+  const source = loadCredentials ? { loadCredentials } : { ...files!, ...(caFile ? { caFile } : {}) };
+  return { elmPayPhotoPayments: new ElmPayPhotoPayments({ ...config, ...source }),
+    ...(webhook ? { elmPayWebhook: webhook } : {}) };
 }
 
 function postgresRuntimeOptions(

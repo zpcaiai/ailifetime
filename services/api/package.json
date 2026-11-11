@@ -27,6 +27,8 @@
   },
   "dependencies": {
     "@aws-sdk/client-s3": "3.1114.0",
+    "@aws-sdk/client-secrets-manager": "3.1114.0",
+    "@aws-sdk/credential-provider-web-identity": "3.972.75",
     "@ltm/capabilities": "workspace:*",
     "@ltm/commerce-platform": "workspace:*",
     "@ltm/core": "workspace:*",

@@ -103,11 +103,11 @@ test('purchase and item bindings survive a real SQLite restart without a second 
     console.log(JSON.stringify({proof:'SQLITE_REOPEN_PURCHASE_ROW_SHA256',rowHash}));
   }finally{runtime.close();await rm(dir,{recursive:true,force:true});}
 });
-test('990 whole-series creates four separate same-age styles and reports partial/complete signed delivery truthfully',async()=>{
+test('1990 whole-series creates four separate same-age styles and reports partial/complete signed delivery truthfully',async()=>{
   const dir=await mkdtemp(join(tmpdir(),'photo-series-')),store=new FileTimelineArtifactStore(join(dir,'images')),f=await wardrobeFixture({age:37,store});
   try{
     await f.grantWardrobe();const pay=paymentBoundary(),service=new PhotoPurchaseService(f.runtime,f.registry,store,pay);
-    const p=await service.create(f.actor,{sku:'wardrobe-series',sourceRootCommandId:'root',targetAge:37,seriesId:'east'},'whole-east');assert.equal(p.amountMinor,990);assert.equal(p.expectedCount,4);
+    const p=await service.create(f.actor,{sku:'wardrobe-series',sourceRootCommandId:'root',targetAge:37,seriesId:'east'},'whole-east');assert.equal(p.amountMinor,1990);assert.equal(p.expectedCount,4);
     await service.checkout(f.actor,p.purchaseId);const started=await service.fulfill(f.actor,p.purchaseId);assert.equal(new Set(started.items.map(i=>i.commandId)).size,4);assert.ok(started.items.every(i=>i.targetAge===37));
     for(const item of started.items)assert.equal(f.runtime.getRecord(f.actor,PHOTO_COMMAND_BINDING_COLLECTION,item.commandId).data.purchaseId,p.purchaseId);
     for(let i=0;i<started.items.length;i++){
@@ -136,7 +136,7 @@ test('failed wardrobe item retries within the same paid series and preserves oth
     assert.equal((await service.get(f.actor,p.purchaseId)).items[2].canRetry,true);
     const retry=await service.retry(f.actor,p.purchaseId,item.itemId,1);assert.equal((await service.retry(f.actor,p.purchaseId,item.itemId,1)).commandId,retry.commandId);
     const asset=await store.put('recovered-series',syntheticPng(12),'image/png'),node=await f.readyWardrobe(asset,retry.commandId);f.runtime.applyExternalBusinessEvent(f.service,f.callback(retry.commandId,'succeeded',f.manifest([node])));
-    const view=await service.get(f.actor,p.purchaseId);assert.equal(view.amountMinor,990);assert.equal(view.expectedCount,4);assert.equal(view.readyCount,1);assert.equal(view.state,'partial');assert.equal(view.items[2].attempts,1);assert.equal(view.items[2].asset.sha256,asset.sha256);assert.equal(pay.prepares,1);
+    const view=await service.get(f.actor,p.purchaseId);assert.equal(view.amountMinor,1990);assert.equal(view.expectedCount,4);assert.equal(view.readyCount,1);assert.equal(view.state,'partial');assert.equal(view.items[2].attempts,1);assert.equal(view.items[2].asset.sha256,asset.sha256);assert.equal(pay.prepares,1);
     assert.deepEqual(view.items.map(i=>i.commandId),started.items.map(i=>i.commandId));
     await assert.rejects(service.retry(f.actor,p.purchaseId,'not-purchased-style',1));
   }finally{f.runtime.close();await rm(dir,{recursive:true,force:true});}

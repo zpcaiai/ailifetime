@@ -1,7 +1,8 @@
 import { DomainError } from "@ltm/core";
 import { WARDROBE_STYLES } from "@ltm/capabilities";
 
-export const PHOTO_PRICE_VERSION = "photo-retail-cny.v3";
+export const PHOTO_PRICE_VERSION = "photo-retail-cny.v4";
+const PHOTO_TIER_PRICE_VERSION = "photo-retail-cny.v3";
 const LEGACY_PRODUCTS = Object.freeze([
   Object.freeze({ sku: "lifespan-21", title: "一生相册", amountMinor: 4990, currency: "CNY", deliveryUnit: "21_age_photos", imageCount: 21 }),
   Object.freeze({ sku: "selected-age", title: "停在某一岁", amountMinor: 590, currency: "CNY", deliveryUnit: "one_selected_age_photo", imageCount: 1 }),
@@ -11,17 +12,22 @@ function album(sku: string, count: number, imageQuality: "standard"|"hd", amount
   const size = imageQuality === "standard" ? 1536 : 2048;
   return Object.freeze({sku,title: `一生相册 · ${count} 张 · ${imageQuality === "standard" ? "普通清晰" : "高清"}`,amountMinor,currency:"CNY",deliveryUnit:`${count}_age_photos`,imageCount:count,imageQuality,imageWidth:size,imageHeight:size,retentionDays:30});
 }
-export const PHOTO_PRODUCTS = Object.freeze([
+const V3_PRODUCTS = Object.freeze([
   album("lifespan-11-standard",11,"standard",1990),
   album("lifespan-21-standard",21,"standard",2990),
   album("lifespan-11-hd",11,"hd",2990),
   album("lifespan-21",21,"hd",4990),
   LEGACY_PRODUCTS[1]!, LEGACY_PRODUCTS[2]!,
 ]);
+const CURRENT_WARDROBE = Object.freeze({ ...LEGACY_PRODUCTS[2]!, amountMinor: 1990 });
+export const PHOTO_PRODUCTS = Object.freeze([...V3_PRODUCTS.slice(0, -1), CURRENT_WARDROBE]);
 
-export function photoProduct(sku: unknown, priceVersion: unknown = PHOTO_PRICE_VERSION) {
-  if (priceVersion !== "photo-retail-cny.v1" && priceVersion !== "photo-retail-cny.v2" && priceVersion !== PHOTO_PRICE_VERSION) throw new DomainError("VALIDATION_FAILED", "unknown photo price version");
-  const product = (priceVersion === PHOTO_PRICE_VERSION ? PHOTO_PRODUCTS : LEGACY_PRODUCTS).find(item => item.sku === sku);
+export function photoProduct(sku: unknown, priceVersion: unknown = sku === "wardrobe-series" ? PHOTO_PRICE_VERSION : PHOTO_TIER_PRICE_VERSION) {
+  if (priceVersion !== "photo-retail-cny.v1" && priceVersion !== "photo-retail-cny.v2" &&
+      priceVersion !== PHOTO_TIER_PRICE_VERSION && priceVersion !== PHOTO_PRICE_VERSION) throw new DomainError("VALIDATION_FAILED", "unknown photo price version");
+  if (priceVersion === PHOTO_PRICE_VERSION && sku !== "wardrobe-series") throw new DomainError("VALIDATION_FAILED", "photo price version does not apply to this product");
+  const products = priceVersion === PHOTO_PRICE_VERSION ? [CURRENT_WARDROBE] : priceVersion === PHOTO_TIER_PRICE_VERSION ? V3_PRODUCTS : LEGACY_PRODUCTS;
+  const product = products.find(item => item.sku === sku);
   if (!product) throw new DomainError("VALIDATION_FAILED", "unknown photo product");
   return { ...product, amountMinor: priceVersion === "photo-retail-cny.v1" && sku === "lifespan-21" ? 990 : product.amountMinor, priceVersion };
 }
