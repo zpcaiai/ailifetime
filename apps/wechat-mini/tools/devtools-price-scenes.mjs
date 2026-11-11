@@ -19,7 +19,7 @@ export async function preparePriceViews({ base, headers }) {
   const series = await create({ sku: "wardrobe-series", sourceRootCommandId: "root", targetAge: 0, seriesId: "daily" });
   const response = await fetch(base + "/v1/timelines/root/nodes/0/wardrobe", { headers, signal: AbortSignal.timeout(8000) });
   assert.equal(response.status, 200); const context = (await response.json()).data;
-  assert.deepEqual([lifespan.amountMinor, age.amountMinor, series.amountMinor], [4990, 590, 990]);
+  assert.deepEqual([lifespan.amountMinor, age.amountMinor, series.amountMinor], [4990, 590, 1990]);
   assert.deepEqual([lifespan.expectedCount, age.expectedCount, series.expectedCount], [21, 1, 4]);
   return { lifespan, albums, age, series, context };
 }

@@ -1,7 +1,7 @@
 const api = require("./api");
 const session = require("./session");
 const commerce = require("./commerce");
-const PRICES = Object.freeze({ "lifespan-11-standard":1990,"lifespan-21-standard":2990,"lifespan-11-hd":2990,"lifespan-21": 4990, "selected-age": 590, "wardrobe-series": 990 });
+const PRICES = Object.freeze({ "lifespan-11-standard":1990,"lifespan-21-standard":2990,"lifespan-11-hd":2990,"lifespan-21": 4990, "selected-age": 590, "wardrobe-series": 1990 });
 const ALBUMS = Object.freeze({"lifespan-11-standard":Object.freeze({count:11,quality:"standard",size:1536}),"lifespan-21-standard":Object.freeze({count:21,quality:"standard",size:1536}),"lifespan-11-hd":Object.freeze({count:11,quality:"hd",size:2048}),"lifespan-21":Object.freeze({count:21,quality:"hd",size:2048})});
 function album(count,quality) {
   if ((count !== 11 && count !== 21) || (quality !== "standard" && quality !== "hd")) throw new Error("PHOTO_PURCHASE_INVALID");
@@ -11,7 +11,8 @@ function album(count,quality) {
 const PRICE_VERSIONS = Object.freeze({
   "photo-retail-cny.v1": Object.freeze({ "lifespan-21": 990, "selected-age": 590, "wardrobe-series": 990 }),
   "photo-retail-cny.v2": Object.freeze({ "lifespan-21": 4990, "selected-age": 590, "wardrobe-series": 990 }),
-  "photo-retail-cny.v3": PRICES,
+  "photo-retail-cny.v3": Object.freeze({ ...PRICES, "wardrobe-series": 990 }),
+  "photo-retail-cny.v4": Object.freeze({ "wardrobe-series": PRICES["wardrobe-series"] }),
 });
 function validPrice(value) {
   const prices = value && Object.prototype.hasOwnProperty.call(PRICE_VERSIONS, value.priceVersion) && PRICE_VERSIONS[value.priceVersion];
