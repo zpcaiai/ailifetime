@@ -24,6 +24,14 @@ export async function preparePriceViews({ base, headers }) {
   return { lifespan, albums, age, series, context };
 }
 
+export function assertOrderPrices(body, quotes) {
+  assert.ok(quotes.length > 0, "NATIVE_ORDER_QUOTES_REQUIRED");
+  for (const quote of quotes) {
+    const amount = `¥${(quote.amountMinor / 100).toFixed(2)}`;
+    assert.ok(body.includes(amount), `NATIVE_ORDER_PRICE_MISSING ${quote.sku}`);
+  }
+}
+
 export async function verifyPriceScenes({ mini, views, step, frame, project, windowHeight }) {
   const text = async page => (await withDeadline("native page root", () => page.$(".page"))).text();
   async function control(page, className, attribute, value) {
@@ -83,7 +91,9 @@ export async function verifyPriceScenes({ mini, views, step, frame, project, win
       page.setData({ orders: quotes.map(quote => ({ ...quote, amountText: purchases.money(quote.amountMinor), stateText: "待付款" })), error: "" });
       page.showOrder(quotes[2]); return true;
     }, [views.lifespan, views.age, views.series]));
-    const body = await text(page); assert.ok(body.includes("¥9.90")); assert.ok(body.includes("¥5.90")); assert.ok(body.includes("本系列全部适用款式"));
+    const body = await text(page);
+    assertOrderPrices(body, [views.lifespan, views.age, views.series]);
+    assert.ok(body.includes("本系列全部适用款式"));
     assert.equal((await page.data()).selected.paymentState, "pending"); assert.ok(await buttonByText(page, "确认订单并继续"));
     await frame("prices-orders");
   });
