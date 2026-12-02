@@ -51,7 +51,23 @@ test('couple contexts do not offer opposite self',()=>withOppositeFixture(async 
 test('actual Seedream HTTP receives both reference images, target appearance, chosen hair and garment; PostgreSQL replay never re-bills',()=>withOppositeFixture(async f=>{
   assert.ok((process.env.LTM_OPPOSITE_TEST_POSTGRES_URL ?? process.env.LTM_PHOTO_TEST_POSTGRES_URL),'task-owned disposable PostgreSQL required');
   const pool=new Pool({connectionString:(process.env.LTM_OPPOSITE_TEST_POSTGRES_URL ?? process.env.LTM_PHOTO_TEST_POSTGRES_URL),max:2});
-  await pool.query(readFileSync(new URL('../../../infra/photo-service/001_media.sql',import.meta.url),'utf8'));
+  try {
+    const setup=await pool.connect();
+    try {
+      await setup.query('BEGIN');
+      await setup.query("SELECT pg_advisory_xact_lock(hashtext('ltm-test-photo-service-schema'))");
+      await setup.query(readFileSync(new URL('../../../infra/photo-service/001_media.sql',import.meta.url),'utf8'));
+      await setup.query('COMMIT');
+    } catch(error) {
+      await setup.query('ROLLBACK');
+      throw error;
+    } finally {
+      setup.release();
+    }
+  } catch(error) {
+    await pool.end();
+    throw error;
+  }
   const seen=[],key='timeline:';let server;
   await f.grant('wardrobe');const consent=await f.grant('opposite_self');const job=await f.wardrobe.create(f.actor,'root',37,{selections:f.selections},'provider-'+f.dir.split('/').pop());
   try {
