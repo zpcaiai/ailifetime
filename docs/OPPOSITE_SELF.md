@@ -59,6 +59,30 @@
 
 复现本功能测试：准备只供测试使用的 PostgreSQL，设置 `APP_ENV=test`、`LTM_PHOTO_TEST_POSTGRES_URL`（或 `LTM_OPPOSITE_TEST_POSTGRES_URL`）后，先构建 `pnpm --filter @ltm/api... run build`，再执行 `node --test services/api/test/opposite-*.test.mjs apps/wechat-mini/tools/opposite-*.test.mjs`。同时运行既有 wardrobe、photo-purchases 和 wardrobe-page 回归以检查目录与历史订单兼容。
 
+## 原生执行回执
+
+`python3 -m unittest discover -s tools/acceptance -p test_opposite_self.py -v`
+会创建独占的临时 PostgreSQL，运行受影响的 SQLite/PostgreSQL/HTTP/订单测试、
+完整微信小程序回归和源码/密钥门禁，最后停止自己的数据库。需要 Node、pnpm、
+PostgreSQL 17 工具、至少 1 GiB 可用磁盘及主机 load1 ≤64；不复用共享数据库。
+
+使用受信共享执行器记录回执时，先在协调工具中声明并领取准确文件范围，再运行：
+
+```sh
+python3 tools/acceptance/record_opposite_self.py \
+  --coordination-cli /absolute/path/to/ai_progress_sync.py \
+  --progress-dir /absolute/path/to/shared/.ai-progress \
+  --task-id YOUR_CLAIMED_TASK --agent codex
+```
+
+入口调用执行器现有的 `EvidenceStore.enroll/run/verify` API，为原生 SQL 显式选择
+64 MiB 单文件配额（PostgreSQL WAL 超过默认 1 MB）。配置参与 profile 摘要和回执绑定。
+回执同时固定 packages、API、微信小程序和 PostgreSQL 迁移目录中已跟踪的源码、测试及配置输入。
+执行器默认值、1 MB 日志上限、300 秒超时、容量检查、源码/测试摘要、HMAC 验证、
+零失败/零跳过及进程清理规则保持不变；不修改执行器或 Zero-Fake 门禁。
+该回执仍是 `LOCAL_EXECUTED_SELF_ATTESTED / NOT_CERTIFIED`，不表示真实模型视觉效果、
+生产发布或第三方独立验收通过。
+
 ## 回滚
 
 使用本功能的独立 Git 提交进行审查后反向应用。存在后续编辑时停止覆盖并解决冲突，不要重置包含其他任务未提交改动的工作区。不得修改已签名旧作业的服装 ID 或旧版摘要。
