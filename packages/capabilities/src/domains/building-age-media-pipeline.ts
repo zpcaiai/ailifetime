@@ -90,6 +90,9 @@ function qualityGate(input: JsonObject): JsonObject {
   const scorerEvidence = photoScoreEvidence(input, binding, participantIds);
   const wardrobe = binding?.wardrobeBinding !== undefined;
   const v2=scorerEvidence?.schemaVersion==="ltm.photo-score.evidence.v2";
+  if ((binding?.wardrobeBinding as JsonObject | undefined)?.schemaVersion === "ltm.wardrobe-binding.v2" && !v2) {
+    throw new DomainError("VALIDATION_FAILED", "custom wardrobe quality requires calibrated v2 photo evidence");
+  }
   if(input.reviewEvidence!==undefined)throw new DomainError("VALIDATION_FAILED","review evidence is server-managed, not a scoring input");
   const dimensions: readonly string[] = binding === undefined ? QUALITY_DIMENSIONS : [...QUALITY_DIMENSIONS, "background", "handsTeethEyes", "photorealism",...(v2?["aestheticUsability"]:[]), ...(wardrobe ? ["garmentMatch", "regionPreservation"] : [])];
   for (const dimension of dimensions) {

@@ -157,6 +157,7 @@ export interface MediaSafetyScannerPort {
     readonly mediaReference: string;
     readonly canonicalSha256: string;
     readonly bytes: Uint8Array;
+    readonly kind?: "wardrobe-template";
   }): Promise<MediaSafetyEvidence>;
   approveParticipants(input: {
     readonly tenantId: string;
@@ -183,6 +184,7 @@ export type UploadStateName = "uploading" | "completing" | "verifying" | "normal
 
 export interface UploadState {
   readonly schemaVersion: "ltm.resumable-upload.v4";
+  readonly kind?: "wardrobe-template";
   readonly uploadId: string;
   readonly mediaReference: string;
   readonly tenantId: string;
@@ -309,6 +311,7 @@ export interface MediaDeletionAlert {
 
 export interface MediaAssetRecord {
   readonly schemaVersion: "ltm.media-asset.v1" | "ltm.media-asset.v2";
+  readonly kind?: "wardrobe-template";
   readonly mediaReference: string;
   readonly uploadId: string;
   readonly tenantId: string;
@@ -538,6 +541,12 @@ export function roles(value: unknown): readonly string[] {
   return [...new Set(value as string[])].sort();
 }
 
+export function validMediaFaceCount(evidence: MediaSafetyEvidence, kind: UploadState["kind"]): boolean {
+  return kind === "wardrobe-template"
+    ? evidence.version === "ltm.media-safety-evidence.v3" && evidence.faceCount === 0
+    : Number.isSafeInteger(evidence.faceCount) && evidence.faceCount >= 1 && evidence.faceCount <= 20;
+}
+
 export function validateMediaAssetRecord(asset: MediaAssetRecord): void {
   try {
     assertMediaAssetRecord(asset);
@@ -565,6 +574,7 @@ function assertMediaAssetRecord(asset: MediaAssetRecord): void {
         : asset.deletion.deletedAt === undefined) &&
       (asset.schemaVersion === "ltm.media-asset.v1" || validDeletionOrchestration(asset));
   if (!['ltm.media-asset.v1', 'ltm.media-asset.v2'].includes(asset.schemaVersion) ||
+      (asset.kind !== undefined && asset.kind !== "wardrobe-template") ||
       !["available", "deletion_pending", "deleted"].includes(asset.state) ||
       !Number.isSafeInteger(asset.version) || asset.version < 1 ||
       !/^[a-f0-9]{64}$/.test(asset.ownerPrincipalSha256) ||
@@ -581,7 +591,7 @@ function assertMediaAssetRecord(asset: MediaAssetRecord): void {
       safety.tenantId !== asset.tenantId || safety.actorId !== asset.ownerActorId ||
       safety.mediaReference !== asset.mediaReference || safety.canonicalSha256 !== asset.canonicalSha256 ||
       safety.malwareState !== "clean" || safety.contentPolicyState !== "allowed" ||
-      !Number.isSafeInteger(safety.faceCount) || safety.faceCount < 1 || safety.faceCount > 20 ||
+      !validMediaFaceCount(safety, asset.kind) ||
       !Array.isArray(safety.faceSubjectReferences) || safety.faceSubjectReferences.length !== safety.faceCount ||
       new Set(safety.faceSubjectReferences).size !== safety.faceSubjectReferences.length || !validSafetyAuthority(safety) ||
       !lifecycleValid || !deletionValid ||

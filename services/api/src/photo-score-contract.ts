@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { canonicalJson, DomainError, type TimelineImageAsset } from "@ltm/core";
+import { CUSTOM_WARDROBE_STYLE_ID } from "@ltm/capabilities";
 
 export const PHOTO_DIMENSIONS = ["identity", "ageRange", "facialDrift", "pose", "artifacts", "clarity", "background", "handsTeethEyes", "photorealism"] as const;
 const IMAGE_DIMENSIONS = ["pose", "artifacts", "clarity", "background", "handsTeethEyes", "photorealism"];
@@ -16,7 +17,8 @@ export interface PhotoScoreRequest {
   schemaVersion: "ltm.photo-score.request.v1" | "ltm.photo-score.request.v2"; requestSha256: string; tenantId: string; commandId: string; sourceAssetId: string;
   targetAge: number; people: PhotoPerson[]; context: PhotoContext; calibrationId: string; modelVersion: string; modelSha256: string;
   reference: { asset: TimelineImageAsset; base64: string }; output: { asset: TimelineImageAsset; base64: string };
-  wardrobe?: { asset: TimelineImageAsset; base64: string; selections: Array<{participantId:string;styleId:string;instruction:string}> };
+  wardrobe?: { asset: TimelineImageAsset; base64: string; selections: Array<{participantId:string;styleId:string;instruction:string}>;
+    template?: { asset: TimelineImageAsset; base64: string } };
 }
 export interface PhotoScoreResult {
   scores: Record<string, number>; thresholds: Record<string, number>;
@@ -60,12 +62,21 @@ export function validatePhotoPolicy(policy: PhotoPolicy): PhotoPolicy {
 }
 export function makePhotoScoreRequest(input: Omit<PhotoScoreRequest,"schemaVersion" | "requestSha256" | "reference" | "output" | "calibrationId" | "modelVersion" | "modelSha256" | "wardrobe"> & {
   referenceAsset: TimelineImageAsset; referenceBytes: Uint8Array; outputAsset: TimelineImageAsset; outputBytes: Uint8Array;
-  wardrobe?: {asset:TimelineImageAsset;bytes:Uint8Array;selections:NonNullable<PhotoScoreRequest["wardrobe"]>["selections"]};
+  wardrobe?: {asset:TimelineImageAsset;bytes:Uint8Array;selections:NonNullable<PhotoScoreRequest["wardrobe"]>["selections"];
+    template?: {asset:TimelineImageAsset;bytes:Uint8Array}};
 }, policy: PhotoPolicy): PhotoScoreRequest {
   const wardrobe=input.wardrobe;
   if ((input.context.operation === "wardrobe") !== (wardrobe !== undefined)) return invalid("wardrobe scoring requires its separate edit reference");
   if (wardrobe && (wardrobe.asset.sha256===input.outputAsset.sha256 || wardrobe.selections.length!==input.people.length || wardrobe.selections.some((s,index)=>Object.keys(s).length!==3 || s.participantId!==input.people[index]?.participantId || typeof s.styleId!=="string" || !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(s.styleId) || typeof s.instruction!=="string" || s.instruction.trim()==="" || s.instruction.length>4096))) return invalid("wardrobe source or selected clothing binding changed");
-  const assets: Array<readonly [TimelineImageAsset,Uint8Array]>=[[input.referenceAsset,input.referenceBytes],[input.outputAsset,input.outputBytes],...(wardrobe?[[wardrobe.asset,wardrobe.bytes] as const]:[])];
+  const template = wardrobe?.template;
+  const custom = wardrobe?.selections.some(selection => selection.styleId === CUSTOM_WARDROBE_STYLE_ID) ?? false;
+  if (custom !== (template !== undefined) || (template && (!wardrobe || policy.protocolVersion !== 2 ||
+      wardrobe.selections.some(selection => selection.styleId !== CUSTOM_WARDROBE_STYLE_ID) ||
+      template.asset.mimeType !== "image/jpeg" ||
+      [input.referenceAsset, input.outputAsset, wardrobe.asset].some(asset => asset.id === template.asset.id || asset.sha256 === template.asset.sha256)))) {
+    return invalid("a custom wardrobe score requires its separate template and v2 calibration");
+  }
+  const assets: Array<readonly [TimelineImageAsset,Uint8Array]>=[[input.referenceAsset,input.referenceBytes],[input.outputAsset,input.outputBytes],...(wardrobe?[[wardrobe.asset,wardrobe.bytes] as const]:[]),...(template?[[template.asset,template.bytes] as const]:[])];
   for (const [asset, bytes] of assets) {
     if (!(bytes instanceof Uint8Array) || bytes.byteLength === 0 || bytes.byteLength !== asset.byteLength || digest(bytes) !== asset.sha256) return invalid("photo bytes do not match their immutable asset");
   }
@@ -74,7 +85,8 @@ export function makePhotoScoreRequest(input: Omit<PhotoScoreRequest,"schemaVersi
     calibrationId: policy.id, modelVersion: policy.modelVersion, modelSha256: policy.modelSha256,
     reference: { asset: structuredClone(input.referenceAsset), base64: Buffer.from(input.referenceBytes).toString("base64") },
     output: { asset: structuredClone(input.outputAsset), base64: Buffer.from(input.outputBytes).toString("base64") },
-    ...(wardrobe?{wardrobe:{asset:structuredClone(wardrobe.asset),base64:Buffer.from(wardrobe.bytes).toString("base64"),selections:structuredClone(wardrobe.selections)}}:{}) };
+    ...(wardrobe?{wardrobe:{asset:structuredClone(wardrobe.asset),base64:Buffer.from(wardrobe.bytes).toString("base64"),selections:structuredClone(wardrobe.selections),
+      ...(template?{template:{asset:structuredClone(template.asset),base64:Buffer.from(template.bytes).toString("base64")}}:{})}}:{}) };
   return { ...data, requestSha256: digest(JSON.stringify(data)) };
 }
 export function assessPhotoResponse(value: unknown, request: PhotoScoreRequest, policy: PhotoPolicy): PhotoScoreResult {

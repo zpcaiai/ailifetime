@@ -1,7 +1,7 @@
 import { isAbsolute } from "node:path";
 import { readFileSync, statSync } from "node:fs";
 import { createHash } from "node:crypto";
-import { DomainError, type ActorContext, type Role } from "@ltm/core";
+import { DomainError, parseTimelineImageAsset, type ActorContext, type Role, type TimelineImageAsset } from "@ltm/core";
 import type { WechatPlatformPort } from "./wechat-platform.js";
 
 const MAX_BROKER_RESPONSE_BYTES = 512 * 1024;
@@ -48,6 +48,7 @@ export interface ResumableUploadPort {
     readonly contentType: "image/jpeg";
     readonly clientRequestId: string;
     readonly idempotencyKey: string;
+    readonly kind?: "wardrobe-template";
   }): Promise<{ readonly uploadId: string; readonly nextOffset: number; readonly expiresAt: string }>;
   append(context: ActorContext, input: {
     readonly uploadId: string;
@@ -72,6 +73,10 @@ export interface ResumableUploadPort {
     readonly participantIds: readonly string[];
     readonly idempotencyKey: string;
   }): Promise<MediaIntakeProjection>;
+  resolveWardrobeTemplate?(context: ActorContext, input: {
+    readonly assetId: string;
+    readonly idempotencyKey: string;
+  }): Promise<TimelineImageAsset>;
   deleteAsset(context: ActorContext, input: {
     readonly assetId: string;
     readonly reason: string;
@@ -193,6 +198,7 @@ export class HttpResumableUploadBroker implements ResumableUploadPort {
       digestAlgorithm: input.digestAlgorithm,
       contentType: input.contentType,
       clientRequestId: input.clientRequestId,
+      ...(input.kind === undefined ? {} : { kind: input.kind }),
     }, input.idempotencyKey, context.requestId);
     const response = record(value, "upload create response");
     return {
@@ -286,6 +292,20 @@ export class HttpResumableUploadBroker implements ResumableUploadPort {
       mimeType: "image/jpeg",
       metadataStripped: true,
     };
+  }
+
+  async resolveWardrobeTemplate(context: ActorContext, input: { assetId: string; idempotencyKey: string }): Promise<TimelineImageAsset> {
+    const id = identifier(input.assetId, "assetId");
+    const value = await this.#broker.json("POST", "/v1/media/wardrobe-templates/resolve",
+      { principal: principal(context), mediaReference: id }, input.idempotencyKey, context.requestId);
+    const response = record(value, "wardrobe template response");
+    upstreamExactKeys(response, ["id", "sha256", "mimeType", "byteLength", "width", "height"], "wardrobe template response");
+    if (response.id !== id || response.mimeType !== "image/jpeg") unavailable("wardrobe template response changed its asset binding");
+    try {
+      return parseTimelineImageAsset(response);
+    } catch {
+      return unavailable("wardrobe template response is invalid");
+    }
   }
 
   async deleteAsset(context: ActorContext, input: Parameters<ResumableUploadPort["deleteAsset"]>[1]): Promise<MediaDeletionProjection> {

@@ -6,11 +6,11 @@
   </view>
   <view class="card" wx:if="{{context && referenceEnabled}}">
     <view class="section-title">自定义图片模板</view>
-    <view class="muted wardrobe-tip">保存一张服装参考图，与原年龄照片对照。参考图只保存在此设备，当前仅用于预览。</view>
+    <view class="muted wardrobe-tip">{{customOperator ? '使用当前年龄照片作人像底图。合成模板需为 JPEG、宽高至少 512 像素、4 MiB 以内，且不含可识别人脸。' : '保存一张服装参考图，与原年龄照片对照。参考图仅用于本机预览。'}}</view>
     <image wx:if="{{customTemplatePath}}" class="wardrobe-photo" src="{{customTemplatePath}}" mode="aspectFit" aria-label="自定义服装参考图" />
-    <button class="button secondary" bindtap="chooseCustomTemplate" disabled="{{busy || choosingTemplate}}">{{choosingTemplate ? '正在选择图片' : customTemplatePath ? '更换参考图' : '从相册选择参考图'}}</button>
-    <button wx:if="{{customTemplatePath}}" class="button ghost" bindtap="deleteCustomTemplate" disabled="{{busy || choosingTemplate}}">删除参考图</button>
-    <view wx:if="{{templateError}}" class="status error" role="alert">{{templateError}}</view>
+    <button class="button secondary" bindtap="chooseCustomTemplate" disabled="{{busy || choosingTemplate || customPending}}">{{choosingTemplate ? '正在选择图片' : customTemplatePath ? '更换参考图' : '从相册选择参考图'}}</button>
+    <button wx:if="{{customTemplatePath}}" class="button ghost" bindtap="deleteCustomTemplate" disabled="{{busy || choosingTemplate || customPending}}">删除本机参考图</button>
+    <view wx:if="{{templateError && !customOperator}}" class="status error" role="alert">{{templateError}}</view>
   </view>
   <view class="card" wx:if="{{context}}">
     <view class="section-title">{{context.catalogVersion === 'lifetime-wardrobe.v5' ? '经典影视套装' : context.catalogVersion === 'lifetime-wardrobe.v4' ? '奇幻英雄服' : '这一岁，想穿什么'}}</view>
@@ -62,7 +62,9 @@
       <button class="button secondary" wx:if="{{!person.self && !person.authorized}}" open-type="share" data-participant="{{person.participantId}}">邀请对方确认换装</button>
     </view>
     <checkbox-group class="consent-panel" bindchange="consentChanged"><label class="row"><checkbox value="accepted" color="#26384a" checked="{{accepted}}" disabled="{{busy}}" /><text>我同意对本原照衍生的年龄照片换装，不含公开分享。可单独撤回；对方需要本人确认。</text></label></checkbox-group>
-    <button class="button" disabled="{{busy || !accepted || !sourcePath || !bundleCount}}" bindtap="submit">{{busy ? '正在核对订单' : purchaseId ? '继续这套订单（不重复付款）' : priceSeries + ' · 生成整套 ' + bundleCount + ' 张'}}</button>
+    <button wx:if="{{referenceEnabled && customOperator && customTemplatePath && !purchaseId && !commandId}}" class="button secondary" disabled="{{busy || !accepted || !sourcePath || choosingTemplate}}" bindtap="submitCustomTemplate">{{customPending ? '核对自定义合成' : '上传模板并合成照片'}}</button>
+    <view wx:if="{{templateError && customOperator}}" class="status error" role="alert">{{templateError}}</view>
+    <button class="button" disabled="{{busy || !accepted || !sourcePath || !bundleCount || customPending}}" bindtap="submit">{{busy ? '正在处理' : purchaseId ? '继续这套订单（不重复付款）' : priceSeries + ' · 生成整套 ' + bundleCount + ' 张'}}</button>
     <view class="field-hint">本系列所有适合当前年龄与人数的款式各生成一张，原年龄照片与时间轴会保留。</view>
     <button class="button ghost" wx:if="{{people.length}}" disabled="{{busy}}" bindtap="revoke">撤回我对本原照的换装授权</button>
   </view>

@@ -6,7 +6,7 @@ import {join} from 'node:path';
 import {runInNewContext}from'node:vm';
 const discoveryModule = { exports: {} };
 runInNewContext(readFileSync(new URL('../miniprogram/services/wardrobe-catalog.js', import.meta.url), 'utf8'), { module: discoveryModule });
-import {WARDROBE_STYLES,WARDROBE_SERIES,wardrobeStylesForCatalog,wardrobeSeriesForCatalog}from'../../../packages/capabilities/dist/wardrobe-plan.js';
+import {CUSTOM_WARDROBE_STYLE_ID,WARDROBE_STYLES,WARDROBE_SERIES,wardrobeStylesForCatalog,wardrobeSeriesForCatalog}from'../../../packages/capabilities/dist/wardrobe-plan.js';
 const hashModule = { exports: {} };
 runInNewContext(readFileSync(new URL('../miniprogram/services/sha256.js', import.meta.url), 'utf8'), { module: hashModule, Uint8Array });
 function context(couple=false,age=37,legacy=false){return{sourceAssetId:'source',sourceRootCommandId:'root',sourceCommandId:'root',targetAge:age,policyVersion:'wardrobe-edit-consent-v1',catalogVersion:legacy?'lifetime-wardrobe.v1':'lifetime-wardrobe.v3',series:legacy?undefined:WARDROBE_SERIES,sourceNode:{status:'ready',targetAge:age,asset:{sha256:'a'.repeat(64)},downloadPath:`/v1/timelines/root/nodes/${age}/image`},participants:(couple?['user','partner']:['user']).map((participantId,i)=>({participantId,position:couple?(i?'right':'left'):'single',authorized:false})),styles:(legacy?WARDROBE_STYLES.slice(0,34):WARDROBE_STYLES).map(s=>({...s,description:s.description??s.label,seriesId:s.seriesId??'legacy',seriesLabel:s.seriesLabel??'原有基础款',minAge:s.minAge??0,maxAge:s.maxAge??100,minPeople:s.minPeople??1,available:age>=(s.minAge??0)&&age<=(s.maxAge??100)&&(couple?2:1)>=(s.minPeople??1),unavailableReason:'适用范围',legacy:!s.seriesId}))};}
@@ -23,6 +23,7 @@ function page(request,mediaOverrides={},version,platform={}){
   if(name.endsWith('/api'))return{idempotencyKey:prefix=>prefix+'-'+(++n),requestForPurpose:async(path,purpose,options)=>{calls.push({path,purpose,options});return request(path.split('?')[0],options,purpose);}};
   if(name.endsWith('/session')){const actor=platform.actor??(()=>({actorId:'user'}));return{get:actor,requireSession:actor};}
   if(name.endsWith('/privacy'))return{requireAuthorization:platform.authorize};
+  if(name.endsWith('/upload'))return platform.upload || {};
   if(name.endsWith('/sha256'))return hashModule.exports;
   if(name.endsWith('/wardrobe-page'))return loadModule('services/wardrobe-page.js');
   if(name==='./reference')return loadModule('pages/wardrobe/reference.js');
@@ -43,6 +44,78 @@ function page(request,mediaOverrides={},version,platform={}){
  }
  loadModule(version===discoveryModule.exports.CINEMA_CATALOG?'pages/wardrobe-cinema/index.js':'pages/wardrobe/index.js');
  p.setData=(data, rendered)=>{Object.assign(p.data,data);rendered?.();};return{p,calls,removed,saves,timers,scrolls,redirects};
+}
+test('operator can upload and compose one custom photo, resume the same intent, and save only its approved result',async()=>{
+ const draft=context();draft.participants[0].authorized=true;
+ let roles=['consumer'],attempts=0,uploads=0,state='pending';
+ const template=Object.freeze({path:'private-template',kind:'wardrobe-template',digest:'c'.repeat(64)});
+ const templateCalls=[];
+ const ownerPath='/private-data/wardrobe-template-'+cryptoDigest(['tenant','user'])+'.image';
+ const platform={
+  actor:()=>({tenantId:'tenant',actorId:'user',roles}),
+  wx:{env:{USER_DATA_PATH:'/private-data'},getFileSystemManager:()=>({accessSync:path=>assert.equal(path,ownerPath)})},
+  upload:{
+   async preflight(path,kind){assert.match(path,/wardrobe-template-.*\.image$/);assert.equal(kind,'wardrobe-template');return template;},
+   async resumableUpload(file,_progress,signal,key){assert.equal(file,template);assert.equal(signal.cancelled,false);assert.match(key,/wardrobe-upload/);uploads++;return{assetId:'garment',state:'available'};},
+  },
+ };
+ const fetch=async(path,options)=>{
+  if(path.endsWith('/wardrobe') && options.method==='GET') return{data:draft};
+  if(path.endsWith('/wardrobe')){
+   attempts++;templateCalls.push(JSON.stringify(options));
+   assert.equal(options.data.templateAssetId,'garment');
+   if(attempts===1)throw new Error('NETWORK_TIMEOUT');
+   return{data:{commandId:'outfit'}};
+  }
+  assert.equal(path,'/v1/timelines/outfit');
+  const view=result(37,state);
+  view.wardrobeSource.selections[0].styleId=CUSTOM_WARDROBE_STYLE_ID;
+  return{data:view};
+ };
+ const f=page(fetch,{},undefined,platform);
+ await f.p.onLoad({rootId:'root',age:'37'});
+ f.p.setData({customTemplatePath:ownerPath,accepted:true});
+ await f.p.submitCustomTemplate();
+ assert.equal(uploads,0);
+ roles=['studio_operator','consumer'];
+ await f.p.refresh();
+ f.p.setData({customTemplatePath:ownerPath,accepted:false});
+ await f.p.submitCustomTemplate();
+ assert.equal(uploads,0);
+ f.p.setData({accepted:true});
+ await f.p.submitCustomTemplate();
+ assert.equal(f.p.data.customPending,true);
+ assert.equal(uploads,1);
+ f.p.onHide();
+ f.p.onShow();
+ await new Promise(setImmediate);
+ assert.equal(f.p.data.customPending,true);
+ assert.equal(f.p.data.customTemplatePath,ownerPath);
+ f.p.switchCollection();
+ assert.equal(f.redirects.length,0);
+ f.p.setData({accepted:true});
+ await f.p.submitCustomTemplate();
+ assert.equal(uploads,1);
+ assert.equal(templateCalls[0],templateCalls[1]);
+ assert.equal(f.p.data.commandId,'outfit');
+ assert.equal(f.p.data.result.status,'pending');
+ await f.p.save();
+ assert.equal(f.saves.length,0);
+ state='ready';
+ await f.p.refresh();
+ assert.equal(f.p.data.people[0].selectedLabel,'自定义模板');
+ assert.ok(f.p.data.resultPath);
+ await f.p.save();
+ assert.equal(f.saves.length,1);
+ assert.equal(f.saves[0].downloadPath,'/v1/timelines/outfit/nodes/37/image');
+ assert.equal(f.calls.some(call=>call.path.startsWith('/v1/photo-purchases')),false);
+ assert.match(readFileSync(new URL('../miniprogram/views/wardrobe.wxml',import.meta.url),'utf8'),/bindtap="submitCustomTemplate"/);
+});
+
+function cryptoDigest(owner){
+ const hash=hashModule.exports.createSha256();
+ hash.update(Buffer.from(JSON.stringify(owner)));
+ return hash.digestHex();
 }
 for (const [version, packagePath, styleCount, seriesCount, defaultCategory, otherCategory] of [
  ['lifetime-wardrobe.v4','pages/wardrobe',234,26,'princess','prince'],

@@ -498,17 +498,22 @@ async function handleRequest(
       const uploads = requireUploads(options.clientIntegrations);
       const context = await authenticate(options, request, requestId);
       const body = object(await readJsonBody(request, bodyLimit), "request body");
-      assertExactKeys(body, ["fileSize", "fileDigest", "digestAlgorithm", "contentType", "clientRequestId"], "request body");
+      assertExactKeys(body, ["fileSize", "fileDigest", "digestAlgorithm", "contentType", "clientRequestId",
+        ...(body.kind === undefined ? [] : ["kind"])], "request body");
       const fileSize = requestInteger(body.fileSize, "fileSize", 1, 25 * 1024 * 1024);
       const fileDigest = requestSha256Digest(body.fileDigest, "fileDigest");
       if (body.digestAlgorithm !== "sha256") throw new DomainError("VALIDATION_FAILED", "digestAlgorithm must be sha256");
       if (body.contentType !== "image/jpeg") throw new DomainError("VALIDATION_FAILED", "contentType must be image/jpeg");
+      if (body.kind !== undefined && (body.kind !== "wardrobe-template" || context.purpose !== "age_transformation")) {
+        throw new DomainError("VALIDATION_FAILED", "wardrobe templates require the age transformation purpose");
+      }
       const created = await uploads.create(context, {
         fileSize,
         fileDigest,
         digestAlgorithm: "sha256",
         contentType: "image/jpeg",
         clientRequestId: requestIdentifier(body.clientRequestId, "clientRequestId"),
+        ...(body.kind === undefined ? {} : { kind: body.kind }),
         idempotencyKey: requireIdempotencyKey(request),
       });
       // The broker uses fixed five-MiB multipart parts for every non-final chunk.
@@ -568,7 +573,7 @@ async function handleRequest(
       const actor = await authenticate(options, request, requestId), rootId = decodeURIComponent(wardrobeMatch[1]!), age = Number(wardrobeMatch[2]);
       if (String(age) !== wardrobeMatch[2]) throw new DomainError("VALIDATION_FAILED", "wardrobe age path must be canonical");
       if (method === "POST") requireOperatorGeneration(actor);
-      const wardrobe = new WardrobeService(options.runtime, options.capabilityRegistry, options.timelineArtifacts);
+      const wardrobe = new WardrobeService(options.runtime, options.capabilityRegistry, options.timelineArtifacts, options.clientIntegrations?.resumableUploads);
       const data = method === "GET" ? await wardrobe.context(actor, rootId, age, url.searchParams.get("catalogVersion") ?? undefined) : await wardrobe.create(operationContext(actor, "wardrobe.create", requireIdempotencyKey(request)), rootId, age, object(await readJsonBody(request, bodyLimit), "wardrobe request"), requireIdempotencyKey(request));
       sendJson(response, 200, {data, requestId}); return;
     }
@@ -692,8 +697,21 @@ async function handleRequest(
       const batchId = normalizeCapabilityBatchId(capabilityMatch?.[1] ?? body.batchId);
       if (batchId === "B14") requireOperatorGeneration(authenticated);
       const input = body.input ?? (capabilityMatch?.[1] === undefined ? undefined : body);
-      if (batchId === "B15" && options.photoQuality !== undefined && object(input ?? {},"quality input").artifactBinding !== undefined) {
-        throw new DomainError("AUTH_FORBIDDEN","bound photo quality must use the configured pixel scorer endpoint");
+      if (batchId === "B14") {
+        const edit = object(input ?? {}, "generation input").wardrobeEdit;
+        if (edit !== undefined && object(edit, "wardrobe edit").schemaVersion === "ltm.wardrobe-edit.v2") {
+          throw new DomainError("AUTH_FORBIDDEN", "custom templates must use the owned wardrobe endpoint");
+        }
+      }
+      if (batchId === "B15") {
+        const artifact = object(input ?? {}, "quality input").artifactBinding;
+        if (artifact !== undefined) {
+          const wardrobe = object(artifact, "quality artifact").wardrobeBinding;
+          if (options.photoQuality !== undefined ||
+              (wardrobe !== undefined && object(wardrobe, "wardrobe binding").schemaVersion === "ltm.wardrobe-binding.v2")) {
+            throw new DomainError("AUTH_FORBIDDEN", "bound photo quality must use the configured pixel scorer endpoint");
+          }
+        }
       }
       const context = operationContext(authenticated, `capability:${batchId}`, key);
       const secured = await secureMediaCapabilityInput(

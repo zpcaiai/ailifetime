@@ -9,6 +9,7 @@ import jpeg from "jpeg-js";
 import {
   BrokerError,
   DigestBearerAuthenticator,
+  RotatingSecretFile,
   conflict,
   dependency,
   sha256,
@@ -27,7 +28,7 @@ import {
   type WechatCodeExchangePort,
 } from "./contracts.js";
 import { ClientIntegrationBroker } from "./broker.js";
-import { FailClosedMediaSafetyScanner, JpegJsNormalizer } from "./media-security.js";
+import { FailClosedMediaSafetyScanner, HttpsMediaSafetyScanner, JpegJsNormalizer } from "./media-security.js";
 import { MediaLifecycleRegistry } from "./media-lifecycle.js";
 import { createBrokerHttpServer } from "./server.js";
 
@@ -434,6 +435,78 @@ function fixture(
     wechat,
   };
 }
+
+test("broker HTTP uploads a face-free wardrobe template, isolates its owner, and refuses portrait intake", async (context) => {
+  const directory = mkdtempSync(join(tmpdir(), "ltm-wardrobe-scanner-"));
+  context.after(() => rmSync(directory, { recursive: true, force: true }));
+  const token = "broker-workload-token-value-123456789";
+  const secretPath = join(directory, "token");
+  const publicKeyFile = join(directory, "scanner.pub");
+  const keys = generateKeyPairSync("ed25519");
+  writeFileSync(secretPath, token, { mode: 0o400 });
+  writeFileSync(publicKeyFile, keys.publicKey.export({ type: "spki", format: "pem" }), { mode: 0o400 });
+  const policy = {
+    provider: "scanner", environment: "test" as const, policyId: "media-policy",
+    policySha256: sha256("policy"), modelVersion: "test-model", keyId: "test-key",
+  };
+  const scanner = new HttpsMediaSafetyScanner({
+    baseUrl: "https://media-safety.example.com",
+    tokenFile: new RotatingSecretFile(secretPath),
+    receiptAuthority: { ...policy, publicKeyFile },
+    clock: () => NOW,
+    fetch: async (_url, request) => {
+      const headers = new Headers(request?.headers);
+      assert.equal(headers.get("x-ltm-media-kind"), "wardrobe-template");
+      const canonical = request?.body as Buffer;
+      assert.equal(containsExif(canonical), false);
+      assert.equal(sha256(canonical), headers.get("x-ltm-content-sha256"));
+      const receipt = {
+        ...policy, version: "ltm.media-safety-evidence.v3", requestNonce: headers.get("x-ltm-request-nonce"),
+        evidenceId: "wardrobe-scan-1", tenantId: headers.get("x-ltm-tenant-id"), actorId: headers.get("x-ltm-actor-id"),
+        mediaReference: headers.get("x-ltm-media-reference"), canonicalSha256: sha256(canonical), malwareState: "clean",
+        contentPolicyState: "allowed", faceCount: 0, faceSubjectReferences: [], assessedAt: NOW.toISOString(),
+      };
+      return Response.json({ ...receipt, signature: sign(null, Buffer.from(canonicalJson(receipt)), keys.privateKey).toString("base64url") });
+    },
+  });
+  const { broker, store } = fixture(scanner);
+  const server = createBrokerHttpServer({ broker, workloadAuthenticator: new DigestBearerAuthenticator([sha256(token)]) });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  context.after(() => new Promise<void>((resolve) => server.close(() => resolve())));
+  const address = server.address();
+  assert.ok(address && typeof address !== "string");
+  const post = (path: string, body: Record<string, unknown>, key: string) => fetch(`http://127.0.0.1:${address.port}${path}`, {
+    method: "POST",
+    headers: { authorization: `Bearer ${token}`, "content-type": "application/json", "idempotency-key": key, "x-request-id": "wardrobe-template-test" },
+    body: JSON.stringify(body),
+  });
+  const principal = { ...PRINCIPAL, purpose: "age_transformation" };
+  const bytes = await validJpeg(true);
+  const fileDigest = sha256(bytes);
+  const payload = {
+    principal, fileSize: bytes.byteLength, fileDigest, digestAlgorithm: "sha256", contentType: "image/jpeg",
+    clientRequestId: "wardrobe-template-request",
+  };
+  const response = await post("/v1/media/uploads", { ...payload, kind: "wardrobe-template" }, "template-create");
+  assert.equal(response.status, 201);
+  const { uploadId } = await response.json() as { uploadId: string };
+  assert.equal((await post("/v1/media/uploads", payload, "template-create")).status, 409);
+  await broker.appendUpload(principal, { uploadId, bytes, start: 0, end: bytes.byteLength - 1, total: bytes.byteLength, idempotencyKey: "template-chunk" });
+  const { mediaReference } = await broker.completeUpload(principal, { uploadId, fileDigest, digestAlgorithm: "sha256", idempotencyKey: "template-finish" });
+  const asset = store.assets.get(mediaReference);
+  assert.ok(asset);
+  assert.equal(asset.kind, "wardrobe-template");
+  const path = "/v1/media/wardrobe-templates/resolve";
+  const resolved = await post(path, { principal, mediaReference }, "template-resolve");
+  assert.equal(resolved.status, 200);
+  assert.deepEqual(await resolved.json(), { id: mediaReference, sha256: asset.canonicalSha256, mimeType: "image/jpeg", byteLength: asset.byteLength, width: 48, height: 64 });
+  assert.equal((await post(path, { principal: { ...principal, roles: ["consumer", "studio_operator"] }, mediaReference }, "template-resolve-updated-role")).status, 200);
+  for (const intruder of [{ ...principal, tenantId: "tenant-2" }, { ...principal, actorId: "actor-2" }, PRINCIPAL]) {
+    assert.equal((await post(path, { principal: intruder, mediaReference }, "template-denied")).status, 404);
+  }
+  assert.equal((await post("/v1/media/intakes/resolve", { principal, mediaReference, participantIds: [principal.actorId] }, "template-as-portrait")).status, 404);
+});
 
 test("WeChat sessions are entirely projected by the enterprise IdP and cached no longer than five minutes", async () => {
   const { broker, store, identity, wechat } = fixture();

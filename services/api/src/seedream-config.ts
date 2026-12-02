@@ -49,7 +49,8 @@ export function configuredSeedream(env: NodeJS.ProcessEnv, appEnvironment: strin
   const objects = new PrivateS3Images({ endpoint: required(env,"LTM_PHOTO_S3_ENDPOINT"), region: required(env,"LTM_PHOTO_S3_REGION"), bucket: required(env,"LTM_PHOTO_S3_BUCKET"), accessKeyId: required(env,"LTM_PHOTO_S3_ACCESS_KEY_ID"), secretAccessKey: required(env,"LTM_PHOTO_S3_SECRET_ACCESS_KEY") });
   const pool = new Pool({ connectionString, max: 2, connectionTimeoutMillis: 5000, idleTimeoutMillis: 10_000, application_name: "ltm-seedream-pro" });
   const originals = new BrokerTimelineSourceReader(broker), outputs = new PostgresGeneratedMedia(pool, objects);
-  const media: TimelineArtifactReader = { read: (asset, actor) => asset.mimeType === "image/jpeg" ? originals.read(asset, actor) : outputs.read(asset, actor) };
+  const media: TimelineArtifactReader = { read: (asset, actor, purpose) => purpose !== undefined || asset.mimeType === "image/jpeg"
+    ? originals.read(asset, actor, purpose) : outputs.read(asset, actor) };
   const generation = new TimelineSeedreamService(runtime, originals, outputs, new SeedreamImageGenerator(pool, outputs, key));
   return { generation, media, async readiness() {
     try {

@@ -243,6 +243,36 @@ test("Redis media asset registry is non-expiring and preserves a durable deletio
     updatedAt: now,
   };
   assert.deepEqual(await store.createAvailableAsset(asset), asset);
+  const template: MediaAssetRecord = {
+    ...asset,
+    kind: "wardrobe-template",
+    mediaReference: "media-durable-template-1",
+    safetyEvidence: {
+      ...asset.safetyEvidence,
+      version: "ltm.media-safety-evidence.v3",
+      mediaReference: "media-durable-template-1",
+      environment: "test",
+      policyId: "wardrobe-template-policy",
+      policySha256: sha256("policy"),
+      modelVersion: "test-scanner",
+      keyId: "test-scanner-key",
+      signature: "a".repeat(86),
+      faceCount: 0,
+      faceSubjectReferences: [],
+    },
+  };
+  assert.deepEqual(await store.createAvailableAsset(template), template);
+  assert.deepEqual(await store.createAvailableAsset(template), template);
+  const { kind: _kind, ...wrongKind } = template;
+  await assert.rejects(store.createAvailableAsset(wrongKind), /stored media asset is invalid/);
+  await assert.rejects(store.createAvailableAsset({
+    ...template,
+    safetyEvidence: { ...template.safetyEvidence, faceCount: 1, faceSubjectReferences: ["face-1"] },
+  }), /stored media asset is invalid/);
+  await assert.rejects(store.createAvailableAsset({
+    ...template, safetyEvidence: { ...template.safetyEvidence, version: "ltm.media-safety-evidence.v2" },
+  }), /stored media asset is invalid/);
+  assert.deepEqual(await store.getAsset(template.mediaReference), template);
   const assetKey = `${prefix}:asset:${sha256(asset.mediaReference)}`;
   assert.deepEqual(redis.setOptions.get(assetKey), { condition: "NX" });
   assert.equal(redis.setOptions.get(assetKey)?.expiration, undefined);

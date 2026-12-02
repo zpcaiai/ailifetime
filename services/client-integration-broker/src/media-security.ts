@@ -261,6 +261,10 @@ export class HttpsMediaSafetyScanner implements MediaSafetyScannerPort {
   }
 
   async scan(input: Parameters<MediaSafetyScannerPort["scan"]>[0]): Promise<MediaSafetyEvidence> {
+    const template = input.kind === "wardrobe-template";
+    if (template && this.options.receiptAuthority === undefined) {
+      throw configuration("wardrobe template scans require a signed media safety authority");
+    }
     if (input.bytes.byteLength < 1 || input.bytes.byteLength > MAX_MEDIA_BYTES || sha256(input.bytes) !== input.canonicalSha256) {
       throw validation("media scanner input digest is invalid");
     }
@@ -284,6 +288,7 @@ export class HttpsMediaSafetyScanner implements MediaSafetyScannerPort {
           "x-ltm-media-reference": mediaReference,
           "x-ltm-content-sha256": input.canonicalSha256,
           "x-ltm-request-nonce": requestNonce,
+          ...(template ? { "x-ltm-media-kind": "wardrobe-template" } : {}),
         },
         body: requestBytes,
       });
@@ -326,8 +331,10 @@ export class HttpsMediaSafetyScanner implements MediaSafetyScannerPort {
       const assessedAt = timestamp(payload.assessedAt, "media safety assessedAt");
       const age = this.#clock().getTime() - Date.parse(assessedAt);
       if (age < -5 * 60_000 || age > 15 * 60_000) throw new Error("media safety evidence time window invalid");
-      const faceCount = safeInteger(payload.faceCount, "media safety faceCount", 1, 20);
-      const faceSubjectReferences = responseIdentifiers(payload.faceSubjectReferences, "faceSubjectReferences", faceCount);
+      const faceCount = safeInteger(payload.faceCount, "media safety faceCount", template ? 0 : 1, 20);
+      const faceSubjectReferences = faceCount === 0 && Array.isArray(payload.faceSubjectReferences) && payload.faceSubjectReferences.length === 0
+        ? [] : responseIdentifiers(payload.faceSubjectReferences, "faceSubjectReferences", faceCount);
+      if (template && faceCount !== 0) throw safetyRejected("wardrobe template must contain no identifiable faces");
       return {
         version: authority === undefined ? "ltm.media-safety-evidence.v2" : "ltm.media-safety-evidence.v3",
         requestNonce,
@@ -352,7 +359,7 @@ export class HttpsMediaSafetyScanner implements MediaSafetyScannerPort {
         }),
       };
     } catch (error) {
-      if (error instanceof BrokerError && error.code === "DEPENDENCY_UNAVAILABLE") throw error;
+      if (error instanceof BrokerError && ["DEPENDENCY_UNAVAILABLE", "SAFETY_REJECTED"].includes(error.code)) throw error;
       throw dependency("media safety scanner returned an invalid closed response", false);
     }
   }

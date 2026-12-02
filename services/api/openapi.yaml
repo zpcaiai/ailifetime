@@ -257,7 +257,7 @@ paths:
         default: { $ref: "#/components/responses/Error" }
     post:
       operationId: createWardrobeEdit
-      description: Creates a B14 wardrobe-edit-v1 request. Source bytes, original/root command, age and people are server-derived; each person must separately grant action wardrobe under wardrobe-edit-consent-v1. Existing age/transform consent alone is insufficient. Caller cannot provide source URLs, arbitrary prompts, quality claims or prices. Original age photo remains unchanged. No model is run by this HTTP handler.
+      description: Operator-only B14 wardrobe request using an owned age photo and either catalog selections or an owned uploaded wardrobe template. Each person must grant action wardrobe under wardrobe-edit-consent-v1. The service resolves the source and template assets, image digests, age and people. The original photo remains intact and the handler queues the request.
       security:
         - bearerAuth: []
       parameters:
@@ -269,8 +269,14 @@ paths:
             schema:
               type: object
               additionalProperties: false
-              required: [selections]
+              oneOf:
+                - required: [selections]
+                - required: [templateAssetId]
               properties:
+                templateAssetId:
+                  type: string
+                  pattern: '^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$'
+                  description: Owned, safety-verified JPEG uploaded with kind wardrobe-template under age_transformation.
                 selections:
                   type: array
                   minItems: 1
@@ -1153,7 +1159,10 @@ components:
                         required: [participantId, styleId]
                         properties:
                           participantId: { type: string }
-                          styleId: { $ref: "#/components/schemas/WardrobeStyleId" }
+                          styleId:
+                            oneOf:
+                              - $ref: "#/components/schemas/WardrobeStyleId"
+                              - const: custom-wardrobe-template-v1
             commandState: { enum: [requested, dispatched, acknowledged, succeeded, failed, cancelled, compensated] }
             reconciliationState: { type: string }
             state: { enum: [ready, partial, pending, blocked] }
@@ -1441,6 +1450,9 @@ components:
           maxLength: 128
         clientRequestId:
           $ref: "#/components/schemas/Identifier"
+        kind:
+          const: wardrobe-template
+          description: Optional garment-only reference for the age_transformation purpose. Requires a signed scan with zero identifiable faces.
     UploadDigest:
       type: object
       additionalProperties: false

@@ -30,6 +30,7 @@ import {
   safeInteger,
   sha256,
   timestamp,
+  validMediaFaceCount,
   validateMediaAssetRecord,
   validateSession,
   validation,
@@ -886,11 +887,13 @@ function validateStoredUpload(state: UploadState): void {
         state.tenantId,
         state.actorId,
         state.mediaReference,
+        state.kind,
       )
     : state.sourceSha256 === undefined && state.canonicalSha256 === undefined && state.lineageSha256 === undefined &&
       state.canonicalByteLength === undefined && state.width === undefined &&
       state.height === undefined && state.metadataStripped === undefined && state.safetyEvidence === undefined;
   if (state.schemaVersion !== "ltm.resumable-upload.v4" || !Number.isSafeInteger(state.version) || state.version < 1 ||
+      (state.kind !== undefined && state.kind !== "wardrobe-template") ||
       !Number.isSafeInteger(state.fileSize) || state.fileSize < 1 || state.fileSize > 25 * 1024 * 1024 ||
       !Number.isSafeInteger(state.nextOffset) || state.nextOffset !== projectedOffset || state.nextOffset > state.fileSize ||
       !["uploading", "completing", "verifying", "normalizing", "available", "cancelled", "failed"].includes(state.state) ||
@@ -919,6 +922,7 @@ function validSafetyEvidence(
   tenantId: string,
   actorId: string,
   mediaReference: string,
+  kind: UploadState["kind"],
 ): boolean {
   if (value === undefined) return false;
   return ["ltm.media-safety-evidence.v2", "ltm.media-safety-evidence.v3"].includes(value.version) &&
@@ -931,7 +935,7 @@ function validSafetyEvidence(
     value.malwareState === "clean" && value.contentPolicyState === "allowed" &&
     /^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}$/.test(value.evidenceId) &&
     /^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}$/.test(value.provider) &&
-    Number.isSafeInteger(value.faceCount) && value.faceCount >= 1 && value.faceCount <= 20 &&
+    validMediaFaceCount(value, kind) &&
     Array.isArray(value.faceSubjectReferences) && value.faceSubjectReferences.length === value.faceCount &&
     new Set(value.faceSubjectReferences).size === value.faceSubjectReferences.length &&
     value.faceSubjectReferences.every((reference) => /^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}$/.test(reference)) &&
@@ -951,6 +955,7 @@ function validMediaSafetyAuthority(value: NonNullable<UploadState["safetyEvidenc
 function immutableAssetFingerprint(asset: MediaAssetRecord): string {
   return sha256(JSON.stringify({
     schemaVersion: asset.schemaVersion,
+    kind: asset.kind,
     mediaReference: asset.mediaReference,
     uploadId: asset.uploadId,
     tenantId: asset.tenantId,
