@@ -1,0 +1,74 @@
+# ElmPay 验收运行入口
+
+本入口复用现有 mTLS 查账、AWS Secrets Manager、Vercel Production OIDC 和短期令牌适配器。正式凭据经安全渠道交付，配置文件只允许文件拥有者读写，使用普通文件和绝对路径。
+
+本次源码从原诊断候选 6a25dfa382bf8effc53fb3fb3e863d749484c264 建立独立后续分支。任何既有审批、签署清单或包摘要仍绑定原候选，新提交须按原流程重新绑定。代码验证、正式上线及手机验收分别保留实际状态。
+
+运行本地 HTTPS／SQLite 集成验证。
+
+```bash
+node services/api/elmpay-acceptance.mjs local
+```
+
+运行正式模式前，发布负责人完成原 B127 和生产变更门禁，商户、AWS、Production 配置通过受控预检，生产 API readiness 实测为 200。管理员在工作区外准备 0600 配置文件，通过环境中的 ELMPAY_ACCEPTANCE_CONFIG 引用其绝对路径。正式执行账户只需读取指定私有文件、指定 AWSCURRENT Secret 和获准支付意图。实际 OIDC、证书信任和 mTLS 校验沿用原服务。
+
+```json
+{
+  "productionChangeApproved": true,
+  "productionApiOrigin": "<获批业务 API HTTPS origin>",
+  "productionOidcFile": "<私有 Production OIDC 文件绝对路径>",
+  "environment": {
+    "LTM_ELMPAY_API_ORIGIN": "<正式支付 API origin>",
+    "LTM_ELMPAY_CHECKOUT_ORIGIN": "<正式收银台 origin>",
+    "LTM_ELMPAY_PROJECT_ID": "<正式商户项目 UUID>",
+    "LTM_ELMPAY_RETURN_ROUTE_ID": "<获批回跳路由>",
+    "LTM_ELMPAY_TOKEN_ENDPOINT": "<正式 mTLS 签发端点>",
+    "LTM_ELMPAY_TOKEN_CLIENT_ID": "<商户机器身份>",
+    "LTM_ELMPAY_TOKEN_ISSUER": "<正式令牌 issuer>",
+    "LTM_ELMPAY_TOKEN_AUDIENCE": "<正式令牌 audience>",
+    "LTM_ELMPAY_CREDENTIALS_SECRET_ARN": "<指定 Secret ARN>",
+    "LTM_ELMPAY_CREDENTIALS_ROLE_ARN": "<限定 Production OIDC 的 AWS 角色 ARN>"
+  },
+  "intent": {
+    "orderId": "<获批既有支付意图 UUID>",
+    "checkoutId": "<对应业务 photo 订单 ID>",
+    "amountMinor": 1990
+  }
+}
+```
+
+以上金额必须与指定既有订单一致。productionChangeApproved 由受控操作人根据实际批准填写，批准依据随变更单交付。
+
+```bash
+node services/api/elmpay-acceptance.mjs ledger "$ELMPAY_ACCEPTANCE_CONFIG"
+node services/api/elmpay-acceptance.mjs renew "$ELMPAY_ACCEPTANCE_CONFIG"
+node services/api/elmpay-acceptance.mjs rotate "$ELMPAY_ACCEPTANCE_CONFIG"
+```
+
+ledger 仅读取既有意图。renew 等待短期令牌刷新后再次查账，要求证书相同、令牌变更且到期时间推进。rotate 需配置 expectedNewCertificateSha256，操作人在独立受控渠道发布获批 AWSCURRENT，随后在交互终端确认。脚本要求同一进程读取新证书和新令牌。轮换的发布权限由独立 Secret 管理员持有。
+
+callback 额外需要以下配置。样片授权、真实出图预算和正式付款均按原约定核验。
+
+```json
+{
+  "callback": {
+    "approvedForThisOrder": true,
+    "tenantId": "<对应正式业务租户>",
+    "eventId": "<商户原事件 UUID>",
+    "bodyFile": "<原始签名正文私有文件>",
+    "firstHeadersFile": "<首份有效签名请求头私有 JSON>",
+    "repeatHeadersFile": "<同事件重复投递有效签名请求头私有 JSON>",
+    "readonlyDatabaseUrlFile": "<生产只读 PostgreSQL URL 私有文件>"
+  }
+}
+```
+
+签名头为小写 x-elmpay-event-id、x-elmpay-event-type、x-elmpay-key-id、x-elmpay-timestamp 和 x-elmpay-signature，两次保持同一正文和事件 ID，并满足签名时效。数据库角色仅允许目标租户 outbox SELECT，保留强制 RLS。URL 省略查询参数，连接始终验证 TLS 证书。
+
+```bash
+node services/api/elmpay-acceptance.mjs callback "$ELMPAY_ACCEPTANCE_CONFIG"
+```
+
+当前 callback 模式验证单个年龄／相册 B14 聚合命令，先确认到账和零条基线，投递两次后要求持久库始终为同一条记录。衣橱系列对应多条款式任务，其正式回调去重验收仍需单独覆盖。真实回调出图继续等待授权样片，预算上限 10 元，部分退款等待权益规则。
+
+每次执行输出一行脱敏 JSON，包含运行 ID、时间、PID、阶段、状态及计数。失败退出 1。网络异常或付款状态不确定时，由操作人先核对商户投递和持久库记录，再决定后续操作。
