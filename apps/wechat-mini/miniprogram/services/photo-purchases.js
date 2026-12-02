@@ -40,6 +40,13 @@ function validate(value, expected) {
       value.readyCount !== value.items.filter(i => i.status === "ready").length || (value.state === "ready" && value.readyCount !== value.expectedCount)) throw new Error("PHOTO_PURCHASE_INVALID");
   if (ALBUMS[value.sku] && value.items.some((i,n) => i.targetAge !== n*(ALBUMS[value.sku].count===11?10:5))) throw new Error("PHOTO_PURCHASE_SCOPE_CHANGED");
   if (value.sku === "wardrobe-series" && value.items.some(i => !i.itemId.startsWith(value.seriesId + "-") || i.targetAge !== value.items[0].targetAge)) throw new Error("PHOTO_PURCHASE_SCOPE_CHANGED");
+  if (value.oppositeSelf !== undefined) {
+    require("../policies/opposite-self").parse(value.oppositeSelf);
+    if (value.sku !== "wardrobe-series" || !Array.isArray(value.selectedStyleIds) || value.selectedStyleIds.length !== value.expectedCount ||
+        value.items.some((item, index) => item.itemId !== value.selectedStyleIds[index] || item.targetAge < 18)) throw new Error("PHOTO_PURCHASE_SCOPE_CHANGED");
+  } else if (value.selectedStyleIds !== undefined) throw new Error("PHOTO_PURCHASE_SCOPE_CHANGED");
+  if (expected && (JSON.stringify(value.oppositeSelf === undefined ? null : require("../policies/opposite-self").parse(value.oppositeSelf)) !== JSON.stringify(expected.oppositeSelf === undefined ? null : require("../policies/opposite-self").parse(expected.oppositeSelf)) ||
+      JSON.stringify(value.selectedStyleIds ?? null) !== JSON.stringify(expected.selectedStyleIds ?? null))) throw new Error("PHOTO_PURCHASE_SCOPE_CHANGED");
   if (value.checkout && (value.checkout.checkoutId !== value.purchaseId || value.checkout.amountMinor !== value.amountMinor || value.checkout.currency !== value.currency || value.checkout.scopeSha256 !== value.scopeSha256)) throw new Error("PHOTO_CHECKOUT_CHANGED");
   if (expected && ["purchaseId","sku","amountMinor","currency","priceVersion","catalogVersion","expectedCount","scopeSha256","seriesId","imageQuality","imageWidth","imageHeight","retentionDays"].some(key => value[key] !== expected[key])) throw new Error("PHOTO_PURCHASE_SCOPE_CHANGED");
   return value;
@@ -51,6 +58,9 @@ async function call(path, data, key) {
 async function create(input, key) {
   const value=validate(await call("/v1/photo-purchases", input, key));
   if (value.sku !== input.sku || (input.generation?.imageQuality !== undefined && value.imageQuality !== input.generation.imageQuality)) throw new Error("PHOTO_PURCHASE_SCOPE_CHANGED");
+  if (input.sku === "wardrobe-series" && (value.seriesId !== input.seriesId || value.sourceRootCommandId !== input.sourceRootCommandId || value.items.some(item => item.targetAge !== input.targetAge))) throw new Error("PHOTO_PURCHASE_SCOPE_CHANGED");
+  if (JSON.stringify(value.oppositeSelf === undefined ? null : require("../policies/opposite-self").parse(value.oppositeSelf)) !== JSON.stringify(input.oppositeSelf === undefined ? null : require("../policies/opposite-self").parse(input.oppositeSelf))) throw new Error("PHOTO_PURCHASE_SCOPE_CHANGED");
+  if (input.styleIds !== undefined && (!Array.isArray(input.styleIds) || JSON.stringify([...input.styleIds].sort()) !== JSON.stringify([...value.selectedStyleIds ?? []].sort()))) throw new Error("PHOTO_PURCHASE_SCOPE_CHANGED");
   return value;
 }
 async function get(id) { if (!validId(id)) throw new Error("PHOTO_PURCHASE_INVALID"); const value = validate(await call(`/v1/photo-purchases/${id}`)); if (value.purchaseId !== id) throw new Error("PHOTO_PURCHASE_SCOPE_CHANGED"); return value; }

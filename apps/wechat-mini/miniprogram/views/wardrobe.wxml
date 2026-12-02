@@ -1,5 +1,4 @@
-<view class="page wardrobe-page">
-  <view class="page-header wardrobe-heading"><view class="wardrobe-eyebrow">人生时光机 · 衣着篇</view><view class="page-title">一生衣橱</view><view class="wardrobe-subtitle">岁月有迹，衣着有新。</view><view class="muted">为这张 {{targetAge}} 岁的照片选一个系列，收下整套新衣着。</view><view class="wardrobe-count">{{priceSeries}} / 系列 · 包含全部可用款式</view></view>
+<template name="wardrobe-gallery">
   <view class="wardrobe-comparison" wx:if="{{sourcePath || resultPath}}">
     <view class="wardrobe-frame"><image wx:if="{{sourcePath}}" class="wardrobe-photo" src="{{sourcePath}}" mode="aspectFit" aria-label="换装前原年龄照片" /><view class="frame-caption">原年龄照片</view></view>
     <view class="wardrobe-frame" wx:if="{{commandId}}"><image wx:if="{{resultPath}}" class="wardrobe-photo" src="{{resultPath}}" mode="aspectFit" aria-label="{{targetAge}}岁换装结果，AI生成照片" /><view class="wardrobe-photo waiting-photo" wx:else><view>{{result.status === 'failed' ? '换装未完成' : result.status === 'review' ? '照片需要复核' : result.status === 'reconciliation_required' ? '结果待核对' : '正在换装'}}</view><text>原片不会被覆盖</text></view><view class="frame-caption">换装照片 · {{targetAge}} 岁</view></view>
@@ -36,7 +35,7 @@
     </view>
     <view class="discovery-empty" wx:if="{{!visibleSeries.length}}"><view>暂时没有匹配的系列</view><button class="button secondary" bindtap="clearDiscovery">查看全部系列</button></view>
     <view class="palette-caption">AI 衣着预览 · 点击款式查看面料与剪裁</view>
-    <view id="wardrobe-template-grid" class="selected-series" wx:if="{{selectedSeries}}"><view class="section-title">已选 · {{selectedSeries.label}}</view><view class="muted">{{selectedSeries.tagline}}</view><view class="outfit-selection">这一套包含 {{bundleCount}} 款衣着，总价 {{priceSeries}}，不逐款计费。</view></view>
+    <view id="wardrobe-template-grid" class="selected-series" wx:if="{{selectedSeries}}"><view class="section-title">已选 · {{selectedSeries.label}}</view><view class="muted">{{selectedSeries.tagline}}</view><view class="outfit-selection">{{creationMode === 'opposite' ? '已选' : '这一套包含'}} {{generationCount}} 款衣着，总价 {{priceSeries}}，不逐款计费。{{creationMode === 'opposite' ? '减少款式不改变系列总价。' : ''}}</view></view>
     <view class="template-grid-heading"><text>{{seriesPurchase ? '这笔订单的款式' : '这一套的九款衣着'}}</text><text>{{bundleCount}} 款适用 · 整套 {{priceSeries}}</text></view>
     <view class="template-grid">
       <button class="template-tile {{focusedTemplate.id === item.id ? 'focused' : ''}} {{item.available ? '' : 'unavailable'}}" wx:for="{{templateStyles}}" wx:key="id" data-style="{{item.id}}" bindtap="previewOutfit" disabled="{{busy || !item.available}}" aria-label="{{item.ordinal}} {{item.label}}，{{item.available ? '查看衣着细节' : item.unavailableReason}}，{{focusedTemplate.id === item.id ? '当前预览' : ''}}">
@@ -61,22 +60,9 @@
       <view class="outfit-selection" wx:if="{{commandId}}">原有照片款式 · {{person.selectedLabel}}</view>
       <button class="button secondary" wx:if="{{!person.self && !person.authorized}}" open-type="share" data-participant="{{person.participantId}}">邀请对方确认换装</button>
     </view>
-    <checkbox-group class="consent-panel" bindchange="consentChanged"><label class="row"><checkbox value="accepted" color="#26384a" checked="{{accepted}}" disabled="{{busy}}" /><text>我同意对本原照衍生的年龄照片换装，不含公开分享。可单独撤回；对方需要本人确认。</text></label></checkbox-group>
-    <button class="button" disabled="{{busy || !accepted || !sourcePath || !bundleCount}}" bindtap="submit">{{busy ? '正在核对订单' : purchaseId ? '继续这套订单（不重复付款）' : priceSeries + ' · 生成整套 ' + bundleCount + ' 张'}}</button>
-    <view class="field-hint">本系列所有适合当前年龄与人数的款式各生成一张，原年龄照片与时间轴会保留。</view>
-    <button class="button ghost" wx:if="{{people.length}}" disabled="{{busy}}" bindtap="revoke">撤回我对本原照的换装授权</button>
   </view>
-  <view class="card" wx:if="{{seriesPurchase}}">
-    <view class="section-head"><view class="section-title">{{seriesPurchase.seriesTitle}}</view><text class="tag">{{seriesPurchase.readyCount}} / {{seriesPurchase.expectedCount}} 张就绪</text></view>
-    <view class="muted">整套总价 {{priceSeries}} · 本页已保存 {{seriesSaved}} / {{seriesPurchase.expectedCount}} 张</view>
-    <view class="person-outfit" wx:for="{{seriesItems}}" wx:key="itemId">
-      <view class="section-title">{{item.title}}</view><image wx:if="{{item.localPath}}" class="wardrobe-photo" src="{{item.localPath}}" mode="aspectFit" aria-label="{{item.title}}换装结果，AI生成照片" />
-      <button class="button secondary" wx:if="{{item.status === 'ready'}}" data-item="{{item.itemId}}" bindtap="saveSeries" disabled="{{busy}}">保存这款原图</button>
-      <button class="button secondary" wx:elif="{{item.canRetry}}" data-item="{{item.itemId}}" bindtap="retrySeries" disabled="{{busy}}">恢复这款（不另收费）</button>
-      <view class="muted" wx:else>{{item.status === 'awaiting_payment' ? '等待付款确认' : item.status === 'unsubmitted' ? '等待继续提交，可使用上方按钮恢复整套订单' : item.status === 'pending' || item.status === 'retrying' ? '正在制作，可以稍后从订单回来查看' : '这款需要核对，暂不重复生成'}}</view>
-    </view>
-    <button class="button" wx:if="{{seriesPurchase.readyCount}}" bindtap="saveSeries" disabled="{{busy}}">保存所有就绪原图</button>
-  </view>
+</template>
+<template name="wardrobe-status">
   <view class="card" wx:if="{{result}}">
     <view class="section-head"><view class="section-title">换装结果</view><text class="tag">{{targetAge}} 岁 · 1 张</text></view>
     <view wx:if="{{result.status === 'ready'}}"><view class="muted">{{result.asset.width}} × {{result.asset.height}} · 原始画质</view><button class="button" bindtap="save" disabled="{{busy || !result.downloadPath}}">保存换装原图</button></view>
@@ -87,5 +73,5 @@
   <button class="button secondary" bindtap="refresh" disabled="{{busy}}">{{busy ? '正在处理' : '刷新授权与结果'}}</button>
   <button class="button secondary" bindtap="library">返回相册</button>
   <view class="status error" wx:if="{{error}}">{{error}}</view><view class="status" wx:if="{{message}}">{{message}}</view>
-  <view class="privacy-foot">换装照片保留 AI 生成标识。离开页面会清理临时图片；保存和下载会再次校验授权。</view>
-</view>
+  <view class="privacy-foot">所有作品均为 AI 创作，异性形象不代表真实容貌或性别身份。离开页面会清理临时图片；保存和下载会再次校验授权。</view>
+</template>
