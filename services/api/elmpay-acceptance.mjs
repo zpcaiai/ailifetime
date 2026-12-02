@@ -84,6 +84,41 @@ function signedHeaders(value, eventId) {
     "x-elmpay-timestamp": timestamp, "x-elmpay-signature": signature };
 }
 
+export async function observeCallbackOutbox(client, tenantId, checkoutId, amountMinor) {
+  await client.query("BEGIN READ ONLY");
+  try {
+    await client.query("SELECT set_config('app.tenant_id',$1,true)", [tenantId]);
+    const purchase = await client.query(
+      "SELECT data FROM ltm.records WHERE tenant_id=$1 AND collection='commerce.photo-purchases' AND id=$2 AND deleted_at IS NULL",
+      [tenantId, checkoutId]);
+    const scope = purchase.rows[0]?.data.scope;
+    requireCondition(purchase.rows.length === 1 && scope?.amountMinor === amountMinor && scope.currency === "CNY");
+    const expected = scope.sku === "wardrobe-series" ? scope.styleIds?.length : 1;
+    requireCondition(Number.isSafeInteger(expected) && expected > 0 && expected <= 256);
+    const bindings = await client.query(
+      "SELECT id FROM ltm.records WHERE tenant_id=$1 AND collection='commerce.photo-command-bindings' AND data->>'purchaseId'=$2 AND data->>'kind'='photo_command_binding.v1' AND data->>'commandId'=id AND deleted_at IS NULL ORDER BY id LIMIT 257",
+      [tenantId, checkoutId]);
+    const commandIds = bindings.rows.map(row => row.id);
+    requireCondition(commandIds.length === expected);
+    const outbox = await client.query(
+      "SELECT id,aggregate_id FROM ltm.outbox WHERE tenant_id=$1 AND aggregate_id=ANY($2::text[]) AND event_type='external_command.requested' ORDER BY aggregate_id,id LIMIT $3",
+      [tenantId, commandIds, expected + 1]);
+    return { commandIds, outbox: outbox.rows };
+  } finally {
+    await client.query("ROLLBACK");
+  }
+}
+
+export function assertCallbackOutbox(current, previous) {
+  requireCondition(JSON.stringify(current.commandIds) === JSON.stringify(previous.commandIds) &&
+    current.commandIds.length > 0 && current.outbox.length === current.commandIds.length &&
+    new Set(current.outbox.map(row => row.aggregate_id)).size === current.commandIds.length &&
+    current.outbox.every(row => current.commandIds.includes(row.aggregate_id)));
+  if (previous.outbox.length > 0) {
+    requireCondition(JSON.stringify(current.outbox) === JSON.stringify(previous.outbox));
+  }
+}
+
 async function callback(config, api, observeLedger) {
   phase = "callback-approval";
   const replay = config.callback;
@@ -109,32 +144,23 @@ async function callback(config, api, observeLedger) {
   requireCondition((await observeLedger()).paid);
   phase = "callback-outbox-baseline";
   await client.connect();
-  async function outbox() {
-    await client.query("BEGIN READ ONLY");
-    try {
-      await client.query("SELECT set_config('app.tenant_id',$1,true)", [replay.tenantId]);
-      const result = await client.query(
-        "SELECT id FROM ltm.outbox WHERE tenant_id=$1 AND aggregate_id=$2 AND event_type='external_command.requested' LIMIT 2",
-        [replay.tenantId, checkoutId + ":age"]);
-      return result.rows.map(row => row.id);
-    } finally {
-      await client.query("ROLLBACK");
-    }
-  }
+  const outbox = () => observeCallbackOutbox(client, replay.tenantId, checkoutId, amountMinor);
   try {
-    observations.before = (await outbox()).length;
+    const baseline = await outbox();
+    observations.expectedCommands = baseline.commandIds.length;
+    observations.before = baseline.outbox.length;
     requireCondition(observations.before === 0);
     const url = api + "/v1/webhooks/elmpay";
     phase = "callback-first-delivery";
     await checkStatus(url, 204, "firstStatus", { method: "POST", body, headers: delivery[0] });
     const first = await outbox();
-    observations.afterFirst = first.length;
-    requireCondition(first.length === 1);
+    observations.afterFirst = first.outbox.length;
+    assertCallbackOutbox(first, baseline);
     phase = "callback-repeat-delivery";
     await checkStatus(url, 204, "repeatStatus", { method: "POST", body, headers: delivery[1] });
     const repeated = await outbox();
-    observations.afterRepeat = repeated.length;
-    requireCondition(repeated.length === 1 && repeated[0] === first[0]);
+    observations.afterRepeat = repeated.outbox.length;
+    assertCallbackOutbox(repeated, first);
     observations.sameOutboxRecord = true;
   } finally {
     await client.end();
@@ -223,20 +249,22 @@ async function formal() {
   }
 }
 
-if (mode === "--help" && !configPath) {
-  process.stdout.write("Usage: node services/api/elmpay-acceptance.mjs local | {ledger|renew|rotate|callback} PRIVATE_CONFIG.json\n");
-} else {
-  let status = "FAIL";
-  try {
-    requireCondition(modes.includes(mode) && extra.length === 0 && Boolean(configPath) === (mode !== "local"));
-    if (mode === "local") local();
-    else await formal();
-    status = "PASS";
-  } catch {
-    process.exitCode = 1;
+if (process.argv[1] === fileURLToPath(import.meta.url)) {
+  if (mode === "--help" && !configPath) {
+    process.stdout.write("Usage: node services/api/elmpay-acceptance.mjs local | {ledger|renew|rotate|callback} PRIVATE_CONFIG.json\n");
+  } else {
+    let status = "FAIL";
+    try {
+      requireCondition(modes.includes(mode) && extra.length === 0 && Boolean(configPath) === (mode !== "local"));
+      if (mode === "local") local();
+      else await formal();
+      status = "PASS";
+    } catch {
+      process.exitCode = 1;
+    }
+    // Do not serialize errors, order data, JWT claims, endpoint URLs, or secret references.
+    process.stdout.write(JSON.stringify({ schema: "ltm.elmpay.acceptance.v1", runId, startedAt,
+      finishedAt: new Date().toISOString(), pid: process.pid, mode: modes.includes(mode) ? mode : null,
+      phase, status, observations }) + "\n");
   }
-  // Do not serialize errors, order data, JWT claims, endpoint URLs, or secret references.
-  process.stdout.write(JSON.stringify({ schema: "ltm.elmpay.acceptance.v1", runId, startedAt,
-    finishedAt: new Date().toISOString(), pid: process.pid, mode: modes.includes(mode) ? mode : null,
-    phase, status, observations }) + "\n");
 }

@@ -63,12 +63,12 @@ callback 额外需要以下配置。样片授权、真实出图预算和正式�
 }
 ```
 
-签名头为小写 x-elmpay-event-id、x-elmpay-event-type、x-elmpay-key-id、x-elmpay-timestamp 和 x-elmpay-signature，两次保持同一正文和事件 ID，并满足签名时效。数据库角色仅允许目标租户 outbox SELECT，保留强制 RLS。URL 省略查询参数，连接始终验证 TLS 证书。
+签名头为小写 x-elmpay-event-id、x-elmpay-event-type、x-elmpay-key-id、x-elmpay-timestamp 和 x-elmpay-signature，两次保持同一正文和事件 ID，并满足签名时效。数据库角色仅允许目标租户 ltm.records 与 ltm.outbox 的 SELECT，保留强制 RLS。records 用于读取原始订单报价和已持久化的命令绑定。URL 省略查询参数，连接始终验证 TLS 证书。
 
 ```bash
 node services/api/elmpay-acceptance.mjs callback "$ELMPAY_ACCEPTANCE_CONFIG"
 ```
 
-当前 callback 模式验证单个年龄／相册 B14 聚合命令，先确认到账和零条基线，投递两次后要求持久库始终为同一条记录。衣橱系列对应多条款式任务，其正式回调去重验收仍需单独覆盖。真实回调出图继续等待授权样片，预算上限 10 元，部分退款等待权益规则。
+callback 从持久库读取指定订单的完整任务绑定。年龄／相册订单为一个 B14 聚合命令，衣橱系列为每款一个命令。先确认到账和零条基线，两次投递后逐个命令核对恰有一条任务，重复通知前后所有记录 ID 相同。缺款、额外重复任务、替换记录或报价不一致均失败。真实回调出图继续等待授权样片，预算上限 10 元，部分退款等待权益规则。
 
 每次执行输出一行脱敏 JSON，包含运行 ID、时间、PID、阶段、状态及计数。失败退出 1。网络异常或付款状态不确定时，由操作人先核对商户投递和持久库记录，再决定后续操作。
