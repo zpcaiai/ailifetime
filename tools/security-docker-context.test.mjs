@@ -104,12 +104,24 @@ test("every production Dockerfile copies the repository only behind the shared c
   }
 });
 
-test("every production runtime uses the pinned package-manager-free distroless Node image", () => {
-  const runtimeImage = "gcr.io/distroless/nodejs26-debian13:nonroot@sha256:1d736cf8b5716c07a245301f92717143215d248fd55771ee1936ef4b3302e531";
+test("every production runtime uses the pinned package-manager-free Distroless Node dependency closure", () => {
+  const nodeImage = "gcr.io/distroless/nodejs26-debian13:nonroot@sha256:077050cf9333a4f9e51239fa2d51edb4cb1d31047eb23bfc428a2b33218ddb98";
+  const runtimeImage = "gcr.io/distroless/base-nossl-debian13:nonroot@sha256:4006ac92504be607b70de01d1f64f38288c69fcd8faa820f6d3aed266ea32ac5";
   for (const file of PRODUCTION_DOCKERFILES) {
     const dockerfile = readFileSync(file, "utf8");
-    assert.match(dockerfile, new RegExp(`^FROM ${runtimeImage} AS runtime$`, "mu"));
-    assert.match(dockerfile, /^USER 10001:10001$/mu);
-    assert.doesNotMatch(dockerfile.split(/^FROM .* AS runtime$/mu)[1] ?? "", /\b(?:npm|pnpm|corepack)\b/u);
+    assert.ok(dockerfile.startsWith(`FROM ${nodeImage} AS runtime-dependencies\n`), file);
+    const preparation = dockerfile.split(/^FROM .* AS build$/mu)[0];
+    assert.match(preparation, /^COPY deploy\/runtime\/prepare\.mjs \/prepare-runtime\.mjs$/mu);
+    assert.match(preparation, /^RUN \["\/nodejs\/bin\/node", "\/prepare-runtime\.mjs"\]$/mu);
+    assert.ok(dockerfile.split("\n").includes(`FROM ${runtimeImage} AS runtime`), file);
+    const runtime = dockerfile.split(/^FROM .* AS runtime$/mu)[1] ?? "";
+    assert.match(runtime, /^COPY --from=runtime-dependencies \/runtime-root\/ \/$/mu);
+    assert.match(runtime, /^USER 10001:10001$/mu);
+    assert.doesNotMatch(runtime, /\b(?:npm|pnpm|corepack)\b/u);
+    const entrypoint = file === "services/migrator/Dockerfile"
+      ? 'ENTRYPOINT ["/nodejs/bin/node", "services/migrator/src/main.mjs"]'
+      : 'ENTRYPOINT ["/nodejs/bin/node"]';
+    assert.ok(runtime.split("\n").includes(entrypoint), file);
+    assert.equal([...runtime.matchAll(/^ENTRYPOINT /gmu)].length, 1, file);
   }
 });
