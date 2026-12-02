@@ -105,7 +105,7 @@ test("every production Dockerfile copies the repository only behind the shared c
 });
 
 test("every production runtime uses the pinned package-manager-free distroless Node image", () => {
-  const runtimeImage = "gcr.io/distroless/nodejs26-debian13:nonroot@sha256:1d736cf8b5716c07a245301f92717143215d248fd55771ee1936ef4b3302e531";
+  const runtimeImage = "gcr.io/distroless/nodejs26-debian13:nonroot@sha256:077050cf9333a4f9e51239fa2d51edb4cb1d31047eb23bfc428a2b33218ddb98";
   for (const file of PRODUCTION_DOCKERFILES) {
     const dockerfile = readFileSync(file, "utf8");
     assert.match(dockerfile, new RegExp(`^FROM ${runtimeImage} AS runtime$`, "mu"));
