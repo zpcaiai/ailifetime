@@ -15,10 +15,16 @@ const dressPerson = (person, styles, seriesId) => {
   const selected = styles.find(s => s.id === person.styleId);
   return { ...person, seriesId: seriesId || selected.seriesId, selectedLabel: selected.label, options: styles.filter(s => s.seriesId === (seriesId || selected.seriesId)) };
 };
+const appearanceData = purchase => {
+  if (purchase.oppositeSelf === undefined) return { creationMode: "wardrobe", sourceGender: "", targetGender: "", hairstyleId: "natural-short-v1", selectedStyleIds: [] };
+  const value = require("../policies/opposite-self").parse(purchase.oppositeSelf);
+  return { creationMode: "opposite", ...value, selectedStyleIds: purchase.selectedStyleIds };
+};
 
 module.exports = (defaultCatalog = ROYAL_CATALOG, reference) => ({
   ...reference,
-  data: { rootId: "", targetAge: 0, context: null, people: [], styles: [], series: [], visibleSeries: [], categories: [], categoryId: "all", seriesQuery: "", onlyAvailable: false, styleCount: 0, availableSeriesCount: 0, selectedSeries: null, templateStyles: [], focusedTemplate: null, templatePosition: 0, sourcePath: "", resultPath: "", commandId: "", result: null, accepted: false, busy: false, albumPermissionDenied: false, error: "", message: "", selectedSeriesId: "daily", bundleStyles: [], bundleCount: 0, purchaseId: "", seriesPurchase: null, seriesItems: [], retailPriceSeries: purchases.money(purchases.PRICES["wardrobe-series"]), priceSeries: purchases.money(purchases.PRICES["wardrobe-series"]), seriesSaved: 0 },
+  // Keep gallery position separate from the selected generation scope.
+  data: { ...appearanceData({}), hairstyles: [], oppositeDisclosure: "", generationCount: 0, rootId: "", targetAge: 0, context: null, people: [], styles: [], series: [], visibleSeries: [], categories: [], categoryId: "all", seriesQuery: "", onlyAvailable: false, styleCount: 0, availableSeriesCount: 0, selectedSeries: null, templateStyles: [], focusedTemplate: null, templatePosition: 0, sourcePath: "", resultPath: "", commandId: "", result: null, accepted: false, busy: false, albumPermissionDenied: false, error: "", message: "", selectedSeriesId: "daily", bundleStyles: [], bundleCount: 0, purchaseId: "", seriesPurchase: null, seriesItems: [], retailPriceSeries: purchases.money(purchases.PRICES["wardrobe-series"]), priceSeries: purchases.money(purchases.PRICES["wardrobe-series"]), seriesSaved: 0 },
   active: false, epoch: 0, timer: null, intent: null,
   async onLoad(options) {
     const openingEpoch = ++this.epoch;
@@ -40,7 +46,7 @@ module.exports = (defaultCatalog = ROYAL_CATALOG, reference) => ({
           wx.redirectTo({url: `${catalogRoute(this.purchaseCatalog)}?purchaseId=${encodeURIComponent(purchase.purchaseId)}`});
           return;
         }
-        this.setData({purchaseId: purchase.purchaseId, selectedSeriesId: purchase.seriesId});
+        this.setData({purchaseId: purchase.purchaseId, selectedSeriesId: purchase.seriesId, ...appearanceData(purchase)});
       } catch (error) { if (openingEpoch === this.epoch) await this.showError(error); return; }
     }
     if (!validId(options.rootId) || typeof options.age !== "string" || !/^(?:0|[1-9][0-9]?|100)$/.test(options.age) || (options.commandId !== undefined && !validId(options.commandId))) { this.setData({ error: "请选择已完成的年龄照片再换装。" }); return; }
@@ -63,6 +69,7 @@ module.exports = (defaultCatalog = ROYAL_CATALOG, reference) => ({
     this.loadedCommandId = "";
     this.catalogGroups = [];
     this.clearCustomTemplate?.();
+    this.setData({hairstyles:[],oppositeDisclosure:"",generationCount:0});
     this.setData({ context: null, people: [], styles: [], series: [], visibleSeries: [], categories: [], styleCount: 0, availableSeriesCount: 0, selectedSeries: null, templateStyles: [], focusedTemplate: null, templatePosition: 0, sourcePath: "", resultPath: "", result: null, seriesPurchase: null, seriesItems: [], bundleStyles: [], bundleCount: 0, accepted: false, busy: false, albumPermissionDenied: false });
     await Promise.all(paths.filter(Boolean).map(path => media.remove(path)));
   },
@@ -97,6 +104,14 @@ module.exports = (defaultCatalog = ROYAL_CATALOG, reference) => ({
       const selectedSeriesId = groups.some(group => group.id === this.data.selectedSeriesId) ? this.data.selectedSeriesId : groups[0].id;
       const defaultStyle = isNewCatalog(context.catalogVersion) ? context.styles.find(style => style.seriesId === selectedSeriesId).id : "daily-white-v1";
       const active = session.requireSession(), previous = this.data.people.length ? this.data.people : this.intent?.selections || [];
+      if (context.oppositeSelf !== undefined) {
+        const options = context.oppositeSelf, policy = require("../policies/opposite-self");
+        if (options.schemaVersion !== "ltm.opposite-self-options.v1" || options.policyVersion !== policy.version ||
+            options.available !== (context.participants.length === 1 && context.participants[0].participantId === active.actorId && context.targetAge >= 18) || typeof options.authorized !== "boolean" ||
+            !Array.isArray(options.hairstyles) || options.hairstyles.length !== policy.hairstyleIds.length || new Set(options.hairstyles.map(h => h.id)).size !== policy.hairstyleIds.length ||
+            options.hairstyles.some(h => !policy.hairstyleIds.includes(h.id) || typeof h.label !== "string" || !h.label)) throw new Error("WARDROBE_CONTEXT_INVALID");
+      }
+      if (this.data.creationMode === "opposite" && !context.oppositeSelf?.available) throw new Error("WARDROBE_CONTEXT_INVALID");
       const people = context.participants.map(p => {
         const old = previous.find(old => old.participantId === p.participantId && context.styles.some(s => s.id === old.styleId && s.available));
         const styleId = old?.styleId || defaultStyle;
@@ -106,7 +121,7 @@ module.exports = (defaultCatalog = ROYAL_CATALOG, reference) => ({
       if (!sameSource && this.data.sourcePath) await media.remove(this.data.sourcePath);
       if (epoch !== this.epoch) return;
       this.catalogGroups = groups;
-      this.setData({ context, people, styles: context.styles, selectedSeriesId, sourcePath: sameSource ? this.data.sourcePath : "" });
+      this.setData({ context, people, styles: context.styles, selectedSeriesId, sourcePath: sameSource ? this.data.sourcePath : "", hairstyles: context.oppositeSelf?.hairstyles || [], oppositeDisclosure: context.oppositeSelf ? require("../policies/opposite-self").text : "" });
       this.loadCustomTemplate?.(active);
       this.updateBundle();
       if (!this.data.sourcePath && context.sourceNode.downloadPath) {
@@ -126,12 +141,48 @@ module.exports = (defaultCatalog = ROYAL_CATALOG, reference) => ({
     const quote = this.data.seriesPurchase?.seriesId === selected ? this.data.seriesPurchase : null;
     const selectedStyles = this.data.styles.filter(style => style.seriesId === selected && (!quote || quote.items.some(item=>item.itemId===style.id)));
     const templateStyles = selectedSeries ? selectedStyles.map((style,index)=>discovery.presentStyle(style,index,selectedSeries.palette)) : [];
-    const bundleStyles = templateStyles.filter(style => style.available);
+    const eligible = templateStyles.filter(style => style.available);
+    let selectedStyleIds = (this.data.selectedStyleIds || []).filter(id => eligible.some(style => style.id === id));
+    if (this.data.creationMode === "opposite" && !selectedStyleIds.length) selectedStyleIds = eligible.map(style => style.id);
+    const bundleStyles = eligible.map(style => ({...style,selected:this.data.creationMode !== "opposite" || selectedStyleIds.includes(style.id)}));
     const matchedTemplate = bundleStyles.find(style => preferredStyleIds.includes(style.id));
     const focusedTemplate = matchedTemplate || templateStyles.find(style => style.id === this.data.focusedTemplate?.id && style.available) || bundleStyles[0] || templateStyles[0] || null;
     const templatePosition = bundleStyles.findIndex(style => style.id === focusedTemplate?.id) + 1;
-    this.setData({ ...view, selectedSeries, templateStyles, focusedTemplate, templatePosition, bundleStyles, bundleCount: bundleStyles.length },
+    this.setData({ ...view, selectedSeries, templateStyles, focusedTemplate, templatePosition, bundleStyles, bundleCount: bundleStyles.length,
+      generationCount:this.data.creationMode === "opposite" ? selectedStyleIds.length : bundleStyles.length,
+      selectedStyleIds:this.data.creationMode === "opposite" ? selectedStyleIds : [] },
       onRendered && (() => onRendered(focusedTemplate, matchedTemplate)));
+  },
+  async resetCreation(patch) {
+    if (!this.active || this.data.busy) return false;
+    if (this.intent?.uncertain) { this.setData({error:"上次订单尚待核对，请先按原选择继续，避免重复付款。"}); return false; }
+    const paths = [this.data.resultPath, ...this.data.seriesItems.map(item => item.localPath)].filter(Boolean);
+    this.stop(); this.intent = null; this.loadedCommandId = "";
+    this.setData({...patch,purchaseId:"",commandId:"",result:null,resultPath:"",seriesPurchase:null,seriesItems:[],seriesSaved:0,accepted:false,error:"",message:"",priceSeries:this.data.retailPriceSeries});
+    this.updateBundle(); await Promise.all(paths.map(path => media.remove(path))); return true;
+  },
+  async chooseMode(event) {
+    const mode = event.currentTarget.dataset.mode;
+    if (!["wardrobe","opposite"].includes(mode) || mode === this.data.creationMode || this.data.busy) return;
+    if (mode === "opposite" && !this.data.context?.oppositeSelf?.available) { this.setData({error:"请使用本人的单人成年照片生成异性版自己。"}); return; }
+    await this.resetCreation({creationMode:mode,selectedStyleIds:[]});
+  },
+  async chooseSourceGender(event) {
+    const gender = event.currentTarget.dataset.gender;
+    if (this.data.creationMode !== "opposite" || !["male","female"].includes(gender) || gender === this.data.sourceGender) return;
+    await this.resetCreation({sourceGender:gender,targetGender:gender === "male" ? "female" : "male"});
+  },
+  async chooseHairstyle(event) {
+    const hair = event.currentTarget.dataset.hair;
+    if (this.data.creationMode !== "opposite" || hair === this.data.hairstyleId || !this.data.hairstyles.some(h => h.id === hair)) return;
+    await this.resetCreation({hairstyleId:hair});
+  },
+  async toggleOutfit(event) {
+    const id = event.currentTarget.dataset.style;
+    if (this.data.creationMode !== "opposite" || !this.data.bundleStyles.some(s => s.id === id)) return;
+    const ids = this.data.selectedStyleIds;
+    if (ids.includes(id) && ids.length === 1) { this.setData({error:"请至少保留一款服装。"}); return; }
+    await this.resetCreation({selectedStyleIds:ids.includes(id) ? ids.filter(value => value !== id) : this.data.bundleStyles.filter(s => s.id === id || ids.includes(s.id)).map(s => s.id)});
   },
   switchCollection() {
     if (!this.active || this.data.busy || this.data.purchaseId || this.data.commandId || this.intent?.uncertain) return;
@@ -172,6 +223,9 @@ module.exports = (defaultCatalog = ROYAL_CATALOG, reference) => ({
     const group = this.data.series.find(item => item.id === id && item.count > 0);
     if (!this.active || this.data.busy || !group) return;
     if (this.intent?.uncertain && id !== this.data.selectedSeriesId) { this.setData({error: "上次订单尚待核对，请先恢复原选择并继续，避免重复付款。"}); return; }
+    if (this.data.creationMode === "opposite" && id !== this.data.selectedSeriesId) {
+      await this.resetCreation({selectedSeriesId:id,selectedStyleIds:[]}); return;
+    }
     const epoch = this.epoch;
     const query = this.data.seriesQuery;
     const showSelection = (focused, matched) => {
@@ -195,7 +249,10 @@ module.exports = (defaultCatalog = ROYAL_CATALOG, reference) => ({
   async loadSeries(epoch) {
     const purchase = await purchases.get(this.data.purchaseId);
     if (epoch !== this.epoch || !this.active) return;
-    const allowed = this.data.styles.filter(style => style.seriesId === purchase.seriesId && style.available);
+    const appearance = appearanceData(purchase);
+    const all = this.data.styles.filter(style => style.seriesId === purchase.seriesId && style.available);
+    if (purchase.oppositeSelf !== undefined && (!this.data.context.oppositeSelf?.available || !Array.isArray(purchase.selectedStyleIds) || !purchase.selectedStyleIds.length || new Set(purchase.selectedStyleIds).size !== purchase.selectedStyleIds.length || purchase.selectedStyleIds.some(id => !all.some(s => s.id === id)))) throw new Error("PHOTO_PURCHASE_INVALID");
+    const allowed = purchase.oppositeSelf === undefined ? all : all.filter(style => purchase.selectedStyleIds.includes(style.id));
     const oldCatalog = purchase.catalogVersion === undefined || ["lifetime-wardrobe.v1","lifetime-wardrobe.v2"].includes(purchase.catalogVersion);
     if (purchase.sku !== "wardrobe-series" || purchase.sourceRootCommandId !== this.data.rootId ||
         (oldCatalog ? purchase.expectedCount < 1 || purchase.expectedCount > 4 : purchase.catalogVersion !== this.data.context.catalogVersion || purchase.expectedCount !== allowed.length) || purchase.items.length !== purchase.expectedCount ||
@@ -212,7 +269,7 @@ module.exports = (defaultCatalog = ROYAL_CATALOG, reference) => ({
     } catch (error) { await Promise.all(created.map(path => media.remove(path))); throw error; }
     await Promise.all(previous.filter(item => item.localPath && !items.some(next => next.localPath === item.localPath)).map(item => media.remove(item.localPath)));
     if (epoch !== this.epoch || !this.active) { await Promise.all(created.map(path => media.remove(path))); return; }
-    this.setData({seriesPurchase: purchase,priceSeries:purchases.money(purchase.amountMinor),seriesItems: items,selectedSeriesId: purchase.seriesId,seriesSaved: items.filter(item => this.seriesSavedKeys?.has(`${purchase.purchaseId}:${item.itemId}:${item.asset?.sha256}`)).length});this.updateBundle();
+    this.setData({seriesPurchase: purchase,priceSeries:purchases.money(purchase.amountMinor),seriesItems: items,selectedSeriesId: purchase.seriesId,...appearance,seriesSaved: items.filter(item => this.seriesSavedKeys?.has(`${purchase.purchaseId}:${item.itemId}:${item.asset?.sha256}`)).length});this.updateBundle();
     if (items.some(item => ["pending","retrying"].includes(item.status))) this.timer = setTimeout(() => this.refresh(), 3000);
   },
   async loadResult(epoch, view) {
@@ -222,7 +279,9 @@ module.exports = (defaultCatalog = ROYAL_CATALOG, reference) => ({
     const selections = view.wardrobeSource.selections;
     if (!Array.isArray(selections) || selections.length !== this.data.people.length || selections.some((s, i) => s.participantId !== this.data.people[i].participantId || !this.data.styles.some(style => style.id === s.styleId && style.available))) throw new Error("WARDROBE_RESULT_INVALID");
     if (this.loadedCommandId !== commandId) {
-      this.setData({ people: this.data.people.map((p,i) => dressPerson({ ...p, styleId: selections[i].styleId }, this.data.styles)) });
+      if (selections.some(s => s.oppositeSelf !== undefined) && (selections.length !== 1 || !this.data.context.oppositeSelf?.available)) throw new Error("WARDROBE_RESULT_INVALID");
+      this.setData({ people: this.data.people.map((p,i) => dressPerson({ ...p, styleId: selections[i].styleId }, this.data.styles)), ...appearanceData({oppositeSelf:selections[0].oppositeSelf,selectedStyleIds:[selections[0].styleId]}), ...(selections[0].oppositeSelf ? {selectedSeriesId:this.data.styles.find(s => s.id === selections[0].styleId).seriesId} : {}) });
+      this.updateBundle();
       this.loadedCommandId = commandId;
     }
     const node = view.nodes[0], keep = node.status === "ready" && node.asset && this.data.result?.asset?.sha256 === node.asset.sha256;
@@ -253,9 +312,16 @@ module.exports = (defaultCatalog = ROYAL_CATALOG, reference) => ({
     if (this.data.busy) return;
     if (!this.data.accepted || !this.data.context || !this.data.sourcePath) { this.setData({ error: "请先查看原片并确认换装用途。" }); return; }
     if (!this.data.bundleCount) { this.setData({error: "这个系列没有适合当前年龄与人数的款式，请换一个系列。"}); return; }
-    const fingerprint = JSON.stringify([this.data.rootId,this.data.targetAge,this.data.context.sourceNode.asset.sha256,this.data.selectedSeriesId]);
+    let oppositeSelf;
+    if (this.data.creationMode === "opposite") {
+      if (!this.data.context.oppositeSelf?.available) {this.setData({error:"请使用本人的单人成年照片。"});return;}
+      try {oppositeSelf = require("../policies/opposite-self").parse({sourceGender:this.data.sourceGender,targetGender:this.data.targetGender,hairstyleId:this.data.hairstyleId});}
+      catch (error) {this.setData({error:"请先确认原照性别呈现并选择发型。"});return;}
+    }
+    const selection = oppositeSelf === undefined ? {} : {oppositeSelf,styleIds:[...this.data.selectedStyleIds]};
+    const fingerprint = JSON.stringify([this.data.rootId,this.data.targetAge,this.data.context.sourceNode.asset.sha256,this.data.selectedSeriesId,selection]);
     if (this.intent?.uncertain && this.intent.fingerprint !== fingerprint) { this.setData({ error: "上次换装结果尚待核对，请恢复原选择重试，避免重复提交。" }); return; }
-    if (!this.intent || this.intent.fingerprint !== fingerprint) this.intent = { fingerprint, key: api.idempotencyKey("wardrobe-series"), consentKey: api.idempotencyKey("wardrobe-consent"), uncertain: false, purchaseId: this.data.purchaseId };
+    if (!this.intent || this.intent.fingerprint !== fingerprint) this.intent = { fingerprint, key: api.idempotencyKey("wardrobe-series"), consentKey: api.idempotencyKey("wardrobe-consent"), oppositeConsentKey: oppositeSelf ? api.idempotencyKey("opposite-self-consent") : "", uncertain: false, purchaseId: this.data.purchaseId };
     const intent = this.intent;
     const epoch = ++this.epoch; this.stop(); this.setData({ busy: true, error: "", message: "" });
     const wasUncertain = intent.uncertain;
@@ -267,18 +333,23 @@ module.exports = (defaultCatalog = ROYAL_CATALOG, reference) => ({
         id: intent.consentKey, participantId: actor.actorId, grantorCapacity: "self", purpose: "age_transformation", scope: { resource: `media.asset:${this.data.context.sourceAssetId}`, actions: ["wardrobe"] }, policyVersion: consentPolicy.version,
       } }, headers: { "Idempotency-Key": intent.consentKey } });
       if (epoch !== this.epoch || !this.active) return;
+      if (oppositeSelf && !this.data.context.oppositeSelf.authorized) await api.requestForPurpose("/v1/commands", "age_transformation", {data:{command:"consent.grant",input:{
+        id:intent.oppositeConsentKey,participantId:actor.actorId,grantorCapacity:"self",purpose:"age_transformation",scope:{resource:`media.asset:${this.data.context.sourceAssetId}`,actions:["opposite_self"]},policyVersion:require("../policies/opposite-self").version,
+      }},headers:{"Idempotency-Key":intent.oppositeConsentKey}});
+      if (epoch !== this.epoch || !this.active) return;
       intent.uncertain = true;
       const version = this.data.context.catalogVersion;
       const purchase = intent.purchaseId ? await purchases.get(intent.purchaseId) : await purchases.create({sku: "wardrobe-series",sourceRootCommandId: this.data.rootId,targetAge: this.data.targetAge,seriesId: this.data.selectedSeriesId,
-        ...(isNewCatalog(version) ? {catalogVersion: version} : {})},intent.key);
+        ...(isNewCatalog(version) ? {catalogVersion: version} : {}),...selection},intent.key);
       intent.purchaseId = purchase.purchaseId;
       this.purchaseCatalog = isNewCatalog(version) ? version : LEGACY_CATALOG;
       if (epoch !== this.epoch || !this.active) return;
+      if (JSON.stringify(purchase.oppositeSelf ?? null) !== JSON.stringify(oppositeSelf ?? null) || (oppositeSelf && JSON.stringify(purchase.selectedStyleIds) !== JSON.stringify(selection.styleIds))) throw new Error("PHOTO_PURCHASE_SCOPE_CHANGED");
       this.setData({purchaseId: purchase.purchaseId,commandId: ""});
       await purchases.execute(purchase,{isCurrent: () => this.active && epoch === this.epoch});
       intent.uncertain = false;
       if (epoch !== this.epoch || !this.active) return;
-      this.setData({ busy: false, message: "整套换装订单已确认，各款照片会分别显示；原片会保留。" });
+      this.setData({ busy: false, message: oppositeSelf ? "异性版自己订单已确认，将按所选发型与服装生成；原片会保留。" : "整套换装订单已确认，各款照片会分别显示；原片会保留。" });
       await this.refresh();
     } catch (error) {
       if (codeOf(error) === "PAYMENT_USER_CANCELLED") intent.uncertain = false;
@@ -343,13 +414,14 @@ module.exports = (defaultCatalog = ROYAL_CATALOG, reference) => ({
       const response = await api.requestForPurpose("/v1/queries", "age_transformation", { data: { query: "consent.list", input: { participantId: actor.actorId } } });
       if (!response || !Array.isArray(response.data)) throw new Error("WARDROBE_CONSENT_LIST_INVALID");
       if (epoch !== this.epoch || !this.active) return;
-      const grants = response.data.filter(c => c.participantId === actor.actorId && c.purpose === "age_transformation" && c.status === "active" && c.scope?.resource === `media.asset:${assetId}` && Array.isArray(c.scope.actions) && c.scope.actions.includes("wardrobe"));
+      const action = this.data.creationMode === "opposite" ? "opposite_self" : "wardrobe";
+      const grants = response.data.filter(c => c.participantId === actor.actorId && c.purpose === "age_transformation" && c.status === "active" && c.scope?.resource === `media.asset:${assetId}` && Array.isArray(c.scope.actions) && c.scope.actions.includes(action));
       for (const grant of grants) {
         if (epoch !== this.epoch || !this.active) return;
         await api.requestForPurpose("/v1/commands", "age_transformation", { data: { command: "consent.withdraw", input: { consentId: grant.id, expectedVersion: grant.version, reason: "用户撤回本原照的换装授权" } }, headers: { "Idempotency-Key": api.idempotencyKey("wardrobe-withdraw") } });
       }
       if (epoch !== this.epoch || !this.active) return;
-      await this.clearViews(); this.intent = null; this.setData({ commandId: "", message: "已撤回本人的换装授权；原年龄照片授权未改动。" });
+      await this.clearViews(); this.intent = null; this.setData({ commandId: "", purchaseId: "", message: action === "opposite_self" ? "已撤回异性形象授权；原年龄照片和普通换装授权未改动。" : "已撤回本人的换装授权；原年龄照片授权未改动。" });
     } catch (error) { if (epoch === this.epoch && this.active) await this.showError(error); }
     finally { if (epoch === this.epoch && this.active) this.setData({ busy: false }); }
   },

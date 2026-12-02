@@ -92,6 +92,15 @@ export function wardrobeSeriesForCatalog(version: unknown) {
   if (version === CINEMA_CATALOG_VERSION) return CINEMA_WARDROBE_SERIES;
   return version === "lifetime-wardrobe.v1" ? WARDROBE_SERIES.slice(0, 8) : WARDROBE_SERIES;
 }
+export const OPPOSITE_SELF_HAIRSTYLES = Object.freeze([
+  { id: "natural-short-v1", label: "清爽短发", instruction: "natural short hair with a clean, softly textured cut" },
+  { id: "side-part-v1", label: "自然侧分", instruction: "neatly side-parted short hair with natural volume" },
+  { id: "bob-v1", label: "利落波波头", instruction: "a chin-length bob with a natural hairline" },
+  { id: "shoulder-v1", label: "齐肩发", instruction: "straight shoulder-length hair with a natural part" },
+  { id: "long-straight-v1", label: "柔顺长发", instruction: "long straight hair with realistic strands and natural volume" },
+  { id: "soft-waves-v1", label: "自然微卷", instruction: "soft medium-length waves with realistic strands" },
+].map(style => Object.freeze(style)));
+export const OPPOSITE_SELF_POLICY = "opposite-self-consent-v1";
 const ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 const invalid = (message: string): never => { throw new DomainError("VALIDATION_FAILED", message); };
 function object(value: JsonValue | undefined, keys: string[], label: string): JsonObject {
@@ -99,16 +108,26 @@ function object(value: JsonValue | undefined, keys: string[], label: string): Js
   return value;
 }
 function identifier(value: JsonValue | undefined): string { return typeof value === "string" && ID.test(value) ? value : invalid("wardrobe identifier invalid"); }
+export function parseOppositeSelf(value: JsonValue | undefined): JsonObject {
+  const selection = object(value, ["sourceGender", "targetGender", "hairstyleId"], "opposite self");
+  if ((selection.sourceGender !== "male" && selection.sourceGender !== "female") ||
+      selection.targetGender !== (selection.sourceGender === "male" ? "female" : "male") ||
+      !OPPOSITE_SELF_HAIRSTYLES.some(style => style.id === selection.hairstyleId)) return invalid("opposite self gender or hairstyle invalid");
+  return { sourceGender: selection.sourceGender!, targetGender: selection.targetGender!, hairstyleId: selection.hairstyleId! };
+}
 export function parseWardrobeEdit(value: JsonValue | undefined): JsonObject {
   const edit = object(value, ["schemaVersion", "sourceRootCommandId", "sourceCommandId", "targetAge", "sourceImage", "selections"], "wardrobe edit");
   if (edit.schemaVersion !== "ltm.wardrobe-edit.v1" || typeof edit.targetAge !== "number" || !Number.isInteger(edit.targetAge) || edit.targetAge < 0 || edit.targetAge > 100 ||
       !Array.isArray(edit.selections) || edit.selections.length < 1 || edit.selections.length > 2) return invalid("wardrobe version, age or selection count invalid");
   const selections = edit.selections.map(entry => {
-    const selection = object(entry, ["participantId", "styleId"], "wardrobe selection");
+    const hasOpposite = !!entry && typeof entry === "object" && !Array.isArray(entry) && Object.hasOwn(entry, "oppositeSelf");
+    const selection = object(entry, ["participantId", "styleId", ...(hasOpposite ? ["oppositeSelf"] : [])], "wardrobe selection");
     const style = typeof selection.styleId === "string" ? styleById.get(selection.styleId) : undefined;
     if (!style) return invalid("unknown wardrobe style");
     if ((edit.targetAge as number) < (style.minAge ?? 0) || (edit.targetAge as number) > (style.maxAge ?? 100) || (edit.selections as JsonValue[]).length < (style.minPeople ?? 1)) return invalid("wardrobe style incompatible with target age or participant count");
-    return { participantId: identifier(selection.participantId), styleId: selection.styleId! };
+    if (hasOpposite && (edit.selections as JsonValue[]).length !== 1) return invalid("opposite self requires a single person");
+    if (hasOpposite && (edit.targetAge as number) < 18) return invalid("opposite self requires an adult portrait");
+    return { participantId: identifier(selection.participantId), styleId: selection.styleId!, ...(hasOpposite ? { oppositeSelf: parseOppositeSelf(selection.oppositeSelf) } : {}) };
   });
   if (new Set(selections.map(s => s.participantId)).size !== selections.length) return invalid("duplicate wardrobe participant");
   return { schemaVersion: edit.schemaVersion, sourceRootCommandId: identifier(edit.sourceRootCommandId), sourceCommandId: identifier(edit.sourceCommandId),
@@ -127,6 +146,12 @@ export function parseWardrobeBinding(value: JsonValue | undefined): JsonObject {
   return { schemaVersion: binding.schemaVersion, sourceRootCommandId: identifier(binding.sourceRootCommandId), sourceCommandId: identifier(binding.sourceCommandId),
     sourceImageId: identifier(binding.sourceImageId), sourceImageSha256: binding.sourceImageSha256!, targetAge: binding.targetAge, selectionsSha256: binding.selectionsSha256! };
 }
+function oppositeGarmentInstruction(style: WardrobeStyle): string {
+  // Catalog instructions start with the garment design, followed by clothing-only policy.
+  // Keep immutable catalog records and use the new appearance policy for face/hair.
+  const garment = style.instruction.split(". ")[0]!.replaceAll("source gender presentation", "selected target gender presentation");
+  return `${garment}. Use the selected target presentation for tailoring, opaque modest fabric, realistic seams and folds. No added props, headwear or background changes.`;
+}
 export function buildWardrobePlan(input: { sourceAssetId: string; participantIds: string[]; targetAges: number[]; seed: string; promptPolicyVersion: string; wardrobeEdit: JsonObject }): JsonObject {
   const edit = parseWardrobeEdit(input.wardrobeEdit), age = edit.targetAge as number;
   const selections = edit.selections as JsonObject[];
@@ -134,9 +159,17 @@ export function buildWardrobePlan(input: { sourceAssetId: string; participantIds
   const plan = buildAgeGenerationPlan({ ...input, currentAge: age, timelineProfile: input.participantIds.length === 2 ? "single-age-couple-v1" : "single-age-v1", ...(input.participantIds.length === 2 ? { participantAges: [age,age] } : {}) });
   const binding = wardrobeBinding(edit);
   const node = (plan.nodes as JsonObject[])[0]!;
-  return { ...plan, profile: "wardrobe-edit-v1", operation: "wardrobe-edit", editSource: edit.sourceImage!, wardrobeBinding: binding,
-    wardrobePolicy: { version: "wardrobe-only.v1", editableRegion: "clothing_only", instruction: "Change only the selected clothing. Preserve every person's identity, exact displayed age, face, hair, body shape, pose, background, lighting and person-to-position mapping. No nudity, sexualization, body reshaping or adult styling of children. Use infant/child sizing and coverage for young ages.",
-      selections: selections.map(s => ({ ...s, instruction: styleById.get(String(s.styleId))!.instruction })) },
+  const opposite = selections[0]?.oppositeSelf as JsonObject | undefined;
+  return { ...plan, ...(opposite ? { promptPolicyVersion: "opposite-self.v1",
+      identityPolicy: { ...plan.identityPolicy as JsonObject, instruction: "Create an artistic opposite-gender presentation of the SAME person. Preserve distinctive eyes, nose, individual facial traits, visible skin tone and recognizability; adapt gender presentation plausibly without replacing the person with a generic face. Retain exact age." },
+      compositionPolicy: { ...plan.compositionPolicy as JsonObject, wardrobe: "the selected wardrobe garment tailored to the selected target gender presentation" } } : {}),
+    profile: "wardrobe-edit-v1", operation: "wardrobe-edit", editSource: edit.sourceImage!, wardrobeBinding: binding,
+    wardrobePolicy: { version: opposite ? "opposite-self.v1" : "wardrobe-only.v1", editableRegion: opposite ? "gender_presentation_hair_clothing" : "clothing_only",
+      instruction: opposite ? "Apply only the requested opposite-gender presentation, hairstyle and clothing. Preserve recognizability, exact displayed age, skin tone, body shape, pose, background and lighting. No nudity, sexualization, beauty filters or body reshaping. This is an AI artistic variation, not an inference about gender identity." : "Change only the selected clothing. Preserve every person's identity, exact displayed age, face, hair, body shape, pose, background, lighting and person-to-position mapping. No nudity, sexualization, body reshaping or adult styling of children. Use infant/child sizing and coverage for young ages.",
+      selections: selections.map(s => {
+        const style = styleById.get(String(s.styleId))!;
+        return { ...s, instruction: opposite ? `Target gender presentation: ${opposite.targetGender}. Hairstyle: ${OPPOSITE_SELF_HAIRSTYLES.find(h => h.id === opposite.hairstyleId)!.instruction}. Garment: ${oppositeGarmentInstruction(style)}` : style.instruction };
+      }) },
     nodes: [{ ...node, ageInstruction: `Keep the existing age ${age}; do not perform an age transformation.`,
       seed: createHash("sha256").update(JSON.stringify([node.seed, binding])).digest("hex"),
       requiredQualityDimensions: [...node.requiredQualityDimensions as JsonValue[], "garmentMatch", "regionPreservation"] }] };
@@ -145,6 +178,10 @@ export function buildWardrobePlan(input: { sourceAssetId: string; participantIds
 export async function requireWardrobeSource(runtime: LifeTimeMachineRuntimePort, actor: ActorContext, data: JsonObject): Promise<void> {
   const edit = parseWardrobeEdit(data.wardrobeEdit), participants = data.participantIds;
   if (actor.purpose !== "age_transformation" || !Array.isArray(participants) || participants.some(id => typeof id !== "string")) return invalid("wardrobe actor purpose or participants invalid");
+  if ((edit.selections as JsonObject[]).some(s => s.oppositeSelf !== undefined)) {
+    if (participants.length !== 1 || participants[0] !== actor.actorId) return invalid("opposite self requires the account owner's single portrait");
+    await runtime.assertConsent(actor, { participantIds: participants as string[], purpose: "age_transformation", scope: { resource: `media.asset:${data.sourceAssetId}`, action: "opposite_self" } });
+  }
   const root = await runtime.getRecord(actor, "generation.timeline-commands", edit.sourceRootCommandId as string);
   const parent = root.id === edit.sourceCommandId ? root : await runtime.getRecord(actor, "generation.timeline-commands", edit.sourceCommandId as string);
   for (const record of [root,parent]) {

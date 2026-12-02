@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { DomainError, type ActorContext, type JsonObject, type JsonValue, type LifeTimeMachineRuntimePort } from "@ltm/core";
-import { parseWardrobeEdit, wardrobeStylesForCatalog, wardrobeSeriesForCatalog, isWardrobeRetailCatalog, type CapabilityRegistry } from "@ltm/capabilities";
+import { parseWardrobeEdit, wardrobeStylesForCatalog, wardrobeSeriesForCatalog, isWardrobeRetailCatalog, OPPOSITE_SELF_HAIRSTYLES, OPPOSITE_SELF_POLICY, type CapabilityRegistry } from "@ltm/capabilities";
 import { TimelineDeliveryService } from "./timeline-delivery.js";
 import type { TimelineArtifactReader } from "./timeline-artifacts.js";
 
@@ -61,7 +61,15 @@ export class WardrobeService {
       catch (error) { if (!(error instanceof DomainError) || !error.code.startsWith("CONSENT_")) throw error; }
       return { participantId, position: ids.length === 1 ? "single" : index === 0 ? "left" : "right", authorized };
     }));
+    const oppositeAvailable = ids.length === 1 && ids[0] === actor.actorId && age >= 18;
+    let oppositeAuthorized = false;
+    if (oppositeAvailable) {
+      try { await this.runtime.assertConsent(actor, { participantIds: ids as string[], purpose: "age_transformation", scope: { resource: `media.asset:${view.sourceAssetId}`, action: "opposite_self" } }); oppositeAuthorized = true; }
+      catch (error) { if (!(error instanceof DomainError) || !error.code.startsWith("CONSENT_")) throw error; }
+    }
     return { sourceAssetId: view.sourceAssetId as string, sourceRootCommandId: rootId, sourceCommandId: node.commandId, targetAge: age,
+      oppositeSelf: { schemaVersion: "ltm.opposite-self-options.v1", available: oppositeAvailable, authorized: oppositeAuthorized, policyVersion: OPPOSITE_SELF_POLICY,
+        unavailableReason: oppositeAvailable ? "" : "请使用本人的单人成年照片", hairstyles: OPPOSITE_SELF_HAIRSTYLES.map(({ id, label }) => ({ id, label })) },
       sourceNode: { ...node, downloadPath: this.artifacts ? `/v1/timelines/${rootId}/nodes/${age}/image` : null }, participants,
       catalogVersion,
       series: wardrobeSeriesForCatalog(catalogVersion),
@@ -78,6 +86,10 @@ export class WardrobeService {
     const wardrobeEdit = parseWardrobeEdit({ schemaVersion: "ltm.wardrobe-edit.v1", sourceRootCommandId: rootId, sourceCommandId: context.sourceCommandId,
       targetAge: age, sourceImage: context.sourceNode.asset! as unknown as JsonObject, selections: input.selections as JsonValue });
     if (!context.participants.every(p => p.authorized)) throw new DomainError("CONSENT_REQUIRED", "each participant must independently authorize wardrobe editing");
+    if ((wardrobeEdit.selections as JsonObject[]).some(s => s.oppositeSelf !== undefined)) {
+      if (!context.oppositeSelf.available) throw new DomainError("VALIDATION_FAILED", "opposite self requires the owner's single adult portrait");
+      if (!context.oppositeSelf.authorized) throw new DomainError("CONSENT_REQUIRED", "opposite self requires separate appearance consent");
+    }
     if (!this.artifacts) throw new DomainError("DEPENDENCY_UNAVAILABLE", "wardrobe source image reader is not configured");
     const bytes = await this.artifacts.read(context.sourceNode.asset!, actor);
     if (bytes.byteLength !== context.sourceNode.asset!.byteLength || createHash("sha256").update(bytes).digest("hex") !== context.sourceNode.asset!.sha256) throw new DomainError("DEPENDENCY_UNAVAILABLE", "wardrobe source bytes changed");

@@ -85,7 +85,7 @@ test('series covers, grid thumbnails and detail preserve square photos without c
 function wardrobeView(ext) {
  const entry = new URL(`../miniprogram/pages/wardrobe/index.${ext}`, import.meta.url);
  const source = readFileSync(entry,'utf8');
- const shared = /^(?:<include src=|@import )"([^"]+)"/.exec(source);
+ const shared = /^(?:<(?:include|import) src=|@import )"([^"]+)"/.exec(source);
  return shared ? readFileSync(new URL(shared[1],entry),'utf8') : source;
 }
 

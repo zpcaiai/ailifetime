@@ -13,6 +13,10 @@ export function qualityTemplate(plan:JsonObject):string {
  if(plan.wardrobePolicy!==undefined){
   const policy=plan.wardrobePolicy as JsonObject,selections=policy.selections;
   if(!Array.isArray(selections)||selections.length<1)throw new DomainError("VALIDATION_FAILED","wardrobe quality selection is missing");
+  if(selections.some(s=>(s as JsonObject).oppositeSelf!==undefined)){
+   if(policy.version!=="opposite-self.v1"||selections.length!==1)throw new DomainError("VALIDATION_FAILED","opposite self quality policy is invalid");
+   return "opposite-self:"+qualityDigest({version:policy.version,selections:selections.map(s=>{const v=s as JsonObject;return {styleId:v.styleId,oppositeSelf:v.oppositeSelf};})});
+  }
   return "wardrobe:"+createHash("sha256").update(JSON.stringify(selections.map(s=>(s as JsonObject).styleId))).digest("hex");
  }
  if(typeof plan.templateId!=="string")throw new DomainError("VALIDATION_FAILED","quality template is missing");
