@@ -66,6 +66,7 @@ test('actual Seedream HTTP receives both reference images, target appearance, ch
     assert.equal(createHash('sha256').update(Buffer.from(seen[0].image[1].split(',')[1],'base64')).digest('hex'),f.image.sha256);
     assert.deepEqual(await generation.generate(f.service,job.commandId,37),result);assert.equal(seen.length,1);
     const row=(await pool.query('SELECT state,asset FROM photo_service.generations WHERE tenant_id=$1 AND idempotency_key=$2',['tenant',key+job.commandId+':age:37'])).rows[0];assert.equal(row.state,'succeeded');assert.equal(row.asset.sha256,result.asset.sha256);
+    console.log(JSON.stringify({postgresRowSha256:createHash('sha256').update(JSON.stringify(row)).digest('hex'),generationState:row.state}));
     f.runtime.withdrawConsent(f.actor,{consentId:consent.id,expectedVersion:consent.version,reason:'stop before egress',idempotencyKey:'withdraw-egress'});
     await assert.rejects(generation.generate(f.service,job.commandId,37),/consent/i);assert.equal(seen.length,1);
   } finally {
