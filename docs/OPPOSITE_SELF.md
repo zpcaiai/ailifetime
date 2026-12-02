@@ -83,6 +83,16 @@ python3 tools/acceptance/record_opposite_self.py \
 该回执仍是 `LOCAL_EXECUTED_SELF_ATTESTED / NOT_CERTIFIED`，不表示真实模型视觉效果、
 生产发布或第三方独立验收通过。
 
+PostgreSQL 以前台子进程运行，并验证其 PID/进程组与实际数据目录。这样执行器强制超时时，
+数据库及其子进程也会随工作进程组退出；正常路径仍通过独占数据目录停止自己的实例。
+可用以下真实正反测试检查正常退出和强制超时后的数据库 PID 消失，超时反例保留为失败回执：
+
+```sh
+python3 tools/acceptance/check_postgres_cleanup.py \
+  --engine /absolute/path/to/coding_evidence.py \
+  --evidence-dir /absolute/path/to/cleanup-evidence
+```
+
 ## 回滚
 
 使用本功能的独立 Git 提交进行审查后反向应用。存在后续编辑时停止覆盖并解决冲突，不要重置包含其他任务未提交改动的工作区。不得修改已签名旧作业的服装 ID 或旧版摘要。
