@@ -1,6 +1,6 @@
 import { isDeepStrictEqual } from "node:util";
-import { canonicalJson, DomainError, assertQualityTrafficAllowed, bindTimelineResultManifest, parseTimelineImageAsset, type ActorContext, type JsonObject, type LifeTimeMachineRuntimePort, type RecordEnvelope, type TimelineImageAsset } from "@ltm/core";
-import type { CapabilityRegistry } from "@ltm/capabilities";
+import { canonicalJson, DomainError, qualityTemplate, assertQualityTrafficAllowed, bindTimelineResultManifest, parseTimelineImageAsset, type ActorContext, type JsonObject, type LifeTimeMachineRuntimePort, type RecordEnvelope, type TimelineImageAsset } from "@ltm/core";
+import { requireWardrobeSource, type CapabilityRegistry } from "@ltm/capabilities";
 import type { TimelineArtifactReader } from "./timeline-artifacts.js";
 import type { PhotoScorer } from "./photo-score-client.js";
 import { assessPhotoResponse, digest, makePhotoScoreRequest, photoControlKey, validatePhotoPolicy, type PhotoContext, type PhotoPolicy, type PhotoScoreRequest } from "./photo-score-contract.js";
@@ -52,6 +52,7 @@ export class TimelinePhotoQualityService {
     await this.runtime.assertConsent(actor,{participantIds,purpose:"quality_assurance",scope:{resource:`media.asset:${sourceAssetId}`,action:"process"}});
     let agePlan=plan,wardrobe: {asset:TimelineImageAsset;selections:NonNullable<PhotoScoreRequest["wardrobe"]>["selections"]}|undefined;
     if(command.data.wardrobeEdit!==undefined) {
+      await requireWardrobeSource(this.runtime,{...actor,actorId:ownerActorId},command.data);
       const edit=json(command.data.wardrobeEdit),root=await this.runtime.getRecord(actor,COMMANDS,String(edit.sourceRootCommandId));
       const source=root.id===edit.sourceCommandId?root:await this.runtime.getRecord(actor,COMMANDS,String(edit.sourceCommandId));
       for(const record of [root,source]) {active(record);if(record.ownerActorId!==command.ownerActorId || record.data.sourceAssetId!==sourceAssetId || record.data.wardrobeEdit!==undefined) return invalid("wardrobe scoring source ownership changed");}
@@ -68,7 +69,7 @@ export class TimelinePhotoQualityService {
     const sourceAges=Array.isArray(agePlan.participantAges)?agePlan.participantAges:[agePlan.currentAge];
     if(sourceAges.some(age=>typeof age!=="number" || !Number.isInteger(age) || age<0 || age>100)) return invalid("photo quality calibration needs known ordered source ages");
     const ageSpan=Math.max(...(sourceAges as number[]).map(age=>Math.abs(targetAge-age)));
-    const context:PhotoContext={provider:"generation-engine",templateId:wardrobe?"wardrobe:"+digest(JSON.stringify(wardrobe.selections.map(s=>s.styleId))):String(plan.templateId),channel:this.channel,subjectMode:participantIds.length===2?"couple":"single",operation:wardrobe?"wardrobe":"age"};
+    const context:PhotoContext={provider:"generation-engine",templateId:qualityTemplate(plan),channel:this.channel,subjectMode:participantIds.length===2?"couple":"single",operation:wardrobe?"wardrobe":"age"};
     const matches=this.policies.filter(p=>isDeepStrictEqual(p.context,context) && targetAge>=p.minimumTargetAge && targetAge<=p.maximumTargetAge && ageSpan>=p.minimumAgeSpan && ageSpan<=p.maximumAgeSpan);
     if(matches.length!==1)throw new DomainError("DEPENDENCY_UNAVAILABLE","photo scoring context has no unique calibration");
     return {command,ownerActorId,plan,intake,participantIds,reference,context,policy:matches[0]!,wardrobe};

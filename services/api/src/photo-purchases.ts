@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { canonicalJson, DomainError, type ActorContext, type JsonObject, type JsonValue, type LifeTimeMachineRuntimePort, type RecordEnvelope } from "@ltm/core";
-import { buildAgeGenerationPlan, isWardrobeRetailCatalog, type CapabilityRegistry } from "@ltm/capabilities";
+import { buildAgeGenerationPlan, parseOppositeSelf, isWardrobeRetailCatalog, type CapabilityRegistry } from "@ltm/capabilities";
 import { agePhotoProduct, photoProduct, wardrobeSeriesProduct } from "./photo-catalog.js";
 import { WardrobeService, wardrobeCommandId } from "./wardrobe.js";
 import { TimelineDeliveryService } from "./timeline-delivery.js";
@@ -23,6 +23,13 @@ function closed(value: unknown, required: string[], optional: string[] = []): Re
   return value as Record<string, unknown>;
 }
 
+function selectOppositeStyles(scope: JsonObject, selected: unknown): JsonObject {
+  const all = scope.styleIds as string[];
+  if (selected !== undefined && (!Array.isArray(selected) || selected.length === 0 || new Set(selected).size !== selected.length || selected.some(id => typeof id !== "string" || !all.includes(id)))) throw new DomainError("VALIDATION_FAILED", "selected outfits must be eligible styles in this series");
+  const styleIds = selected === undefined ? all : all.filter(id => (selected as string[]).includes(id));
+  return { ...scope, title: "异性版自己 · 一生衣橱", styleIds, styles: (scope.styles as JsonObject[]).filter(style => styleIds.includes(style.id as string)), imageCount: styleIds.length, deliveryUnit: "selected_styles_in_one_series" };
+}
+
 export class PhotoPurchaseService {
   constructor(private readonly runtime: LifeTimeMachineRuntimePort, private readonly registry: CapabilityRegistry,
     private readonly artifacts?: TimelineArtifactReader, private readonly payments?: PhotoPurchasePayments) {}
@@ -30,7 +37,7 @@ export class PhotoPurchaseService {
   async create(actor: ActorContext, input: Record<string, unknown>, key: string) {
     let scope: JsonObject, request: JsonObject;
     if (input.sku === "wardrobe-series") {
-      closed(input, ["sku", "sourceRootCommandId", "targetAge", "seriesId"], ["catalogVersion"]);
+      closed(input, ["sku", "sourceRootCommandId", "targetAge", "seriesId"], ["catalogVersion", "oppositeSelf", "styleIds"]);
       const catalogVersion = input.catalogVersion === undefined ? "lifetime-wardrobe.v3" : input.catalogVersion;
       if (!isWardrobeRetailCatalog(catalogVersion))
         throw new DomainError("VALIDATION_FAILED", "unsupported wardrobe purchase catalog version");
@@ -39,6 +46,14 @@ export class PhotoPurchaseService {
       if (source.participants.some(p => !p.authorized)) throw new DomainError("CONSENT_REQUIRED", "every participant must authorize the whole wardrobe series");
       scope = json(wardrobeSeriesProduct(input.seriesId, input.targetAge, source.participants.length, catalogVersion));
       request = json({ sourceRootCommandId: input.sourceRootCommandId, targetAge: input.targetAge, sourceSha256: source.sourceNode.asset!.sha256, participantIds: source.participants.map(p => p.participantId) });
+      if (Object.hasOwn(input, "oppositeSelf")) {
+        const oppositeSelf = parseOppositeSelf(input.oppositeSelf as JsonValue);
+        if (!source.oppositeSelf.available) throw new DomainError("VALIDATION_FAILED", "opposite self requires the owner's single adult portrait");
+        if (!source.oppositeSelf.authorized) throw new DomainError("CONSENT_REQUIRED", "separate opposite self consent required before checkout");
+        scope = selectOppositeStyles(scope, input.styleIds);
+        const styleIds = scope.styleIds as string[];
+        request = { ...request, oppositeSelf, styleIds };
+      } else if (Object.hasOwn(input, "styleIds")) throw new DomainError("VALIDATION_FAILED", "outfit subset requires opposite self mode");
     } else {
       closed(input, ["sku", "generation"]);
       const g = closed(input.generation, ["sourceAssetId", "participantIds", "targetAges", "currentAge", "timelineProfile", "seed", "promptPolicyVersion", "illustrativeLabel"], ["templateId", "participantAges", "imageQuality"]);
@@ -62,6 +77,7 @@ export class PhotoPurchaseService {
       if (stored.sku === "wardrobe-series" && scope.sku === "wardrobe-series") {
         expectedScope = json(wardrobeSeriesProduct(input.seriesId,input.targetAge,(request.participantIds as string[]).length,stored.catalogVersion ?? "lifetime-wardrobe.v2"));
         if (stored.catalogVersion === undefined) { const {catalogVersion: _catalogVersion,...legacyScope} = expectedScope; expectedScope = legacyScope; }
+        if (request.oppositeSelf !== undefined) expectedScope = selectOppositeStyles(expectedScope, request.styleIds);
       }
       const historical = stored.priceVersion === "photo-retail-cny.v1" || stored.priceVersion === "photo-retail-cny.v2";
       const comparable = historical ? { ...stored,title:scope.title!,...(scope.imageQuality ? {imageQuality:scope.imageQuality,imageWidth:scope.imageWidth!,imageHeight:scope.imageHeight!,retentionDays:scope.retentionDays!} : {}) } : stored;
@@ -178,7 +194,7 @@ export class PhotoPurchaseService {
         const context = await wardrobe.context(actor, request.sourceRootCommandId as string, request.targetAge as number);
         if (context.sourceNode.asset!.sha256 !== request.sourceSha256 || JSON.stringify(context.participants.map(p => p.participantId)) !== JSON.stringify(request.participantIds)) throw new DomainError("VERSION_CONFLICT", "purchased wardrobe source changed");
         commandId = (await wardrobe.create(actor, request.sourceRootCommandId as string, request.targetAge as number,
-          { selections: context.participants.map(p => ({ participantId: p.participantId, styleId: item })) }, `${id}:${item}`)).commandId;
+          { selections: context.participants.map(p => ({ participantId: p.participantId, styleId: item, ...(request.oppositeSelf === undefined ? {} : { oppositeSelf: request.oppositeSelf }) })) }, `${id}:${item}`)).commandId;
       } else {
         const value = await this.registry.execute(this.runtime, "B14", { actor, idempotencyKey: `${id}:age`, input: { ...request, ...(typeof scope.imageQuality === "string" ? {imageQuality:scope.imageQuality} : {}), jobId: `${id}:age` } });
         if (!value || typeof value !== "object" || Array.isArray(value) || typeof value.externalCommandId !== "string") throw new DomainError("DEPENDENCY_UNAVAILABLE", "invalid generation command receipt");
@@ -210,6 +226,7 @@ export class PhotoPurchaseService {
       amountMinor: scope.amountMinor, currency: "CNY", expectedCount: scope.imageCount, seriesId: scope.seriesId ?? null, seriesTitle: scope.seriesTitle ?? null,
       ...(scope.sku === "wardrobe-series" ? {catalogVersion:scope.catalogVersion ?? "lifetime-wardrobe.v2"} : {}),
       sourceRootCommandId: request.sourceRootCommandId ?? null,
+      ...(request.oppositeSelf === undefined ? {} : { oppositeSelf: request.oppositeSelf, selectedStyleIds: scope.styleIds }),
       scopeSha256: record.data.scopeSha256, checkout: record.data.checkout, paymentState: record.data.paymentState, commandId: commands.age ?? null,
       state: ["closed", "refunded", "failed"].includes(record.data.paymentState as string) ? record.data.paymentState : !record.data.paymentProof ? "awaiting_payment" : readyCount === specs.length ? "ready" : readyCount > 0 ? "partial" : items.some(i => ["unsubmitted", "pending", "retrying"].includes(i.status)) ? "processing" : "blocked",
       readyCount, items };

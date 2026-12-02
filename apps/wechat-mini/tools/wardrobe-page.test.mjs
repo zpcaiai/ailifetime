@@ -248,7 +248,7 @@ test('large preview steps through eligible styles in order, respects boundaries 
  assert.equal(f.p.data.templatePosition, 0);
  const entry = new URL('../miniprogram/pages/wardrobe/index.wxml', import.meta.url);
  const pageSource = readFileSync(entry,'utf8');
- const shared = /^<include src="([^"]+)"/.exec(pageSource);
+ const shared = /^<(?:include|import) src="([^"]+)"/.exec(pageSource);
  const view = shared ? readFileSync(new URL(shared[1],entry),'utf8') : pageSource;
  assert.match(view, /data-step="previous" bindtap="stepTemplate"/u);
  assert.match(view, /data-step="next" bindtap="stepTemplate"/u);

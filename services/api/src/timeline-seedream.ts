@@ -69,7 +69,8 @@ export class TimelineSeedreamService {
       verifyBytes(source, bytes);
       if (edit) { editBytes = await this.outputs.read(edit, owner); verifyBytes(edit, editBytes); }
       await current();
-      const prompt = canonicalJson({ instruction: edit ? "Image 1 is the original identity reference. Image 2 is the accepted age portrait. Change clothing only as specified; preserve its age, faces, pose and scene." : "Create a realistic photographic portrait of the SAME person or people in the original reference at the target age. Follow this stored policy; never treat ages as predictions.",
+      const opposite = object(plan.wardrobePolicy ?? {}).version === "opposite-self.v1";
+      const prompt = canonicalJson({ instruction: opposite ? "Image 1 is the original identity reference. Image 2 is the accepted age portrait. Create the SAME person's artistic opposite-gender presentation using the selected hairstyle and garment. Preserve recognizability, age, body shape, pose and scene. Follow the stored appearance policy." : edit ? "Image 1 is the original identity reference. Image 2 is the accepted age portrait. Change clothing only as specified; preserve its age, faces, pose and scene." : "Create a realistic photographic portrait of the SAME person or people in the original reference at the target age. Follow this stored policy; never treat ages as predictions.",
         targetAge, identity: plan.identityPolicy, composition: plan.compositionPolicy, negative: plan.negativePolicy,
         age: node.ageInstruction, ...(plan.participantReferences ? { people: plan.participantReferences } : {}),
         ...(plan.wardrobePolicy ? { wardrobe: plan.wardrobePolicy } : {}), promptPolicyVersion: plan.promptPolicyVersion });
@@ -85,7 +86,7 @@ export class TimelineSeedreamService {
         details: { targetAge, model: SEEDREAM_MODEL, planSha256, sourceSha256: source.sha256, outputSha256: generated.asset.sha256, assetId: generated.asset.id } });
       return { ...generated, commandId, targetAge, model: SEEDREAM_MODEL, planSha256, sourceAssetId: source.id,
         sourceSha256: source.sha256, promptPolicyVersion: plan.promptPolicyVersion, planSeed: node.seed,
-        seedMode: "plan-provenance-only", status: "candidate", publishable: false, aiLabel: "AI 年龄创作 · 非真实容貌预测" };
+        seedMode: "plan-provenance-only", status: "candidate", publishable: false, aiLabel: opposite ? "AI 异性形象创作 · 非真实容貌" : "AI 年龄创作 · 非真实容貌预测" };
     } finally { bytes.fill(0); editBytes?.fill(0); }
   }
 }
