@@ -11,6 +11,7 @@ import {
   qualityDigest,
   qualityMeasurementFingerprint,
   qualityReviewId,
+  qualityTemplate,
 } from "@ltm/core";
 import { participantQuality } from "./participant-quality.js";
 import { parseWardrobeBinding, wardrobeBinding } from "./wardrobe-plan.js";
@@ -588,6 +589,10 @@ function timelineResultPatch(event: VerifiedBusinessEvent, context: ExternalBusi
       if (!size || plan.imageWidth !== size || plan.imageHeight !== size || node.asset!.width !== size || node.asset!.height !== size) throw invalid("timeline output dimensions do not match the purchased image quality");
     }
     if (editBinding && (node.asset!.id === editBinding.sourceImageId || node.asset!.sha256 === editBinding.sourceImageSha256 || node.targetAge !== editBinding.targetAge)) throw invalid("wardrobe result must be a new image at the source age");
+    if (editBinding?.schemaVersion === "ltm.wardrobe-binding.v2" &&
+        (node.asset!.id === editBinding.templateImageId || node.asset!.sha256 === editBinding.templateImageSha256)) {
+      throw invalid("custom wardrobe result cannot reuse the garment template");
+    }
     const quality = context.relatedRecords[`quality-${node.targetAge}`];
     const safety = context.relatedRecords[`safety-${node.targetAge}`];
     for (const [record, batch] of [[quality, "B15"], [safety, "B17"]] as const) {
@@ -604,6 +609,10 @@ function timelineResultPatch(event: VerifiedBusinessEvent, context: ExternalBusi
       throw invalid("timeline image has not passed every participant identity and age gate");
     }
     const evidence=quality!.data.photoScoreEvidence as JsonObject|undefined,v2=evidence?.schemaVersion==="ltm.photo-score.evidence.v2";
+    if (editBinding?.schemaVersion === "ltm.wardrobe-binding.v2" &&
+        (!v2 || ((evidence?.calibration as JsonObject | undefined)?.context as JsonObject | undefined)?.templateId !== qualityTemplate(plan))) {
+      throw invalid("custom wardrobe publication requires its calibrated template quality evidence");
+    }
     let aestheticApproved=false;
     if(v2){
       const calibration=evidence.calibration as JsonObject,control=context.relatedRecords[`control-${node.qualityControlKey}`];

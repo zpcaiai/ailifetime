@@ -37,6 +37,8 @@ test("production scanner accepts only an Ed25519 receipt bound to the pinned pro
     environment: "production" as const,
   };
   let tamper = false;
+  let signedFaces = ["face-subject-1"];
+  let requestKind: string | undefined;
   const scanner = new HttpsMediaSafetyScanner({
     baseUrl: "https://media-safety.example.com",
     tokenFile,
@@ -44,6 +46,7 @@ test("production scanner accepts only an Ed25519 receipt bound to the pinned pro
     clock: () => new Date(NOW),
     fetch: async (_input, init) => {
       const headers = init?.headers as Record<string, string>;
+      requestKind = headers["x-ltm-media-kind"];
       const signed = {
         version: "ltm.media-safety-evidence.v3",
         requestNonce: headers["x-ltm-request-nonce"],
@@ -60,8 +63,8 @@ test("production scanner accepts only an Ed25519 receipt bound to the pinned pro
         canonicalSha256: headers["x-ltm-content-sha256"],
         malwareState: "clean",
         contentPolicyState: "allowed",
-        faceCount: 1,
-        faceSubjectReferences: ["face-subject-1"],
+        faceCount: signedFaces.length,
+        faceSubjectReferences: signedFaces,
         assessedAt: NOW.toISOString(),
       };
       const signature = sign(null, Buffer.from(canonical(signed)), keys.privateKey).toString("base64url");
@@ -79,6 +82,7 @@ test("production scanner accepts only an Ed25519 receipt bound to the pinned pro
   const evidence = await scanner.scan({ tenantId: TENANT_ID, actorId: ACTOR_ID, mediaReference: MEDIA_REFERENCE, canonicalSha256, bytes });
   assert.equal(evidence.version, "ltm.media-safety-evidence.v3");
   assert.equal(evidence.policySha256, authority.policySha256);
+  assert.equal(requestKind, undefined);
   assert.throws(
     () => scanner.verifyEvidence({ ...evidence, faceSubjectReferences: ["tampered-face"] }),
     (error: unknown) => error instanceof BrokerError && error.code === "DEPENDENCY_UNAVAILABLE",
@@ -88,6 +92,31 @@ test("production scanner accepts only an Ed25519 receipt bound to the pinned pro
     scanner.scan({ tenantId: TENANT_ID, actorId: ACTOR_ID, mediaReference: MEDIA_REFERENCE, canonicalSha256, bytes }),
     dependencyFailure,
   );
+
+  tamper = false;
+  const templateInput = {
+    tenantId: TENANT_ID, actorId: ACTOR_ID, mediaReference: MEDIA_REFERENCE, canonicalSha256, bytes,
+    kind: "wardrobe-template" as const,
+  };
+  await assert.rejects(scanner.scan(templateInput), (error: unknown) =>
+    error instanceof BrokerError && error.code === "SAFETY_REJECTED");
+  assert.equal(requestKind, "wardrobe-template");
+  signedFaces = [];
+  const faceFree = await scanner.scan(templateInput);
+  assert.equal(faceFree.faceCount, 0);
+  assert.deepEqual(faceFree.faceSubjectReferences, []);
+  assert.doesNotThrow(() => scanner.verifyEvidence(faceFree));
+  tamper = true;
+  await assert.rejects(scanner.scan(templateInput), dependencyFailure);
+  tamper = false;
+  const { kind: _kind, ...portraitInput } = templateInput;
+  await assert.rejects(scanner.scan(portraitInput), dependencyFailure);
+  const unsignedScanner = new HttpsMediaSafetyScanner({
+    baseUrl: "https://media-safety.example.com",
+    tokenFile,
+    fetch: async () => assert.fail("an unsigned scanner must receive no template bytes"),
+  });
+  await assert.rejects(unsignedScanner.scan(templateInput), /signed media safety authority/);
 });
 
 test("HTTPS scanner requires nonce-bound closed scan and ordered participant responses", async (context) => {

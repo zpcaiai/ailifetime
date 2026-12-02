@@ -3,10 +3,16 @@ import test from 'node:test';
 import {createServer} from 'node:http';
 import {once} from 'node:events';
 import {readFile} from 'node:fs/promises';
+import {createRequire} from 'node:module';
 import {Pool} from 'pg';
+import {CUSTOM_WARDROBE_STYLE_ID} from '@ltm/capabilities';
 import {SeedreamImageGenerator,SEEDREAM_MODEL} from '../dist/seedream.js';
 import {TimelineSeedreamService} from '../dist/timeline-seedream.js';
-import {withPhotoFixture} from './photo-score-fixtures.mjs';
+import {response,withPhotoFixture} from './photo-score-fixtures.mjs';
+import {digest} from '../dist/photo-score-contract.js';
+import {HttpPhotoScorer} from '../dist/photo-score-client.js';
+import {TimelinePhotoQualityService,photoQualityId} from '../dist/timeline-photo-quality.js';
+import {createApiServer,StaticTokenAuthenticator} from '../dist/index.js';
 import {syntheticPng} from './timeline-fixtures.mjs';
 
 // Real application/consent/SQLite + PostgreSQL + HTTP + file bytes. Only Ark is a synthetic remote boundary.
@@ -42,6 +48,85 @@ for(const couple of [false,true])test(`stored ${couple?'couple':'single'} planâ†
  await assert.rejects(f.generation.generate(f.actor,'root',37),/service account/);await assert.rejects(f.generation.generate(f.service,'root',100),/stored B14 plan/);
  assert.equal(f.providerRequests.length,1);
 },{couple}));
+
+for (const changedBeforeSubmit of [false, true]) {
+ test(`custom wardrobe ${changedBeforeSubmit ? 'refuses changed template before outbound request' : 'sends the approved portrait and distinct garment bytes exactly once'}`,()=>withSeedreamFixture(async f=>{
+  const age=37, portrait=await f.asset('approved-portrait',6), portraitBytes=await f.store.read(portrait);
+  const reviewed=await f.readyNode(portrait,age);
+  f.runtime.applyExternalBusinessEvent(f.service,f.callback('root','succeeded',{schemaVersion:'ltm.timeline-results.v1',sourceAssetId:'source',planVersion:'age-portrait-plan.v1',aiLabel:true,nodes:[reviewed]}));
+  const jpeg = createRequire(new URL('../../client-integration-broker/package.json',import.meta.url))('jpeg-js');
+  const templateBytes=jpeg.encode({data:Buffer.alloc(64*48*4,211),width:64,height:48},90).data;
+  const template=await f.store.put('garment-template',templateBytes,'image/jpeg');
+  f.runtime.grantConsent(f.actor,{participantId:'user',grantorCapacity:'self',purpose:'age_transformation',scope:{resource:'media.asset:source',actions:['wardrobe']},policyVersion:'wardrobe-edit-consent-v1',idempotencyKey:'granted-wardrobe'});
+  await f.registry.execute(f.runtime,'B14',{actor:f.actor,idempotencyKey:'wardrobe',input:{
+   jobId:'wardrobe',sourceAssetId:'source',participantIds:['user'],targetAges:[age],seed:'wardrobe',promptPolicyVersion:'wardrobe-only.v1',timelineProfile:'wardrobe-edit-v1',illustrativeLabel:true,
+   wardrobeEdit:{schemaVersion:'ltm.wardrobe-edit.v2',sourceRootCommandId:'root',sourceCommandId:'root',targetAge:age,sourceImage:portrait,templateImage:template,
+    selections:[{participantId:'user',styleId:CUSTOM_WARDROBE_STYLE_ID}]},
+  }});
+  let reads=0;
+  const originals={read:async(asset,actor,purpose)=>{
+   assert.equal(actor.actorId,'user');
+   const bytes=await f.store.read(asset);
+   if (asset.id===template.id) {
+    assert.equal(purpose,'wardrobe-template');
+    if (++reads===2 && changedBeforeSubmit) bytes[bytes.length-1]^=1;
+   }
+   return bytes;
+  }};
+  const service=new TimelineSeedreamService(f.runtime,originals,f.store,f.generator);
+  if (changedBeforeSubmit) {
+   await assert.rejects(service.generate(f.service,'wardrobe',age),/RECONCILIATION_REQUIRED/);
+   assert.equal(f.providerRequests.length,0);
+   assert.equal(reads,2);
+   return;
+  }
+  const candidate=await service.generate(f.service,'wardrobe',age);
+  assert.equal(candidate.publishable,false);
+  const [body]=f.providerRequests;
+  assert.equal(body.image.length,2);
+  assert.deepEqual(Buffer.from(body.image[0].split(',')[1],'base64'),Buffer.from(portraitBytes));
+  assert.deepEqual(Buffer.from(body.image[1].split(',')[1],'base64'),Buffer.from(templateBytes));
+  assert.match(JSON.parse(body.prompt).instruction,/Image 2 is a garment reference/);
+  assert.deepEqual(await service.generate(f.service,'wardrobe',age),candidate);
+  assert.equal(f.providerRequests.length,1);
+  const calibrated=structuredClone(f.policy);
+  Object.assign(calibrated,{id:'custom-garment-v2',protocolVersion:2,regression:{windowSize:4,minimumSamples:2,maximumFailureRate:.5}});
+  Object.assign(calibrated.context,{operation:'wardrobe',templateId:'wardrobe:'+digest(JSON.stringify([CUSTOM_WARDROBE_STYLE_ID]))});
+  Object.assign(calibrated.thresholds,{aestheticUsability:.8,garmentMatch:.8,regionPreservation:.8});
+  const qualityId=photoQualityId('tenant','wardrobe',age,candidate.asset.sha256,f.sourceAsset.sha256,calibrated);
+  await f.grantQuality(qualityId);
+  f.setBehavior(request=>{
+   assert.deepEqual(Buffer.from(request.wardrobe.template.base64,'base64'),Buffer.from(templateBytes));
+   const scored=response(request,calibrated);
+   scored.schemaVersion='ltm.photo-score.response.v2';
+   Object.assign(scored.imageScores,{aestheticUsability:.95,garmentMatch:.95,regionPreservation:.95});
+   scored.participants[0].garmentMatch=.95;
+   return scored;
+  });
+  const qualityMedia={read:(asset,actor,purpose)=>asset.id===template.id?originals.read(asset,actor,purpose):f.store.read(asset)};
+  const quality=await new TimelinePhotoQualityService(f.runtime,f.registry,qualityMedia,new HttpPhotoScorer(f.scorerOptions),[calibrated],'wechat').evaluate(f.service,'wardrobe',age,candidate.asset);
+  assert.equal(quality.decision,'pass');
+  const safetyId='custom-wardrobe-safety';
+  await f.runtime.grantConsent(f.actor,{participantId:'user',grantorCapacity:'self',purpose:'age_transformation',scope:{resource:'media.safety-certificates:'+safetyId,actions:['process']},policyVersion:'age-transformation-consent-v1',idempotencyKey:'custom-safety-consent'});
+  const qualityRecord=f.runtime.getRecord(f.service,'media.quality-decisions',qualityId);
+  await f.registry.execute(f.runtime,'B17',{actor:f.service,idempotencyKey:safetyId,input:{...f.fixtures.B17,workId:safetyId,participantIds:['user'],artifactBinding:qualityRecord.data.artifactBinding}});
+  const token='test-custom-wardrobe-owner-12345';
+  const api=createApiServer({runtime:f.runtime,capabilityRegistry:f.registry,timelineArtifacts:f.store,staticDirectory:null,appEnvironment:'test',
+   authenticator:new StaticTokenAuthenticator([{token,actorId:'user',tenantId:'tenant',roles:['consumer'],allowedPurposes:['age_transformation']}])});
+  api.listen(0,'127.0.0.1');await once(api,'listening');
+  try {
+   const url='http://127.0.0.1:'+api.address().port+'/v1/timelines/wardrobe/nodes/37/image';
+   const request={headers:{authorization:'Bearer '+token,'x-purpose':'age_transformation'}};
+   assert.equal((await fetch(url,request)).status,404);
+   const output={nodeId:'age-37',targetAge:age,status:'ready',asset:candidate.asset,qualityResultId:qualityId,safetyResultId:safetyId,qualityControlKey:quality.qualityControlKey};
+   f.runtime.applyExternalBusinessEvent(f.service,f.callback('wardrobe','succeeded',{schemaVersion:'ltm.timeline-results.v1',sourceAssetId:'source',planVersion:'age-portrait-plan.v1',aiLabel:true,nodes:[output]}));
+   const ready=await fetch(url,request);
+   assert.equal(ready.status,200);
+   assert.equal(ready.headers.get('x-ltm-ai-generated'),'true');
+   assert.deepEqual(Buffer.from(await ready.arrayBuffer()),await f.store.read(candidate.asset));
+  } finally { api.closeAllConnections();await new Promise(resolve=>api.close(resolve)); }
+ }));
+}
 
 test('all 21 nodes anchor the original rather than a previously generated face',()=>withSeedreamFixture(async f=>{
  for(let age=0;age<=100;age+=5){const r=await f.generation.generate(f.service,'root',age);assert.equal(r.targetAge,age);}

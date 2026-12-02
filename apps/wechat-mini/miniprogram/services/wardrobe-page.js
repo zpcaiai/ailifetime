@@ -6,6 +6,7 @@ const purchases = require("./photo-purchases");
 const discovery = require("./wardrobe-catalog");
 const LEGACY_CATALOG = "lifetime-wardrobe.v3";
 const { ROYAL_CATALOG, CINEMA_CATALOG } = discovery;
+const CUSTOM_STYLE = "custom-wardrobe-template-v1";
 const isNewCatalog = version => version === ROYAL_CATALOG || version === CINEMA_CATALOG;
 const catalogRoute = version => version === CINEMA_CATALOG ? "/pages/wardrobe-cinema/index" : "/pages/wardrobe/index";
 const validId = value => typeof value === "string" && /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(value);
@@ -50,6 +51,7 @@ module.exports = (defaultCatalog = ROYAL_CATALOG, reference) => ({
   },
   onShow() {
     if (this.data.rootId && !this.active && session.get()) {
+      this.restoreCustomTemplate?.(session.get());
       if (this.intent?.commandId && !this.data.commandId) this.setData({commandId: this.intent.commandId});
       if (this.intent?.purchaseId && !this.data.purchaseId) this.setData({purchaseId: this.intent.purchaseId});
       this.active = true; this.refresh();
@@ -134,7 +136,7 @@ module.exports = (defaultCatalog = ROYAL_CATALOG, reference) => ({
       onRendered && (() => onRendered(focusedTemplate, matchedTemplate)));
   },
   switchCollection() {
-    if (!this.active || this.data.busy || this.data.purchaseId || this.data.commandId || this.intent?.uncertain) return;
+    if (!this.active || this.data.busy || this.data.purchaseId || this.data.commandId || this.data.customPending || this.intent?.uncertain) return;
     const next = defaultCatalog === CINEMA_CATALOG ? ROYAL_CATALOG : CINEMA_CATALOG;
     wx.redirectTo({url: `${catalogRoute(next)}?rootId=${encodeURIComponent(this.data.rootId)}&age=${this.data.targetAge}`});
   },
@@ -220,8 +222,12 @@ module.exports = (defaultCatalog = ROYAL_CATALOG, reference) => ({
     if (epoch !== this.epoch || !this.active) return;
     if (!view || view.commandId !== commandId || view.creationKind !== "wardrobe" || view.wardrobeSource?.sourceRootCommandId !== this.data.rootId || view.wardrobeSource.targetAge !== this.data.targetAge || view.expectedCount !== 1 || !Array.isArray(view.nodes) || view.nodes.length !== 1 || view.nodes[0].targetAge !== this.data.targetAge) throw new Error("WARDROBE_RESULT_INVALID");
     const selections = view.wardrobeSource.selections;
-    if (!Array.isArray(selections) || selections.length !== this.data.people.length || selections.some((s, i) => s.participantId !== this.data.people[i].participantId || !this.data.styles.some(style => style.id === s.styleId && style.available))) throw new Error("WARDROBE_RESULT_INVALID");
-    if (this.loadedCommandId !== commandId) {
+    if (!Array.isArray(selections) || selections.length !== this.data.people.length) throw new Error("WARDROBE_RESULT_INVALID");
+    const custom = selections.length > 0 && selections.every(selection => selection?.styleId === CUSTOM_STYLE);
+    if (selections.some((s, i) => s?.participantId !== this.data.people[i].participantId ||
+      (!custom && !this.data.styles.some(style => style.id === s.styleId && style.available)))) throw new Error("WARDROBE_RESULT_INVALID");
+    if (custom) this.setData({ people: this.data.people.map(person => ({ ...person, selectedLabel: "自定义模板" })) });
+    else if (this.loadedCommandId !== commandId) {
       this.setData({ people: this.data.people.map((p,i) => dressPerson({ ...p, styleId: selections[i].styleId }, this.data.styles)) });
       this.loadedCommandId = commandId;
     }
@@ -250,7 +256,7 @@ module.exports = (defaultCatalog = ROYAL_CATALOG, reference) => ({
   },
   consentChanged(event) { this.setData({ accepted: event.detail.value.includes("accepted") }); },
   async submit() {
-    if (this.data.busy) return;
+    if (this.data.busy || this.data.customPending) return;
     if (!this.data.accepted || !this.data.context || !this.data.sourcePath) { this.setData({ error: "请先查看原片并确认换装用途。" }); return; }
     if (!this.data.bundleCount) { this.setData({error: "这个系列没有适合当前年龄与人数的款式，请换一个系列。"}); return; }
     const fingerprint = JSON.stringify([this.data.rootId,this.data.targetAge,this.data.context.sourceNode.asset.sha256,this.data.selectedSeriesId]);
@@ -349,7 +355,7 @@ module.exports = (defaultCatalog = ROYAL_CATALOG, reference) => ({
         await api.requestForPurpose("/v1/commands", "age_transformation", { data: { command: "consent.withdraw", input: { consentId: grant.id, expectedVersion: grant.version, reason: "用户撤回本原照的换装授权" } }, headers: { "Idempotency-Key": api.idempotencyKey("wardrobe-withdraw") } });
       }
       if (epoch !== this.epoch || !this.active) return;
-      await this.clearViews(); this.intent = null; this.setData({ commandId: "", message: "已撤回本人的换装授权；原年龄照片授权未改动。" });
+      await this.clearViews(); this.intent = null; this.customIntent = null; this.setData({ commandId: "", customPending: false, message: "已撤回本人的换装授权；原年龄照片授权未改动。" });
     } catch (error) { if (epoch === this.epoch && this.active) await this.showError(error); }
     finally { if (epoch === this.epoch && this.active) this.setData({ busy: false }); }
   },

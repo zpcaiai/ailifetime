@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
-import { requireWardrobeSource } from "@ltm/capabilities";
+import { parseWardrobeEdit, requireWardrobeSource } from "@ltm/capabilities";
 import { assertQualityTrafficAllowed, canonicalJson, DomainError, parseTimelineImageAsset, type ActorContext, type JsonObject, type LifeTimeMachineRuntimePort, type TimelineImageAsset } from "@ltm/core";
 import type { TimelineArtifactReader } from "./timeline-artifacts.js";
 import { SeedreamImageGenerator, SEEDREAM_MODEL } from "./seedream.js";
@@ -45,14 +45,25 @@ export class TimelineSeedreamService {
     const source = parseTimelineImageAsset({ id: sourceId, sha256: intake.data.canonicalSha256, mimeType: intake.data.mimeType, byteLength: intake.data.byteLength, width: dimensions.width, height: dimensions.height });
     await this.runtime.assertConsent(actor, { participantIds, purpose: "age_transformation", scope: { resource: `media.asset:${sourceId}`, action: "transform" } });
     const owner = { ...actor, actorId: command.ownerActorId };
-    if (command.data.wardrobeEdit !== undefined) await requireWardrobeSource(this.runtime, owner, command.data);
-    const edit = command.data.wardrobeEdit === undefined ? undefined : parseTimelineImageAsset(plan.editSource);
+    let edit: TimelineImageAsset | undefined, template: TimelineImageAsset | undefined;
+    if (command.data.wardrobeEdit !== undefined) {
+      await requireWardrobeSource(this.runtime, owner, command.data);
+      const wardrobe = parseWardrobeEdit(command.data.wardrobeEdit);
+      edit = parseTimelineImageAsset(plan.editSource);
+      template = wardrobe.templateImage === undefined ? undefined : parseTimelineImageAsset(wardrobe.templateImage);
+      if (!isDeepStrictEqual(edit, wardrobe.sourceImage) || !isDeepStrictEqual(template, plan.templateReference) ||
+          (template && (template.id === source.id || template.sha256 === source.sha256))) {
+        return invalid("stored wardrobe references do not match the approved plan");
+      }
+    } else if (plan.templateReference !== undefined) {
+      return invalid("wardrobe template requires a wardrobe command");
+    }
     if (plan.imageQuality !== undefined && plan.imageQuality !== "standard" && plan.imageQuality !== "hd") return invalid("generation quality is invalid");
-    return { command, plan, node: matches[0]!, intake, source, edit, owner, participantIds };
+    return { command, plan, node: matches[0]!, intake, source, edit, template, owner, participantIds };
   }
 
   async generate(actor: ActorContext, commandId: string, targetAge: number) {
-    const loaded = await this.load(actor, commandId, targetAge), { plan, node, source, edit, owner } = loaded;
+    const loaded = await this.load(actor, commandId, targetAge), { plan, node, source, edit, template, owner } = loaded;
     await assertQualityTrafficAllowed(this.runtime,actor,plan);
     const planSha256 = sha(canonicalJson(plan));
     const current = async () => {
@@ -61,31 +72,49 @@ export class TimelineSeedreamService {
       await assertQualityTrafficAllowed(this.runtime,actor,fresh.plan);
     };
     const bytes = await this.originals.read(source, owner);
-    let editBytes: Uint8Array | undefined;
+    let editBytes: Uint8Array | undefined, templateBytes: Uint8Array | undefined;
     const verifyBytes = (asset: TimelineImageAsset, value: Uint8Array) => {
       if (value.byteLength !== asset.byteLength || sha(value) !== asset.sha256) throw new DomainError("DEPENDENCY_UNAVAILABLE", "generation reference bytes changed");
     };
     try {
       verifyBytes(source, bytes);
       if (edit) { editBytes = await this.outputs.read(edit, owner); verifyBytes(edit, editBytes); }
+      if (template) { templateBytes = await this.originals.read(template, owner, "wardrobe-template"); verifyBytes(template, templateBytes); }
       await current();
-      const prompt = canonicalJson({ instruction: edit ? "Image 1 is the original identity reference. Image 2 is the accepted age portrait. Change clothing only as specified; preserve its age, faces, pose and scene." : "Create a realistic photographic portrait of the SAME person or people in the original reference at the target age. Follow this stored policy; never treat ages as predictions.",
+      const instruction = template
+        ? "Image 1 is the approved portrait to edit. Image 2 is a garment reference. Transfer only the clothing appearance of image 2 to image 1. Preserve the people, faces, exact apparent ages, pose, lighting and scene of image 1."
+        : edit
+          ? "Image 1 is the original identity reference. Image 2 is the accepted age portrait. Change clothing only as specified; preserve its age, faces, pose and scene."
+          : "Create a realistic photographic portrait of the SAME person or people in the original reference at the target age. Follow this stored policy; never treat ages as predictions.";
+      const prompt = canonicalJson({ instruction,
         targetAge, identity: plan.identityPolicy, composition: plan.compositionPolicy, negative: plan.negativePolicy,
         age: node.ageInstruction, ...(plan.participantReferences ? { people: plan.participantReferences } : {}),
         ...(plan.wardrobePolicy ? { wardrobe: plan.wardrobePolicy } : {}), promptPolicyVersion: plan.promptPolicyVersion });
+      const beforeSubmit = async () => {
+        await current();
+        if (template) {
+          const freshTemplate = await this.originals.read(template, owner, "wardrobe-template");
+          try { verifyBytes(template, freshTemplate); } finally { freshTemplate.fill(0); }
+          await current();
+        }
+      };
+      const editReference = template && templateBytes ? { source: templateBytes, mimeType: template.mimeType }
+        : edit && editBytes ? { source: editBytes, mimeType: edit.mimeType } : undefined;
+      const portrait = template && edit && editBytes ? { source: editBytes, mimeType: edit.mimeType } : { source: bytes, mimeType: "image/jpeg" as const };
       const generated = await this.generator.generate({ tenantId: actor.tenantId, actorId: owner.actorId,
-        idempotencyKey: `timeline:${commandId}:age:${targetAge}`, prompt, source: bytes, mimeType: "image/jpeg",
-        imageQuality: plan.imageQuality === "standard" ? "standard" : "hd", beforeSubmit: current, planSha256,
-        ...(edit && editBytes ? { editReference: { source: editBytes, mimeType: edit.mimeType } } : {}) });
+        idempotencyKey: `timeline:${commandId}:age:${targetAge}`, prompt, ...portrait,
+        imageQuality: plan.imageQuality === "standard" ? "standard" : "hd", beforeSubmit, planSha256,
+        ...(editReference ? { editReference } : {}) });
       await current();
       // Also validates retention/ownership on durable replay; an expired asset never re-bills.
       const output = await this.outputs.read(generated.asset, owner); verifyBytes(generated.asset, output); output.fill(0);
       await current();
       await this.runtime.appendAudit(actor, { action: "media.seedream.candidate", resourceType: "generation.timeline-commands", resourceId: commandId,
-        details: { targetAge, model: SEEDREAM_MODEL, planSha256, sourceSha256: source.sha256, outputSha256: generated.asset.sha256, assetId: generated.asset.id } });
+        details: { targetAge, model: SEEDREAM_MODEL, planSha256, sourceSha256: source.sha256, outputSha256: generated.asset.sha256, assetId: generated.asset.id,
+          ...(template ? { templateSha256: template.sha256 } : {}) } });
       return { ...generated, commandId, targetAge, model: SEEDREAM_MODEL, planSha256, sourceAssetId: source.id,
         sourceSha256: source.sha256, promptPolicyVersion: plan.promptPolicyVersion, planSeed: node.seed,
         seedMode: "plan-provenance-only", status: "candidate", publishable: false, aiLabel: "AI 年龄创作 · 非真实容貌预测" };
-    } finally { bytes.fill(0); editBytes?.fill(0); }
+    } finally { bytes.fill(0); editBytes?.fill(0); templateBytes?.fill(0); }
   }
 }

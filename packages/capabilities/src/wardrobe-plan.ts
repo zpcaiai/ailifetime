@@ -93,6 +93,8 @@ export function wardrobeSeriesForCatalog(version: unknown) {
   return version === "lifetime-wardrobe.v1" ? WARDROBE_SERIES.slice(0, 8) : WARDROBE_SERIES;
 }
 const ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
+export const CUSTOM_WARDROBE_STYLE_ID = "custom-wardrobe-template-v1";
+const CUSTOM_WARDROBE_INSTRUCTION = "Use only the garment material, cut, color and detailing from image 2. Adapt it to the size and coverage appropriate for each person in image 1. Preserve all faces, apparent ages, hair, pose, lighting and background of image 1. Never copy faces, bodies, scenery, text or props from the garment reference.";
 const invalid = (message: string): never => { throw new DomainError("VALIDATION_FAILED", message); };
 function object(value: JsonValue | undefined, keys: string[], label: string): JsonObject {
   if (!value || typeof value !== "object" || Array.isArray(value) || Object.keys(value).length !== keys.length || Object.keys(value).some(k => !keys.includes(k))) return invalid(`invalid closed ${label}`);
@@ -100,32 +102,48 @@ function object(value: JsonValue | undefined, keys: string[], label: string): Js
 }
 function identifier(value: JsonValue | undefined): string { return typeof value === "string" && ID.test(value) ? value : invalid("wardrobe identifier invalid"); }
 export function parseWardrobeEdit(value: JsonValue | undefined): JsonObject {
-  const edit = object(value, ["schemaVersion", "sourceRootCommandId", "sourceCommandId", "targetAge", "sourceImage", "selections"], "wardrobe edit");
-  if (edit.schemaVersion !== "ltm.wardrobe-edit.v1" || typeof edit.targetAge !== "number" || !Number.isInteger(edit.targetAge) || edit.targetAge < 0 || edit.targetAge > 100 ||
+  const custom = value !== undefined && value !== null && typeof value === "object" && !Array.isArray(value) && value.schemaVersion === "ltm.wardrobe-edit.v2";
+  const edit = object(value, ["schemaVersion", "sourceRootCommandId", "sourceCommandId", "targetAge", "sourceImage", "selections", ...(custom ? ["templateImage"] : [])], "wardrobe edit");
+  if ((!custom && edit.schemaVersion !== "ltm.wardrobe-edit.v1") || typeof edit.targetAge !== "number" || !Number.isInteger(edit.targetAge) || edit.targetAge < 0 || edit.targetAge > 100 ||
       !Array.isArray(edit.selections) || edit.selections.length < 1 || edit.selections.length > 2) return invalid("wardrobe version, age or selection count invalid");
+  const source = parseTimelineImageAsset(edit.sourceImage);
+  const template = custom ? parseTimelineImageAsset(edit.templateImage) : undefined;
+  if (template && (template.mimeType !== "image/jpeg" || template.id === source.id || template.sha256 === source.sha256)) return invalid("wardrobe template must be a separate verified JPEG");
   const selections = edit.selections.map(entry => {
     const selection = object(entry, ["participantId", "styleId"], "wardrobe selection");
+    if (custom) {
+      if (selection.styleId !== CUSTOM_WARDROBE_STYLE_ID) return invalid("custom wardrobe requires its template selection");
+      return { participantId: identifier(selection.participantId), styleId: CUSTOM_WARDROBE_STYLE_ID };
+    }
     const style = typeof selection.styleId === "string" ? styleById.get(selection.styleId) : undefined;
     if (!style) return invalid("unknown wardrobe style");
     if ((edit.targetAge as number) < (style.minAge ?? 0) || (edit.targetAge as number) > (style.maxAge ?? 100) || (edit.selections as JsonValue[]).length < (style.minPeople ?? 1)) return invalid("wardrobe style incompatible with target age or participant count");
     return { participantId: identifier(selection.participantId), styleId: selection.styleId! };
   });
   if (new Set(selections.map(s => s.participantId)).size !== selections.length) return invalid("duplicate wardrobe participant");
-  return { schemaVersion: edit.schemaVersion, sourceRootCommandId: identifier(edit.sourceRootCommandId), sourceCommandId: identifier(edit.sourceCommandId),
-    targetAge: edit.targetAge, sourceImage: parseTimelineImageAsset(edit.sourceImage) as unknown as JsonObject, selections };
+  return { schemaVersion: custom ? "ltm.wardrobe-edit.v2" : "ltm.wardrobe-edit.v1", sourceRootCommandId: identifier(edit.sourceRootCommandId), sourceCommandId: identifier(edit.sourceCommandId),
+    targetAge: edit.targetAge, sourceImage: source as unknown as JsonObject, selections,
+    ...(template ? { templateImage: template as unknown as JsonObject } : {}) };
 }
 export function wardrobeBinding(editValue: JsonValue | undefined): JsonObject {
   const edit = parseWardrobeEdit(editValue), image = edit.sourceImage as JsonObject;
-  return { schemaVersion: "ltm.wardrobe-binding.v1", sourceRootCommandId: edit.sourceRootCommandId!, sourceCommandId: edit.sourceCommandId!,
+  const template = edit.templateImage as JsonObject | undefined;
+  return { schemaVersion: template ? "ltm.wardrobe-binding.v2" : "ltm.wardrobe-binding.v1", sourceRootCommandId: edit.sourceRootCommandId!, sourceCommandId: edit.sourceCommandId!,
     sourceImageId: image.id!, sourceImageSha256: image.sha256!, targetAge: edit.targetAge!,
-    selectionsSha256: createHash("sha256").update(JSON.stringify(edit.selections)).digest("hex") };
+    selectionsSha256: createHash("sha256").update(JSON.stringify(edit.selections)).digest("hex"),
+    ...(template ? { templateImageId: template.id!, templateImageSha256: template.sha256! } : {}) };
 }
 export function parseWardrobeBinding(value: JsonValue | undefined): JsonObject {
-  const binding = object(value, ["schemaVersion", "sourceRootCommandId", "sourceCommandId", "sourceImageId", "sourceImageSha256", "targetAge", "selectionsSha256"], "wardrobe binding");
-  if (binding.schemaVersion !== "ltm.wardrobe-binding.v1" || !/^[a-f0-9]{64}$/.test(String(binding.sourceImageSha256)) || !/^[a-f0-9]{64}$/.test(String(binding.selectionsSha256)) ||
+  const custom = value !== undefined && value !== null && typeof value === "object" && !Array.isArray(value) && value.schemaVersion === "ltm.wardrobe-binding.v2";
+  const binding = object(value, ["schemaVersion", "sourceRootCommandId", "sourceCommandId", "sourceImageId", "sourceImageSha256", "targetAge", "selectionsSha256",
+    ...(custom ? ["templateImageId", "templateImageSha256"] : [])], "wardrobe binding");
+  if ((!custom && binding.schemaVersion !== "ltm.wardrobe-binding.v1") || !/^[a-f0-9]{64}$/.test(String(binding.sourceImageSha256)) || !/^[a-f0-9]{64}$/.test(String(binding.selectionsSha256)) ||
       typeof binding.targetAge !== "number" || !Number.isInteger(binding.targetAge) || binding.targetAge < 0 || binding.targetAge > 100) return invalid("wardrobe binding version, hash or age invalid");
-  return { schemaVersion: binding.schemaVersion, sourceRootCommandId: identifier(binding.sourceRootCommandId), sourceCommandId: identifier(binding.sourceCommandId),
-    sourceImageId: identifier(binding.sourceImageId), sourceImageSha256: binding.sourceImageSha256!, targetAge: binding.targetAge, selectionsSha256: binding.selectionsSha256! };
+  if (custom && (typeof binding.templateImageSha256 !== "string" || !/^[a-f0-9]{64}$/.test(binding.templateImageSha256) || binding.templateImageId === binding.sourceImageId ||
+      binding.templateImageSha256 === binding.sourceImageSha256)) return invalid("wardrobe template binding is invalid");
+  return { schemaVersion: custom ? "ltm.wardrobe-binding.v2" : "ltm.wardrobe-binding.v1", sourceRootCommandId: identifier(binding.sourceRootCommandId), sourceCommandId: identifier(binding.sourceCommandId),
+    sourceImageId: identifier(binding.sourceImageId), sourceImageSha256: binding.sourceImageSha256!, targetAge: binding.targetAge, selectionsSha256: binding.selectionsSha256!,
+    ...(custom ? { templateImageId: identifier(binding.templateImageId), templateImageSha256: binding.templateImageSha256! } : {}) };
 }
 export function buildWardrobePlan(input: { sourceAssetId: string; participantIds: string[]; targetAges: number[]; seed: string; promptPolicyVersion: string; wardrobeEdit: JsonObject }): JsonObject {
   const edit = parseWardrobeEdit(input.wardrobeEdit), age = edit.targetAge as number;
@@ -135,8 +153,9 @@ export function buildWardrobePlan(input: { sourceAssetId: string; participantIds
   const binding = wardrobeBinding(edit);
   const node = (plan.nodes as JsonObject[])[0]!;
   return { ...plan, profile: "wardrobe-edit-v1", operation: "wardrobe-edit", editSource: edit.sourceImage!, wardrobeBinding: binding,
+    ...(edit.templateImage ? { templateReference: edit.templateImage } : {}),
     wardrobePolicy: { version: "wardrobe-only.v1", editableRegion: "clothing_only", instruction: "Change only the selected clothing. Preserve every person's identity, exact displayed age, face, hair, body shape, pose, background, lighting and person-to-position mapping. No nudity, sexualization, body reshaping or adult styling of children. Use infant/child sizing and coverage for young ages.",
-      selections: selections.map(s => ({ ...s, instruction: styleById.get(String(s.styleId))!.instruction })) },
+      selections: selections.map(s => ({ ...s, instruction: edit.templateImage ? CUSTOM_WARDROBE_INSTRUCTION : styleById.get(String(s.styleId))!.instruction })) },
     nodes: [{ ...node, ageInstruction: `Keep the existing age ${age}; do not perform an age transformation.`,
       seed: createHash("sha256").update(JSON.stringify([node.seed, binding])).digest("hex"),
       requiredQualityDimensions: [...node.requiredQualityDimensions as JsonValue[], "garmentMatch", "regionPreservation"] }] };

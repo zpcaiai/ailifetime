@@ -14,6 +14,7 @@ import {
   sha256,
   sha256Digest,
   timestamp,
+  validMediaFaceCount,
   validateMediaAssetRecord,
   validateSession,
   validation,
@@ -202,17 +203,21 @@ export class ClientIntegrationBroker {
     readonly contentType: "image/jpeg";
     readonly clientRequestId: string;
     readonly idempotencyKey: string;
+    readonly kind?: UploadState["kind"];
   }): Promise<{ readonly uploadId: string; readonly nextOffset: number; readonly expiresAt: string }> {
     const binding = principalFingerprint(principal);
     const fileSize = safeInteger(input.fileSize, "fileSize", 1, MAX_FILE_BYTES);
     const fileDigest = sha256Digest(input.fileDigest, "fileDigest");
     if (input.digestAlgorithm !== "sha256" || input.contentType !== "image/jpeg") throw validation("upload format is unsupported");
+    if (input.kind !== undefined && (input.kind !== "wardrobe-template" || principal.purpose !== "age_transformation")) {
+      throw validation("wardrobe templates require the age transformation purpose");
+    }
     const clientRequestId = identifier(input.clientRequestId, "clientRequestId");
     const key = idempotencyKey(input.idempotencyKey);
     return this.dependencies.idempotency.execute(
       this.#uploadOperation("media-upload.create", binding),
       key,
-      fingerprint({ binding, fileSize, fileDigest, clientRequestId, contentType: input.contentType }),
+      fingerprint({ binding, fileSize, fileDigest, clientRequestId, contentType: input.contentType, ...(input.kind === undefined ? {} : { kind: input.kind }) }),
       async () => {
         const referenceNonce = randomUUID();
         const uploadId = `upload_${referenceNonce}`;
@@ -223,6 +228,7 @@ export class ClientIntegrationBroker {
         const now = this.#clock();
         const state: UploadState = {
           schemaVersion: "ltm.resumable-upload.v4",
+          ...(input.kind === undefined ? {} : { kind: input.kind }),
           uploadId,
           mediaReference,
           tenantId: principal.tenantId,
@@ -392,6 +398,7 @@ export class ClientIntegrationBroker {
                   mediaReference: current.mediaReference,
                   canonicalSha256,
                   bytes: canonicalBytes,
+                  ...(current.kind === undefined ? {} : { kind: current.kind }),
                 });
                 this.#assertSafetyEvidence(
                   safetyEvidence,
@@ -399,6 +406,7 @@ export class ClientIntegrationBroker {
                   current.tenantId,
                   current.actorId,
                   current.mediaReference,
+                  current.kind,
                 );
               } catch (error) {
                 if (error instanceof BrokerError && error.code === "SAFETY_REJECTED") {
@@ -501,6 +509,7 @@ export class ClientIntegrationBroker {
       fingerprint({ binding, mediaReference, participantIds }),
       async () => this.dependencies.assets.withAssetLease(mediaReference, async () => {
         const asset = await this.#requiredAvailableAsset(mediaReference, principal, binding);
+        if (asset.kind !== undefined) throw notFound("portrait media asset was not found");
         this.#assertSafetyEvidence(
           asset.safetyEvidence,
           asset.canonicalSha256,
@@ -545,6 +554,24 @@ export class ClientIntegrationBroker {
     );
     await this.#requiredAvailableAsset(mediaReference, principal, binding);
     return result as unknown as MediaIntakeResolution;
+  }
+
+  async resolveWardrobeTemplate(principal: Principal, reference: string) {
+    if (principal.purpose !== "age_transformation") throw notFound("wardrobe template was not found");
+    const mediaReference = identifier(reference, "mediaReference");
+    const asset = await this.#requiredTenantAsset(mediaReference, principal.tenantId);
+    if (asset.state !== "available" || asset.ownerActorId !== principal.actorId || asset.kind !== "wardrobe-template" ||
+        asset.lifecycle === undefined || Date.parse(asset.lifecycle.retentionExpiresAt) <= this.#clock().getTime()) {
+      throw notFound("wardrobe template was not found");
+    }
+    return {
+      id: asset.mediaReference,
+      sha256: asset.canonicalSha256,
+      mimeType: "image/jpeg" as const,
+      byteLength: asset.byteLength,
+      width: asset.width,
+      height: asset.height,
+    };
   }
 
   async deleteMediaAsset(
@@ -966,6 +993,7 @@ export class ClientIntegrationBroker {
         state.width === undefined && state.height === undefined && state.metadataStripped === undefined &&
         state.safetyEvidence === undefined;
     if (state.schemaVersion !== "ltm.resumable-upload.v4" || !Number.isSafeInteger(state.version) || state.version < 1 ||
+        (state.kind !== undefined && state.kind !== "wardrobe-template") ||
         !Number.isSafeInteger(state.fileSize) || state.fileSize < 1 || state.fileSize > MAX_FILE_BYTES ||
         !Number.isSafeInteger(state.nextOffset) || state.nextOffset !== projectedOffset || state.nextOffset > state.fileSize ||
         !/^[a-f0-9]{64}$/.test(state.expectedSha256) || !/^[a-f0-9]{64}$/.test(state.principalSha256) || !partsValid ||
@@ -993,6 +1021,7 @@ export class ClientIntegrationBroker {
         state.tenantId,
         state.actorId,
         state.mediaReference,
+        state.kind,
       );
     }
   }
@@ -1030,6 +1059,7 @@ export class ClientIntegrationBroker {
     const updatedAt = new Date(Math.max(Date.parse(state.createdAt), Date.parse(state.safetyEvidence.assessedAt))).toISOString();
     const asset: MediaAssetRecord = {
       schemaVersion: "ltm.media-asset.v2",
+      ...(state.kind === undefined ? {} : { kind: state.kind }),
       mediaReference: state.mediaReference,
       uploadId: state.uploadId,
       tenantId: state.tenantId,
@@ -1058,7 +1088,7 @@ export class ClientIntegrationBroker {
     const asset = await this.dependencies.assets.getAsset(mediaReference);
     if (asset === undefined) throw notFound("media asset was not found");
     validateMediaAssetRecord(asset);
-    this.dependencies.safetyScanner.verifyEvidence?.(asset.safetyEvidence);
+    this.#verifySafetyEvidence(asset.safetyEvidence, asset.kind);
     if (asset.lifecycle !== undefined) {
       this.#lifecycle.assertBinding(asset.lifecycle, { objectKey: asset.objectKey, createdAt: asset.createdAt, now: this.#clock() });
     }
@@ -1416,13 +1446,14 @@ export class ClientIntegrationBroker {
     tenantId: string,
     actorId: string,
     mediaReference: string,
+    kind?: UploadState["kind"],
   ): void {
     try {
       if (!["ltm.media-safety-evidence.v2", "ltm.media-safety-evidence.v3"].includes(evidence.version) ||
           evidence.canonicalSha256 !== canonicalSha256 ||
           evidence.tenantId !== tenantId || evidence.actorId !== actorId || evidence.mediaReference !== mediaReference ||
           evidence.malwareState !== "clean" || evidence.contentPolicyState !== "allowed" ||
-          !Number.isSafeInteger(evidence.faceCount) || evidence.faceCount < 1 || evidence.faceCount > 20 ||
+          !validMediaFaceCount(evidence, kind) ||
           !Array.isArray(evidence.faceSubjectReferences) || evidence.faceSubjectReferences.length !== evidence.faceCount ||
           new Set(evidence.faceSubjectReferences).size !== evidence.faceSubjectReferences.length) {
         throw new Error("closed response mismatch");
@@ -1438,6 +1469,13 @@ export class ClientIntegrationBroker {
       // dependency contract and must never trigger destructive cleanup.
       throw dependency("media safety authority returned invalid closed evidence", false);
     }
+    if (kind !== undefined) this.#verifySafetyEvidence(evidence, kind);
+  }
+
+  #verifySafetyEvidence(evidence: MediaSafetyEvidence, kind: UploadState["kind"]): void {
+    const scanner = this.dependencies.safetyScanner;
+    if (kind !== undefined && !scanner.verifyEvidence) throw dependency("signed wardrobe template verifier is unavailable", false);
+    scanner.verifyEvidence?.(evidence);
   }
 
   #assertParticipantMapping(

@@ -110,16 +110,26 @@ export async function handleBrokerRequest(
     }
     if (method === "POST" && path === "/v1/media/uploads") {
       const body = object(await readJson(request, options.bodyTimeoutMs), "request body");
-      exactKeys(body, ["principal", "fileSize", "fileDigest", "digestAlgorithm", "contentType", "clientRequestId"], "request body");
+      exactKeys(body, ["principal", "fileSize", "fileDigest", "digestAlgorithm", "contentType", "clientRequestId",
+        ...(body.kind === undefined ? [] : ["kind"])], "request body");
       const result = await options.broker.createUpload(normalizePrincipal(body.principal), {
         fileSize: safeInteger(body.fileSize, "fileSize", 1, 25 * 1024 * 1024),
         fileDigest: sha256Digest(body.fileDigest, "fileDigest"),
         digestAlgorithm: exact(body.digestAlgorithm, "sha256", "digestAlgorithm"),
         contentType: exact(body.contentType, "image/jpeg", "contentType"),
         clientRequestId: identifier(body.clientRequestId, "clientRequestId"),
+        ...(body.kind === undefined ? {} : { kind: exact(body.kind, "wardrobe-template", "kind") }),
         idempotencyKey,
       });
       sendJson(response, 201, result);
+      return;
+    }
+    if (method === "POST" && path === "/v1/media/wardrobe-templates/resolve") {
+      const body = object(await readJson(request, options.bodyTimeoutMs), "request body");
+      exactKeys(body, ["principal", "mediaReference"], "request body");
+      const result = await options.broker.resolveWardrobeTemplate(normalizePrincipal(body.principal),
+        identifier(body.mediaReference, "mediaReference"));
+      sendJson(response, 200, result);
       return;
     }
     if (method === "POST" && path === "/v1/media/intakes/resolve") {

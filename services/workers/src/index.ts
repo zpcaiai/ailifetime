@@ -1,4 +1,4 @@
-import { assertQualityTrafficAllowed, bindTimelineResultManifest, DomainError, resolveExternalCommandCallbackRoute, type JsonObject } from "@ltm/core";
+import { assertQualityTrafficAllowed, bindTimelineResultManifest, DomainError, parseTimelineImageAsset, resolveExternalCommandCallbackRoute, type JsonObject } from "@ltm/core";
 import type {
   ActorContext,
   LifeTimeMachineRuntimePort,
@@ -379,7 +379,22 @@ async function revalidateRecordSnapshot(
 
 async function revalidateWardrobeEgress(runtime: LifeTimeMachineRuntimePort, actor: ActorContext, current: RecordEnvelope): Promise<void> {
   const edit = objectValue(current.data.wardrobeEdit);
-  if (edit?.schemaVersion !== "ltm.wardrobe-edit.v1" || typeof edit.sourceRootCommandId !== "string" || typeof edit.sourceCommandId !== "string") throw new DomainError("VALIDATION_FAILED", "wardrobe source contract invalid before egress");
+  const custom = edit?.schemaVersion === "ltm.wardrobe-edit.v2";
+  if (!edit || (!custom && edit.schemaVersion !== "ltm.wardrobe-edit.v1") || typeof edit.sourceRootCommandId !== "string" || typeof edit.sourceCommandId !== "string") throw new DomainError("VALIDATION_FAILED", "wardrobe source contract invalid before egress");
+  const generation = objectValue(current.data.generationPlan);
+  if (custom) {
+    const template = parseTimelineImageAsset(edit.templateImage);
+    const portrait = parseTimelineImageAsset(edit.sourceImage);
+    const binding = objectValue(generation?.wardrobeBinding);
+    if (template.mimeType !== "image/jpeg" || template.id === portrait.id || template.sha256 === portrait.sha256 ||
+        !isDeepStrictEqual(template, generation?.templateReference) ||
+        binding?.schemaVersion !== "ltm.wardrobe-binding.v2" ||
+        binding.templateImageId !== template.id || binding.templateImageSha256 !== template.sha256) {
+      throw new DomainError("EVENT_FINGERPRINT_CONFLICT", "wardrobe template image changed before egress");
+    }
+  } else if (generation?.templateReference !== undefined || edit.templateImage !== undefined) {
+    throw new DomainError("EVENT_FINGERPRINT_CONFLICT", "wardrobe template requires its v2 edit before egress");
+  }
   const root = await runtime.getRecord(actor, "generation.timeline-commands", edit.sourceRootCommandId);
   const source = root.id === edit.sourceCommandId ? root : await runtime.getRecord(actor, "generation.timeline-commands", edit.sourceCommandId);
   for (const record of [root,source]) {

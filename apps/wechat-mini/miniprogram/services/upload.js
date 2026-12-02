@@ -4,16 +4,20 @@ const { createSha256 } = require("./sha256");
 // Five MiB is the minimum non-final multipart part size used by production object stores.
 const CHUNK_BYTES = 5 * 1024 * 1024;
 const MAX_BYTES = 25 * 1024 * 1024;
+const MAX_WARDROBE_TEMPLATE_BYTES = 4 * 1024 * 1024;
 
-async function preflight(path) {
+async function preflight(path, kind) {
   const [info, file] = await Promise.all([imageInfo(path), fileStat(path)]);
   if (!new Set(["jpeg", "jpg"]).has(String(info.type).toLowerCase())) throw new Error("SANITIZED_MEDIA_MUST_BE_JPEG");
-  if (!Number.isSafeInteger(file.size) || file.size < 1 || file.size > MAX_BYTES) throw new Error("MEDIA_SIZE_INVALID");
+  if (kind !== undefined && kind !== "wardrobe-template") throw new Error("MEDIA_KIND_INVALID");
+  const limit = kind === "wardrobe-template" ? MAX_WARDROBE_TEMPLATE_BYTES : MAX_BYTES;
+  if (!Number.isSafeInteger(file.size) || file.size < 1 || file.size > limit) throw new Error("MEDIA_SIZE_INVALID");
   if (!Number.isSafeInteger(info.width) || !Number.isSafeInteger(info.height) || info.width < 512 || info.height < 512) {
     throw new Error("MEDIA_RESOLUTION_TOO_LOW");
   }
   const digest = await fileSha256(path, file.size);
-  return { path, width: info.width, height: info.height, size: file.size, digest, digestAlgorithm: "sha256" };
+  return { path, width: info.width, height: info.height, size: file.size, digest, digestAlgorithm: "sha256",
+    ...(kind === undefined ? {} : { kind }) };
 }
 
 async function sanitize(path) {
@@ -21,7 +25,7 @@ async function sanitize(path) {
   return result.tempFilePath;
 }
 
-async function resumableUpload(file, onProgress, signal = { cancelled: false }) {
+async function resumableUpload(file, onProgress, signal = { cancelled: false }, stableKey) {
   if (signal.cancelled) throw new Error("UPLOAD_CANCELLED");
   const created = await api.requestForPurpose("/v1/uploads", "age_transformation", {
     data: {
@@ -29,9 +33,10 @@ async function resumableUpload(file, onProgress, signal = { cancelled: false }) 
       fileDigest: file.digest,
       digestAlgorithm: file.digestAlgorithm,
       contentType: "image/jpeg",
-      clientRequestId: api.idempotencyKey("wechat-upload"),
+      clientRequestId: stableKey || api.idempotencyKey("wechat-upload"),
+      ...(file.kind === undefined ? {} : { kind: file.kind }),
     },
-    headers: { "Idempotency-Key": api.idempotencyKey("upload-create") },
+    headers: { "Idempotency-Key": stableKey || api.idempotencyKey("upload-create") },
   });
   if (!created || typeof created.uploadId !== "string" || !Number.isSafeInteger(created.nextOffset) || created.nextOffset < 0 || created.nextOffset > file.size) throw new Error("UPLOAD_SESSION_INVALID");
   let offset = created.nextOffset;

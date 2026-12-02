@@ -15,7 +15,13 @@ for(const couple of [false,true])test(`actual operator wardrobe HTTP ${couple?'c
   const directory=mkdtempSync(join(tmpdir(),'ltm-wardrobe-')),store=new FileTimelineArtifactStore(join(directory,'images'));
   const f=await wardrobeFixture({couple,databasePath:join(directory,'runtime.sqlite'),store,verifiedConsent:true});let runtime=f.runtime,server;
   const headers={authorization:'Bearer wardrobe-consumer-token-000001','x-purpose':'age_transformation','content-type':'application/json'},path='/v1/timelines/root/nodes/37/wardrobe';
-  async function start(){server=createApiServer({runtime,capabilityRegistry:f.registry,authenticator:new StaticTokenAuthenticator(f.participantIds.map(participantId=>({token:participantId==='user'?'wardrobe-consumer-token-000001':'wardrobe-partner-token-000002',actorId:participantId,tenantId:'tenant',roles:participantId==='user'?['consumer','studio_operator']:['consumer'],allowedPurposes:['age_transformation']}))),timelineArtifacts:store,appEnvironment:'test',staticDirectory:null});server.listen(0,'127.0.0.1');await once(server,'listening');return'http://127.0.0.1:'+server.address().port;}
+  const template = { id: 'owned-template', sha256: '7'.repeat(64), mimeType: 'image/jpeg', width: 720, height: 800, byteLength: 2310 };
+  async function start(){server=createApiServer({runtime,capabilityRegistry:f.registry,authenticator:new StaticTokenAuthenticator(f.participantIds.map(participantId=>({token:participantId==='user'?'wardrobe-consumer-token-000001':'wardrobe-partner-token-000002',actorId:participantId,tenantId:'tenant',roles:participantId==='user'?['consumer','studio_operator']:['consumer'],allowedPurposes:['age_transformation']}))),timelineArtifacts:store,appEnvironment:'test',staticDirectory:null,clientIntegrations:{resumableUploads:{
+    async resolveWardrobeTemplate(actor,{assetId}) {
+      assert.equal(actor.actorId,'user'); assert.equal(actor.tenantId,'tenant'); assert.equal(actor.purpose,'age_transformation');
+      return assetId === 'owned-template-2' ? { ...template, id:assetId, sha256:'8'.repeat(64) } : template;
+    },
+  }}});server.listen(0,'127.0.0.1');await once(server,'listening');return'http://127.0.0.1:'+server.address().port;}
   const request=(base,body,key='wardrobe-intent')=>fetch(base+path,{method:'POST',headers:{...headers,'idempotency-key':key},body:JSON.stringify(body)});
   try{
     let base=await start();assert.equal((await fetch(base+path)).status,401);
@@ -55,6 +61,7 @@ for(const couple of [false,true])test(`actual operator wardrobe HTTP ${couple?'c
     for(const category of ['women','men'])assert.equal(cinema.series.filter(group=>group.category===category).length,6);
     assert.equal((await fetch(base+path+'?catalogVersion=future',{headers})).status,422);
     assert.equal((await request(base,{selections:f.edit.selections})).status,409);
+    assert.equal((await request(base,{templateAssetId:template.id},'no-consent')).status,409);
     for(const participantId of f.participantIds){
       const data={command:'consent.grant',input:{id:'wardrobe-self-'+participantId,participantId,grantorCapacity:'self',purpose:'age_transformation',scope:{resource:'media.asset:source',actions:['wardrobe']},policyVersion:'wardrobe-edit-consent-v1'}};
       if(participantId==='partner')assert.equal((await fetch(base+'/v1/commands',{method:'POST',headers:{...headers,'idempotency-key':'wrong-wardrobe-grant'},body:JSON.stringify(data)})).status,403);
@@ -63,6 +70,22 @@ for(const couple of [false,true])test(`actual operator wardrobe HTTP ${couple?'c
     }
     for(const [index,body] of [{selections:f.edit.selections,sourceAssetId:'attacker'},{selections:f.edit.selections.map(s=>({...s,styleId:'unknown'}))},{selections:[]},{selections:[{participantId:'stranger',styleId:'formal'}]}].entries())assert.equal((await request(base,body,'invalid-'+index)).status,422);
     for(const id of ['wedding-anniversary-v1','milestone-retirement-v1','heritage-cashmere-v1','baby-milk-v1','storybook-forest-v1',...(!couple?['together-knit-v1','newyear-pair-v1']:[])])assert.equal((await request(base,{selections:f.edit.selections.map(s=>({...s,styleId:id}))},'ineligible-'+id)).status,422);
+    assert.equal((await request(base,{templateAssetId:template.id,selections:f.edit.selections},'ambiguous-intent')).status,422);
+    assert.equal((await request(base,{templateAssetId:'different-template'},'different-asset')).status,503);
+    const custom = await request(base,{templateAssetId:template.id},'custom-intent');
+    assert.equal(custom.status,200);
+    const customCommandId = (await custom.json()).data.commandId;
+    const stored = runtime.getRecord(f.actor,'generation.timeline-commands',customCommandId);
+    assert.deepEqual(stored.data.wardrobeEdit.templateImage,template);
+    assert.deepEqual(stored.data.wardrobeEdit.sourceImage,f.sourceImage);
+    assert.equal(stored.data.generationPlan.wardrobeBinding.templateImageSha256, template.sha256);
+    const bypass = await fetch(base+'/v1/capabilities/B14',{method:'POST',headers:{...headers,'idempotency-key':'direct-custom-bypass'},body:JSON.stringify({
+      wardrobeEdit:stored.data.wardrobeEdit,sourceAssetId:'source',jobId:'direct-custom-bypass',
+    })});
+    assert.equal(bypass.status,403);
+    assert.equal((await bypass.json()).error.code,'AUTH_FORBIDDEN');
+    assert.equal((await (await request(base,{templateAssetId:template.id},'custom-intent')).json()).data.commandId,customCommandId);
+    assert.equal((await request(base,{templateAssetId:'owned-template-2'},'custom-intent')).status,409);
     const selections=couple?f.edit.selections:f.edit.selections.map(s=>({...s,styleId:'east-pankou-v1'}));
     let response=await request(base,{selections});assert.equal(response.status,200);const job=(await response.json()).data.commandId;
     assert.equal((await(await request(base,{selections})).json()).data.commandId,job);

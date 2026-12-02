@@ -6,8 +6,38 @@ import { join } from "node:path";
 import { afterEach, test } from "node:test";
 import { DomainError } from "@ltm/core";
 import { HttpResumableUploadBroker, HttpWechatIdentityBroker } from "../dist/index.js";
+import { BrokerClient } from "../dist/client-integrations.js";
+import { BrokerTimelineSourceReader } from "../dist/seedream-source.js";
 
 const directories = [];
+test("generation must revalidate a template before downloading its bound bytes", async () => {
+  const bytes = Uint8Array.from([255, 216, 255, 217]);
+  const sha256 = createHash("sha256").update(bytes).digest("hex");
+  const asset = { id: "template-1", width: 16, height: 16, mimeType: "image/jpeg", byteLength: bytes.length, sha256 };
+  const actor = { tenantId: "tenant-a", actorId: "owner" };
+  const seen = [];
+  let changed = true;
+  const expiresAt = new Date(Date.now() + 60_000).toISOString();
+  const reader = new BrokerTimelineSourceReader(new BrokerClient({
+    baseUrl: "https://media.example.test", workloadTokenFile: tokenFile(),
+    fetch: async (url, options) => {
+      const path = new URL(url).pathname;
+      seen.push(path);
+      if (path.endsWith("/resolve")) {
+        assert.equal(JSON.parse(options.body).principal.actorId, "owner");
+        return jsonResponse(changed ? { ...asset, id: "wrong-template" } : asset);
+      }
+      if (path.endsWith("/download-authorizations")) return jsonResponse({ token: "bound.signature", expiresAt });
+      return new Response(bytes, { headers: { "content-type": "image/jpeg", "x-ltm-media-reference": asset.id, "x-ltm-authorization-expires-at": expiresAt } });
+    },
+  }));
+  await assert.rejects(reader.read(asset, actor, "wardrobe-template"), /template changed/);
+  assert.deepEqual(seen, ["/v1/media/wardrobe-templates/resolve"]);
+  seen.length = 0;
+  changed = false;
+  assert.deepEqual(await reader.read(asset, actor, "wardrobe-template"), Buffer.from(bytes));
+  assert.deepEqual(seen, ["/v1/media/wardrobe-templates/resolve", "/v1/media/assets/template-1/download-authorizations", "/v1/media/downloads/bound.signature"]);
+});
 afterEach(() => {
   while (directories.length > 0) rmSync(directories.pop(), { recursive: true, force: true });
 });
@@ -205,6 +235,35 @@ test("HTTP upload broker forwards only server-resolved principal headers and exa
     reason: "B05 immediate retention",
   });
   await broker.cancel(context, { uploadId: "upload-1", idempotencyKey: "cancel-1" });
+});
+
+test("template upload preserves its kind and metadata resolution binds the server principal and specific asset", async () => {
+  const context = { actorId: "consumer-1", tenantId: "tenant-a", roles: ["consumer"], purpose: "age_transformation", requestId: "request-1" };
+  const template = { id: "media-template", sha256: "a".repeat(64), mimeType: "image/jpeg", byteLength: 2048, width: 720, height: 960 };
+  let resolved = template;
+  const seen = [];
+  const broker = new HttpResumableUploadBroker({
+    baseUrl: "https://media.example.test",
+    workloadTokenFile: tokenFile(),
+    fetch: async (url, options) => {
+      seen.push(JSON.parse(options.body));
+      if (String(url).endsWith("/wardrobe-templates/resolve")) return jsonResponse(resolved);
+      return jsonResponse({ uploadId: "upload-template", nextOffset: 0, expiresAt: new Date(Date.now() + 60_000).toISOString() });
+    },
+  });
+  await broker.create(context, {
+    fileSize: template.byteLength, fileDigest: template.sha256, digestAlgorithm: "sha256", contentType: "image/jpeg",
+    clientRequestId: "template-client-1", idempotencyKey: "template-create-1", kind: "wardrobe-template",
+  });
+  assert.equal(seen[0].kind, "wardrobe-template");
+  const input = { assetId: template.id, idempotencyKey: "template-resolve-1" };
+  assert.deepEqual(await broker.resolveWardrobeTemplate(context, input), template);
+  const { requestId: _requestId, ...principal } = context;
+  assert.deepEqual(seen[1], { principal, mediaReference: template.id });
+  for (const invalid of [{ ...template, id: "other" }, { ...template, sha256: "bad" }, { ...template, objectKey: "private" }]) {
+    resolved = invalid;
+    await assert.rejects(broker.resolveWardrobeTemplate(context, input), /wardrobe template/);
+  }
 });
 
 test("broker configuration and malformed dependency responses fail closed", async () => {

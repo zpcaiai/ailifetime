@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
+import {createRequire} from 'node:module';
 import test from 'node:test';
+import {CUSTOM_WARDROBE_STYLE_ID} from '@ltm/capabilities';
 import {makePhotoScoreRequest,validatePhotoPolicy,digest,assessPhotoResponse} from '../dist/photo-score-contract.js';
 import {policy,request,response,withPhotoFixture} from './photo-score-fixtures.mjs';
 import {TimelinePhotoQualityService,photoQualityId} from '../dist/timeline-photo-quality.js';
@@ -44,3 +46,42 @@ for(const couple of [false,true])test(`actual wardrobe scoring reads original id
   assert.equal(f.runtime.getRecord(f.service,'media.quality-decisions',id).data.artifactBinding.wardrobeBinding.sourceImageSha256,source.sha256);
  }
 },{couple}));
+
+test('custom wardrobe scoring transmits the exact garment bytes and rejects an uncalibrated or copied result',()=>withPhotoFixture(async f=>{
+ const age=37,portrait=await f.asset('approved-portrait',5),node=await f.readyNode(portrait,age);
+ f.runtime.applyExternalBusinessEvent(f.service,f.callback('root','succeeded',{schemaVersion:'ltm.timeline-results.v1',sourceAssetId:'source',planVersion:'age-portrait-plan.v1',aiLabel:true,nodes:[node]}));
+ const jpeg=createRequire(new URL('../../client-integration-broker/package.json',import.meta.url))('jpeg-js');
+ const garment=jpeg.encode({data:Buffer.alloc(64*48*4,197),width:64,height:48},90).data;
+ const template=await f.store.put('garment-template',garment,'image/jpeg');
+ const selections=[{participantId:'user',styleId:CUSTOM_WARDROBE_STYLE_ID}];
+ await f.runtime.grantConsent(f.actor,{participantId:'user',grantorCapacity:'self',purpose:'age_transformation',scope:{resource:'media.asset:source',actions:['wardrobe']},policyVersion:'wardrobe-edit-consent-v1',idempotencyKey:'wardrobe-owner'});
+ await f.registry.execute(f.runtime,'B14',{actor:f.actor,idempotencyKey:'custom-wardrobe',input:{jobId:'custom-wardrobe',sourceAssetId:'source',
+  participantIds:['user'],targetAges:[age],seed:'custom-wardrobe',promptPolicyVersion:'wardrobe-only.v1',timelineProfile:'wardrobe-edit-v1',illustrativeLabel:true,
+  wardrobeEdit:{schemaVersion:'ltm.wardrobe-edit.v2',sourceRootCommandId:'root',sourceCommandId:'root',targetAge:age,sourceImage:portrait,templateImage:template,selections}}});
+ const old=structuredClone(f.policy);
+ old.context.operation='wardrobe';old.context.templateId='wardrobe:'+digest(JSON.stringify([CUSTOM_WARDROBE_STYLE_ID]));
+ Object.assign(old.thresholds,{garmentMatch:.8,regionPreservation:.8});
+ const calibrated={...old,id:'custom-v2-calibration',protocolVersion:2,regression:{windowSize:4,minimumSamples:2,maximumFailureRate:.5},thresholds:{...old.thresholds,aestheticUsability:.8}};
+ const scorer=new HttpPhotoScorer(f.scorerOptions);
+ const candidate=await f.asset('candidate',7);
+ const service=new TimelinePhotoQualityService(f.runtime,f.registry,f.store,scorer,[calibrated],'wechat');
+ for (const asset of [template,candidate]) await f.grantQuality(photoQualityId('tenant','custom-wardrobe',age,asset.sha256,f.sourceAsset.sha256,calibrated));
+ await assert.rejects(new TimelinePhotoQualityService(f.runtime,f.registry,f.store,scorer,[old],'wechat').evaluate(f.service,'custom-wardrobe',age,candidate),/no unique calibration/);
+ await assert.rejects(service.evaluate(f.service,'custom-wardrobe',age,template),/separate template/);
+ assert.equal(f.seen.length,0);
+ f.setBehavior(r=>{
+  assert.deepEqual(r.wardrobe.template.asset,template);
+  assert.deepEqual(Buffer.from(r.wardrobe.template.base64,'base64'),garment);
+  assert.equal(r.wardrobe.asset.sha256,portrait.sha256);
+  const value=response(r,calibrated);
+  value.schemaVersion='ltm.photo-score.response.v2';
+  Object.assign(value.imageScores,{garmentMatch:.95,regionPreservation:.95,aestheticUsability:.95});
+  value.participants[0].garmentMatch=.95;
+  return value;
+ });
+ const report=await service.evaluate(f.service,'custom-wardrobe',age,candidate);
+ assert.equal(report.decision,'pass');
+ const stored=f.runtime.getRecord(f.service,'media.quality-decisions',report.qualityResultId);
+ assert.equal(stored.data.artifactBinding.wardrobeBinding.templateImageSha256,template.sha256);
+ assert.equal(stored.data.photoScoreEvidence.requestSha256,f.seen[0].requestSha256);
+}));

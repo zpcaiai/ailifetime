@@ -10,7 +10,7 @@ COPY . .
 RUN pnpm install --frozen-lockfile \
     && pnpm --filter @ltm/migrator deploy --prod --legacy /runtime/migrator
 
-FROM gcr.io/distroless/nodejs26-debian13:nonroot@sha256:1d736cf8b5716c07a245301f92717143215d248fd55771ee1936ef4b3302e531 AS runtime
+FROM gcr.io/distroless/nodejs26-debian13:nonroot@sha256:077050cf9333a4f9e51239fa2d51edb4cb1d31047eb23bfc428a2b33218ddb98 AS runtime
 
 ENV APP_ENV=production
 WORKDIR /workspace

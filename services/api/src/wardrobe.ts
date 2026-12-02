@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { DomainError, type ActorContext, type JsonObject, type JsonValue, type LifeTimeMachineRuntimePort } from "@ltm/core";
-import { parseWardrobeEdit, wardrobeStylesForCatalog, wardrobeSeriesForCatalog, isWardrobeRetailCatalog, type CapabilityRegistry } from "@ltm/capabilities";
+import { CUSTOM_WARDROBE_STYLE_ID, parseWardrobeEdit, wardrobeStylesForCatalog, wardrobeSeriesForCatalog, isWardrobeRetailCatalog, type CapabilityRegistry } from "@ltm/capabilities";
+import type { ResumableUploadPort } from "./client-integrations.js";
 import { TimelineDeliveryService } from "./timeline-delivery.js";
 import type { TimelineArtifactReader } from "./timeline-artifacts.js";
 
@@ -44,7 +45,8 @@ export function wardrobeCommandId(actor: ActorContext, rootId: string, age: numb
 }
 
 export class WardrobeService {
-  constructor(private readonly runtime: LifeTimeMachineRuntimePort, private readonly registry: CapabilityRegistry, private readonly artifacts?: TimelineArtifactReader) {}
+  constructor(private readonly runtime: LifeTimeMachineRuntimePort, private readonly registry: CapabilityRegistry,
+    private readonly artifacts?: TimelineArtifactReader, private readonly uploads?: Pick<ResumableUploadPort, "resolveWardrobeTemplate">) {}
   async context(actor: ActorContext, rootId: string, age: number, catalogVersion: unknown = "lifetime-wardrobe.v3") {
     if (!Number.isInteger(age) || age < 0 || age > 100) throw new DomainError("VALIDATION_FAILED", "wardrobe age invalid");
     if (!isWardrobeRetailCatalog(catalogVersion)) throw new DomainError("VALIDATION_FAILED", "unknown wardrobe discovery catalog");
@@ -73,14 +75,34 @@ export class WardrobeService {
       }), policyVersion: "wardrobe-edit-consent-v1" };
   }
   async create(actor: ActorContext, rootId: string, age: number, input: Readonly<Record<string, unknown>>, key: string) {
-    if (Object.keys(input).length !== 1 || !Object.hasOwn(input, "selections")) throw new DomainError("VALIDATION_FAILED", "wardrobe accepts only per-person selections");
+    const custom = Object.hasOwn(input, "templateAssetId");
+    if (Object.keys(input).length !== 1 || (!custom && !Object.hasOwn(input, "selections"))) {
+      throw new DomainError("VALIDATION_FAILED", "wardrobe accepts one template asset or per-person selections");
+    }
+    const templateAssetId = input.templateAssetId;
+    if (custom && (typeof templateAssetId !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(templateAssetId))) {
+      throw new DomainError("VALIDATION_FAILED", "wardrobe template identifier is invalid");
+    }
     const context = await this.context(actor, rootId, age);
-    const wardrobeEdit = parseWardrobeEdit({ schemaVersion: "ltm.wardrobe-edit.v1", sourceRootCommandId: rootId, sourceCommandId: context.sourceCommandId,
-      targetAge: age, sourceImage: context.sourceNode.asset! as unknown as JsonObject, selections: input.selections as JsonValue });
     if (!context.participants.every(p => p.authorized)) throw new DomainError("CONSENT_REQUIRED", "each participant must independently authorize wardrobe editing");
+    const sourceImage = context.sourceNode.asset!;
+    let templateImage;
+    if (custom) {
+      if (!this.uploads?.resolveWardrobeTemplate) throw new DomainError("DEPENDENCY_UNAVAILABLE", "verified wardrobe template storage is not configured");
+      templateImage = await this.uploads.resolveWardrobeTemplate(actor, { assetId: templateAssetId as string, idempotencyKey: `wardrobe-template:${key}` });
+      if (templateImage.id !== templateAssetId) throw new DomainError("DEPENDENCY_UNAVAILABLE", "verified wardrobe template identifier changed");
+    }
+    const wardrobeEdit = parseWardrobeEdit({ schemaVersion: custom ? "ltm.wardrobe-edit.v2" : "ltm.wardrobe-edit.v1",
+      sourceRootCommandId: rootId, sourceCommandId: context.sourceCommandId, targetAge: age, sourceImage: sourceImage as unknown as JsonObject,
+      selections: custom ? context.participants.map(p => ({ participantId: p.participantId, styleId: CUSTOM_WARDROBE_STYLE_ID })) : input.selections as JsonValue,
+      ...(custom ? { templateImage: templateImage as unknown as JsonObject } : {}) });
     if (!this.artifacts) throw new DomainError("DEPENDENCY_UNAVAILABLE", "wardrobe source image reader is not configured");
-    const bytes = await this.artifacts.read(context.sourceNode.asset!, actor);
-    if (bytes.byteLength !== context.sourceNode.asset!.byteLength || createHash("sha256").update(bytes).digest("hex") !== context.sourceNode.asset!.sha256) throw new DomainError("DEPENDENCY_UNAVAILABLE", "wardrobe source bytes changed");
+    const bytes = await this.artifacts.read(sourceImage, actor);
+    try {
+      if (bytes.byteLength !== sourceImage.byteLength || createHash("sha256").update(bytes).digest("hex") !== sourceImage.sha256) {
+        throw new DomainError("DEPENDENCY_UNAVAILABLE", "wardrobe source bytes changed");
+      }
+    } finally { bytes.fill(0); }
     const jobId = wardrobeCommandId(actor, rootId, age, key);
     const result = await this.registry.execute(this.runtime, "B14", { actor, idempotencyKey: `wardrobe:${key}`, input: {
       jobId, sourceAssetId: context.sourceAssetId, participantIds: context.participants.map(p => p.participantId), targetAges: [age], wardrobeEdit,
