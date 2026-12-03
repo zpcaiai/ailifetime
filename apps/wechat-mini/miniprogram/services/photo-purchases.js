@@ -39,6 +39,7 @@ function validate(value, expected) {
       value.items.some(i => typeof i.itemId !== "string" || !Number.isInteger(i.targetAge) || i.targetAge < 0 || i.targetAge > 100 || !["awaiting_payment","unsubmitted","pending","retrying","ready","failed","review","reconciliation_required"].includes(i.status)) ||
       value.readyCount !== value.items.filter(i => i.status === "ready").length || (value.state === "ready" && value.readyCount !== value.expectedCount)) throw new Error("PHOTO_PURCHASE_INVALID");
   if (ALBUMS[value.sku] && value.items.some((i,n) => i.targetAge !== n*(ALBUMS[value.sku].count===11?10:5))) throw new Error("PHOTO_PURCHASE_SCOPE_CHANGED");
+  if (value.sku === "selected-age" && value.items[0].itemId !== `age-${value.items[0].targetAge}`) throw new Error("PHOTO_PURCHASE_SCOPE_CHANGED");
   if (value.sku === "wardrobe-series" && value.items.some(i => !i.itemId.startsWith(value.seriesId + "-") || i.targetAge !== value.items[0].targetAge)) throw new Error("PHOTO_PURCHASE_SCOPE_CHANGED");
   if (value.oppositeSelf !== undefined) {
     require("../policies/opposite-self").parse(value.oppositeSelf);
@@ -49,6 +50,7 @@ function validate(value, expected) {
       JSON.stringify(value.selectedStyleIds ?? null) !== JSON.stringify(expected.selectedStyleIds ?? null))) throw new Error("PHOTO_PURCHASE_SCOPE_CHANGED");
   if (value.checkout && (value.checkout.checkoutId !== value.purchaseId || value.checkout.amountMinor !== value.amountMinor || value.checkout.currency !== value.currency || value.checkout.scopeSha256 !== value.scopeSha256)) throw new Error("PHOTO_CHECKOUT_CHANGED");
   if (expected && ["purchaseId","sku","amountMinor","currency","priceVersion","catalogVersion","expectedCount","scopeSha256","seriesId","imageQuality","imageWidth","imageHeight","retentionDays"].some(key => value[key] !== expected[key])) throw new Error("PHOTO_PURCHASE_SCOPE_CHANGED");
+  if (expected && value.items.some((item,index) => item.itemId !== expected.items[index]?.itemId || item.targetAge !== expected.items[index]?.targetAge)) throw new Error("PHOTO_PURCHASE_SCOPE_CHANGED");
   return value;
 }
 async function call(path, data, key) {
@@ -56,7 +58,9 @@ async function call(path, data, key) {
   return response && response.data;
 }
 async function create(input, key) {
+  if (input.sku === "selected-age" && (!Array.isArray(input.generation?.targetAges) || input.generation.targetAges.length !== 1 || !Number.isInteger(input.generation.targetAges[0]) || input.generation.targetAges[0] < 0 || input.generation.targetAges[0] > 100)) throw new Error("PHOTO_PURCHASE_INVALID");
   const value=validate(await call("/v1/photo-purchases", input, key));
+  if (input.sku === "selected-age" && value.items[0].targetAge !== input.generation.targetAges[0]) throw new Error("PHOTO_PURCHASE_SCOPE_CHANGED");
   if (value.sku !== input.sku || (input.generation?.imageQuality !== undefined && value.imageQuality !== input.generation.imageQuality)) throw new Error("PHOTO_PURCHASE_SCOPE_CHANGED");
   if (input.sku === "wardrobe-series" && (value.seriesId !== input.seriesId || value.sourceRootCommandId !== input.sourceRootCommandId || value.items.some(item => item.targetAge !== input.targetAge))) throw new Error("PHOTO_PURCHASE_SCOPE_CHANGED");
   if (JSON.stringify(value.oppositeSelf === undefined ? null : require("../policies/opposite-self").parse(value.oppositeSelf)) !== JSON.stringify(input.oppositeSelf === undefined ? null : require("../policies/opposite-self").parse(input.oppositeSelf))) throw new Error("PHOTO_PURCHASE_SCOPE_CHANGED");

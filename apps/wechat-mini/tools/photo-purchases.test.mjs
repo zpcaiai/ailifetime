@@ -29,6 +29,14 @@ test('client advertises the exact authoritative totals and rejects mutated quote
  for(const change of [{amountMinor:1},{expectedCount:21},{scopeSha256:'invalid'},{currency:'USD'},{readyCount:1},{items:[]}])assert.throws(()=>f.p.validate(purchase(change)));
  assert.throws(()=>f.p.validate(purchase({scopeSha256:'c'.repeat(64)}),purchase()),/SCOPE_CHANGED/);
 });
+test('selected-age quotes and recovered operations bind every item to its original age',async()=>{
+ const f=client(),original=purchase();
+ const changed=purchase({items:[{...original.items[0],itemId:'age-38',targetAge:38}]});
+ assert.throws(()=>f.p.validate(changed,original),/PHOTO_PURCHASE_SCOPE_CHANGED/);
+ assert.throws(()=>f.p.validate(purchase({items:[{...original.items[0],itemId:'age-38'}]})),/PHOTO_PURCHASE_SCOPE_CHANGED/);
+ await assert.rejects(f.p.create({sku:'selected-age',generation:{targetAges:[38]}}),/PHOTO_PURCHASE_SCOPE_CHANGED/);
+ assert.equal((await f.p.create({sku:'selected-age',generation:{targetAges:[37]}})).items[0].targetAge,37);
+});
 test('new 49.90 lifespan quotes and immutable old 9.90 quotes use exact version-price pairs',async()=>{
  const f=client(),life=purchase({sku:'lifespan-21',expectedCount:21,items:Array.from({length:21},(_,i)=>({itemId:'age-'+i*5,targetAge:i*5,status:'awaiting_payment'}))});
  assert.equal(f.p.validate({...life,priceVersion:'photo-retail-cny.v1',amountMinor:990}).amountMinor,990);
