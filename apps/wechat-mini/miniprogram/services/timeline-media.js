@@ -5,6 +5,29 @@ const { createSha256 } = require("./sha256");
 const files = new Set();
 let epoch = 0;
 let cleanupBlocked = false;
+let recovered = false;
+let clearing = null;
+
+function recoverMarkedFiles() {
+  if (recovered) return;
+  const directory = wx.env && wx.env.USER_DATA_PATH;
+  if (typeof directory !== "string" || !directory) {
+    cleanupBlocked = true; throw new Error("TIMELINE_PRIVATE_CLEANUP_FAILED");
+  }
+  let names;
+  try { names = wx.getFileSystemManager().readdirSync(directory); }
+  catch { cleanupBlocked = true; throw new Error("TIMELINE_PRIVATE_CLEANUP_FAILED"); }
+  if (!Array.isArray(names) || names.length > 10000 ||
+      names.some(name => typeof name !== "string" || name.length > 256)) {
+    cleanupBlocked = true; throw new Error("TIMELINE_PRIVATE_CLEANUP_FAILED");
+  }
+  for (const name of names) {
+    if (/^ltm-timeline-\d{13}-[a-f0-9]{32}$/.test(name)) {
+      files.add(`${directory}/${name}`); cleanupBlocked = true;
+    }
+  }
+  recovered = true;
+}
 
 function remove(path) {
   if (!files.has(path)) return Promise.resolve(false);
@@ -13,8 +36,10 @@ function remove(path) {
     fail() { cleanupBlocked = true; resolve(false); } }));
 }
 async function clearAll() {
-  epoch++; await Promise.all([...files].map(remove)); cleanupBlocked = files.size > 0;
-  return !cleanupBlocked;
+  if (clearing) return clearing;
+  epoch++; recoverMarkedFiles();
+  clearing = Promise.all([...files].map(remove)).then(() => { cleanupBlocked = files.size > 0; return !cleanupBlocked; });
+  try { return await clearing; } finally { clearing = null; }
 }
 function call(fn, input) { return new Promise((resolve, reject) => fn({ ...input, success: resolve, fail: reject })); }
 function assertCurrent(snapshot, generation) {
@@ -24,6 +49,8 @@ function assertCurrent(snapshot, generation) {
   }
 }
 async function download(node) {
+  if (clearing) await clearing;
+  recoverMarkedFiles();
   if (cleanupBlocked && !(await clearAll())) throw new Error("TIMELINE_PRIVATE_CLEANUP_FAILED");
   if (!node || node.status !== "ready" || !node.asset || !/^\/v1\/timelines\/[A-Za-z0-9][A-Za-z0-9._:-]{0,127}\/nodes\/\d{1,3}\/image$/.test(node.downloadPath) ||
       !/^[a-f0-9]{64}$/.test(node.asset.sha256) || !Number.isSafeInteger(node.asset.byteLength) || node.asset.byteLength < 1 || node.asset.byteLength > 25 * 1024 * 1024) throw new Error("TIMELINE_IMAGE_UNAVAILABLE");

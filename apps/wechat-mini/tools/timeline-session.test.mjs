@@ -65,3 +65,43 @@ test('private cleanup refuses unrelated paths and blocks new writes after a real
     const next = await media.download(node); assert.equal(downloads, 2); assert.ok(fs.existsSync(next)); assert.ok(fs.existsSync(foreign));
   } finally { denied = false; await media.clearAll(); fs.rmSync(directory, { recursive: true, force: true }); }
 });
+test('a cold media module recovers only marked private files and rejects unreadable or oversized directories', async () => {
+  for (let mode of ['ready', 'deny', 'scan-failure', 'oversized']) {
+    const directory = fs.mkdtempSync(join(tmpdir(), 'timeline-cold-'));
+    const owned = ['ltm-timeline-1700000000000-' + 'a'.repeat(32), 'ltm-timeline-1700000000001-' + 'b'.repeat(32)];
+    const foreign = ['album.png', 'ltm-timeline-unrelated.png'];
+    for (const name of [...owned, ...foreign]) fs.writeFileSync(join(directory, name), bytes);
+    let nativeStarts = 0;
+    const filesystem = { readdirSync(path) { if (mode === 'scan-failure') throw new Error('permission denied');
+        return mode === 'oversized' ? Array(10001).fill('foreign') : fs.readdirSync(path); },
+      unlink(input) { if (mode === 'deny') { input.fail(); return; } try { fs.unlinkSync(input.filePath); input.success(); } catch { input.fail(); } } };
+    const media = load('timeline-media', { wx: { env: { USER_DATA_PATH: directory }, getFileSystemManager: () => filesystem,
+      getRandomValues(input) { nativeStarts++; input.fail({}); } }, require: name => ({ './api': {},
+      './session': { requireSession: () => ({ accessToken: 'synthetic-owner-token' }) }, './sha256': load('sha256', {}), './privacy': {} }[name]) });
+    const node = { status: 'ready', downloadPath: '/v1/timelines/root/nodes/0/image', asset: {
+      sha256: createHash('sha256').update(bytes).digest('hex'), byteLength: bytes.length, width: 1, height: 1 } };
+    try {
+      if (mode === 'ready') assert.equal(await media.clearAll(), true);
+      else { await assert.rejects(media.download(node), /TIMELINE_PRIVATE_CLEANUP_FAILED/); assert.equal(nativeStarts, 0);
+        assert.ok(owned.every(name => fs.existsSync(join(directory, name)))); mode = 'ready'; assert.equal(await media.clearAll(), true); }
+      assert.ok(owned.every(name => !fs.existsSync(join(directory, name))));
+      assert.ok(foreign.every(name => fs.readFileSync(join(directory, name)).equals(bytes)));
+    } finally { mode = 'ready'; await media.clearAll(); fs.rmSync(directory, { recursive: true, force: true }); }
+  }
+});
+test('new private downloads wait for the physical cold cleanup already in progress', async () => {
+  const directory = fs.mkdtempSync(join(tmpdir(), 'timeline-cold-race-'));
+  const orphan = join(directory, 'ltm-timeline-1700000000000-' + 'c'.repeat(32)); fs.writeFileSync(orphan, bytes);
+  let release, nativeStarts = 0;
+  const filesystem = { readdirSync: path => fs.readdirSync(path), unlink(input) { release = () => { fs.unlinkSync(input.filePath); input.success(); }; } };
+  const media = load('timeline-media', { wx: { env: { USER_DATA_PATH: directory }, getFileSystemManager: () => filesystem,
+    getRandomValues(input) { nativeStarts++; input.fail({}); } }, require: name => ({ './session': { requireSession: () => ({ accessToken: 'synthetic-token' }) }, './sha256': load('sha256', {}) }[name]) });
+  try {
+    const cleaning = media.clearAll();
+    const downloading = media.download({ status: 'ready', downloadPath: '/v1/timelines/root/nodes/0/image', asset: {
+      sha256: createHash('sha256').update(bytes).digest('hex'), byteLength: bytes.length, width: 1, height: 1 } });
+    const rejected = assert.rejects(downloading, /TIMELINE_RANDOM_UNAVAILABLE/);
+    await new Promise(resolve => setTimeout(resolve, 0)); assert.equal(nativeStarts, 0); assert.ok(fs.existsSync(orphan));
+    release(); assert.equal(await cleaning, true); await rejected; assert.equal(nativeStarts, 1); assert.equal(fs.existsSync(orphan), false);
+  } finally { fs.rmSync(directory, { recursive: true, force: true }); }
+});
