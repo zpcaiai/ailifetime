@@ -545,6 +545,8 @@ test("subscription messages authorize only native-accepted server-enrolled templ
   const messaging = loadMiniCommonJs("../miniprogram/services/messaging.js", {
     require: () => ({
       idempotencyKey: () => "messaging-test-id-000001",
+      get: () => ({actorId: "synthetic-messaging-owner", tenantId: "synthetic-tenant", accessToken: "synthetic-token"}),
+      requireSession: () => ({actorId: "synthetic-messaging-owner", tenantId: "synthetic-tenant", accessToken: "synthetic-token"}),
       requestForPurpose: async (path, purpose, options) => {
         calls.push({ path, purpose, options });
         if (path === "/v1/wechat/subscription-authorizations") return { data: { schemaVersion: "ltm.wechat.subscription-authorization.v1", offerId: offer.offerId, revision: offer.revision, state: "server_recorded", authorizationReferences: ["subscription-authorization-reference-0001"] } };
