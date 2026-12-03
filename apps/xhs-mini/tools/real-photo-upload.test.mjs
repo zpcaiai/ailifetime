@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, rmdirSync, unlinkSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, rmdirSync, unlinkSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
@@ -24,9 +24,10 @@ function selectedAgeFields(targetAge = 62) {
 function platform(path, declaredSize) {
   return {
     chooseImage: ({ success }) => success({ tempFilePaths: [path] }),
-    compressImage: ({ success }) => success({ tempFilePath: path }),
+    compressImage: ({ success }) => { const copy = path + '.compressed.jpg'; copyFileSync(path, copy); success({ tempFilePath: copy }); },
     getImageInfo: ({ success }) => success({ type: 'jpeg', width: 600, height: 600 }),
     getFileSystemManager: () => ({
+      unlinkSync: path => unlinkSync(path),
       getFileInfo({ filePath, digestAlgorithm, success }) {
         assert.equal(digestAlgorithm, 'sha256');
         const bytes = readFileSync(filePath);
@@ -79,6 +80,63 @@ test('XHS cancellation during source inspection cannot start native compression'
  native.compressImage=input=>{compressed++;input.success({tempFilePath:path});};
  await assert.rejects(load(native)(async()=>{requests++;return{};},'source-inspect-cancel',()=>visible),{message:'PHOTO_UPLOAD_CANCELLED'});
  assert.equal(compressed,0);assert.equal(requests,0);
+});
+
+test('XHS refuses a compression result that aliases the original without deleting or sending it',async t=>{
+ const directory=mkdtempSync(join(tmpdir(),'xhs-original-alias-'));t.after(()=>rmSync(directory,{recursive:true,force:true}));
+ const path=join(directory,'original.jpg'),bytes=Buffer.from([255,216,255,224,1,2,255,217]);writeFileSync(path,bytes);
+ const native=platform(path);native.compressImage=input=>input.success({tempFilePath:path});
+ let requests=0;
+ await assert.rejects(load(native)(async()=>{requests++;return{uploadId:'upload',nextOffset:0,chunkBytes:5242880};},'alias-check',()=>true),{message:'PHOTO_SOURCE_INVALID'});
+ assert.deepEqual(readFileSync(path),bytes);assert.equal(requests,0);
+});
+
+test('XHS removes only the generated compressed copy after success, local failure, HTTP failure or cancellation',async t=>{
+ const directory=mkdtempSync(join(tmpdir(),'xhs-upload-cleanup-'));t.after(()=>rmSync(directory,{recursive:true,force:true}));
+ const bytes=Buffer.from([255,216,255,224,1,2,255,217]);
+ for(const mode of ['success','format','size','read','create','chunk','complete','cancel-compress','cancel-read']){
+  const path=join(directory,mode+'.jpg');writeFileSync(path,bytes);let current=true;
+  const native=platform(path,mode==='size'?4*1024*1024+1:undefined),fs=native.getFileSystemManager();native.getFileSystemManager=()=>fs;
+  if(mode==='format')native.getImageInfo=input=>input.success({width:600,height:600,type:input.src===path?'jpeg':'png'});
+  if(mode==='read')fs.readFile=input=>input.success({data:new ArrayBuffer(1)});
+  if(mode==='cancel-compress'){const compress=native.compressImage;native.compressImage=input=>{current=false;compress(input);};}
+  if(mode==='cancel-read'){const read=fs.readFile;fs.readFile=input=>{current=false;read(input);};}
+  const request=async route=>{
+   if(mode==='chunk'&&route.endsWith('/chunks'))throw Error('HTTP_503');
+   return route==='/v1/uploads'?(mode==='create'?null:{uploadId:'upload',nextOffset:0,chunkBytes:5242880}):route.endsWith('/chunks')?{nextOffset:bytes.length}:route.endsWith('/complete')?{uploadId:'upload',assetId:'asset',state:mode==='complete'?'scanning':'available'}:{cancelled:true};
+  };
+  const pending=load(native)(request,'cleanup-'+mode,()=>current);
+  if(mode==='success')assert.equal((await pending).assetId,'asset');else await assert.rejects(pending);
+  assert.equal(existsSync(path+'.compressed.jpg'),false,mode);assert.deepEqual(readFileSync(path),bytes,mode);
+ }
+});
+
+test('XHS cleanup failure prevents asset delivery and blocks new selection until the owned copy is removed',async t=>{
+ const directory=mkdtempSync(join(tmpdir(),'xhs-cleanup-retry-'));t.after(()=>rmSync(directory,{recursive:true,force:true}));
+ const path=join(directory,'original.jpg'),bytes=Buffer.from([255,216,255,224,1,2,255,217]);writeFileSync(path,bytes);
+ const native=platform(path),fs=native.getFileSystemManager();native.getFileSystemManager=()=>fs;
+ let fail=true,picks=0;const choose=native.chooseImage;native.chooseImage=input=>{picks++;choose(input);};
+ fs.unlinkSync=path=>{if(fail)throw Error('synthetic cleanup failure');unlinkSync(path);};
+ const request=async route=>route==='/v1/uploads'?{uploadId:'upload',nextOffset:0,chunkBytes:5242880}:route.endsWith('/chunks')?{nextOffset:bytes.length}:route.endsWith('/complete')?{uploadId:'upload',assetId:'asset',state:'available'}:{cancelled:true};
+ const upload=load(native);
+ await assert.rejects(upload(request,'cleanup-first',()=>true),{message:'PHOTO_UPLOAD_CLEANUP_FAILED'});
+ assert.equal(existsSync(path+'.compressed.jpg'),true);assert.equal(picks,1);
+ await assert.rejects(upload(request,'cleanup-blocked',()=>true),{message:'PHOTO_UPLOAD_CLEANUP_FAILED'});assert.equal(picks,1);
+ fail=false;assert.equal((await upload(request,'cleanup-recovered',()=>true)).assetId,'asset');
+ assert.equal(picks,2);assert.equal(existsSync(path+'.compressed.jpg'),false);assert.deepEqual(readFileSync(path),bytes);
+});
+
+test('XHS uploader serializes native copies until the pending upload and cleanup finish',async t=>{
+ const directory=mkdtempSync(join(tmpdir(),'xhs-upload-serial-'));t.after(()=>rmSync(directory,{recursive:true,force:true}));
+ const path=join(directory,'original.jpg'),bytes=Buffer.from([255,216,255,224,1,2,255,217]);writeFileSync(path,bytes);
+ const native=platform(path);let release,started,picks=0;const ready=new Promise(resolve=>{started=resolve;}),choose=native.chooseImage,compress=native.compressImage;
+ native.chooseImage=input=>{picks++;choose(input);};native.compressImage=input=>{if(!release){release=()=>compress(input);started();}else compress(input);};
+ const upload=load(native),request=async route=>route==='/v1/uploads'?{uploadId:'upload',nextOffset:0,chunkBytes:5242880}:route.endsWith('/chunks')?{nextOffset:bytes.length}:{uploadId:'upload',assetId:'asset',state:'available'};
+ const first=upload(request,'serial-first',()=>true);await ready;
+ // Attach both outcomes before releasing native work, including on the old implementation.
+ const second=assert.rejects(upload(request,'serial-second',()=>true),{message:'PHOTO_UPLOAD_BUSY'});
+ const firstRelease=release;firstRelease();await second;
+ assert.equal((await first).assetId,'asset');assert.equal(picks,1);assert.equal(existsSync(path+'.compressed.jpg'),false);assert.equal(existsSync(path),true);
 });
 
 function loadGeneration() {

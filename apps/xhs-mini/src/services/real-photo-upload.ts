@@ -16,6 +16,7 @@ type Call<Options, Result> = (options: Options & {
 }) => void;
 
 interface FileSystem {
+  unlinkSync: (filePath: string) => unknown;
   getFileInfo: Call<{ filePath: string; digestAlgorithm: 'sha256' }, { size: number; digest: string }>;
   readFile: Call<{ filePath: string; position: number; length: number }, { data: ArrayBuffer }>;
 }
@@ -37,16 +38,39 @@ function live(isCurrent: () => boolean) {
   if (!isCurrent()) throw new Error('PHOTO_UPLOAD_CANCELLED');
 }
 
+let uploading = false;
+// A failed deletion remains pending within this runtime. Never start another
+// private copy until its predecessor is removed. This is not crash recovery.
+let pendingCleanup: { fs: FileSystem; filePath: string } | undefined;
+function cleanUploadCopy() {
+  if (!pendingCleanup) return;
+  const owned = pendingCleanup;
+  try {
+    if (owned.fs.unlinkSync(owned.filePath) === false) throw new Error('PHOTO_UNLINK_REJECTED');
+  } catch (cause) { throw new Error('PHOTO_UPLOAD_CLEANUP_FAILED', { cause }); }
+  pendingCleanup = undefined;
+}
+
 export async function chooseAndUploadXhsPhoto(
   request: PhotoRequest,
   operationKey: string,
   isCurrent: () => boolean,
 ): Promise<{ assetId: string }> {
+  if (uploading) throw new Error('PHOTO_UPLOAD_BUSY');
+  uploading = true;
+  try {
+    cleanUploadCopy();
+    return await chooseAndUpload(request, operationKey, isCurrent);
+  } finally { uploading = false; }
+}
+
+async function chooseAndUpload(request: PhotoRequest, operationKey: string,
+  isCurrent: () => boolean): Promise<{ assetId: string }> {
   live(isCurrent);
   if (typeof xhs === 'undefined' || !xhs?.chooseImage || !xhs.compressImage ||
       !xhs.getImageInfo || !xhs.getFileSystemManager) throw new Error('XHS_PHOTO_UNAVAILABLE');
   const fs = xhs.getFileSystemManager();
-  if (!fs?.getFileInfo || !fs.readFile) throw new Error('XHS_PHOTO_UNAVAILABLE');
+  if (!fs?.getFileInfo || !fs.readFile || !fs.unlinkSync) throw new Error('XHS_PHOTO_UNAVAILABLE');
   const picked = await call(xhs.chooseImage.bind(xhs), { count: 1, sourceType: ['album'] });
   live(isCurrent);
   const selected = picked?.tempFilePaths?.[0];
@@ -61,9 +85,16 @@ export async function chooseAndUploadXhsPhoto(
   const compressed = await call(xhs.compressImage.bind(xhs), { src: selected, quality: 88,
     compressedWidth: Math.max(1, Math.round(original.width * scale)),
     compressedHeight: Math.max(1, Math.round(original.height * scale)) });
-  live(isCurrent);
   const filePath = compressed?.tempFilePath;
-  if (typeof filePath !== 'string' || !filePath) throw new Error('PHOTO_SOURCE_INVALID');
+  if (typeof filePath !== 'string' || !filePath || filePath === selected) throw new Error('PHOTO_SOURCE_INVALID');
+  pendingCleanup = { fs, filePath };
+  try { return await uploadCopy(request, operationKey, isCurrent, fs, filePath); }
+  finally { cleanUploadCopy(); }
+}
+
+async function uploadCopy(request: PhotoRequest, operationKey: string,
+  isCurrent: () => boolean, fs: FileSystem, filePath: string): Promise<{ assetId: string }> {
+  live(isCurrent);
   const [info, file] = await Promise.all([
     call(xhs.getImageInfo.bind(xhs), { src: filePath }),
     call(fs.getFileInfo.bind(fs), { filePath, digestAlgorithm: 'sha256' as const }),
