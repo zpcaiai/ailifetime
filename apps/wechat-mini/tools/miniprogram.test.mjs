@@ -198,7 +198,7 @@ test("resumable upload overrides a product-operation session for create, chunks,
       } else if (input.url.endsWith("/chunks")) {
         input.success({ statusCode: 200, data: { nextOffset: 4 } });
       } else if (input.url.endsWith("/complete")) {
-        input.success({ statusCode: 200, data: { assetId: "asset-1" } });
+        input.success({ statusCode: 200, data: { uploadId: `upload-${uploadSequence}`, assetId: "asset-1", state: "available" } });
       } else if (input.url.endsWith("/cancel")) {
         input.success({ statusCode: 200, data: { state: "cancelled" } });
       } else {

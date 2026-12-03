@@ -11,7 +11,7 @@ function load(file,env){const module={exports:{}};runInNewContext(readFileSync(n
 test('actual HTTP/file upload accepts native-realm bytes and cancels after final chunk without completion',async()=>{
  const dir=mkdtempSync(join(tmpdir(),'ltm-upload-lifecycle-'));const path=join(dir,'image.jpg'),bytes=Buffer.from([1,2,3,4]);writeFileSync(path,bytes);
  let signal={cancelled:false},cancelAfterChunk=false,spoof=false;const calls=[],received=[];
- const server=createServer(async(req,res)=>{calls.push(req.url);const chunks=[];for await(const b of req)chunks.push(b);if(req.url.endsWith('/chunks'))received.push({bytes:Buffer.concat(chunks),range:req.headers['content-range'],digest:req.headers['x-chunk-sha256']});res.setHeader('content-type','application/json');res.end(JSON.stringify(req.url==='/v1/uploads'?{uploadId:'upload',nextOffset:0}:req.url.endsWith('/chunks')?{nextOffset:bytes.length}:req.url.endsWith('/complete')?{assetId:'asset'}:{state:'cancelled'}));});server.listen(0,'127.0.0.1');await once(server,'listening');
+ const server=createServer(async(req,res)=>{calls.push(req.url);const chunks=[];for await(const b of req)chunks.push(b);if(req.url.endsWith('/chunks'))received.push({bytes:Buffer.concat(chunks),range:req.headers['content-range'],digest:req.headers['x-chunk-sha256']});res.setHeader('content-type','application/json');res.end(JSON.stringify(req.url==='/v1/uploads'?{uploadId:'upload',nextOffset:0}:req.url.endsWith('/chunks')?{nextOffset:bytes.length}:req.url.endsWith('/complete')?{uploadId:'upload',assetId:'asset',state:'available'}:{state:'cancelled'}));});server.listen(0,'127.0.0.1');await once(server,'listening');
  const api={idempotencyKey:prefix=>prefix,async requestForPurpose(route,purpose,options){assert.equal(purpose,'age_transformation');const response=await fetch('http://127.0.0.1:'+server.address().port+route,{method:'POST',headers:options.headers,body:route.endsWith('/chunks')?Buffer.from(options.data):JSON.stringify(options.data)});const data=await response.json();if(cancelAfterChunk&&route.endsWith('/chunks'))signal.cancelled=true;return data;}};
  api.boundRequestForPurpose=purpose=>(route,options)=>api.requestForPurpose(route,purpose,options);
  const sha=load('sha256.js',{});const wx={getImageInfo:({success})=>success({type:'jpeg',width:512,height:512}),getFileSystemManager:()=>({stat:({path,success})=>success({stats:statSync(path)}),readFile({filePath,position,length,success}){const part=readFileSync(filePath).subarray(position,position+length);success({data:spoof?{byteLength:length,[Symbol.toStringTag]:'ArrayBuffer'}:runInNewContext('Uint8Array.from(bytes).buffer',{bytes:[...part]})});}})};
@@ -67,7 +67,7 @@ test('an exact4MiB synthetic JPEG passes file hashing and HTTP ingress in a sing
  const sizes=[],digests=[],progress=[];let rejected=0;
  const server=createServer(async(req,res)=>{const chunks=[];let size=0;for await(const b of req){size+=b.length;chunks.push(b);}if(size>4500000){rejected++;res.writeHead(413);res.end();return;}
   if(req.url.endsWith('/chunks')){sizes.push(size);digests.push(createHash('sha256').update(Buffer.concat(chunks)).digest('hex'));assert.equal(req.headers['content-range'],`bytes 0-${bytes.length-1}/${bytes.length}`);}
-  res.setHeader('content-type','application/json');res.end(JSON.stringify(req.url==='/v1/uploads'?{uploadId:'upload',nextOffset:0}:req.url.endsWith('/chunks')?{nextOffset:bytes.length}:{assetId:'synthetic-asset'}));});
+  res.setHeader('content-type','application/json');res.end(JSON.stringify(req.url==='/v1/uploads'?{uploadId:'upload',nextOffset:0}:req.url.endsWith('/chunks')?{nextOffset:bytes.length}:{uploadId:'upload',assetId:'synthetic-asset',state:'available'}));});
  server.listen(0,'127.0.0.1');await once(server,'listening');
  const api={idempotencyKey:p=>p,boundRequestForPurpose:()=>async(route,options)=>{const response=await fetch('http://127.0.0.1:'+server.address().port+route,{method:'POST',headers:options.headers,body:route.endsWith('/chunks')?Buffer.from(options.data):JSON.stringify(options.data)});assert.equal(response.ok,true);return response.json();}};
  const wx={getImageInfo:input=>input.success({type:'jpeg',width:512,height:512}),getFileSystemManager:()=>({stat:input=>input.success({stats:statSync(input.path)}),readFile:input=>{const part=readFileSync(input.filePath).subarray(input.position,input.position+input.length);input.success({data:Uint8Array.from(part).buffer});}})};
@@ -75,4 +75,66 @@ test('an exact4MiB synthetic JPEG passes file hashing and HTTP ingress in a sing
  try{const file=await upload.preflight(path);const result=await upload.resumableUpload(file,value=>progress.push(value));
   assert.equal(result.assetId,'synthetic-asset');assert.deepEqual(sizes,[4*1024*1024]);assert.deepEqual(digests,[file.digest]);assert.deepEqual(progress,[100]);assert.equal(rejected,0);
  }finally{await new Promise(resolve=>server.close(resolve));rmSync(directory,{recursive:true,force:true});}
+});
+
+async function receiver(t) {
+ const directory=mkdtempSync(join(tmpdir(),'upload-terminal-')),path=join(directory,'photo.jpg');
+ const bytes=Buffer.from([255,216,255,217]);writeFileSync(path,bytes);
+ const file={path,size:bytes.length,digest:createHash('sha256').update(bytes).digest('hex'),digestAlgorithm:'sha256'};
+ const calls=[],signal={cancelled:false};let reads=0;
+ const state={created:{uploadId:'upload-owned',nextOffset:0},completed:{uploadId:'upload-owned',assetId:'asset-owned',state:'available'},cancelOnComplete:false};
+ const server=createServer(async(req,res)=>{
+  const parts=[];for await(const part of req)parts.push(part);
+  calls.push({route:req.url,bytes:Buffer.concat(parts)});
+  const result=req.url==='/v1/uploads'?state.created:req.url.endsWith('/chunks')?{nextOffset:file.size}:req.url.endsWith('/complete')?state.completed:{state:'cancelled'};
+  res.setHeader('content-type','application/json');res.end(JSON.stringify(result));
+ });
+ server.listen(0,'127.0.0.1');await once(server,'listening');
+ t.after(async()=>{await new Promise(resolve=>server.close(resolve));rmSync(directory,{recursive:true,force:true});});
+ const api={idempotencyKey:p=>p,boundRequestForPurpose:purpose=>{assert.equal(purpose,'age_transformation');return async(route,options)=>{
+  const response=await fetch('http://127.0.0.1:'+server.address().port+route,{method:'POST',headers:options.headers,body:route.endsWith('/chunks')?Buffer.from(options.data):JSON.stringify(options.data)});
+  const result=await response.json();if(state.cancelOnComplete&&route.endsWith('/complete'))signal.cancelled=true;return result;
+ };}};
+ const wx={getFileSystemManager:()=>({readFile:input=>{reads++;const part=readFileSync(input.filePath).subarray(input.position,input.position+input.length);input.success({data:Uint8Array.from(part).buffer});}})};
+ const sha=load('sha256.js',{}),upload=load('upload.js',{wx,require:n=>n==='./api'?api:sha});
+ return{upload,file,calls,state,signal,get reads(){return reads;}};
+}
+
+test('cached upload rejects invalid digest metadata before local reads or HTTP effects',async t=>{
+ const f=await receiver(t);
+ for(const delta of [{digest:''},{digest:'A'.repeat(64)},{digest:'a'.repeat(63)},{digest:42},{digestAlgorithm:'md5'},{digestAlgorithm:undefined}]){
+  await assert.rejects(f.upload.resumableUpload({...f.file,...delta},()=>{}),/MEDIA_DIGEST_INVALID/);
+ }
+ assert.equal(f.reads,0);assert.equal(f.calls.length,0);
+});
+
+test('single-final-part upload refuses unsafe identifiers and partial resume offsets before reading',async t=>{
+ const f=await receiver(t);
+ for(const created of [null,{uploadId:'',nextOffset:0},{uploadId:'../other',nextOffset:0},{uploadId:'x'.repeat(257),nextOffset:0},{uploadId:'upload-owned',nextOffset:1}]){
+  f.state.created=created;
+  await assert.rejects(f.upload.resumableUpload(f.file,()=>{}),/UPLOAD_SESSION_INVALID/);
+ }
+ assert.equal(f.reads,0);assert.ok(f.calls.every(call=>call.route==='/v1/uploads'));
+});
+
+test('HTTP completion must bind an available asset to the exact created upload',async t=>{
+ const f=await receiver(t);
+ const valid=f.state.completed;
+ for(const completed of [null,{assetId:'asset-owned'},{...valid,uploadId:'other-upload'},{...valid,state:'scanning'},{...valid,state:'quarantined'},{...valid,assetId:''},{...valid,assetId:'../../other'},{...valid,assetId:'x'.repeat(257)}]){
+  f.state.completed=completed;
+  await assert.rejects(f.upload.resumableUpload(f.file,()=>{}),/UPLOAD_COMPLETION_INVALID/);
+ }
+ f.state.completed=valid;
+ assert.equal((await f.upload.resumableUpload(f.file,()=>{})).assetId,'asset-owned');
+ assert.ok(f.calls.some(call=>call.route.endsWith('/complete')));
+ const chunks=f.calls.filter(call=>call.route.endsWith('/chunks'));
+ assert.ok(chunks.length>0);for(const chunk of chunks)assert.deepEqual(chunk.bytes,readFileSync(f.file.path));
+ f.state.created.nextOffset=f.file.size;const before=f.reads;
+ assert.equal((await f.upload.resumableUpload(f.file,()=>{})).assetId,'asset-owned');assert.equal(f.reads,before);
+});
+
+test('cancellation while completion is pending never returns the available asset',async t=>{
+ const f=await receiver(t);f.state.cancelOnComplete=true;
+ await assert.rejects(f.upload.resumableUpload(f.file,()=>{},f.signal),/UPLOAD_CANCELLED/);
+ assert.deepEqual(f.calls.map(call=>call.route),['/v1/uploads','/v1/uploads/upload-owned/chunks','/v1/uploads/upload-owned/complete']);
 });

@@ -6,6 +6,8 @@ const CHUNK_BYTES = 5 * 1024 * 1024;
 // Stay below the default serverless ingress ceiling. All native-client uploads
 // fit one final S3 part; the server's non-final multipart minimum stays intact.
 const MAX_BYTES = 4 * 1024 * 1024;
+const IDENTIFIER = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}$/;
+const SHA256 = /^[a-f0-9]{64}$/;
 
 async function preflight(path) {
   const [info, file] = await Promise.all([imageInfo(path), fileStat(path)]);
@@ -34,6 +36,7 @@ async function sanitize(path) {
 async function resumableUpload(file, onProgress, signal = { cancelled: false }) {
   if (signal.cancelled) throw new Error("UPLOAD_CANCELLED");
   if (!Number.isSafeInteger(file?.size) || file.size < 1 || file.size > MAX_BYTES) throw new Error("MEDIA_SIZE_INVALID");
+  if (file.digestAlgorithm !== "sha256" || typeof file.digest !== "string" || !SHA256.test(file.digest)) throw new Error("MEDIA_DIGEST_INVALID");
   const request = api.boundRequestForPurpose("age_transformation");
   const created = await request("/v1/uploads", {
     data: {
@@ -45,7 +48,10 @@ async function resumableUpload(file, onProgress, signal = { cancelled: false }) 
     },
     headers: { "Idempotency-Key": api.idempotencyKey("upload-create") },
   });
-  if (!created || typeof created.uploadId !== "string" || !Number.isSafeInteger(created.nextOffset) || created.nextOffset < 0 || created.nextOffset > file.size) throw new Error("UPLOAD_SESSION_INVALID");
+  // Native photos fit one final S3 part. A partial offset cannot represent a
+  // previously accepted non-final part under the server's five-MiB minimum.
+  if (!created || typeof created.uploadId !== "string" || !IDENTIFIER.test(created.uploadId) ||
+      (created.nextOffset !== 0 && created.nextOffset !== file.size)) throw new Error("UPLOAD_SESSION_INVALID");
   let offset = created.nextOffset;
   const filesystem = wx.getFileSystemManager();
   while (offset < file.size) {
@@ -73,10 +79,16 @@ async function resumableUpload(file, onProgress, signal = { cancelled: false }) 
     onProgress(Math.floor(offset * 100 / file.size));
   }
   await checkCancelled(created.uploadId, signal, request);
-  return request(`/v1/uploads/${encodeURIComponent(created.uploadId)}/complete`, {
+  const completed = await request(`/v1/uploads/${encodeURIComponent(created.uploadId)}/complete`, {
     data: { fileDigest: file.digest, digestAlgorithm: file.digestAlgorithm },
     headers: { "Idempotency-Key": `${created.uploadId}-complete` },
   });
+  // The server may already have made the media available. Its cancel endpoint
+  // only aborts active uploads; cancellation here fences client delivery.
+  if (signal.cancelled) throw new Error("UPLOAD_CANCELLED");
+  if (!completed || completed.uploadId !== created.uploadId || completed.state !== "available" ||
+      typeof completed.assetId !== "string" || !IDENTIFIER.test(completed.assetId)) throw new Error("UPLOAD_COMPLETION_INVALID");
+  return completed;
 }
 async function checkCancelled(uploadId, signal, request) {
   if (!signal.cancelled) return;
