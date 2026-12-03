@@ -24,22 +24,46 @@ Page({
   },
   login() { wx.navigateTo({ url: "/pages/auth/index" }); },
   async refresh() {
+    if (!this._visible || this._authRun) return;
+    const run = {}; this._authRun = run;
+    let snapshot, installed = false;
+    const epoch = this._privacyEpoch;
+    const current = () => snapshot && this._authRun === run && this.privacyCurrent(snapshot, epoch);
+    const check = () => { if (!current()) throw new Error("SESSION_OPERATION_CANCELLED"); };
     try {
+      snapshot = { ...session.requireSession() };
       const result = await api.request("/v1/auth/session/refresh", { data: {}, headers: { "Idempotency-Key": api.idempotencyKey("refresh") } });
-      session.set(result.session);
+      check();
+      if (!result?.session || result.session.actorId !== snapshot.actorId || result.session.tenantId !== snapshot.tenantId) throw new Error("SESSION_REFRESH_SCOPE_CHANGED");
+      session.set(result.session); snapshot = { ...session.requireSession() }; installed = true;
+      getApp().globalData.policy = null;
       const verifiedSession = await api.request("/v1/session", { method: "GET" });
+      check();
       session.bindServerProjection(result.session, verifiedSession);
-      getApp().globalData.policy = await api.request("/v1/capabilities/visible", { method: "GET" }); this.project();
-    } catch (error) { this.setData({ error: error instanceof Error ? error.message : "SESSION_REFRESH_FAILED" }); }
+      const manifest = await api.request("/v1/capabilities/visible", { method: "GET" });
+      check(); getApp().globalData.policy = manifest; this.project();
+    } catch (error) {
+      const visible = current(), value = session.get();
+      if (installed && value && value.actorId === snapshot.actorId && value.tenantId === snapshot.tenantId && value.accessToken === snapshot.accessToken) {
+        session.clear(); getApp().globalData.policy = null;
+        if (this._visible) this.project();
+      }
+      if (visible) this.setData({ error: error instanceof Error ? error.message : "SESSION_REFRESH_FAILED" });
+    } finally { if (this._authRun === run) this._authRun = null; }
   },
   async logout() {
+    const snapshot = session.get();
     const wasVisible = this._visible;
     this.clearPrivacy(); this._privacyIntent = null;
     const logoutEpoch = this._privacyEpoch;
     try {
       await api.request("/v1/auth/session/logout", { data: {}, headers: { "Idempotency-Key": api.idempotencyKey("logout") } });
+      const now = session.get();
+      if (!snapshot || !now || now.actorId !== snapshot.actorId || now.tenantId !== snapshot.tenantId || now.accessToken !== snapshot.accessToken) return;
       session.clear(); getApp().globalData.policy = null; this.project();
     } catch (error) {
+      const now = session.get();
+      if (snapshot && now && (now.actorId !== snapshot.actorId || now.tenantId !== snapshot.tenantId || now.accessToken !== snapshot.accessToken)) return;
       if (this._privacyEpoch === logoutEpoch) this._visible = wasVisible;
       if (session.get()) this.setData({ error: error instanceof Error ? error.message : "SESSION_LOGOUT_FAILED" });
       else { getApp().globalData.policy = null; this.project(); }
@@ -95,10 +119,19 @@ Page({
     } finally { this.setData({ privacyBusy: false }); }
   },
   async support() {
+    if (!this._visible || this._supportRun) return;
+    const run = {}; this._supportRun = run;
+    const epoch = this._privacyEpoch;
+    let snapshot;
+    const current = () => snapshot && this._supportRun === run && this.privacyCurrent(snapshot, epoch);
     try {
-      policy.requireCapabilities(["B80"], session.requireSession().roles);
-      const ticketId = api.idempotencyKey("support");
-      const dueAt = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString();
+      snapshot = { ...session.requireSession() };
+      policy.requireCapabilities(["B80"], snapshot.roles);
+      const owner = JSON.stringify([snapshot.tenantId, snapshot.actorId]);
+      if (!this._supportIntent || this._supportIntent.owner !== owner) this._supportIntent = {
+        owner, ticketId: api.idempotencyKey("support"), dueAt: new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString(),
+      };
+      const intent = this._supportIntent, {ticketId, dueAt} = intent;
       const result = await api.request("/v1/capabilities/B80", {
         data: {
           ticketId,
@@ -114,8 +147,11 @@ Page({
       });
       const ticket = result && result.data;
       if (!ticket || typeof ticket.recordId !== "string" || ticket.batchId !== "B80") throw new Error("SUPPORT_TICKET_INVALID");
+      if (this._supportIntent === intent) this._supportIntent = null;
+      if (!current()) return;
       wx.showModal({ title: "客服工单已创建", content: `客户请求号：${ticketId}\n服务端记录：${ticket.recordId}`, showCancel: false });
-    } catch (error) { this.setData({ error: error instanceof Error ? error.message : "SUPPORT_UNAVAILABLE" }); }
+    } catch (error) { if (current()) this.setData({ error: error instanceof Error ? error.message : "SUPPORT_UNAVAILABLE" }); }
+    finally { if (this._supportRun === run) this._supportRun = null; }
   },
 });
 
