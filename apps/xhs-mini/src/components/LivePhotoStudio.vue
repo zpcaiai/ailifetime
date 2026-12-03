@@ -49,6 +49,7 @@ const purchase = ref<PhotoPurchase | null>(null);
 let purchaseId: string | null = null;
 let purchaseQuote: Pick<PhotoPurchase, 'purchaseId' | 'amountMinor'> | undefined;
 let pageVersion = 0;
+let disposed = false;
 
 function clearMedia() {
   pageVersion++;
@@ -63,7 +64,7 @@ watch(() => props.active, (active) => {
   if (!active) clearMedia();
   else if (purchaseId && !busy.value) void refresh();
 });
-onBeforeUnmount(clearMedia);
+onBeforeUnmount(() => { disposed = true; clearMedia(); });
 
 function acceptConsent(event: { detail: { value: string[] } }) {
   accepted.value = event.detail.value.includes('self');
@@ -85,14 +86,18 @@ async function connectedRequest(): Promise<{ request: PhotoRequest; actorId: str
 }
 
 async function run(operation: (isCurrent: () => boolean) => Promise<void>, failure: string) {
-  if (!props.active || busy.value) return;
+  if (disposed || !props.active || busy.value) return;
   const version = pageVersion;
-  const isCurrent = () => props.active && version === pageVersion;
+  const isCurrent = () => !disposed && props.active && version === pageVersion;
   busy.value = true;
   message.value = '';
   try { await operation(isCurrent); }
   catch { if (isCurrent()) message.value = failure; }
-  finally { busy.value = false; }
+  finally {
+    busy.value = false;
+    // A return while this operation was pending could not refresh in the watch.
+    if (!disposed && props.active && version !== pageVersion && purchaseId) void refresh();
+  }
 }
 
 async function uploadPhoto() {

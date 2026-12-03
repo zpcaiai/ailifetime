@@ -225,7 +225,74 @@ test("configured builds embed the target AppID and HTTPS origin without simulate
   await assert.rejects(preflightXhsExperience(options, () => assert.fail("tampered artifact must not reach the network")),
     { code: "PRODUCTION_XHS_ARTIFACT_CONFIG_MISMATCH" });
   await verifyCompiledOrderPage(join(root, "dist", "build", "mp-xhs"), t);
+  await verifyCompiledPhotoStudio(join(root, "dist", "build", "mp-xhs"));
 });
+
+async function verifyCompiledPhotoStudio(dir) {
+  const template = readFileSync(join(dir, 'components/LivePhotoStudio.xhsml'), 'utf8');
+  const binding = label => {
+    const match = new RegExp('bindtap="\\{\\{(\\w+)\\}\\}"[^>]*>' + label + '</button>').exec(template);
+    assert.ok(match, label + ' entrypoint missing');
+    return match[1];
+  };
+  for (const dispose of [false, true]) {
+    let component, watcher, unmount, completeSave, saveIsCurrent, refreshes = 0, saves = 0;
+    const refs = [];
+    const order = { purchaseId: 'photo-' + '4'.repeat(64), amountMinor: 590, paymentState: 'paid', readyCount: 1,
+      result: { downloadPath: '/bound-result' } };
+    const request = () => {};
+    const props = { active: true };
+    const vendor = {
+      defineComponent: value => value, _export_sfc: value => value,
+      ref(value) { const ref = { value }; refs.push(ref); return ref; },
+      watch: (_, handler) => { watcher = handler; }, onBeforeUnmount: handler => { unmount = handler; },
+      e: (...objects) => Object.assign({}, ...objects), o: handler => handler, t: value => value, unref: value => value,
+    };
+    const services = {
+      '../common/vendor.js': vendor,
+      '../services/api.js': { photoRequestForCurrentSession: () => request },
+      '../sdk/index.js': { createIdempotencyKey: prefix => prefix + '-fixture-key' },
+      '../services/real-photo-upload.js': { chooseAndUploadXhsPhoto: async () => ({ assetId: 'fixture-asset' }) },
+      '../services/real-photo-generation.js': {
+        PHOTO_CONSENT_TEXT: 'consent', verifiedPhotoActor: async () => 'fixture-actor',
+        createXhsPhotoPurchase: async () => order,
+        refreshXhsPhotoPurchase: async () => { refreshes++; return order; },
+      },
+      '../services/real-photo-export.js': { saveXhsPhotoResult(received, quote, key, isCurrent) {
+        assert.equal(received, request);
+        assert.equal(quote.purchaseId, order.purchaseId);
+        assert.ok(key.startsWith('xhs-export-'));
+        saves++; saveIsCurrent = isCurrent;
+        return new Promise(resolve => { completeSave = resolve; });
+      } },
+      '../utils/xhs-platform.js': {},
+    };
+    runInNewContext(readFileSync(join(dir, 'components/LivePhotoStudio.js'), 'utf8'), {
+      xhs: { createComponent(value) { component = value; } },
+      require(path) { assert.ok(services[path], path); return services[path]; },
+    });
+    const render = component.setup(props);
+    refs[0].value = true;
+    // The upload button label is a dynamic text binding in compiled XHSML.
+    const uploadBinding = /bindtap="\{\{(\w+)\}\}"[^>]*>\{\{\w+\}\}<\/button>/.exec(template)[1];
+    await render()[uploadBinding]();
+    refs[1].value = '34'; refs[2].value = '62';
+    await render()[binding('获取服务端报价')]();
+    assert.equal(saves, 0);
+    const saving = render()[binding('保存 AI 照片到相册')]();
+    await setImmediate();
+    assert.equal(saves, 1);
+    assert.equal(saveIsCurrent(), true);
+    props.active = false; watcher(false);
+    assert.equal(saveIsCurrent(), false);
+    if (dispose) unmount();
+    props.active = true; watcher(true);
+    completeSave();
+    await saving; await setImmediate();
+    assert.equal(refreshes, dispose ? 0 : 1);
+    if (!dispose) assert.ok(Object.values(render()).includes(order.purchaseId));
+  }
+}
 
 async function verifyExperienceReadiness(options, origin, t) {
   let ready = false;
