@@ -1,0 +1,79 @@
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import { createServer } from 'node:http';
+import { once } from 'node:events';
+import { test } from 'node:test';
+import { runInNewContext } from 'node:vm';
+const require = createRequire(new URL('../package.json', import.meta.url));
+const ts = require('typescript');
+
+export function loadPrivacy() {
+  const code = readFileSync(new URL('../src/services/real-privacy-rights.ts', import.meta.url), 'utf8');
+  const program = ts.transpileModule(code, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText;
+  const exports = {}; runInNewContext(program, { exports }); return exports;
+}
+export function privacyCase(requestId = 'rights-fixture-request-0001', requestType = 'delete') {
+  return { requestId, requestType, subjectReference: 'subject_' + 'a'.repeat(16), requestedProcessingPurpose: 'all',
+    status: 'propagation_pending', submittedAt: '2026-12-04T00:00:00.000Z', dueAt: '2026-12-05T00:00:00.000Z', completedAt: null,
+    progress: { total: 1, succeeded: 0, pending: 1, blocked: 0, failed: 0 },
+    tasks: [{ taskId: 'rights-task-1', target: 'object_storage', assetReference: null, state: 'pending', attempts: 0 }],
+    review: { approvals: 0, denials: 0, requiredDistinctReviewers: 2 } };
+}
+
+test('privacy adapter uses canonical HTTP commands/queries with the verified self and stable request ID', async t => {
+  const client = loadPrivacy(), calls = [], key = 'rights-fixture-request-0001';
+  const server = createServer(async (req, res) => {
+    let bytes = ''; for await (const part of req) bytes += part;
+    calls.push({ path: req.url, method: req.method, key: req.headers['idempotency-key'], body: bytes ? JSON.parse(bytes) : null });
+    res.setHeader('Content-Type', 'application/json');
+    res.end(JSON.stringify(req.url === '/v1/session' ? { session: { authenticationState: 'server_verified',
+      actorId: 'verified-consumer', tenantId: 'verified-tenant', roles: ['consumer'], purpose: 'privacy_rights' } }
+      : req.url === '/v1/commands' ? { data: { value: privacyCase(key), replayed: false } } : { data: [privacyCase(key)] }));
+  });
+  server.listen(0, '127.0.0.1'); await once(server, 'listening');
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  const request = async (path, options = {}) => (await fetch(`http://127.0.0.1:${server.address().port}${path}`, {
+    method: options.method ?? 'POST', headers: options.headers, body: options.body === undefined ? undefined : JSON.stringify(options.body),
+  })).json();
+  const result = await client.submitPrivacyForSelf(request, 'delete', key, () => true);
+  assert.equal(result.requestId, key); assert.equal(result.status, 'propagation_pending');
+  assert.equal(calls[1].path, '/v1/commands'); assert.equal(calls[1].key, key);
+  assert.deepEqual(calls[1].body, { command: 'rights-request.submit', input: {
+    requestId: key, participantId: 'verified-consumer', requestType: 'delete', requestedProcessingPurpose: 'all',
+  } });
+  assert.equal((await client.listPrivacyRequests(request, () => true)).length, 1);
+  assert.deepEqual(calls.at(-1).body, { query: 'rights-request.list', input: { limit: 50 } });
+  assert.ok(calls.every(c => c.path !== '/v1/data-rights/requests'));
+});
+
+test('privacy receipts reject unknown state, false completion, inconsistent counts and crossed requests', async () => {
+  const client = loadPrivacy(), valid = privacyCase();
+  for (const patch of [{ status: 'done' }, { status: 'completed' }, { progress: { ...valid.progress, succeeded: 1 } },
+    { tasks: [...valid.tasks, valid.tasks[0]] }, { review: { ...valid.review, requiredDistinctReviewers: 1 } }]) {
+    assert.throws(() => client.projectPrivacyCase({ ...valid, ...patch }), { message: 'PRIVACY_RESPONSE_INVALID' });
+  }
+  const complete = { ...valid, status: 'completed', completedAt: valid.dueAt,
+    tasks: [{ ...valid.tasks[0], state: 'succeeded' }], progress: { total: 1, succeeded: 1, pending: 0, blocked: 0, failed: 0 },
+    review: { approvals: 2, denials: 0, requiredDistinctReviewers: 2 } };
+  assert.equal(client.projectPrivacyCase(complete).status, 'completed');
+  const session = { session: { authenticationState: 'server_verified', actorId: 'verified-consumer', tenantId: 'tenant',
+    roles: ['consumer'], purpose: 'privacy_rights' } };
+  const request = async path => path === '/v1/session' ? session : { data: { value: { ...valid, requestId: 'different-request-id' } } };
+  await assert.rejects(client.submitPrivacyForSelf(request, 'delete', valid.requestId, () => true), { message: 'PRIVACY_RECEIPT_MISMATCH' });
+});
+
+test('privacy adapter cancels before an unsent write and refuses an unverified or wrong-purpose principal', async () => {
+  const client = loadPrivacy(); let writes = 0, active = true;
+  const request = async path => {
+    if (path !== '/v1/session') { writes++; return {}; }
+    active = false; return { session: { authenticationState: 'server_verified', actorId: 'user', tenantId: 'tenant',
+      roles: ['consumer'], purpose: 'privacy_rights' } };
+  };
+  await assert.rejects(client.submitPrivacyForSelf(request, 'withdraw', 'rights-cancel-00001', () => active), { message: 'PRIVACY_OPERATION_CANCELLED' });
+  assert.equal(writes, 0);
+  for (const purpose of ['age_transformation', undefined]) {
+    await assert.rejects(client.submitPrivacyForSelf(async () => ({ session: { actorId: 'user', tenantId: 'tenant', roles: ['consumer'], purpose } }),
+      'delete', 'rights-invalid-00001', () => true), { message: 'PRIVACY_SESSION_REQUIRED' });
+  }
+});
