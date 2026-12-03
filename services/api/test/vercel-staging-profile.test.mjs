@@ -3,6 +3,7 @@ import { generateKeyPairSync } from "node:crypto";
 import { createServer } from "node:http";
 import { once } from "node:events";
 import test from "node:test";
+import { Pool } from "pg";
 import { signConsentPolicyCatalog } from "@ltm/core";
 import { createVercelHandler, loadVercelStartupConfiguration,
   materializeVercelConfiguration, vercelRuntimeEnvironment } from "../dist/vercel-handler.js";
@@ -134,5 +135,34 @@ test("missing staging consent keeps the actual readiness route at 503", async ()
   } finally {
     server.close();
     await app.close();
+  }
+});
+
+test("Preview rejects production database aliases after the PostgreSQL driver's URI decoding", async () => {
+  for (const [productionName, previewName] of [
+    ["neondb", "%6eeondb"], ["%6eeondb", "neondb"],
+    ["%E7%94%9F%E4%BA%A7", "生产"], ["name%2Fpart", "name%2fpart"],
+  ]) {
+    const env = fixture();
+    env.DATABASE_URL = `postgresql://production:fixture@database.example.test/${productionName}?sslmode=verify-full`;
+    env.LTM_MINIAPP_PREVIEW_DATABASE_URL = `postgresql://preview:fixture@database.example.test/${previewName}?sslmode=verify-full`;
+    const original = new Pool({ connectionString: env.DATABASE_URL });
+    const preview = new Pool({ connectionString: env.LTM_MINIAPP_PREVIEW_DATABASE_URL });
+    try {
+      assert.equal(original.options.database, preview.options.database);
+      await assert.rejects(load(env), /STAGING_PREVIEW_CONFIGURATION_INVALID/);
+    } finally { await original.end(); await preview.end(); }
+  }
+});
+
+test("Preview accepts a genuinely different encoded database and rejects malformed names", async () => {
+  const env = fixture();
+  env.LTM_MINIAPP_PREVIEW_DATABASE_URL = "postgresql://preview:fixture@database.example.test/miniapp%2Dstaging?sslmode=verify-full";
+  const config = await load(env);
+  assert.equal(config.postgresRuntimeOptions.connectionString, env.LTM_MINIAPP_PREVIEW_DATABASE_URL);
+  for (const path of ["%", "%GG", "%ff"]) {
+    const invalid = fixture();
+    invalid.LTM_MINIAPP_PREVIEW_DATABASE_URL = `postgresql://preview:fixture@preview-db.example.test/${path}?sslmode=verify-full`;
+    await assert.rejects(load(invalid), /STAGING_PREVIEW_CONFIGURATION_INVALID/);
   }
 });

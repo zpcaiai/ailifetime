@@ -73,17 +73,29 @@ function verifyPreviewIsolation(env: NodeJS.ProcessEnv, configured: NodeJS.Proce
   for (const field of photoStorageFields) required(env, `LTM_PHOTO_S3_${field}`);
   const originalDatabase = configured.DATABASE_URL ? new URL(configured.DATABASE_URL) : undefined;
   const originalStorage = configured.LTM_PHOTO_S3_ENDPOINT ? new URL(configured.LTM_PHOTO_S3_ENDPOINT) : undefined;
+  // pg decodes the database component before connecting. Compare the same
+  // logical identifier, so URI spelling cannot disguise the production DB.
+  const databaseName = decodedDatabaseName(database);
+  const originalDatabaseName = originalDatabase ? decodedDatabaseName(originalDatabase) : undefined;
   if (database.protocol !== "postgresql:" || !database.hostname || !database.username || database.pathname.length < 2 ||
       !database.password || database.hash || (database.port && database.port !== "5432") ||
       database.searchParams.getAll("sslmode").join(",") !== "verify-full" ||
       [...database.searchParams].some(([key, value]) => key !== "sslmode" &&
         !(key === "channel_binding" && value === "require")) ||
-      (originalDatabase?.hostname === database.hostname && originalDatabase.pathname === database.pathname) ||
+      (originalDatabase?.hostname === database.hostname && originalDatabaseName === databaseName) ||
       storage.protocol !== "https:" || !storage.hostname || storage.username || storage.password ||
       storage.search || storage.hash || storage.pathname !== "/" ||
       (originalStorage?.origin === storage.origin && configured.LTM_PHOTO_S3_BUCKET === env.LTM_PHOTO_S3_BUCKET)) {
     throw new Error("STAGING_PREVIEW_CONFIGURATION_INVALID");
   }
+}
+
+function decodedDatabaseName(database: URL): string {
+  try {
+    const name = decodeURIComponent(database.pathname.slice(1));
+    if (!name || name.includes("\u0000")) throw new Error("invalid database name");
+    return name;
+  } catch { throw new Error("STAGING_PREVIEW_CONFIGURATION_INVALID"); }
 }
 
 export function loadVercelStartupConfiguration(
