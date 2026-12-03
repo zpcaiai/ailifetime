@@ -191,7 +191,7 @@ export class PhotoPurchaseService {
 
   private async paid(actor: ActorContext, id: string) {
     const record = await this.refreshPayment(actor, id);
-    if (record.data.paymentState !== "paid" || !record.data.paymentProof) throw new DomainError("VERSION_CONFLICT", "current purchase payment does not authorize this operation");
+    if (record.data.paymentState !== "paid" || !record.data.paymentProof) throw new DomainError("VERSION_CONFLICT", "payment has not been confirmed for this operation");
     return record;
   }
 
