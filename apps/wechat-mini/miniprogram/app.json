@@ -1,10 +1,7 @@
 {
   "pages": [
     "pages/home/index",
-    "pages/auth/index",
     "pages/capture/index",
-    "pages/editor/index",
-    "pages/job/index",
     "pages/library/index",
     "pages/account/index"
   ],
@@ -13,7 +10,10 @@
     { "root": "pages/wardrobe-cinema", "pages": ["index"] },
     { "root": "pages/commerce", "pages": ["index"] },
     { "root": "pages/privacy", "pages": ["index"] },
-    { "root": "pages/service", "pages": ["index"] }
+    { "root": "pages/service", "pages": ["index"] },
+    { "root": "pages/auth", "pages": ["index"] },
+    { "root": "pages/editor", "pages": ["index"] },
+    { "root": "pages/job", "pages": ["index"] }
   ],
   "resizable": true,
   "window": {

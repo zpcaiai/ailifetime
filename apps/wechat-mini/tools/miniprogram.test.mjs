@@ -16,12 +16,15 @@ test("the checked-in mini-program has complete pages and fail-closed controls", 
     {root:"pages/wardrobe-cinema",pages:["index"]},
     {root:"pages/commerce",pages:["index"]},
     {root:"pages/privacy",pages:["index"]},
-    {root:"pages/service",pages:["index"]}
+    {root:"pages/service",pages:["index"]},
+    {root:"pages/auth",pages:["index"]},
+    {root:"pages/editor",pages:["index"]},
+    {root:"pages/job",pages:["index"]}
   ]);
   assert.ok(result.packages.main > 0 && result.packages.main <= 2_000_000);
   assert.ok(result.packages["pages/wardrobe"] > 0 && result.packages["pages/wardrobe"] <= 2_000_000);
   assert.ok(result.packages["pages/wardrobe-cinema"] > 0 && result.packages["pages/wardrobe-cinema"] <= 2_000_000);
-  for (const root of ['pages/commerce', 'pages/privacy', 'pages/service']) {
+  for (const root of ['pages/commerce', 'pages/privacy', 'pages/service', 'pages/auth', 'pages/editor', 'pages/job']) {
     assert.ok(result.packages[root] > 0 && result.packages[root] <= 2_000_000);
     assert.ok(!app.pages.some(page => page.startsWith(root + '/')));
     assert.ok(!app.tabBar.list.some(tab => tab.pagePath.startsWith(root + '/')));
