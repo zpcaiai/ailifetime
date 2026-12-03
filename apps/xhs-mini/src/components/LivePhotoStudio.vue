@@ -43,7 +43,7 @@
 
 <script setup lang="ts">
 import { onBeforeUnmount, onMounted, ref, watch } from 'vue';
-import { apiClient, createIdempotencyKey, photoRequestForCurrentSession, setAccessToken } from '../services/api';
+import { apiClient, createIdempotencyKey, photoRequestForCurrentSession, setAccessToken, captureSessionContinuity } from '../services/api';
 import { chooseAndUploadXhsPhoto, type PhotoRequest } from '../services/real-photo-upload';
 import {
   createXhsPhotoPurchase, fulfillXhsPhotoPurchase, PHOTO_CONSENT_TEXT, refreshXhsPhotoPurchase,
@@ -126,8 +126,10 @@ async function connectedRequest(isCurrent: () => boolean): Promise<{ request: Ph
     check();
     if (!(error instanceof Error) ||
         !['MINI_PROGRAM_LOGIN_REQUIRED', 'API_HTTP_401'].includes(error.message)) throw error;
-    const session = await exchangePlatformSession(request => apiClient.exchangeMiniProgramSession(request));
-    check();
+    const sameSession = captureSessionContinuity();
+    const checkLogin = () => { check(); if (!sameSession()) throw new Error('MINI_PROGRAM_SESSION_CHANGED'); };
+    const session = await exchangePlatformSession(request => { checkLogin(); return apiClient.exchangeMiniProgramSession(request); });
+    checkLogin();
     if (session?.platform !== 'mp-xhs') throw new Error('MINI_PROGRAM_LOGIN_REQUIRED');
     setAccessToken(session.access_token);
     const request = photoRequestForCurrentSession();

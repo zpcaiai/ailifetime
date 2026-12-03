@@ -53,7 +53,7 @@ test('XHS studio never installs a hidden login or restarts authentication after 
   for (const mode of ['exchange-hide', 'exchange-unmount', 'verification-hide', 'session-changed']) {
     const hooks = {}; let release, entered, exchanges = 0, installs = 0, uploads = 0;
     const ready = new Promise(resolve => { entered = resolve; });
-    const api = { photoRequestForCurrentSession() { if (mode !== 'verification-hide') throw new Error(mode === 'session-changed'
+    const api = { captureSessionContinuity: () => () => true, photoRequestForCurrentSession() { if (mode !== 'verification-hide') throw new Error(mode === 'session-changed'
       ? 'MINI_PROGRAM_SESSION_CHANGED' : 'MINI_PROGRAM_LOGIN_REQUIRED'); return async () => ({}); },
       setAccessToken() { installs++; }, createIdempotencyKey: prefix => prefix + '-synthetic', apiClient: {} };
     const ports = { vue: { defineComponent: c => c, ref: value => ({ value }), watch: (_, h) => { hooks.watch = h; },
@@ -90,4 +90,22 @@ test('live XHS profile cannot invoke the draft demo sharing path while sandbox k
     assert.equal(revocations, sandbox ? 1 : 0);
   }
   assert.match(descriptor.template.content, /<view v-if="IS_SANDBOX_MODE" class="card">\s*<view class="section-title">撤销分享短链/);
+});
+test('XHS studio native login cannot revive a prior upload intent after login and logout',async()=>{
+ const compiler=require('vue/compiler-sfc'),descriptor=compiler.parse(readFileSync(new URL('../src/components/LivePhotoStudio.vue',import.meta.url),'utf8')).descriptor;
+ const code=ts.transpileModule(compiler.compileScript(descriptor,{id:'studio-session-generation'}).content,{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022}}).outputText;
+ for(const stage of ['native','exchange']){
+  const f=transport(null),hooks={},exports={};let entered,release,installs=0,exchanges=0,uploads=0;const ready=new Promise(resolve=>entered=resolve);
+  const wait=async current=>{if(stage===current){entered();await new Promise(resolve=>release=resolve);}};
+  const api={captureSessionContinuity:f.api.captureSessionContinuity,photoRequestForCurrentSession(){throw Error('MINI_PROGRAM_LOGIN_REQUIRED');},
+   setAccessToken:value=>{installs++;f.api.setAccessToken(value);},createIdempotencyKey:p=>p+'-synthetic',
+   apiClient:{async exchangeMiniProgramSession(){exchanges++;await wait('exchange');return{platform:'mp-xhs',access_token:'synthetic-candidate'};}}};
+  const ports={vue:{defineComponent:c=>c,ref:value=>({value}),watch:(_value,hook)=>hooks.watch=hook,onMounted:h=>hooks.mount=h,onBeforeUnmount:h=>hooks.unmount=h},
+   '../services/api':api,'../services/real-photo-generation':{},'../services/real-photo-export':{reconcileXhsPhotoExports(){}},
+   '../services/real-photo-upload':{async chooseAndUploadXhsPhoto(){uploads++;return{assetId:'private-asset'};}},
+   '../utils/xhs-platform':{async exchangePlatformSession(exchange){await wait('native');return exchange({platform:'mp-xhs',js_code:'synthetic-code'});}}};
+  runInNewContext(code,{exports,Error,require:path=>ports[path]});const ui=exports.default.setup({active:true},{expose(){}});hooks.mount();ui.accepted.value=true;
+  const pending=ui.uploadPhoto();await ready;f.api.setAccessToken('synthetic-other-token');f.api.setAccessToken(null);release();await pending;
+  assert.equal(installs,0);assert.equal(uploads,0);assert.equal(ui.asset.value,null);if(stage==='native')assert.equal(exchanges,0);hooks.unmount();
+ }
 });
