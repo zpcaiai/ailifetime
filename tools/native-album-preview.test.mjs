@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { mkdtempSync,readFileSync,rmSync,writeFileSync } from 'node:fs';
+import { mkdtempSync,readFileSync,rmSync,writeFileSync,statSync,utimesSync,symlinkSync,unlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -40,4 +40,44 @@ test('isolated preview adds only a development entry, keeps source and security 
       assert.throws(()=>prepareNativeAlbumPreview({sourceRoot,output:join(directory,'rejected'),apiBaseUrl:origin}),/ACTUAL_HTTPS_ORIGIN_REQUIRED/);
     }
   } finally {rmSync(directory,{recursive:true,force:true});}
+});
+
+function preview(t) {
+ const directory=mkdtempSync(join(tmpdir(),'native-origin-cache-'));t.after(()=>rmSync(directory,{recursive:true,force:true}));
+ const output=join(directory,'preview');
+ prepareNativeAlbumPreview({sourceRoot:fileURLToPath(new URL('../apps/wechat-mini',import.meta.url)),output,apiBaseUrl:'https://album-test.holiness.uk'});
+ return output;
+}
+
+test('origin analysis reuses exact bytes but rechecks same-path same-length backdated changes',t=>{
+ const output=preview(t),warm=verifyNativeAlbumPreviewConfiguration(output);
+ assert.equal(warm.originAnalysis.parsedFiles,0);assert.ok(warm.originAnalysis.cacheHits>0);
+ const path=join(output,'miniprogram/services/cache-probe.js');
+ const good='module.exports="http://localhost:1234";\n',bad='module.exports="https://bad.example";\n'.padEnd(good.length);
+ assert.equal(Buffer.byteLength(good),Buffer.byteLength(bad));
+ writeFileSync(path,good);const fresh=verifyNativeAlbumPreviewConfiguration(output);assert.equal(fresh.originAnalysis.parsedFiles,1);
+ const old=statSync(path);writeFileSync(path,bad);utimesSync(path,old.atime,old.mtime);
+ assert.throws(()=>verifyNativeAlbumPreviewConfiguration(output),/PREVIEW_BUSINESS_ORIGIN_LITERAL_FORBIDDEN/);
+ writeFileSync(path,good);const restored=verifyNativeAlbumPreviewConfiguration(output);assert.equal(restored.originAnalysis.parsedFiles,0);
+});
+
+test('origin analysis cache is bounded and neither eviction nor cached bytes authorize a symlink',t=>{
+ const output=preview(t);
+ for(let i=0;i<257;i++)writeFileSync(join(output,`miniprogram/services/cache-${i}.js`),`module.exports=${i};\n`);
+ const checked=verifyNativeAlbumPreviewConfiguration(output);
+ assert.equal(checked.originAnalysis.cacheLimit,256);assert.ok(checked.originAnalysis.cacheEntries<=256);assert.ok(checked.originAnalysis.evictions>0);
+ const path=join(output,'miniprogram/services/cache-0.js');
+ writeFileSync(path,'module.exports="https://unapproved.example.org";\n');
+ assert.throws(()=>verifyNativeAlbumPreviewConfiguration(output),/PREVIEW_BUSINESS_ORIGIN_LITERAL_FORBIDDEN/);
+ writeFileSync(path,'module.exports=0;\n');assert.doesNotThrow(()=>verifyNativeAlbumPreviewConfiguration(output));
+ const alias=join(output,'miniprogram/services/cache-alias.js');symlinkSync(path,alias);
+ try {assert.throws(()=>verifyNativeAlbumPreviewConfiguration(output),/PREVIEW_SYMLINK_FORBIDDEN/);}finally{unlinkSync(alias);}
+});
+
+test('invalid JavaScript never receives a positive origin-analysis cache entry',t=>{
+ const output=preview(t),path=join(output,'miniprogram/services/broken-source.js');
+ writeFileSync(path,'function broken( {');
+ for(let i=0;i<2;i++)assert.throws(()=>verifyNativeAlbumPreviewConfiguration(output),/PREVIEW_JS_SYNTAX_INVALID/);
+ writeFileSync(path,'module.exports=42;\n');assert.doesNotThrow(()=>verifyNativeAlbumPreviewConfiguration(output));
+ assert.equal(verifyNativeAlbumPreviewConfiguration(output).originAnalysis.parsedFiles,0);
 });
