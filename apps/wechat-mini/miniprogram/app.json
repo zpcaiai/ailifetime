@@ -6,14 +6,14 @@
     "pages/editor/index",
     "pages/job/index",
     "pages/library/index",
-    "pages/account/index",
-    "pages/commerce/index",
-    "pages/service/index",
-    "pages/privacy/index"
+    "pages/account/index"
   ],
   "subpackages": [
     { "root": "pages/wardrobe", "pages": ["index"] },
-    { "root": "pages/wardrobe-cinema", "pages": ["index"] }
+    { "root": "pages/wardrobe-cinema", "pages": ["index"] },
+    { "root": "pages/commerce", "pages": ["index"] },
+    { "root": "pages/privacy", "pages": ["index"] },
+    { "root": "pages/service", "pages": ["index"] }
   ],
   "resizable": true,
   "window": {

@@ -13,11 +13,19 @@ test("the checked-in mini-program has complete pages and fail-closed controls", 
   const app = JSON.parse(readFileSync(new URL("../miniprogram/app.json", import.meta.url)));
   assert.deepEqual(app.subpackages, [
     {root:"pages/wardrobe",pages:["index"]},
-    {root:"pages/wardrobe-cinema",pages:["index"]}
+    {root:"pages/wardrobe-cinema",pages:["index"]},
+    {root:"pages/commerce",pages:["index"]},
+    {root:"pages/privacy",pages:["index"]},
+    {root:"pages/service",pages:["index"]}
   ]);
   assert.ok(result.packages.main > 0 && result.packages.main <= 2_000_000);
   assert.ok(result.packages["pages/wardrobe"] > 0 && result.packages["pages/wardrobe"] <= 2_000_000);
   assert.ok(result.packages["pages/wardrobe-cinema"] > 0 && result.packages["pages/wardrobe-cinema"] <= 2_000_000);
+  for (const root of ['pages/commerce', 'pages/privacy', 'pages/service']) {
+    assert.ok(result.packages[root] > 0 && result.packages[root] <= 2_000_000);
+    assert.ok(!app.pages.some(page => page.startsWith(root + '/')));
+    assert.ok(!app.tabBar.list.some(tab => tab.pagePath.startsWith(root + '/')));
+  }
   const cover = readFileSync(new URL("../miniprogram/assets/wardrobe-invite.png", import.meta.url));
   assert.deepEqual([...cover.subarray(0,8)], [137,80,78,71,13,10,26,10]);
   assert.equal(cover.readUInt32BE(16),500);assert.equal(cover.readUInt32BE(20),400);
