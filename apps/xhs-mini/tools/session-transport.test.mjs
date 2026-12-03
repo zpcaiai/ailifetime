@@ -62,3 +62,20 @@ test('XHS studio never installs a hidden login or restarts authentication after 
     assert.equal(ui.asset.value, null); hooks.unmount();
   }
 });
+test('live XHS profile cannot invoke the draft demo sharing path while sandbox keeps its isolated demo', async () => {
+  const compiler = require('vue/compiler-sfc');
+  const descriptor = compiler.parse(readFileSync(new URL('../src/pages/profile/index.vue', import.meta.url), 'utf8')).descriptor;
+  const code = ts.transpileModule(compiler.compileScript(descriptor, { id: 'live-profile-boundary' }).content,
+    { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText;
+  for (const sandbox of [false, true]) {
+    let revocations = 0; const hooks = {}, exports = {};
+    const ports = { vue: { defineComponent: c => c, ref: value => ({ value }) },
+      '@dcloudio/uni-app': Object.fromEntries(['onLoad', 'onShow', 'onHide', 'onUnload'].map(n => [n, h => { hooks[n] = h; }])),
+      '../../services/api': { IS_SANDBOX_MODE: sandbox, getLatestShareId: () => 'demo-share', getTrackedShare: () => null,
+        apiClient: { async revokeShare() { revocations++; } } }, '../../services/real-privacy-rights': {}, '../../utils/xhs-platform': {} };
+    runInNewContext(code, { exports, require: path => ports[path], uni: { showToast() {} } });
+    const ui = exports.default.setup({}, { expose() {} }); hooks.onShow(); await ui.handleRevokeShare();
+    assert.equal(revocations, sandbox ? 1 : 0);
+  }
+  assert.match(descriptor.template.content, /<view v-if="IS_SANDBOX_MODE" class="card">\s*<view class="section-title">撤销分享短链/);
+});

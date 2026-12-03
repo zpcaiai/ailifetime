@@ -17,12 +17,13 @@
     </view>
 
     <!-- 分享短链即时撤销 -->
-    <view class="card">
+    <view v-if="IS_SANDBOX_MODE" class="card">
       <view class="section-title">撤销分享短链</view>
       <button class="btn-secondary" @click="handleRevokeShare">
         {{ shareRevoked ? '已撤销分享' : '撤销最近分享短链' }}
       </button>
     </view>
+    <view v-else class="card card-desc">当前照片仅供本人私有查看和保存，分享功能暂未开放。</view>
 
     <!-- 数据权利与全链路删除收据 (B70-R03 / B72-R05) -->
     <view class="card">
@@ -198,6 +199,10 @@ async function handlePayOrder() {
 }
 
 async function handleRevokeShare() {
+  if (!IS_SANDBOX_MODE) {
+    uni.showToast({ title: '当前版本暂未开放分享', icon: 'none' });
+    return;
+  }
   try {
     await apiClient.revokeShare(getLatestShareId());
     shareRevoked.value = true;
