@@ -4,6 +4,7 @@ import { createServer } from "node:http";
 import { once } from "node:events";
 import test from "node:test";
 import { Pool } from "pg";
+import { createServer as createTcpServer } from "node:net";
 import { signConsentPolicyCatalog } from "@ltm/core";
 import { createVercelHandler, loadVercelStartupConfiguration,
   materializeVercelConfiguration, vercelRuntimeEnvironment } from "../dist/vercel-handler.js";
@@ -166,3 +167,40 @@ test("Preview accepts a genuinely different encoded database and rejects malform
     await assert.rejects(load(invalid), /STAGING_PREVIEW_CONFIGURATION_INVALID/);
   }
 });
+
+for (const profile of [undefined, "production", "stagng"]) {
+  for (const route of ["/health/ready", "/internal/media-cleanup"]) {
+    test(`Preview execution refuses production defaults before SQL connections: ${profile} ${route}`, async () => {
+      let connections = 0;
+      const observer = createTcpServer(socket => { connections++; socket.destroy(); });
+      observer.listen(0, "127.0.0.1");
+      await once(observer, "listening");
+      const env = fixture("production");
+      if (profile === undefined) delete env.LTM_VERCEL_PREVIEW_PROFILE;
+      else env.LTM_VERCEL_PREVIEW_PROFILE = profile;
+      Object.assign(env, {
+        DATABASE_URL: `postgresql://synthetic:fixture@127.0.0.1:${observer.address().port}/neondb?sslmode=verify-full`,
+        LTM_POSTGRES_CONNECTION_TIMEOUT_MS: "100", CRON_SECRET: "synthetic-cron-secret-".repeat(3),
+        LTM_PHOTO_S3_REGION: "ap-southeast-1", LTM_PHOTO_S3_ACCESS_KEY_ID: "synthetic-key",
+        LTM_PHOTO_S3_SECRET_ACCESS_KEY: "synthetic-secret",
+      });
+      const app = createVercelHandler(env, process.cwd());
+      const server = createServer(app.handler);
+      try {
+        server.listen(0, "127.0.0.1");
+        await once(server, "listening");
+        const response = await fetch(`http://127.0.0.1:${server.address().port}${route}`, {
+          headers: { authorization: `Bearer ${env.CRON_SECRET}` },
+        });
+        assert.equal(response.status, 503);
+        assert.equal((await response.json()).error.code,
+          route === "/health/ready" ? "BACKEND_NOT_CONFIGURED" : "MEDIA_CLEANUP_UNAVAILABLE");
+        assert.equal(connections, 0, "an invalid Preview profile must not start a SQL connection");
+      } finally {
+        await new Promise(resolve => server.close(resolve));
+        await app.close();
+        await new Promise(resolve => observer.close(resolve));
+      }
+    });
+  }
+}

@@ -137,7 +137,14 @@ export function createVercelHandler(environment: NodeJS.ProcessEnv,productRoot: 
   let api: Promise<{server: Server;close():Promise<void>}>|undefined;
   let materialized: Awaited<ReturnType<typeof materializeVercelConfiguration>>|undefined;
   let storage: {media:PostgresGeneratedMedia;pool:Pool;objects:PrivateS3Images}|undefined;
+  function assertRuntimeProfile() {
+    if (env.VERCEL_ENV === "preview" &&
+        (env.APP_ENV !== "staging" || env.LTM_VERCEL_PREVIEW_PROFILE !== "staging")) {
+      throw new Error("STAGING_PREVIEW_CONFIGURATION_INVALID");
+    }
+  }
   function media() {
+    assertRuntimeProfile();
     if (storage) return storage;
     verifyPreviewIsolation(env, environment);
     const connectionString=required(env,"DATABASE_URL"),url=new URL(connectionString);
@@ -147,6 +154,7 @@ export function createVercelHandler(environment: NodeJS.ProcessEnv,productRoot: 
     storage={media:new PostgresGeneratedMedia(pool,objects),pool,objects};return storage;
   }
   async function initialize() {
+    assertRuntimeProfile();
     materialized=await materializeVercelConfiguration(env);
     const effectiveEnv=materialized.environment;
     const configuration=loadVercelStartupConfiguration(effectiveEnv,productRoot,environment);
