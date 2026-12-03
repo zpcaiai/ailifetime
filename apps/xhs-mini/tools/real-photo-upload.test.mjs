@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, rmdirSync, unlinkSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
@@ -49,6 +49,104 @@ function loadGeneration() {
   runInNewContext(output, { exports });
   return exports;
 }
+
+function loadExport(xhs) {
+  const source = readFileSync(new URL('../src/services/real-photo-export.ts', import.meta.url), 'utf8');
+  const program = ts.transpileModule(source, {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+  }).outputText;
+  const exports = {};
+  runInNewContext(program, { exports, xhs, ArrayBuffer, Uint8Array, setTimeout, clearTimeout,
+    require(path) { assert.equal(path, './real-photo-generation'); return loadGeneration(); } });
+  return exports.saveXhsPhotoResult;
+}
+
+test('XHS export reads fresh authorized bytes, verifies disk SHA256, saves explicitly and removes private files', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'ltm-xhs-export-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const bytes = Buffer.from([255, 216, 255, 224, 1, 2, 3, 4, 255, 217]);
+  const purchaseId = 'photo-' + '3'.repeat(64), commandId = purchaseId + ':age';
+  const downloadPath = `/v1/timelines/${encodeURIComponent(commandId)}/nodes/62/image`;
+  const image = { id: 'image-result', sha256: createHash('sha256').update(bytes).digest('hex'),
+    mimeType: 'image/jpeg', byteLength: bytes.length, width: 600, height: 600 };
+  let mode = '', visible = true, reads = 0, downloads = 0, saved = 0;
+  const order = () => ({ data: { schemaVersion: 'ltm.photo-purchase.v1', sku: 'selected-age', currency: 'CNY',
+    purchaseId, amountMinor: 590, state: 'ready', paymentState: 'paid', readyCount: 1,
+    items: [{ itemId: 'age-62', commandId, targetAge: 62, status: 'ready', asset: image, downloadPath }] } });
+  const server = createServer((req, res) => {
+    if (req.url === downloadPath) { downloads++; res.end(mode === 'corrupt' ? Buffer.alloc(bytes.length) : bytes); }
+    else { reads++; res.setHeader('Content-Type', 'application/json'); res.end(JSON.stringify(order())); }
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  const request = async (path, options) => {
+    assert.equal(options.method, 'GET');
+    if (mode === 'revoke' && reads === 1) throw new Error('API_HTTP_403');
+    const res = await fetch(`http://127.0.0.1:${server.address().port}${path}`);
+    if (options.responseType === 'arraybuffer') {
+      assert.equal(path, downloadPath);
+      const result = await res.arrayBuffer();
+      if (mode === 'hidden') visible = false;
+      return mode === 'not-binary' ? {} : result;
+    }
+    const data = await res.json();
+    if (mode === 'not-ready') data.data.readyCount = 0;
+    if (mode === 'changed' && reads === 2) data.data.items[0].asset.sha256 = 'f'.repeat(64);
+    return data;
+  };
+  const fs = {
+    mkdirSync, rmdirSync, unlinkSync, readdirSync,
+    writeFileSync(path, data) {
+      writeFileSync(path, Buffer.from(data));
+      if (mode === 'write-failure') throw new Error('DISK_FULL');
+    },
+    getFileInfo({ filePath, digestAlgorithm, success }) {
+      assert.equal(digestAlgorithm, 'sha256');
+      const data = readFileSync(filePath);
+      if (mode === 'verify-hidden') visible = false;
+      success({ size: data.length, digest: createHash('sha256').update(data).digest('hex') });
+    },
+  };
+  const native = { env: { USER_DATA_PATH: dir }, getFileSystemManager: () => fs,
+    saveImageToPhotosAlbum({ filePath, success, fail }) {
+      assert.deepEqual(readFileSync(filePath), bytes);
+      if (mode === 'permission') fail();
+      else { saved++; success({}); }
+    } };
+  const save = loadExport(native);
+  const quote = { purchaseId, amountMinor: 590 };
+  await save(request, quote, 'export-success', () => visible);
+  assert.equal(saved, 1);
+  assert.equal(reads, 2);
+  assert.equal(downloads, 1);
+  assert.deepEqual(readdirSync(dir), []);
+  for (const [scenario, message] of [
+    ['corrupt', 'PHOTO_RESULT_INTEGRITY_FAILED'], ['hidden', 'PHOTO_EXPORT_CANCELLED'],
+    ['verify-hidden', 'PHOTO_EXPORT_CANCELLED'], ['not-binary', 'PHOTO_RESULT_INTEGRITY_FAILED'],
+    ['not-ready', 'PHOTO_RESULT_NOT_READY'], ['permission', 'PHOTO_ALBUM_SAVE_FAILED'],
+    ['revoke', 'API_HTTP_403'], ['changed', 'PHOTO_RESULT_CHANGED'], ['write-failure', 'DISK_FULL'],
+  ]) await t.test(scenario, async () => {
+    mode = scenario; visible = true; reads = 0;
+    await assert.rejects(save(request, quote, `export-${scenario}`, () => visible), { message });
+    assert.equal(saved, 1);
+    assert.deepEqual(readdirSync(dir), []);
+  });
+  mode = ''; reads = 0;
+  const occupied = join(dir, 'ltm-export-collision');
+  mkdirSync(occupied);
+  writeFileSync(join(occupied, 'foreign.jpg'), bytes);
+  await assert.rejects(save(request, quote, 'collision', () => true));
+  assert.deepEqual(readFileSync(join(occupied, 'foreign.jpg')), bytes);
+  rmSync(occupied, { recursive: true });
+  fs.unlinkSync = () => { throw new Error('PHOTO_EXPORT_CLEANUP_FAILED'); };
+  reads = 0;
+  await assert.rejects(save(request, quote, 'cleanup-failed', () => true), { message: 'PHOTO_EXPORT_CLEANUP_FAILED' });
+  assert.equal(saved, 2);
+  assert.ok(readdirSync(dir).includes('ltm-export-cleanup-failed'));
+  await assert.rejects(save(request, quote, '../unsafe', () => true), { message: 'PHOTO_EXPORT_KEY_INVALID' });
+  await assert.rejects(loadExport(undefined)(request, quote, 'unavailable', () => true), { message: 'XHS_EXPORT_UNAVAILABLE' });
+});
 
 test('XHS ready result is bound to the purchased command, age and verified image metadata', async () => {
   const journey = loadGeneration();

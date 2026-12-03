@@ -19,6 +19,8 @@
       <text class="copy">{{ purchase.readyCount === 1 ? '生成结果已就绪' : purchase.paymentState === 'paid' ? '付款已确认' : '等待服务端确认付款' }}</text>
       <button :disabled="busy" @click="refresh">刷新订单</button>
       <button v-if="purchase.paymentState === 'paid' && !purchase.readyCount" :disabled="busy" @click="fulfill">提交或恢复生成</button>
+      <button v-if="purchase.result" :disabled="busy" @click="saveResult">保存 AI 照片到相册</button>
+      <text v-if="purchase.result" class="copy">AI 艺术示意，非真实未来预测。保存时将请求相册权限。</text>
     </view>
     <text v-if="message" class="copy" role="status">{{ message }}</text>
   </view>
@@ -33,6 +35,7 @@ import {
   verifiedPhotoActor, type PhotoPurchase,
 } from '../services/real-photo-generation';
 import { exchangePlatformSession } from '../utils/xhs-platform';
+import { saveXhsPhotoResult } from '../services/real-photo-export';
 
 const props = defineProps<{ active: boolean }>();
 const accepted = ref(false);
@@ -140,6 +143,16 @@ async function fulfill() {
     const result = await fulfillXhsPhotoPurchase(request, id, purchaseQuote);
     if (isCurrent()) purchase.value = result;
   }, '生成状态待确认，请先刷新订单。');
+}
+
+async function saveResult() {
+  const quoted = purchaseQuote;
+  if (!quoted || !purchase.value?.result) return;
+  await run(async (isCurrent) => {
+    const { request } = await connectedRequest();
+    await saveXhsPhotoResult(request, quoted, createIdempotencyKey('xhs-export'), isCurrent);
+    if (isCurrent()) message.value = '已保存到相册。';
+  }, '未能确认保存完成，请检查相册权限后重试；若已保存，请勿重复操作。');
 }
 </script>
 
