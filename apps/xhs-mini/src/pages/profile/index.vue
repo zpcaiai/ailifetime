@@ -71,6 +71,7 @@ import {
   getTrackedShare,
   purgeEphemeralMediaCache,
   setAccessToken,
+  captureSessionContinuity,
   privacyRequestForCurrentSession,
   createIdempotencyKey,
 } from '../../services/api';
@@ -136,8 +137,10 @@ async function fetchLiveOrder(orderId: string, isCurrent: () => boolean): Promis
   } catch (error) {
     check();
     if (!(error instanceof Error) || !['MINI_PROGRAM_LOGIN_REQUIRED', 'API_HTTP_401'].includes(error.message)) throw error;
-    const session = await exchangePlatformSession((request) => { check(); return apiClient.exchangeMiniProgramSession(request); });
-    check();
+    const sameSession = captureSessionContinuity();
+    const checkLogin = () => { check(); if (!sameSession()) throw new Error('ORDER_OPERATION_CANCELLED'); };
+    const session = await exchangePlatformSession((request) => { checkLogin(); return apiClient.exchangeMiniProgramSession(request); });
+    checkLogin();
     if (session?.platform !== 'mp-xhs') throw new Error('MINI_PROGRAM_LOGIN_REQUIRED');
     setAccessToken(session.access_token);
     order = await apiClient.getOrder(orderId);
