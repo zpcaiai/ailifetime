@@ -117,3 +117,41 @@ test("release rejects placeholder ids, repo keys, loose permissions and symlinks
   chmodSync(value.key, 0o600); const link = join(value.base, "link.key"); symlinkSync(value.key, link);
   assert.throws(() => validateReleaseEnvironment({ ...value.env, LTM_WECHAT_PRIVATE_KEY_PATH: link }, { projectRoot: value.root }), /PRIVATE_KEY_FILE_UNSAFE/);
 });
+
+test("release rejects dot-prefixed key directories inside the project", (context) => {
+  const value = fixture(context);
+  for (const name of ["..keys", "..signing"]) {
+    const directory = join(value.root, name); mkdirSync(directory);
+    const key = join(directory, "private.key"); writeFileSync(key, "k".repeat(256), { mode: 0o600 });
+    assert.throws(() => validateReleaseEnvironment({ ...value.env, LTM_WECHAT_PRIVATE_KEY_PATH: key },
+      { projectRoot: value.root }), /PRIVATE_KEY_FILE_UNSAFE/);
+  }
+});
+
+test("release rejects dot-prefixed private key files inside the project", (context) => {
+  const value = fixture(context);
+  const key = join(value.root, "..private.key"); writeFileSync(key, "k".repeat(256), { mode: 0o600 });
+  assert.throws(() => validateReleaseEnvironment({ ...value.env, LTM_WECHAT_PRIVATE_KEY_PATH: key },
+    { projectRoot: value.root }), /PRIVATE_KEY_FILE_UNSAFE/);
+});
+
+test("release rejects an outside alias resolving to a project-contained private key", (context) => {
+  const value = fixture(context);
+  const directory = join(value.root, "..keys"); mkdirSync(directory);
+  writeFileSync(join(directory, "private.key"), "k".repeat(256), { mode: 0o600 });
+  const alias = join(value.base, "external-key-directory"); symlinkSync(directory, alias, "dir");
+  assert.throws(() => validateReleaseEnvironment({ ...value.env, LTM_WECHAT_PRIVATE_KEY_PATH: join(alias, "private.key") },
+    { projectRoot: value.root }), /PRIVATE_KEY_FILE_UNSAFE/);
+});
+
+test("release permits external keys in similarly prefixed sibling directories", async (context) => {
+  const { realpathSync } = await import("node:fs");
+  const value = fixture(context);
+  for (const name of ["project-neighbor", "..keys"]) {
+    const directory = join(value.base, name); mkdirSync(directory);
+    const key = join(directory, "private.key"); writeFileSync(key, "k".repeat(256), { mode: 0o600 });
+    const result = validateReleaseEnvironment({ ...value.env, LTM_WECHAT_PRIVATE_KEY_PATH: key }, { projectRoot: value.root });
+    assert.equal(result.appid, value.env.LTM_WECHAT_APP_ID);
+    assert.equal(result.privateKeyPath, realpathSync(key));
+  }
+});
