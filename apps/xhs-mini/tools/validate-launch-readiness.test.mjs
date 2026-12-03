@@ -1,6 +1,8 @@
 import test from "node:test";
 import './real-privacy-rights.test.mjs';
 import './session-transport.test.mjs';
+import './profile-continuity.test.mjs';
+import './home-login-continuity.test.mjs';
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
