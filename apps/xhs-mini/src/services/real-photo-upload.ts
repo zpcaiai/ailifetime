@@ -21,7 +21,7 @@ interface FileSystem {
 }
 interface PhotoPlatform {
   chooseImage: Call<{ count: number; sourceType: string[] }, { tempFilePaths: string[] }>;
-  compressImage: Call<{ src: string; quality: number; compressedWidth: number }, { tempFilePath: string }>;
+  compressImage: Call<{ src: string; quality: number; compressedWidth: number; compressedHeight: number }, { tempFilePath: string }>;
   getImageInfo: Call<{ src: string }, { type: string; width: number; height: number }>;
   getFileSystemManager: () => FileSystem;
 }
@@ -51,7 +51,16 @@ export async function chooseAndUploadXhsPhoto(
   live(isCurrent);
   const selected = picked?.tempFilePaths?.[0];
   if (typeof selected !== 'string' || !selected) throw new Error('PHOTO_SOURCE_INVALID');
-  const compressed = await call(xhs.compressImage.bind(xhs), { src: selected, quality: 88, compressedWidth: 2048 });
+  const original = await call(xhs.getImageInfo.bind(xhs), { src: selected });
+  live(isCurrent);
+  if (!Number.isSafeInteger(original?.width) || !Number.isSafeInteger(original?.height) ||
+      original.width < 1 || original.height < 1 || original.width > 65535 || original.height > 65535) {
+    throw new Error('PHOTO_SOURCE_INVALID');
+  }
+  const scale = Math.min(1, 2048 / Math.max(original.width, original.height));
+  const compressed = await call(xhs.compressImage.bind(xhs), { src: selected, quality: 88,
+    compressedWidth: Math.max(1, Math.round(original.width * scale)),
+    compressedHeight: Math.max(1, Math.round(original.height * scale)) });
   live(isCurrent);
   const filePath = compressed?.tempFilePath;
   if (typeof filePath !== 'string' || !filePath) throw new Error('PHOTO_SOURCE_INVALID');
