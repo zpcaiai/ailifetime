@@ -21,7 +21,7 @@ Page({
     if (!this.data.accepted) { this.setData({error: "请先确认照片使用授权。"}); return; }
     const current = session.get();
     if (!current) { this.clearLocal(); this.setData({accepted: false, error: "请先登录后再选择照片。"}); return; }
-    const owner = { actorId: current.actorId, tenantId: current.tenantId, accessToken: current.accessToken };
+    const owner = { actorId: current.actorId, tenantId: current.tenantId, accessToken: current.accessToken, isCurrent: session.captureContinuity() };
     const epoch = ++this.epoch; let sanitizedPath = "";
     this.setData({choosing: true, error: ""});
     try {
@@ -76,7 +76,7 @@ Page({
   cancel() { if (this.cancellation) this.cancellation.cancelled = true; },
   context(owner) {
     const current = session.get();
-    return current && owner && current.actorId === owner.actorId && current.tenantId === owner.tenantId && current.accessToken === owner.accessToken;
+    return current && owner && owner.isCurrent() && current.actorId === owner.actorId && current.tenantId === owner.tenantId && current.accessToken === owner.accessToken;
   },
   current(epoch, owner) { return this.active && epoch === this.epoch && this.data.accepted && this.context(owner); },
   finish(epoch, owner, state) {

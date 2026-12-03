@@ -1,5 +1,15 @@
 import assert from 'node:assert/strict';import test from 'node:test';import{readFileSync}from'node:fs';import{runInNewContext}from'node:vm';
-function page(overrides={}){let p,seq=0;const removed=[],navigations=[],calls=[];const upload={sanitize:async()=>'/clean-'+(++seq),preflight:async path=>({path,width:600,height:600,size:99}),resumableUpload:async(...args)=>{calls.push(args);return{assetId:'asset'};},...overrides};runInNewContext(readFileSync(new URL('../miniprogram/pages/capture/index.js',import.meta.url),'utf8'),{Page:v=>p=v,require:n=>n.endsWith('/session')?{get:()=>({actorId:'user'})}:n.endsWith('/privacy')?{requireAuthorization:async()=>{}}:upload,wx:{chooseMedia:({success})=>success({tempFiles:[{tempFilePath:'/original'}]}),getFileSystemManager:()=>({unlink:({filePath})=>removed.push(filePath)}),navigateTo:({url})=>navigations.push(url)}});p.setData=v=>Object.assign(p.data,v);p.onShow();return{p,removed,navigations,calls};}
+function page(overrides={}){
+ let p,seq=0;const removed=[],navigations=[],calls=[],app={globalData:{}};
+ const wx={chooseMedia:({success})=>success({tempFiles:[{tempFilePath:'/original'}]}),getFileSystemManager:()=>({unlink:({filePath})=>removed.push(filePath)}),navigateTo:({url})=>navigations.push(url),removeStorageSync(){}};
+ const module={exports:{}};
+ runInNewContext(readFileSync(new URL('../miniprogram/services/session.js',import.meta.url),'utf8'),{module,wx,getApp:()=>app,Error});
+ const session=module.exports;
+ session.set({actorId:'user',tenantId:'tenant',accessToken:'synthetic-capture-session-token',roles:['consumer'],purpose:'age_transformation',expiresAt:new Date(Date.now()+3600000).toISOString()});
+ const upload={sanitize:async()=>'/clean-'+(++seq),preflight:async path=>({path,width:600,height:600,size:99}),resumableUpload:async(...args)=>{calls.push(args);return{assetId:'asset'};},...overrides};
+ runInNewContext(readFileSync(new URL('../miniprogram/pages/capture/index.js',import.meta.url),'utf8'),{Page:v=>p=v,require:n=>n.endsWith('/session')?session:n.endsWith('/privacy')?{requireAuthorization:async()=>{}}:upload,wx});
+ p.setData=v=>Object.assign(p.data,v);p.onShow();return{p,removed,navigations,calls};
+}
 test('capture handlers require consent, block duplicate choices, remove replacements and failed sanitized files',async()=>{
  const f=page();await f.p.choose();assert.equal(f.p.file,null);f.p.data.accepted=true;await f.p.choose();assert.equal(f.p.file.path,'/clean-1');await f.p.choose();assert.ok(f.removed.includes('/clean-1'));f.p.data.accepted=false;await f.p.upload();assert.equal(f.calls.length,0);
  const g=page({preflight:async()=>{throw Error('bad image');}});g.p.data.accepted=true;await g.p.choose();assert.deepEqual(g.removed,['/clean-1']);assert.equal(g.p.file,null);
