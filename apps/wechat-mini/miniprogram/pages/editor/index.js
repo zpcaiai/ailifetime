@@ -8,19 +8,33 @@ const LIFESPAN_AGES = Array.from({ length: 21 }, (_, index) => index * 5);
 Page({
   data: { subjectMode: "single", playMode: "lifespan", albumCount:21,imageQuality:"hd",ageStep:5,imageSize:2048,targetAge: "30", partnerParticipantId: "", partnerCurrentAge: "", assetId: "", participantId: "", currentAge: "", ages: LIFESPAN_AGES.join(","), templateId: "timeline-classic-v1", consentAccepted: false, busy: false, error: "", priceLifespan: purchases.money(purchases.PRICES["lifespan-21"]), priceAge: purchases.money(purchases.PRICES["selected-age"]) },
   active: true,
+  epoch: 0,
+  assetOwner: null,
+  generationRun: null,
   submission: null,
-  onShow() { this.active = true; },
-  onHide() { this.active = false; },
+  onShow() { this.active = true; if (this.assetOwner && !this.ownerCurrent(this.assetOwner)) this.clearOwner(); },
+  onHide() { this.active = false; this.epoch++; },
+  onUnload() { this.onHide(); this.clearOwner(); },
+  ownerCurrent(owner) {
+    const now = session.get();
+    return Boolean(now && owner && now.actorId === owner.actorId && now.tenantId === owner.tenantId && now.accessToken === owner.accessToken);
+  },
+  clearOwner() {
+    this.epoch++; this.assetOwner = null; this.submission = null; this.generationRun = null;
+    this.setData({ assetId: "", participantId: "", partnerParticipantId: "", currentAge: "", partnerCurrentAge: "", consentAccepted: false, busy: false, error: "登录状态已变化，请重新选择照片并确认授权。" });
+  },
   onLoad(options) {
     if (!session.get()) { wx.navigateTo({ url: "/pages/auth/index" }); return; }
     if (typeof options.assetId !== "string" || !/^[A-Za-z0-9._:-]{1,128}$/.test(options.assetId)) { this.setData({ error: "ASSET_ID_INVALID" }); return; }
     const current = session.get();
+    this.assetOwner = { actorId: current.actorId, tenantId: current.tenantId, accessToken: current.accessToken };
     this.setData({ assetId: options.assetId, participantId: current ? current.actorId : "" });
   },
   subjectChanged(event) { this.setData({ subjectMode: event.currentTarget.dataset.value, consentAccepted: false }); },
   playChanged(event) { this.setData({ playMode: event.currentTarget.dataset.value }); },
   setAlbum(count,quality) {
-    if (this.data.busy) return;
+    if (this.data.busy || !this.active) return;
+    if (this.assetOwner && !this.ownerCurrent(this.assetOwner)) { this.clearOwner(); return; }
     try {
       const tier=purchases.album(count,quality),ageStep=count===11?10:5;
       this.setData({albumCount:tier.count,imageQuality:tier.quality,imageSize:tier.size,ageStep,ages:Array.from({length:count},(_,i)=>i*ageStep).join(","),priceLifespan:purchases.money(tier.amountMinor),error:""});
@@ -32,6 +46,7 @@ Page({
   partnerChanged(event) { this.setData({ partnerParticipantId: event.detail.value.trim() }); },
   partnerAgeChanged(event) { this.setData({ partnerCurrentAge: event.detail.value }); },
   onShareAppMessage() {
+    if (this.assetOwner && !this.ownerCurrent(this.assetOwner)) { this.clearOwner(); return { title: "人生时光机", path: "/pages/home/index" }; }
     const valid = value => typeof value === "string" && /^[A-Za-z0-9._:-]{1,128}$/.test(value);
     if (this.data.subjectMode !== "couple" || !valid(this.data.assetId) || !valid(this.data.partnerParticipantId) || this.data.partnerParticipantId === this.data.participantId) return { title: "人生时光机", path: "/pages/home/index" };
     return { title: "邀请你确认这张合照的年龄创作授权", path: `/pages/privacy/index?assetId=${encodeURIComponent(this.data.assetId)}&participantId=${encodeURIComponent(this.data.partnerParticipantId)}` };
@@ -42,7 +57,8 @@ Page({
   templateChanged(event) { this.setData({ templateId: event.detail.value.trim() }); },
   consentChanged(event) { this.setData({ consentAccepted: event.detail.value.includes("accepted") }); },
   async generate() {
-    if (this.data.busy) return;
+    if (this.data.busy || !this.active) return;
+    if (this.assetOwner && !this.ownerCurrent(this.assetOwner)) { this.clearOwner(); return; }
     const participantId = this.data.participantId;
     const assetId = this.data.assetId;
     const templateId = this.data.templateId;
@@ -56,7 +72,7 @@ Page({
     const targetAges = ageTokens.map(Number);
     const currentAgeText = String(this.data.currentAge).trim();
     const currentAge = Number(currentAgeText);
-    if (!this.data.consentAccepted || !/^[A-Za-z0-9._:-]{1,128}$/.test(participantId) ||
+    if (!this.data.consentAccepted || !/^[A-Za-z0-9._:-]{1,128}$/.test(assetId) || !/^[A-Za-z0-9._:-]{1,128}$/.test(participantId) ||
         currentAgeText === "" || !Number.isInteger(currentAge) || currentAge < 0 || currentAge > 100 ||
         !["single", "couple"].includes(this.data.subjectMode) || !["lifespan", "age"].includes(this.data.playMode) ||
         (couple && (!/^[A-Za-z0-9._:-]{1,128}$/.test(participantIds[1]) || participantIds[1] === participantId || partnerAgeText === "" || !Number.isInteger(participantAges[1]) || participantAges[1] < 0 || participantAges[1] > 100)) ||
@@ -73,7 +89,15 @@ Page({
         draftId: api.idempotencyKey("wechat-draft"), jobId: api.idempotencyKey("wechat-job"), seed: api.idempotencyKey("seed"), effectUncertain: false, commandId: "" };
     }
     const submission = this.submission;
+    const initial = session.get();
+    if (!initial) { this.clearOwner(); return; }
+    const owner = this.assetOwner || { actorId: initial.actorId, tenantId: initial.tenantId, accessToken: initial.accessToken };
+    this.assetOwner = owner;
+    const epoch = ++this.epoch, run = {};
+    const isCurrent = () => this.active && epoch === this.epoch && this.ownerCurrent(owner) && this.data.consentAccepted;
+    const check = () => { if (!isCurrent()) throw new Error("GENERATION_OPERATION_CANCELLED"); };
     if (submission.commandId) { wx.redirectTo({ url: `/pages/job/index?commandId=${encodeURIComponent(submission.commandId)}` }); return; }
+    this.generationRun = run;
     this.setData({ busy: true, error: "" });
     try {
       const activeSession = session.requireSession();
@@ -97,15 +121,18 @@ Page({
         },
         headers: { "Idempotency-Key": consentId },
       });
+      check();
       const intake = await api.requestForPurpose("/v1/capabilities/B07", "age_transformation", {
         data: { assetId, participantIds },
         headers: { "Idempotency-Key": intakeId },
       });
+      check();
       if (!intake || !intake.data || intake.data.state !== "persisted") throw new Error("MEDIA_INTAKE_NOT_ACCEPTED");
       await api.requestForPurpose("/v1/capabilities/B08", "age_transformation", {
         data: { draftId, sourceAssetId: assetId, templateId, participantIds, targetAges, composition: { sourceAssetIds: [assetId], layout: "timeline" }, illustrativeLabel: true },
         headers: { "Idempotency-Key": draftId },
       });
+      check();
       submission.effectUncertain = true;
       const generation = { sourceAssetId: assetId, templateId, participantIds, targetAges, currentAge,
           ...(participantAges ? { participantAges } : {}),
@@ -114,16 +141,23 @@ Page({
           seed: submission.seed, promptPolicyVersion: "age-policy-v1", illustrativeLabel: true };
       const quote = submission.purchaseId ? await purchases.get(submission.purchaseId) : await purchases.create({ sku: singleAge ? "selected-age" : purchases.album(albumCount,imageQuality).sku, generation }, jobId);
       submission.purchaseId = quote.purchaseId;
-      const result = await purchases.execute(quote, { isCurrent: () => this.active });
+      check();
+      const result = await purchases.execute(quote, { isCurrent });
       const commandId = result && result.commandId;
       if (typeof commandId !== "string") throw new Error("GENERATION_COMMAND_INVALID");
       submission.commandId = commandId;
       submission.effectUncertain = false;
-      if (!this.active) return;
+      check();
       wx.redirectTo({ url: `/pages/job/index?commandId=${encodeURIComponent(commandId)}` });
     } catch (error) {
       if (error.message === "PAYMENT_USER_CANCELLED") submission.effectUncertain = false;
-      if (this.active) this.setData({ error: /^(PHOTO_|PAYMENT_|EXTERNAL_ADAPTER_UNAVAILABLE|DEPENDENCY_UNAVAILABLE)/.test(error.message || "") ? purchases.errorText(error) : error instanceof Error ? error.message : "GENERATION_SUBMIT_FAILED" });
-    } finally { this.setData({ busy: false }); }
+      if (isCurrent()) this.setData({ error: /^(PHOTO_|PAYMENT_|EXTERNAL_ADAPTER_UNAVAILABLE|DEPENDENCY_UNAVAILABLE)/.test(error.message || "") ? purchases.errorText(error) : error instanceof Error ? error.message : "GENERATION_SUBMIT_FAILED" });
+    } finally {
+      if (this.generationRun === run) {
+        this.generationRun = null;
+        if (!this.ownerCurrent(owner)) this.clearOwner();
+        else this.setData({ busy: false });
+      }
+    }
   },
 });
