@@ -2966,6 +2966,11 @@ async function requestLive<T>(req: HttpTransportRequest, baseUrl = DEFAULT_API_B
   const isPublic = path === '/v1/guest-sessions' || path === '/v1/mini-program/sessions' ||
     (req.method === 'GET' && (path === '/v1/templates' || path.startsWith('/v1/templates/')));
   if (!isPublic && !req.headers.Authorization) throw new Error('MINI_PROGRAM_LOGIN_REQUIRED');
+  const token = currentAccessToken;
+  const fenced = !isPublic || path === '/v1/mini-program/sessions';
+  if (!isPublic && (!token || req.headers.Authorization !== `Bearer ${token}`)) {
+    throw new Error('MINI_PROGRAM_SESSION_CHANGED');
+  }
   return new Promise<T>((resolve, reject) => {
     uni.request({
       url: req.path,
@@ -2975,6 +2980,7 @@ async function requestLive<T>(req: HttpTransportRequest, baseUrl = DEFAULT_API_B
       timeout: 15000,
       ...(responseType ? { responseType, dataType: '其他' } : {}),
       success: (res) => {
+        if (fenced && currentAccessToken !== token) { reject(new Error('MINI_PROGRAM_SESSION_CHANGED')); return; }
         if (res.statusCode >= 200 && res.statusCode < 300) {
           resolve(res.data as T);
           return;
@@ -2984,7 +2990,7 @@ async function requestLive<T>(req: HttpTransportRequest, baseUrl = DEFAULT_API_B
         }
         reject(new Error(`API_HTTP_${res.statusCode}`));
       },
-      fail: () => reject(new Error('API_NETWORK_FAILED')),
+      fail: () => reject(new Error(fenced && currentAccessToken !== token ? 'MINI_PROGRAM_SESSION_CHANGED' : 'API_NETWORK_FAILED')),
     });
   });
 }
