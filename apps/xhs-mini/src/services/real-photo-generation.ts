@@ -19,7 +19,9 @@ function object(value: unknown): Record<string, unknown> {
   return value as Record<string, unknown>;
 }
 
-function purchase(response: unknown, expectedId?: string): PhotoPurchase {
+type PhotoQuote = Pick<PhotoPurchase, 'purchaseId' | 'amountMinor'>;
+
+function purchase(response: unknown, expectedId?: string, expectedQuote?: PhotoQuote): PhotoPurchase {
   const data = object(object(response).data);
   if (data.schemaVersion !== 'ltm.photo-purchase.v1' || data.sku !== 'selected-age' || data.currency !== 'CNY' ||
       typeof data.purchaseId !== 'string' || !purchasePattern.test(data.purchaseId) ||
@@ -28,6 +30,9 @@ function purchase(response: unknown, expectedId?: string): PhotoPurchase {
       typeof data.state !== 'string' || typeof data.paymentState !== 'string' ||
       (data.readyCount !== 0 && data.readyCount !== 1)) {
     throw new Error('PHOTO_PURCHASE_INVALID');
+  }
+  if (expectedQuote && (expectedQuote.purchaseId !== data.purchaseId || expectedQuote.amountMinor !== data.amountMinor)) {
+    throw new Error('PHOTO_QUOTE_CHANGED');
   }
   return { purchaseId: data.purchaseId, amountMinor: data.amountMinor, state: data.state,
     paymentState: data.paymentState, readyCount: data.readyCount };
@@ -76,15 +81,15 @@ export async function createXhsPhotoPurchase(
   } }));
 }
 
-export async function refreshXhsPhotoPurchase(request: PhotoRequest, purchaseId: string): Promise<PhotoPurchase> {
+export async function refreshXhsPhotoPurchase(request: PhotoRequest, purchaseId: string, expectedQuote?: PhotoQuote): Promise<PhotoPurchase> {
   if (!purchasePattern.test(purchaseId)) throw new Error('PHOTO_PURCHASE_INVALID');
-  return purchase(await request(`/v1/photo-purchases/${purchaseId}`, { method: 'GET' }), purchaseId);
+  return purchase(await request(`/v1/photo-purchases/${purchaseId}`, { method: 'GET' }), purchaseId, expectedQuote);
 }
 
-export async function fulfillXhsPhotoPurchase(request: PhotoRequest, purchaseId: string): Promise<PhotoPurchase> {
-  const current = await refreshXhsPhotoPurchase(request, purchaseId);
+export async function fulfillXhsPhotoPurchase(request: PhotoRequest, purchaseId: string, expectedQuote?: PhotoQuote): Promise<PhotoPurchase> {
+  const current = await refreshXhsPhotoPurchase(request, purchaseId, expectedQuote);
   if (current.paymentState !== 'paid') throw new Error('PHOTO_PAYMENT_NOT_CONFIRMED');
   return purchase(await request(`/v1/photo-purchases/${purchaseId}/fulfill`, {
     body: {}, headers: { 'Idempotency-Key': `${purchaseId}-fulfill` },
-  }), purchaseId);
+  }), purchaseId, current);
 }

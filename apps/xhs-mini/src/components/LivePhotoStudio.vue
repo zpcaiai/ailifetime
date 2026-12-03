@@ -44,6 +44,7 @@ const asset = ref<{ assetId: string; actorId: string; request: PhotoRequest } | 
 const quoteInput = ref<{ key: string; currentAge: number; targetAge: number } | null>(null);
 const purchase = ref<PhotoPurchase | null>(null);
 let purchaseId: string | null = null;
+let purchaseQuote: Pick<PhotoPurchase, 'purchaseId' | 'amountMinor'> | undefined;
 let pageVersion = 0;
 
 function clearMedia() {
@@ -115,6 +116,7 @@ async function quote() {
       assetId: source.assetId, actorId: source.actorId, currentAge: intent.currentAge, targetAge: intent.targetAge,
     }, intent.key, isCurrent);
     purchaseId = result.purchaseId;
+    purchaseQuote = { purchaseId: result.purchaseId, amountMinor: result.amountMinor };
     if (isCurrent()) purchase.value = result;
   }, '未取得报价，请保留当前照片和年龄后重试。');
 }
@@ -124,7 +126,7 @@ async function refresh() {
   if (!id) return;
   await run(async (isCurrent) => {
     const { request } = await connectedRequest();
-    const result = await refreshXhsPhotoPurchase(request, id);
+    const result = await refreshXhsPhotoPurchase(request, id, purchaseQuote);
     if (isCurrent()) purchase.value = result;
   }, '暂时无法查询订单。');
 }
@@ -135,7 +137,7 @@ async function fulfill() {
   await run(async (isCurrent) => {
     const { request } = await connectedRequest();
     if (!isCurrent()) return;
-    const result = await fulfillXhsPhotoPurchase(request, id);
+    const result = await fulfillXhsPhotoPurchase(request, id, purchaseQuote);
     if (isCurrent()) purchase.value = result;
   }, '生成状态待确认，请先刷新订单。');
 }

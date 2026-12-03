@@ -155,3 +155,38 @@ test('XHS sends self-consent, media intake and server quote over HTTP, and fulfi
     ['GET', orderPath], ['POST', orderPath + '/fulfill'],
   ]);
 });
+
+test('XHS order recovery and fulfillment retain the quoted amount and order', async t => {
+  const journey = loadGeneration();
+  const purchaseId = 'photo-' + '1'.repeat(64);
+  const snapshot = { purchaseId, amountMinor: 590 };
+  let amountMinor = 590;
+  let returnedId = purchaseId;
+  let fulfillCalls = 0;
+  let fulfilledAmount = 590;
+  const server = createServer((req, res) => {
+    const fulfilling = req.url.endsWith('/fulfill');
+    if (fulfilling) fulfillCalls++;
+    res.setHeader('content-type', 'application/json');
+    res.end(JSON.stringify({ data: { schemaVersion: 'ltm.photo-purchase.v1', purchaseId: returnedId,
+      sku: 'selected-age', currency: 'CNY', amountMinor: fulfilling ? fulfilledAmount : amountMinor,
+      state: 'processing', paymentState: 'paid', readyCount: 0 } }));
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  const request = async (path, options = {}) =>
+    (await fetch(`http://127.0.0.1:${server.address().port}${path}`, { method: options.method ?? 'POST' })).json();
+  amountMinor = 690;
+  await assert.rejects(journey.refreshXhsPhotoPurchase(request, purchaseId, snapshot), { message: 'PHOTO_QUOTE_CHANGED' });
+  await assert.rejects(journey.fulfillXhsPhotoPurchase(request, purchaseId, snapshot), { message: 'PHOTO_QUOTE_CHANGED' });
+  assert.equal(fulfillCalls, 0);
+  amountMinor = 590;
+  returnedId = 'photo-' + '2'.repeat(64);
+  await assert.rejects(journey.refreshXhsPhotoPurchase(request, purchaseId, snapshot), { message: 'PHOTO_PURCHASE_INVALID' });
+  returnedId = purchaseId;
+  fulfilledAmount = 690;
+  await assert.rejects(journey.fulfillXhsPhotoPurchase(request, purchaseId, snapshot), { message: 'PHOTO_QUOTE_CHANGED' });
+  fulfilledAmount = 590;
+  assert.equal((await journey.fulfillXhsPhotoPurchase(request, purchaseId, snapshot)).amountMinor, 590);
+});
