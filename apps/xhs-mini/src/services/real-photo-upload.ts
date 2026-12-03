@@ -88,15 +88,16 @@ async function chooseAndUpload(request: PhotoRequest, operationKey: string,
   const filePath = compressed?.tempFilePath;
   if (typeof filePath !== 'string' || !filePath || filePath === selected) throw new Error('PHOTO_SOURCE_INVALID');
   pendingCleanup = { fs, filePath };
-  try { return await uploadCopy(request, operationKey, isCurrent, fs, filePath); }
+  try { return await uploadCopy(request, operationKey, isCurrent, fs, filePath, xhs.getImageInfo.bind(xhs)); }
   finally { cleanUploadCopy(); }
 }
 
 async function uploadCopy(request: PhotoRequest, operationKey: string,
-  isCurrent: () => boolean, fs: FileSystem, filePath: string): Promise<{ assetId: string }> {
+  isCurrent: () => boolean, fs: FileSystem, filePath: string,
+  getImageInfo: PhotoPlatform['getImageInfo']): Promise<{ assetId: string }> {
   live(isCurrent);
   const [info, file] = await Promise.all([
-    call(xhs.getImageInfo.bind(xhs), { src: filePath }),
+    call(getImageInfo, { src: filePath }),
     call(fs.getFileInfo.bind(fs), { filePath, digestAlgorithm: 'sha256' as const }),
   ]);
   if (!['jpeg', 'jpg'].includes(info?.type?.toLowerCase()) ||
