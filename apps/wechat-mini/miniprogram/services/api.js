@@ -39,7 +39,7 @@ function publicRequest(path, options = {}) {
 
 function request(path, options = {}) {
   const authenticatedSession = session.requireSession();
-  return send(path, options, authenticatedSession.accessToken, authenticatedSession.purpose);
+  return send(path, options, capture(authenticatedSession), authenticatedSession.purpose);
 }
 
 function requestForPurpose(path, purpose, options = {}) {
@@ -47,11 +47,32 @@ function requestForPurpose(path, purpose, options = {}) {
       purpose !== "commerce" && purpose !== "notifications" && purpose !== "customer_support") {
     return Promise.reject(new Error("UNSUPPORTED_EXPLICIT_PURPOSE"));
   }
-  const authenticatedSession = session.requireSession();
-  return send(path, options, authenticatedSession.accessToken, purpose);
+  return boundRequestForPurpose(purpose)(path, options);
 }
 
-function send(path, options, accessToken, authenticatedPurpose) {
+function boundRequestForPurpose(purpose) {
+  if (!["sharing", "privacy_rights", "age_transformation", "commerce", "notifications", "customer_support"].includes(purpose)) {
+    throw new Error("UNSUPPORTED_EXPLICIT_PURPOSE");
+  }
+  const binding = capture(session.requireSession());
+  return (path, options = {}) => send(path, options, binding, purpose);
+}
+
+function capture(value) {
+  return { accessToken: value.accessToken, actorId: value.actorId, tenantId: value.tenantId };
+}
+
+function assertCurrent(binding) {
+  if (!binding) return;
+  const current = session.requireSession();
+  if (current.accessToken !== binding.accessToken || current.actorId !== binding.actorId || current.tenantId !== binding.tenantId) {
+    throw new Error("SESSION_CHANGED");
+  }
+}
+
+function send(path, options, binding, authenticatedPurpose) {
+  assertCurrent(binding);
+  const accessToken = binding && binding.accessToken;
   if (!/^\/[A-Za-z0-9/_?&=.%:-]*$/.test(path) || path.includes("..")) return Promise.reject(new Error("INVALID_API_PATH"));
   const config = configuration();
   const callerHeaders = safeCallerHeaders(options.headers || {});
@@ -69,6 +90,7 @@ function send(path, options, accessToken, authenticatedPurpose) {
         ...(accessToken ? { "X-Purpose": authenticatedPurpose } : {}),
       },
       success(response) {
+        try { assertCurrent(binding); } catch (error) { reject(error); return; }
         if (response.statusCode < 200 || response.statusCode >= 300) {
           const code = response.data && response.data.error && typeof response.data.error.code === "string"
             ? response.data.error.code
@@ -80,6 +102,7 @@ function send(path, options, accessToken, authenticatedPurpose) {
         resolve(response.data);
       },
       fail(error) {
+        try { assertCurrent(binding); } catch (sessionError) { reject(sessionError); return; }
         const message = typeof error?.errMsg === "string" ? error.errMsg.toLowerCase() : "";
         const code = message.includes("not in domain list") ? "NETWORK_DOMAIN_NOT_ENROLLED"
           : ["ssl", "tls", "certificate", "证书"].some(part => message.includes(part)) ? "NETWORK_TLS_FAILED"
@@ -115,4 +138,4 @@ function idempotencyKey(prefix) {
   return `${prefix}-${Date.now()}-${suffix}`;
 }
 
-module.exports = { configuration, productionOrigin, publicRequest, request, requestForPurpose, idempotencyKey };
+module.exports = { configuration, productionOrigin, publicRequest, request, requestForPurpose, boundRequestForPurpose, idempotencyKey };
