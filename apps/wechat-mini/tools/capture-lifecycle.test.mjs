@@ -1,4 +1,8 @@
 import assert from 'node:assert/strict';import test from 'node:test';import{readFileSync}from'node:fs';import{runInNewContext}from'node:vm';
+import * as fs from 'node:fs';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import {createHash} from 'node:crypto';
 function page(overrides={}){
  let p,seq=0;const removed=[],navigations=[],calls=[],app={globalData:{}};
  const wx={chooseMedia:({success})=>success({tempFiles:[{tempFilePath:'/original'}]}),getFileSystemManager:()=>({unlink:({filePath})=>removed.push(filePath)}),navigateTo:({url})=>navigations.push(url),removeStorageSync(){}};
@@ -31,4 +35,50 @@ test('capture reports closed size, resolution and format failures without losing
  }
  const f=page({preflight:async()=>{throw Error('private://photo?token=must-never-display');}});f.p.data.accepted=true;await f.p.choose();
  assert.equal(f.p.data.error,'未能选取清晰照片，请重新选择并确认使用授权。');assert.ok(!f.p.data.error.includes('token='));
+});
+
+function nativeCapture(t) {
+ const directory=fs.mkdtempSync(join(tmpdir(),'capture-compression-')),original=join(directory,'original.jpg'),clean=join(directory,'clean.jpg');
+ fs.writeFileSync(original,Buffer.from([255,216,255,217]));t.after(()=>fs.rmSync(directory,{recursive:true,force:true}));
+ const app={globalData:{}},removed=[],navigations=[];let p,release,started,compressed=0;
+ const ready=new Promise(resolve=>{started=resolve;});
+ const wx={
+  chooseMedia:input=>input.success({tempFiles:[{tempFilePath:original}]}),
+  getImageInfo:input=>{if(input.src===original){release=input.success;started();}else input.success({width:600,height:600,type:'jpeg'});},
+  compressImage:input=>{compressed++;fs.copyFileSync(original,clean);input.success({tempFilePath:clean});},
+  getFileSystemManager:()=>({
+   stat:input=>input.success({stats:fs.statSync(input.path)}),
+   readFile:input=>{const part=fs.readFileSync(input.filePath).subarray(input.position,input.position+input.length);input.success({data:Uint8Array.from(part).buffer});},
+   unlink:input=>{removed.push(input.filePath);fs.unlinkSync(input.filePath);},
+  }),navigateTo:input=>navigations.push(input.url),removeStorageSync(){},
+ };
+ const sessionModule={exports:{}},shaModule={exports:{}},uploadModule={exports:{}};
+ runInNewContext(readFileSync(new URL('../miniprogram/services/session.js',import.meta.url),'utf8'),{module:sessionModule,wx,getApp:()=>app,Error});
+ const session=sessionModule.exports;
+ const owner={actorId:'owner',tenantId:'tenant',accessToken:'synthetic-capture-session-token',roles:['consumer'],purpose:'age_transformation',expiresAt:new Date(Date.now()+3600000).toISOString()};session.set(owner);
+ runInNewContext(readFileSync(new URL('../miniprogram/services/sha256.js',import.meta.url),'utf8'),{module:shaModule,ArrayBuffer,Uint8Array});
+ runInNewContext(readFileSync(new URL('../miniprogram/services/upload.js',import.meta.url),'utf8'),{module:uploadModule,wx,ArrayBuffer,Uint8Array,require:name=>{
+  if(name==='./sha256')return shaModule.exports;
+  assert.equal(name,'./api');return{boundRequestForPurpose:()=>{assert.fail('selection must not start an upload');}};
+ }});
+ runInNewContext(readFileSync(new URL('../miniprogram/pages/capture/index.js',import.meta.url),'utf8'),{wx,Page:value=>{p=value;},require:name=>name.endsWith('/session')?session:name.endsWith('/privacy')?{requireAuthorization:async()=>{}}:uploadModule.exports});
+ p.setData=value=>Object.assign(p.data,value);p.onShow();p.data.accepted=true;
+ return{p,ready,original,clean,removed,navigations,reinstall:()=>session.set(owner),release:()=>release({width:600,height:600,type:'jpeg'}),get compressed(){return compressed;}};
+}
+
+for(const transition of ['hide','revoke','reinstall'])test(`real capture and upload modules stop late native compression after ${transition}`,async t=>{
+ const f=nativeCapture(t),pending=f.p.choose();await f.ready;
+ if(transition==='hide')f.p.onHide();else if(transition==='revoke')f.p.consentChanged({detail:{value:[]}});else f.reinstall();
+ f.release();await pending;
+ assert.equal(f.compressed,0);assert.equal(fs.existsSync(f.clean),false);assert.equal(fs.existsSync(f.original),true);
+ assert.equal(f.p.file,null);assert.equal(f.p.data.preview,'');assert.equal(f.p.data.choosing,false);assert.equal(f.p.data.accepted,false);
+ assert.deepEqual(f.navigations,[]);assert.ok(!f.removed.includes(f.original));
+});
+
+test('real capture and upload modules retain current selection and clean only their compressed copy on hide',async t=>{
+ const f=nativeCapture(t),pending=f.p.choose();await f.ready;f.release();await pending;
+ assert.equal(f.compressed,1);assert.equal(f.p.file.path,f.clean);
+ assert.equal(f.p.file.digest,createHash('sha256').update(fs.readFileSync(f.original)).digest('hex'));
+ assert.equal(f.p.data.choosing,false);f.p.onHide();
+ assert.equal(fs.existsSync(f.clean),false);assert.equal(fs.existsSync(f.original),true);assert.deepEqual(f.removed,[f.clean]);assert.deepEqual(f.navigations,[]);
 });

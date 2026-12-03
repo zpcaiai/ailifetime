@@ -37,7 +37,7 @@ Page({
       const original = result.tempFiles && result.tempFiles[0] && result.tempFiles[0].tempFilePath;
       if (!original) throw new Error("MEDIA_SELECTION_EMPTY");
       if (!this.current(epoch, owner)) return;
-      const candidate = await upload.sanitize(original);
+      const candidate = await upload.sanitize(original, () => this.current(epoch, owner));
       if (!candidate || candidate === original) throw new Error("MEDIA_SANITIZATION_INVALID");
       sanitizedPath = candidate;
       if (!this.current(epoch, owner)) return;
