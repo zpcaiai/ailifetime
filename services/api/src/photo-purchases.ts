@@ -213,8 +213,9 @@ export class PhotoPurchaseService {
     }
     return this.change(actor, id, "elmpay-payment", data => {
       const version = data.elmPayPaymentVersion;
-      if (typeof version === "number" && (payment.version < version ||
-          (payment.version === version && data.paymentState !== payment.state))) {
+      if ((data.paymentState === "refunded" && payment.state !== "refunded") ||
+          (typeof version === "number" && (payment.version < version ||
+          (payment.version === version && data.paymentState !== payment.state)))) {
         throw new DomainError("DEPENDENCY_UNAVAILABLE", "ElmPay payment projection is stale or conflicts with recorded state");
       }
       if (payment.version === version) return null;

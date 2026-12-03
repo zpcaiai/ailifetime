@@ -87,7 +87,7 @@ test("ElmPay mTLS checkout and capture bind the exact project, order and quote",
 
   const databases = [{ name: "SQLite" }];
   if (process.env.LTM_TEST_POSTGRES_URL) databases.push({ name: "PostgreSQL", postgresConnectionString: process.env.LTM_TEST_POSTGRES_URL });
-  for (const database of databases) await t.test(`signed offline capture queues once through mTLS and ${database.name}`, async () => {
+  for (const database of databases) await t.test(`signed offline capture queues once through mTLS and ${database.name}`, async dbtest => {
     demo = false;
     checkoutUrl = checkout.checkoutUrl;
     const fixture = await timelineFixture(join(dir, "orders.sqlite"), {
@@ -163,6 +163,82 @@ test("ElmPay mTLS checkout and capture bind the exact project, order and quote",
       assert.equal((await notify()).status, 204);
       assert.equal((await confirm()).data.paymentState, "refunded");
       assert.equal((await events()).length, 1);
+
+      await dbtest.test("newer paid capture cannot replace a stored refund or recreate its proof", async () => {
+        const record = await fixture.runtime.getRecord(fixture.actor, "commerce.photo-purchases", id);
+        assert.equal(record.data.paymentState, "refunded");
+        assert.equal(record.data.paymentProof, null);
+        const hash = createHash("sha256").update(JSON.stringify(record)).digest("hex");
+        const before = await events(), refunded = payment;
+        try {
+          payment = { ...payment, amount_refunded: 0, version: 5 };
+          const rejected = await notify({ deliveryId: randomUUID() });
+          assert.equal(rejected.status, 503);
+          assert.equal(JSON.parse(rejected.body).error.code, "DEPENDENCY_UNAVAILABLE");
+          assert.equal((await confirm()).status, 503);
+          const after = await fixture.runtime.getRecord(fixture.actor, "commerce.photo-purchases", id);
+          assert.equal(createHash("sha256").update(JSON.stringify(after)).digest("hex"), hash);
+          assert.deepEqual(await events(), before);
+        } finally { payment = refunded; }
+        assert.equal((await confirm()).data.paymentState, "refunded");
+      });
+
+      await dbtest.test("newer pending, closed or failed projections cannot erase a stored refund", async () => {
+        const record = await fixture.runtime.getRecord(fixture.actor, "commerce.photo-purchases", id);
+        assert.equal(record.data.paymentState, "refunded");
+        const hash = createHash("sha256").update(JSON.stringify(record)).digest("hex");
+        const original = payment;
+        try {
+          for (const [state, status] of [["AUTHORIZED", "requires_capture"], ["CANCELED", "canceled"], ["FAILED", "failed"]]) {
+            payment = { ...original, state, status, amount_refunded: 0, amount_captured: 0, version: 5 };
+            assert.equal((await notify({ deliveryId: randomUUID() })).status, 503);
+            const after = await fixture.runtime.getRecord(fixture.actor, "commerce.photo-purchases", id);
+            assert.equal(createHash("sha256").update(JSON.stringify(after)).digest("hex"), hash);
+          }
+        } finally { payment = original; }
+      });
+
+      await dbtest.test("refund before generation cannot be reactivated by a newer paid notification", async () => {
+        const created = await post("", input);
+        assert.equal(created.status, 201);
+        const refundedId = created.data.purchaseId;
+        assert.equal((await post("/" + refundedId + "/checkout")).status, 200);
+        const orderDigest = createHash("sha256").update(refundedId).digest("hex");
+        const original = payment;
+        const submitted = async () => (await fixture.runtime.listOutbox(fixture.service, { limit: 200 })).filter(event =>
+          event.eventType === "external_command.requested" && event.aggregateId === refundedId + ":age");
+        try {
+          payment = { ...payment, business_order_no: refundedId, amount_refunded: 1, version: 6 };
+          assert.equal((await notify({ orderDigest, deliveryId: randomUUID() })).status, 204);
+          const record = await fixture.runtime.getRecord(fixture.actor, "commerce.photo-purchases", refundedId);
+          assert.equal(record.data.paymentState, "refunded");
+          assert.equal(record.data.paymentProof, null);
+          assert.deepEqual(record.data.commands, {});
+          assert.deepEqual(await submitted(), []);
+          const hash = createHash("sha256").update(JSON.stringify(record)).digest("hex");
+          payment = { ...payment, amount_refunded: 0, version: 7 };
+          const rejected = await notify({ orderDigest, deliveryId: randomUUID() });
+          assert.equal(rejected.status, 503);
+          assert.equal(JSON.parse(rejected.body).error.code, "DEPENDENCY_UNAVAILABLE");
+          const after = await fixture.runtime.getRecord(fixture.actor, "commerce.photo-purchases", refundedId);
+          assert.equal(createHash("sha256").update(JSON.stringify(after)).digest("hex"), hash);
+          assert.deepEqual(await submitted(), []);
+        } finally { payment = original; }
+      });
+
+      await dbtest.test("a newer refunded projection and its repeat stay supported", async () => {
+        payment = { ...payment, version: 8 };
+        assert.equal((await notify({ deliveryId: randomUUID() })).status, 204);
+        assert.equal((await confirm()).data.paymentState, "refunded");
+        const record = await fixture.runtime.getRecord(fixture.actor, "commerce.photo-purchases", id);
+        assert.equal(record.data.elmPayPaymentVersion, 8);
+        assert.equal(record.data.paymentProof, null);
+        const hash = createHash("sha256").update(JSON.stringify(record)).digest("hex");
+        assert.equal((await notify({ deliveryId: randomUUID() })).status, 204);
+        const repeated = await fixture.runtime.getRecord(fixture.actor, "commerce.photo-purchases", id);
+        assert.equal(createHash("sha256").update(JSON.stringify(repeated)).digest("hex"), hash);
+        assert.equal((await events()).length, 1);
+      });
 
       const next = await post("", input);
       assert.equal(next.status, 201);
