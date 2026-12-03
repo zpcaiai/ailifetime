@@ -1,0 +1,45 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { createServer } from 'node:http';
+import { once } from 'node:events';
+import { createHash, randomFillSync } from 'node:crypto';
+import * as fs from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { runInNewContext } from 'node:vm';
+const bytes = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aX1sAAAAASUVORK5CYII=', 'base64');
+function load(name, ports) { const module = { exports: {} }; runInNewContext(fs.readFileSync(new URL('../miniprogram/services/' + name + '.js', import.meta.url), 'utf8'),
+  { module, Error, ArrayBuffer, Uint8Array, ...ports }); return module.exports; }
+test('private media rejects switched sessions at download401, file read and permission boundaries with real HTTP and disk cleanup', async () => {
+  const directory = fs.mkdtempSync(join(tmpdir(), 'timeline-session-'));
+  let mode, current, cleared, saved, infoCalls; const requests = [];
+  const switchSession = () => { current = { ...current, actorId: 'other', accessToken: 'synthetic-other-token' }; };
+  const server = createServer((req, res) => { requests.push(req.headers.authorization); res.statusCode = mode === '401' ? 401 : 200; res.end(bytes); });
+  server.listen(0, '127.0.0.1'); await once(server, 'listening');
+  const baseUrl = 'http://127.0.0.1:' + server.address().port;
+  const filesystem = { stat: input => input.success({ stats: fs.statSync(input.path) }),
+    readFile(input) { const part = fs.readFileSync(input.filePath).subarray(input.position, input.position + input.length);
+      if (mode === 'read') switchSession(); input.success({ data: Uint8Array.from(part).buffer }); },
+    unlink(input) { try { fs.unlinkSync(input.filePath); input.success(); } catch { input.fail(); } } };
+  const wx = { env: { USER_DATA_PATH: directory }, getFileSystemManager: () => filesystem,
+    getRandomValues: input => input.success({ randomValues: randomFillSync(new Uint8Array(16)).buffer }),
+    downloadFile(input) { fetch(input.url, { headers: input.header }).then(async response => {
+      fs.writeFileSync(input.filePath, Buffer.from(await response.arrayBuffer())); if (mode === '401') switchSession();
+      input.success({ statusCode: response.status, filePath: input.filePath }); }).catch(input.fail); },
+    getImageInfo(input) { infoCalls++; input.success({ width: 1, height: 1 }); },
+    saveImageToPhotosAlbum(input) { saved++; input.success({}); } };
+  const session = { requireSession() { if (!current) throw new Error('AUTHENTICATION_REQUIRED'); return current; }, clear() { cleared++; current = null; } };
+  const sha = load('sha256', {});
+  const media = load('timeline-media', { wx, require: name => ({ './api': { configuration: () => ({ baseUrl }) }, './session': session,
+    './privacy': { async requireAuthorization() { if (mode === 'permission') switchSession(); } }, './sha256': sha }[name]) });
+  const node = { status: 'ready', downloadPath: '/v1/timelines/root/nodes/0/image', asset: {
+    sha256: createHash('sha256').update(bytes).digest('hex'), byteLength: bytes.length, width: 1, height: 1 } };
+  try {
+    for (mode of ['401', 'read', 'permission']) {
+      current = { actorId: 'owner', tenantId: 'tenant', accessToken: 'synthetic-owner-token' }; cleared = saved = infoCalls = 0; requests.length = 0;
+      await assert.rejects(mode === 'permission' ? media.save(node) : media.download(node), /MEDIA_REQUEST_CANCELLED/);
+      assert.equal(cleared, 0); assert.equal(current.actorId, 'other'); assert.equal(saved, 0); assert.equal(infoCalls, 0);
+      assert.equal(requests.length, mode === 'permission' ? 0 : 1); assert.deepEqual(fs.readdirSync(directory), []);
+    }
+  } finally { await media.clearAll(); await new Promise(resolve => server.close(resolve)); fs.rmSync(directory, { recursive: true, force: true }); }
+});
