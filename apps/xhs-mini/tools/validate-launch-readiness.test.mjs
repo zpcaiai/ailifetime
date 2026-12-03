@@ -448,6 +448,7 @@ async function verifyCompiledOrderPage(dir, t) {
     e: (...objects) => Object.assign({}, ...objects),
     o: handler => handler,
     t: value => value,
+    f: (items, handler) => items.map(handler),
     index: { login: ({ success }) => success({ code: "native-fixture-code" }) },
   };
   const orderId = "order_review_1";
@@ -459,6 +460,7 @@ async function verifyCompiledOrderPage(dir, t) {
     getCurrentPlatformChannel: () => "mp-xhs",
     getLatestShareId: () => "",
     getTrackedShare: () => null,
+    purgeEphemeralMediaCache() {},
     setAccessToken: value => { token = value; },
     apiClient: {
       async exchangeMiniProgramSession(body) {

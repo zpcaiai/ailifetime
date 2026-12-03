@@ -27,9 +27,7 @@
     <!-- 数据权利与全链路删除收据 (B70-R03 / B72-R05) -->
     <view class="card">
       <view class="section-title">隐私权、撤回同意与全链路删除</view>
-      <text class="card-desc">
-        可申请删除数据或撤回出镜授权。提交后可查看工单处理状态。
-      </text>
+      <text class="card-desc">仅处理本人的授权和数据。提交将撤回当前同意；下游清理和双人复核需以工单为准，提交不表示删除完成。</text>
 
       <view class="rights-actions">
         <button class="btn-danger" :disabled="rightsPending" @click="handleSubmitDeletion('delete')">
@@ -40,10 +38,19 @@
         </button>
       </view>
 
-      <view v-if="rightsCase" class="receipt-box">
+      <button v-if="!IS_SANDBOX_MODE" class="btn-secondary" :disabled="rightsPending" @click="handleQueryPrivacy">刷新权利工单（最多50条）</button>
+      <text v-if="privacyMessage" class="card-desc">{{ privacyMessage }}</text>
+      <view v-for="item in privacyCases" :key="item.requestId" class="receipt-box">
+        <text class="receipt-line">工单：{{ item.requestId }}</text>
+        <text class="receipt-line">状态：{{ privacyStatus(item.status) }}</text>
+        <text class="receipt-line">传播成功 {{ item.progress.succeeded }}/{{ item.progress.total }}，待处理 {{ item.progress.pending }}，阻塞 {{ item.progress.blocked }}，失败 {{ item.progress.failed }}</text>
+        <text class="receipt-line">复核通过 {{ item.review.approvals }}/2，拒绝 {{ item.review.denials }}</text>
+        <text class="receipt-line">目标处理时间：{{ item.dueAt }}</text>
+      </view>
+      <view v-if="IS_SANDBOX_MODE && rightsCase" class="receipt-box">
         <text class="receipt-line">权利工单号：{{ rightsCase.id }}</text>
         <text class="receipt-line">处理状态：{{ rightsCase.state }}</text>
-        <text class="receipt-line">承诺完成时间：{{ rightsCase.target_at }}</text>
+        <text class="receipt-line">演示目标时间：{{ rightsCase.target_at }}</text>
       </view>
     </view>
 
@@ -63,7 +70,10 @@ import {
   getTrackedShare,
   purgeEphemeralMediaCache,
   setAccessToken,
+  privacyRequestForCurrentSession,
+  createIdempotencyKey,
 } from '../../services/api';
+import { listPrivacyRequests, submitPrivacyForSelf, type PrivacyAction, type PrivacyCase } from '../../services/real-privacy-rights';
 import { exchangePlatformSession, isXhsOrderId, requestXhsCustomPayment } from '../../utils/xhs-platform';
 
 const currentOrder = ref<Order | null>(null);
@@ -75,6 +85,10 @@ let orderPageVisible = false;
 const shareRevoked = ref(false);
 const rightsCase = ref<RightsCase | null>(null);
 const rightsPending = ref(false);
+const privacyCases = ref<PrivacyCase[]>([]);
+const privacyMessage = ref('');
+let privacyEpoch = 0;
+let privacyIntent: { owner: string; action: PrivacyAction; key: string } | null = null;
 
 onLoad((options) => {
   if (!IS_SANDBOX_MODE && getCurrentPlatformChannel() === 'mp-xhs' && isXhsOrderId(options?.order_id)) {
@@ -94,6 +108,11 @@ function clearOrderView() {
   currentOrder.value = null;
   canPay.value = false;
   orderMessage.value = '';
+  privacyEpoch++;
+  rightsCase.value = null;
+  privacyCases.value = [];
+  privacyMessage.value = '';
+  purgeEphemeralMediaCache();
 }
 
 onHide(clearOrderView);
@@ -190,6 +209,7 @@ async function handleRevokeShare() {
 
 async function handleSubmitDeletion(type: 'delete' | 'withdraw-consent') {
   if (rightsPending.value) return;
+  if (!IS_SANDBOX_MODE) return handleLivePrivacy(type === 'delete' ? 'delete' : 'withdraw');
   rightsPending.value = true;
   rightsCase.value = null;
   purgeEphemeralMediaCache();
@@ -212,6 +232,58 @@ async function handleSubmitDeletion(type: 'delete' | 'withdraw-consent') {
   } finally {
     rightsPending.value = false;
   }
+}
+
+function privacyStatus(status: string): string {
+  const names: Record<string, string> = { propagation_pending: '传播处理中', review_pending: '待复核',
+    awaiting_second_review: '待第二人复核', escalated: '已升级处理', completed: '已完成', denied: '已拒绝' };
+  return names[status] ?? status;
+}
+
+async function handleLivePrivacy(action: PrivacyAction) {
+  rightsPending.value = true;
+  const epoch = privacyEpoch;
+  const current = () => orderPageVisible && epoch === privacyEpoch;
+  privacyCases.value = []; privacyMessage.value = '';
+  try {
+    const request = privacyRequestForCurrentSession();
+    const identity = await request('/v1/session', { method: 'GET' }) as { session: { actorId: string; tenantId: string } };
+    if (!current()) return;
+    const owner = JSON.stringify([identity.session.tenantId, identity.session.actorId]);
+    if (privacyIntent && privacyIntent.owner !== owner) privacyIntent = null;
+    if (privacyIntent && privacyIntent.action !== action) throw new Error('PRIVACY_PREVIOUS_REQUEST_UNRESOLVED');
+    const confirmed = await new Promise<boolean>((resolve, reject) => uni.showModal({ title: '确认隐私权利请求',
+      content: action === 'delete' ? '提交将撤回你当前的同意并申请删除本人数据。下游清理和双人复核尚需处理，是否继续？'
+        : '提交将撤回你当前的同意，后续照片处理将停止。下游传播及复核状态请查看工单，是否继续？',
+      success: result => resolve(result.confirm === true), fail: reject }));
+    if (!confirmed || !current()) return;
+    if (!privacyIntent) privacyIntent = { owner, action, key: createIdempotencyKey('privacy') };
+    const result = await submitPrivacyForSelf(request, action, privacyIntent.key, current);
+    if (!current()) return;
+    privacyCases.value = [result]; privacyIntent = null;
+    purgeEphemeralMediaCache();
+    privacyMessage.value = result.status === 'completed' ? '工单已完成，请查看回执。' : '请求已提交，下游传播和复核尚未完成。';
+  } catch (error) {
+    if (current()) { privacyCases.value = []; privacyMessage.value = error instanceof Error && error.message === 'PRIVACY_PREVIOUS_REQUEST_UNRESOLVED'
+      ? '上一请求结果待确认，请刷新工单或重试原请求。' : '暂未确认处理结果。请确认已登录，刷新工单或重试同一请求。'; }
+  } finally { rightsPending.value = false; }
+}
+
+async function handleQueryPrivacy() {
+  if (IS_SANDBOX_MODE || rightsPending.value) return;
+  rightsPending.value = true;
+  const epoch = privacyEpoch;
+  const current = () => orderPageVisible && epoch === privacyEpoch;
+  privacyCases.value = []; privacyMessage.value = '';
+  try {
+    const result = await listPrivacyRequests(privacyRequestForCurrentSession(), current);
+    if (!current()) return;
+    privacyCases.value = result;
+    if (privacyIntent && result.some(item => item.requestId === privacyIntent?.key && item.requestType === privacyIntent?.action)) privacyIntent = null;
+    privacyMessage.value = result.length ? '已读取服务端工单；尚未完成的工单仍需传播或复核。' : '本次查询未返回工单；不代表未确认的请求已撤销。';
+  } catch {
+    if (current()) { privacyCases.value = []; privacyMessage.value = '暂时无法查询，请确认已登录后重试。'; }
+  } finally { rightsPending.value = false; }
 }
 </script>
 

@@ -77,3 +77,52 @@ test('privacy adapter cancels before an unsent write and refuses an unverified o
       'delete', 'rights-invalid-00001', () => true), { message: 'PRIVACY_SESSION_REQUIRED' });
   }
 });
+
+test('profile confirms self withdrawal, retries one intent, recovers truthful cases and clears hidden or switched sessions', async () => {
+  const hooks = {}, calls = []; let token = 'owner', confirm = true, fail = true, release, entered;
+  const service = loadPrivacy();
+  const api = { IS_SANDBOX_MODE: false, getCurrentPlatformChannel: () => 'mp-xhs',
+    getLatestShareId: () => '', getTrackedShare: () => null, purgeEphemeralMediaCache() {},
+    createIdempotencyKey: () => 'profile-privacy-request-0001',
+    privacyRequestForCurrentSession() {
+      const captured = token;
+      return async (path, options) => {
+        assert.equal(token, captured, 'bound session changed');
+        if (path === '/v1/session') return { session: { actorId: token, tenantId: 'tenant', roles: ['consumer'],
+          purpose: 'privacy_rights', authenticationState: 'server_verified' } };
+        calls.push({ path, options });
+        if (path === '/v1/commands' && fail) throw new Error('uncertain transport');
+        if (entered) { entered(); await new Promise(resolve => { release = resolve; }); }
+        assert.equal(token, captured, 'bound session changed');
+        return path === '/v1/commands' ? { data: { value: privacyCase(options.body.input.requestId, options.body.input.requestType) } }
+          : { data: [privacyCase('profile-privacy-request-0001', 'withdraw')] };
+      };
+    }, apiClient: { submitRightsRequest() { assert.fail('live UI called legacy demo path'); } } };
+  const ports = { vue: { defineComponent: c => c, ref: value => ({ value }) },
+    '@dcloudio/uni-app': Object.fromEntries(['onLoad','onShow','onHide','onUnload'].map(n => [n, h => { hooks[n] = h; }])),
+    '../../services/api': api, '../../services/real-privacy-rights': service, '../../utils/xhs-platform': {} };
+  const compiler = require('vue/compiler-sfc');
+  const descriptor = compiler.parse(readFileSync(new URL('../src/pages/profile/index.vue', import.meta.url), 'utf8')).descriptor;
+  const code = ts.transpileModule(compiler.compileScript(descriptor, { id: 'privacy-profile' }).content,
+    { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText;
+  const exports = {};
+  runInNewContext(code, { exports, require: path => { assert.ok(ports[path], path); return ports[path]; },
+    uni: { showModal: input => input.success({ confirm }), showToast() {} } });
+  const ui = exports.default.setup({}, { expose() {} }); hooks.onShow();
+  confirm = false; await ui.handleSubmitDeletion('withdraw-consent'); assert.equal(calls.length, 0);
+  confirm = true; await ui.handleSubmitDeletion('withdraw-consent'); assert.equal(calls.length, 1);
+  fail = false; await ui.handleSubmitDeletion('withdraw-consent'); assert.equal(calls.length, 2);
+  assert.equal(calls[0].options.body.input.requestId, calls[1].options.body.input.requestId);
+  assert.equal(ui.privacyCases.value[0].status, 'propagation_pending');
+  assert.match(ui.privacyMessage.value, /尚未完成/);
+  await ui.handleQueryPrivacy(); assert.equal(ui.privacyCases.value.length, 1);
+  for (const scenario of ['hide', 'session']) {
+    const ready = new Promise(resolve => { entered = resolve; });
+    const pending = ui.handleQueryPrivacy(); await ready;
+    if (scenario === 'hide') hooks.onHide(); else token = 'other';
+    release(); await pending; entered = null;
+    assert.equal(ui.privacyCases.value.length, 0);
+    hooks.onShow();
+  }
+  hooks.onUnload(); assert.equal(ui.privacyCases.value.length, 0);
+});
