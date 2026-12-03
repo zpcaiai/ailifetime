@@ -111,20 +111,42 @@ async function download(node) {
   }
 }
 async function save(node, signal = {cancelled: false}) {
+  const selected = node && { ...node, asset: node.asset && { ...node.asset } };
   const generation = epoch, activeSession = session.requireSession();
   if (signal.cancelled) throw new Error("MEDIA_REQUEST_CANCELLED");
   await privacy.requireAuthorization();
   assertCurrent(activeSession, generation);
   if (generation !== epoch || signal.cancelled) throw new Error("MEDIA_REQUEST_CANCELLED");
-  const path = await download(node); // Reauthorize on the server for every save, never reuse a cached preview.
+  const path = await download(selected); // Reauthorize on the server for every save, never reuse a cached preview.
   try {
     assertCurrent(activeSession, generation);
     if (generation !== epoch || signal.cancelled) throw new Error("MEDIA_REQUEST_CANCELLED");
+    await reauthorizeSave(selected);
+    assertCurrent(activeSession, generation);
+    if (signal.cancelled) throw new Error("MEDIA_REQUEST_CANCELLED");
     await call(wx.saveImageToPhotosAlbum, { filePath: path });
   } catch (error) {
     if (/auth|permission|denied/i.test(String(error && error.errMsg))) throw new Error("ALBUM_PERMISSION_REQUIRED");
     throw error instanceof Error ? error : new Error("ALBUM_SAVE_FAILED");
   } finally { if (files.has(path) && !(await remove(path))) throw new Error("TIMELINE_PRIVATE_CLEANUP_FAILED"); }
+}
+async function reauthorizeSave(node) {
+  const match = /^\/v1\/timelines\/([A-Za-z0-9][A-Za-z0-9._:-]{0,127})\/nodes\/(\d{1,3})\/image$/.exec(node.downloadPath);
+  if (!match || String(Number(match[2])) !== match[2]) throw new Error("TIMELINE_SAVE_SCOPE_CHANGED");
+  const envelope = await api.requestForPurpose(`/v1/timelines/${match[1]}`, "age_transformation", { method: "GET" });
+  const view = envelope && envelope.data;
+  if (!view || view.commandId !== match[1] || view.mediaAvailable !== true || view.reconciliationState !== "clear" ||
+      !Array.isArray(view.nodes) || view.nodes.length < 1 || view.nodes.length > 101 || view.expectedCount !== view.nodes.length ||
+      view.nodes.some(item => !item || typeof item !== "object" || !Number.isInteger(item.targetAge) || item.targetAge < 0 || item.targetAge > 100) ||
+      new Set(view.nodes.map(item => item.targetAge)).size !== view.nodes.length) throw new Error("TIMELINE_SAVE_SCOPE_CHANGED");
+  const fresh = view.nodes.find(item => item.targetAge === Number(match[2]));
+  if (!fresh || fresh.status !== "ready" || fresh.downloadPath !== node.downloadPath || fresh.commandId !== node.commandId ||
+      node.targetAge !== fresh.targetAge || typeof node.commandId !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(node.commandId) || !fresh.asset ||
+      typeof node.asset.id !== "string" || !node.asset.id || node.asset.id.length > 128 || !["image/png", "image/jpeg"].includes(node.asset.mimeType) ||
+      ![node.asset.width, node.asset.height].every(size => Number.isSafeInteger(size) && size > 0) ||
+      ["id", "sha256", "byteLength", "width", "height", "mimeType"].some(key => fresh.asset[key] !== node.asset[key])) {
+    throw new Error("TIMELINE_SAVE_SCOPE_CHANGED");
+  }
 }
 async function openAlbumSettings() {
   const activeSession = session.requireSession(), generation = epoch;
