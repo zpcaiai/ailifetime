@@ -83,6 +83,8 @@ const orderBusy = ref(false);
 const canPay = ref(false);
 const orderMessage = ref('');
 let orderPageVisible = false;
+let orderEpoch = 0;
+let orderRun: object | null = null;
 const shareRevoked = ref(false);
 const rightsCase = ref<RightsCase | null>(null);
 const rightsPending = ref(false);
@@ -106,6 +108,9 @@ onShow(() => {
 
 function clearOrderView() {
   orderPageVisible = false;
+  orderEpoch++;
+  orderRun = null;
+  orderBusy.value = false;
   currentOrder.value = null;
   canPay.value = false;
   orderMessage.value = '';
@@ -122,17 +127,22 @@ onUnload(() => {
   routedOrderId.value = null;
 });
 
-async function fetchLiveOrder(orderId: string): Promise<Order> {
+async function fetchLiveOrder(orderId: string, isCurrent: () => boolean): Promise<Order> {
+  const check = () => { if (!isCurrent()) throw new Error('ORDER_OPERATION_CANCELLED'); };
+  check();
   let order;
   try {
     order = await apiClient.getOrder(orderId);
   } catch (error) {
+    check();
     if (!(error instanceof Error) || !['MINI_PROGRAM_LOGIN_REQUIRED', 'API_HTTP_401'].includes(error.message)) throw error;
-    const session = await exchangePlatformSession((request) => apiClient.exchangeMiniProgramSession(request));
+    const session = await exchangePlatformSession((request) => { check(); return apiClient.exchangeMiniProgramSession(request); });
+    check();
     if (session?.platform !== 'mp-xhs') throw new Error('MINI_PROGRAM_LOGIN_REQUIRED');
     setAccessToken(session.access_token);
     order = await apiClient.getOrder(orderId);
   }
+  check();
   if (order?.id !== orderId || order.currency !== 'CNY' ||
       !Number.isSafeInteger(order.amount_minor) || order.amount_minor < 0) {
     throw new Error('XHS_ORDER_RESPONSE_INVALID');
@@ -148,53 +158,59 @@ function displayOrder(order: Order, allowPayment: boolean) {
 
 async function handleQueryOrder() {
   const orderId = routedOrderId.value;
-  if (orderBusy.value || (!IS_SANDBOX_MODE && !orderId)) return;
+  if (!orderPageVisible || orderBusy.value || (!IS_SANDBOX_MODE && !orderId)) return;
+  const epoch = orderEpoch, run = {};
+  orderRun = run;
+  const current = () => orderPageVisible && epoch === orderEpoch && orderRun === run && routedOrderId.value === orderId;
   orderBusy.value = true;
   orderMessage.value = '';
   try {
-    const order = orderId ? await fetchLiveOrder(orderId) : await apiClient.getOrder(getLatestOrderId());
-    if (orderPageVisible && routedOrderId.value === orderId) displayOrder(order, Boolean(orderId));
+    const order = orderId ? await fetchLiveOrder(orderId, current) : await apiClient.getOrder(getLatestOrderId());
+    if (current()) displayOrder(order, Boolean(orderId));
   } catch {
-    if (orderPageVisible && routedOrderId.value === orderId) {
+    if (current()) {
       currentOrder.value = null;
       canPay.value = false;
       orderMessage.value = '暂时无法查询订单';
     }
   } finally {
-    orderBusy.value = false;
+    if (orderRun === run) { orderRun = null; orderBusy.value = false; }
   }
 }
 
 async function handlePayOrder() {
   const orderId = routedOrderId.value;
-  if (IS_SANDBOX_MODE || !orderId || !canPay.value || orderBusy.value) return;
+  if (!orderPageVisible || IS_SANDBOX_MODE || !orderId || !canPay.value || orderBusy.value) return;
+  const epoch = orderEpoch, run = {};
+  orderRun = run;
+  const current = () => orderPageVisible && epoch === orderEpoch && orderRun === run && routedOrderId.value === orderId;
   orderBusy.value = true;
   canPay.value = false;
   orderMessage.value = '';
   let cashierRequested = false;
   try {
-    const order = await fetchLiveOrder(orderId);
-    if (!orderPageVisible || routedOrderId.value !== orderId) return;
+    const order = await fetchLiveOrder(orderId, current);
+    if (!current()) return;
     if (order.state !== 'awaiting-payment') {
       displayOrder(order, false);
       return;
     }
     const outcome = await requestXhsCustomPayment(order);
     cashierRequested = true;
-    if (routedOrderId.value !== orderId) return;
-    const reconciled = await fetchLiveOrder(orderId);
-    if (orderPageVisible && routedOrderId.value === orderId) {
+    if (!current()) return;
+    const reconciled = await fetchLiveOrder(orderId, current);
+    if (current()) {
       displayOrder(reconciled, outcome === 'cancelled');
       if (reconciled.state === 'awaiting-payment') {
         orderMessage.value = outcome === 'cancelled' ? '支付已取消' : '订单状态待确认，请稍后刷新';
       }
     }
   } catch {
-    if (orderPageVisible && routedOrderId.value === orderId) {
+    if (current()) {
       orderMessage.value = cashierRequested ? '订单状态待确认，请稍后刷新' : '暂时无法继续支付，请刷新订单';
     }
   } finally {
-    orderBusy.value = false;
+    if (orderRun === run) { orderRun = null; orderBusy.value = false; }
   }
 }
 
