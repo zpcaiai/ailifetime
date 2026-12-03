@@ -99,11 +99,13 @@ export class ElmPayPhotoPayments {
       return_route_id: this.config.returnRouteId, payment_method: "wechat",
     } });
     if (result.status !== "OPEN" || !uuid(result.checkout_session_id) || !uuid(result.payment_intent_id) ||
-        !instant(result.expires_at) || typeof result.checkout_url !== "string" || result.checkout_url.length > 2048) throw unavailable();
+        !instant(result.expires_at) || Date.parse(result.expires_at) <= Date.now() ||
+        typeof result.checkout_url !== "string" || result.checkout_url.length > 2048) throw unavailable();
     let url: URL;
     try { url = new URL(result.checkout_url); } catch { throw unavailable(); }
     const fragment = new URLSearchParams(url.hash.slice(1));
     if (url.origin !== this.checkoutOrigin || url.username || url.password ||
+        fragment.getAll("session").length !== 1 || fragment.getAll("token").length !== 1 ||
         fragment.get("session") !== result.checkout_session_id || !fragment.get("token")) throw unavailable();
     return {
       schemaVersion: "ltm.photo-checkout.v1", checkoutId: input.purchaseId, orderId: result.payment_intent_id,
