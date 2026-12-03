@@ -31,3 +31,33 @@ test('native bound-purpose requests retain their original identity between steps
   await assert.rejects(active, /TOKEN_EXPIRED/); assert.equal(f.cleared, 1);
   assert.throws(() => f.api.boundRequestForPurpose('marketing'), /UNSUPPORTED_EXPLICIT_PURPOSE/);
 });
+
+test('actual HTTP and file upload never sends a chunk or completion under a replacement session', async () => {
+  const [{ createServer }, { once }, fs, { tmpdir }, { join }] = await Promise.all([
+    import('node:http'), import('node:events'), import('node:fs'), import('node:os'), import('node:path')]);
+  const directory = fs.mkdtempSync(join(tmpdir(), 'session-upload-')), path = join(directory, 'synthetic.jpg');
+  fs.writeFileSync(path, Buffer.from([1, 2, 3, 4])); const calls = [];
+  const server = createServer(async (req, res) => {
+    for await (const ignored of req) assert.ok(ignored.length > 0);
+    calls.push({ path: req.url, token: req.headers.authorization });
+    res.setHeader('Content-Type', 'application/json');
+    res.end(JSON.stringify(req.url === '/v1/uploads' ? { uploadId: 'owned-upload', nextOffset: 0 } : { nextOffset: 4 }));
+  }); server.listen(0, '127.0.0.1'); await once(server, 'listening');
+  try {
+    const f = transport({ base: 'http://127.0.0.1:' + server.address().port,
+      request(input) { fetch(input.url, { method: input.method, headers: input.header,
+        body: input.data instanceof ArrayBuffer ? Buffer.from(input.data) : JSON.stringify(input.data) })
+        .then(async res => input.success({ statusCode: res.status, data: await res.json() })).catch(input.fail); } });
+    f.wx.getFileSystemManager = () => ({ readFile(input) {
+      const bytes = fs.readFileSync(input.filePath).subarray(input.position, input.position + input.length);
+      f.switch(); input.success({ data: Uint8Array.from(bytes).buffer });
+    } });
+    const sha = { exports: {} }, upload = { exports: {} };
+    runInNewContext(readFileSync(new URL('../miniprogram/services/sha256.js', import.meta.url), 'utf8'), { module: sha, ArrayBuffer, Uint8Array });
+    runInNewContext(readFileSync(new URL('../miniprogram/services/upload.js', import.meta.url), 'utf8'), {
+      module: upload, require: name => name === './api' ? f.api : sha.exports, wx: f.wx, ArrayBuffer, Uint8Array, Error });
+    await assert.rejects(upload.exports.resumableUpload({ path, size: 4, digest: 'a'.repeat(64), digestAlgorithm: 'sha256' }, () => {}), /SESSION_CHANGED/);
+    assert.deepEqual(calls, [{ path: '/v1/uploads', token: 'Bearer synthetic-owner-token-00001' }]);
+    assert.equal(f.current.actorId, 'other'); assert.equal(f.cleared, 0);
+  } finally { await new Promise(resolve => server.close(resolve)); fs.rmSync(directory, { recursive: true, force: true }); }
+});

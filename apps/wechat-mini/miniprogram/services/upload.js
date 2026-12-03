@@ -23,7 +23,8 @@ async function sanitize(path) {
 
 async function resumableUpload(file, onProgress, signal = { cancelled: false }) {
   if (signal.cancelled) throw new Error("UPLOAD_CANCELLED");
-  const created = await api.requestForPurpose("/v1/uploads", "age_transformation", {
+  const request = api.boundRequestForPurpose("age_transformation");
+  const created = await request("/v1/uploads", {
     data: {
       fileSize: file.size,
       fileDigest: file.digest,
@@ -38,15 +39,15 @@ async function resumableUpload(file, onProgress, signal = { cancelled: false }) 
   const filesystem = wx.getFileSystemManager();
   while (offset < file.size) {
     if (signal.cancelled) {
-      await api.requestForPurpose(`/v1/uploads/${encodeURIComponent(created.uploadId)}/cancel`, "age_transformation", { data: {}, headers: { "Idempotency-Key": api.idempotencyKey("upload-cancel") } });
+      await request(`/v1/uploads/${encodeURIComponent(created.uploadId)}/cancel`, { data: {}, headers: { "Idempotency-Key": api.idempotencyKey("upload-cancel") } });
       throw new Error("UPLOAD_CANCELLED");
     }
     const length = Math.min(CHUNK_BYTES, file.size - offset);
-    const bytes = await readChunk(filesystem, file.path, offset, length).catch(async error => { await checkCancelled(created.uploadId, signal); throw error; });
-    await checkCancelled(created.uploadId, signal);
+    const bytes = await readChunk(filesystem, file.path, offset, length).catch(async error => { await checkCancelled(created.uploadId, signal, request); throw error; });
+    await checkCancelled(created.uploadId, signal, request);
     const chunkDigest = createSha256();
     chunkDigest.update(new Uint8Array(bytes));
-    const result = await api.requestForPurpose(`/v1/uploads/${encodeURIComponent(created.uploadId)}/chunks`, "age_transformation", {
+    const result = await request(`/v1/uploads/${encodeURIComponent(created.uploadId)}/chunks`, {
       data: bytes,
       headers: {
         "Content-Type": "application/octet-stream",
@@ -60,15 +61,15 @@ async function resumableUpload(file, onProgress, signal = { cancelled: false }) 
     offset = result.nextOffset;
     onProgress(Math.floor(offset * 100 / file.size));
   }
-  await checkCancelled(created.uploadId, signal);
-  return api.requestForPurpose(`/v1/uploads/${encodeURIComponent(created.uploadId)}/complete`, "age_transformation", {
+  await checkCancelled(created.uploadId, signal, request);
+  return request(`/v1/uploads/${encodeURIComponent(created.uploadId)}/complete`, {
     data: { fileDigest: file.digest, digestAlgorithm: file.digestAlgorithm },
     headers: { "Idempotency-Key": `${created.uploadId}-complete` },
   });
 }
-async function checkCancelled(uploadId, signal) {
+async function checkCancelled(uploadId, signal, request) {
   if (!signal.cancelled) return;
-  await api.requestForPurpose(`/v1/uploads/${encodeURIComponent(uploadId)}/cancel`, "age_transformation", { data: {}, headers: { "Idempotency-Key": api.idempotencyKey("upload-cancel") } });
+  await request(`/v1/uploads/${encodeURIComponent(uploadId)}/cancel`, { data: {}, headers: { "Idempotency-Key": api.idempotencyKey("upload-cancel") } });
   throw new Error("UPLOAD_CANCELLED");
 }
 
