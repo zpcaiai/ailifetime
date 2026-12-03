@@ -60,7 +60,7 @@ Page({
     this.cancellation = cancellation;
     this.setData({ busy: true, progress: 0, error: "" });
     try {
-      const result = await upload.resumableUpload(this.file, (progress) => { if (this.current(epoch, owner)) this.setData({ progress }); }, cancellation);
+      const result = await upload.resumableUpload(this.file, (progress) => { if (this.current(epoch, owner) && !cancellation.cancelled) this.setData({ progress }); }, cancellation);
       if (!this.current(epoch, owner) || cancellation.cancelled) return;
       if (!result || typeof result.assetId !== "string") throw new Error("UPLOAD_COMPLETION_INVALID");
       const assetId = result.assetId;

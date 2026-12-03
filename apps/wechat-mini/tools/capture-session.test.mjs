@@ -51,3 +51,10 @@ test('capture requires a current session and preserves the same-session successf
     assert.equal(g.navigations.length, 1); assert.match(g.navigations[0], /assetId=safe-asset/); assert.equal(g.page.file, null);
   } finally { g.cleanup(); }
 });
+test('visible cancellation rejects late upload progress and never navigates on a late completion', async () => {
+  const f = fixture();
+  try { await f.page.choose(); const pending = f.page.upload(); f.progress(50); f.page.cancel(); f.progress(100);
+    const observed = f.page.data.progress; f.complete(); await pending;
+    assert.equal(observed, 50); assert.equal(f.navigations.length, 0); assert.equal(f.page.data.busy, false);
+  } finally { f.cleanup(); }
+});
