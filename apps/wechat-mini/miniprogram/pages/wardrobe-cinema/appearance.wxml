@@ -1,0 +1,41 @@
+<!-- Kept identical in both wardrobe subpackages; tested by opposite-template.test.mjs. -->
+<template name="appearance-heading">
+  <view class="page-header wardrobe-heading"><view class="wardrobe-eyebrow">人生时光机 · 衣着篇</view><view class="page-title">{{creationMode === 'opposite' ? '异性版自己' : '一生衣橱'}}</view><view class="wardrobe-subtitle">{{creationMode === 'opposite' ? '换一种模样，依然认得自己。' : '岁月有迹，衣着有新。'}}</view><view class="muted">{{creationMode === 'opposite' ? '选一个发型，再从衣橱系列里挑喜欢的服装。' : '为这张照片选一个系列，收下整套新衣着。'}}</view><view class="wardrobe-count">{{priceSeries}} / 系列 · {{creationMode === 'opposite' ? '可选择系列内款式，系列总价不变' : '包含全部可用款式'}}</view></view>
+  <view class="card" wx:if="{{context}}">
+    <view class="section-title">创作方式</view>
+    <view class="series-options"><button class="series-option {{creationMode === 'wardrobe' ? 'active' : ''}}" data-mode="wardrobe" bindtap="chooseMode" disabled="{{busy}}">普通换装</button><button class="series-option {{creationMode === 'opposite' ? 'active' : ''}}" data-mode="opposite" bindtap="chooseMode" disabled="{{busy || !context.oppositeSelf.available}}">异性版自己</button></view>
+    <view class="field-hint" wx:if="{{!context.oppositeSelf.available}}">异性版创作请使用本人的单人成年照片。</view>
+    <block wx:if="{{creationMode === 'opposite'}}">
+      <view class="section-title">原照中的性别呈现</view><view class="field-hint">由你确认，仅用于这次 AI 创作。</view>
+      <view class="series-options"><button class="series-option {{sourceGender === 'male' ? 'active' : ''}}" data-gender="male" bindtap="chooseSourceGender" disabled="{{busy}}">男性 → 女性版</button><button class="series-option {{sourceGender === 'female' ? 'active' : ''}}" data-gender="female" bindtap="chooseSourceGender" disabled="{{busy}}">女性 → 男性版</button></view>
+      <view class="section-title">选择发型</view><view class="series-options"><button wx:for="{{hairstyles}}" wx:key="id" class="series-option {{hairstyleId === item.id ? 'active' : ''}}" data-hair="{{item.id}}" bindtap="chooseHairstyle" disabled="{{busy}}">{{item.label}}</button></view>
+    </block>
+  </view>
+</template>
+<template name="appearance-outfits">
+    <view wx:if="{{creationMode === 'opposite'}}">
+      <view class="section-title">选择要生成的服装</view>
+      <view class="field-hint">每款已选服装生成一张，均使用所选发型；预览翻页不会改变选择。</view>
+      <view class="outfit-options"><button wx:for="{{bundleStyles}}" wx:key="id" class="series-option {{item.selected ? 'active' : ''}}" data-style="{{item.id}}" bindtap="toggleOutfit" disabled="{{busy}}" aria-label="{{item.label}}，{{item.selected ? '已选' : '未选'}}">{{item.selected ? '✓ ' : ''}}{{item.label}}</button></view>
+      <view class="field-hint">{{oppositeDisclosure}}</view>
+    </view>
+</template>
+<template name="appearance-actions">
+    <checkbox-group class="consent-panel" bindchange="consentChanged"><label class="row"><checkbox value="accepted" color="#26384a" checked="{{accepted}}" disabled="{{busy}}" /><text>{{creationMode === 'opposite' ? '我已阅读并同意异性形象创作与本原照换装用途，允许调整性别呈现、发型和衣着，不含公开分享，可单独撤回。' : '我同意对本原照衍生的年龄照片换装，不含公开分享。可单独撤回；对方需要本人确认。'}}</text></label></checkbox-group>
+    <button class="button" disabled="{{busy || !accepted || !sourcePath || !generationCount || (creationMode === 'opposite' && !sourceGender)}}" bindtap="submit">{{busy ? '正在核对订单' : purchaseId ? '继续这套订单（不重复付款）' : creationMode === 'opposite' ? priceSeries + ' · 一键生成异性版自己 · ' + generationCount + ' 张' : priceSeries + ' · 生成整套 ' + generationCount + ' 张'}}</button>
+    <view class="field-hint">{{creationMode === 'opposite' ? '每款已选服装生成一张，均使用你选择的发型。' : '本系列所有适合当前年龄与人数的款式各生成一张。'}}原年龄照片与时间轴会保留。</view>
+    <button class="button ghost" wx:if="{{people.length}}" disabled="{{busy}}" bindtap="revoke">{{creationMode === 'opposite' ? '撤回我的异性形象授权' : '撤回我对本原照的换装授权'}}</button>
+</template>
+<template name="appearance-results">
+  <view class="card" wx:if="{{seriesPurchase}}">
+    <view class="section-head"><view class="section-title">{{seriesPurchase.oppositeSelf ? '异性版自己 · ' : ''}}{{seriesPurchase.seriesTitle}}</view><text class="tag">{{seriesPurchase.readyCount}} / {{seriesPurchase.expectedCount}} 张就绪</text></view>
+    <view class="muted">整套总价 {{priceSeries}} · 本页已保存 {{seriesSaved}} / {{seriesPurchase.expectedCount}} 张</view>
+    <view class="person-outfit" wx:for="{{seriesItems}}" wx:key="itemId">
+      <view class="section-title">{{item.title}}</view><image wx:if="{{item.localPath}}" class="wardrobe-photo" src="{{item.localPath}}" mode="aspectFit" aria-label="{{item.title}}换装结果，AI生成照片" />
+      <button class="button secondary" wx:if="{{item.status === 'ready'}}" data-item="{{item.itemId}}" bindtap="saveSeries" disabled="{{busy}}">保存这款原图</button>
+      <button class="button secondary" wx:elif="{{item.canRetry}}" data-item="{{item.itemId}}" bindtap="retrySeries" disabled="{{busy}}">恢复这款（不另收费）</button>
+      <view class="muted" wx:else>{{item.status === 'awaiting_payment' ? '等待付款确认' : item.status === 'unsubmitted' ? '等待继续提交，可使用上方按钮恢复整套订单' : item.status === 'pending' || item.status === 'retrying' ? '正在制作，可以稍后从订单回来查看' : '这款需要核对，暂不重复生成'}}</view>
+    </view>
+    <button class="button" wx:if="{{seriesPurchase.readyCount}}" bindtap="saveSeries" disabled="{{busy}}">保存所有就绪原图</button>
+  </view>
+</template>

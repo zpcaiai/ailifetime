@@ -6,7 +6,37 @@ import { readFile,stat,access } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import { generateKeyPairSync } from 'node:crypto';
 import { signConsentPolicyCatalog } from '@ltm/core';
-import { createVercelHandler,materializeVercelConfiguration } from '../dist/vercel-handler.js';
+import { createVercelHandler,materializeVercelConfiguration,loadVercelStartupConfiguration,vercelRuntimeEnvironment } from '../dist/vercel-handler.js';
+
+test('startup configuration forwards diagnostics in both profiles while preview isolation still precedes loading', () => {
+  const configured = {
+    VERCEL_ENV: 'preview', LTM_VERCEL_PREVIEW_PROFILE: 'staging', LTM_AUTH_MODE: 'oidc',
+    DATABASE_URL: 'postgresql://prod:fixture@db.example.test/prod?sslmode=verify-full',
+    LTM_MINIAPP_PREVIEW_DATABASE_URL: 'postgresql://preview:fixture@db.example.test/preview?sslmode=verify-full',
+    LTM_MINIAPP_PREVIEW_PHOTO_S3_ENDPOINT: 'https://preview-objects.example.test',
+    LTM_MINIAPP_PREVIEW_PHOTO_S3_REGION: 'ap-southeast-1',
+    LTM_MINIAPP_PREVIEW_PHOTO_S3_BUCKET: 'preview',
+    LTM_MINIAPP_PREVIEW_PHOTO_S3_ACCESS_KEY_ID: 'fixture',
+    LTM_MINIAPP_PREVIEW_PHOTO_S3_SECRET_ACCESS_KEY: 'fixture',
+    LTM_WECHAT_IDENTITY_BROKER_URL: 'https://identity.example.test',
+    LTM_WECHAT_PLATFORM_BROKER_URL: 'https://platform.example.test',
+    LTM_UPLOAD_BROKER_URL: 'https://upload.example.test',
+    LTM_EVIDENCE_PRIVATE_KEY: 'forbidden-fixture',
+  };
+  for (const VERCEL_ENV of ['preview', 'production']) {
+    const original = { ...configured, VERCEL_ENV }, stages = [];
+    const env = vercelRuntimeEnvironment(original);
+    assert.throws(() => loadVercelStartupConfiguration(env, process.cwd(), original,
+      undefined, stage => stages.push(stage)), /forbidden in the API verifier/);
+    assert.deepEqual(stages, ['evidence_trust']);
+    assert.equal(env.APP_ENV, VERCEL_ENV === 'preview' ? 'staging' : 'production');
+  }
+  const stages = [], env = vercelRuntimeEnvironment(configured);
+  env.DATABASE_URL = configured.DATABASE_URL;
+  assert.throws(() => loadVercelStartupConfiguration(env, process.cwd(), configured,
+    undefined, stage => stages.push(stage)), /STAGING_PREVIEW_CONFIGURATION_INVALID/);
+  assert.deepEqual(stages, []);
+});
 
 test('Vercel materializes exact bounded documents and credentials into owner-only files and removes them on close',async()=>{
  const env={LTM_UPLOAD_BROKER_TOKEN:'synthetic-broker',LTM_PHOTO_SCORER_TOKEN:'synthetic-scorer',

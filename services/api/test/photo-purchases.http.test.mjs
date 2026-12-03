@@ -133,9 +133,9 @@ test('HTTP whole wardrobe series submits every eligible style for one 1990 total
   try{
     const input={sku:'wardrobe-series',sourceRootCommandId:'root',targetAge:37,seriesId:'east'};
     assert.equal((await s.request('/v1/photo-purchases',{...input,styleIds:['east-pankou-v1']})).status,422);
-    const p=(await s.request('/v1/photo-purchases',input)).body.data,prefix='/v1/photo-purchases/'+p.purchaseId;assert.equal(p.amountMinor,1990);assert.equal(p.priceVersion,'photo-retail-cny.v4');assert.equal(p.expectedCount,4);assert.equal(p.sourceRootCommandId,'root');
+    const p=(await s.request('/v1/photo-purchases',input)).body.data,prefix='/v1/photo-purchases/'+p.purchaseId;assert.equal(p.amountMinor,1990);assert.equal(p.priceVersion,'photo-retail-cny.v4');assert.equal(p.expectedCount,9);assert.equal(p.sourceRootCommandId,'root');
     assert.equal((await s.request('/v1/timelines/root/nodes/37/wardrobe',{selections:[{participantId:'user',styleId:'east-pankou-v1'}]})).status,403);
-    const checkout=await s.request(prefix+'/checkout',{});assert.equal(checkout.body.data.checkout.amountMinor,1990);s.payment.state='paid';const result=await s.request(prefix+'/fulfill',{});assert.equal(result.status,200);assert.equal(result.body.data.items.length,4);assert.equal(new Set(result.body.data.items.map(i=>i.commandId)).size,4);assert.equal(result.body.data.amountMinor,1990);
+    const checkout=await s.request(prefix+'/checkout',{});assert.equal(checkout.body.data.checkout.amountMinor,1990);s.payment.state='paid';const result=await s.request(prefix+'/fulfill',{});assert.equal(result.status,200);assert.equal(result.body.data.items.length,9);assert.equal(new Set(result.body.data.items.map(i=>i.commandId)).size,9);assert.equal(result.body.data.amountMinor,1990);
   }finally{await s.close();f.runtime.close();await rm(dir,{recursive:true,force:true});}
 });
 

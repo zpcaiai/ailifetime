@@ -1,5 +1,5 @@
 import { DomainError } from "@ltm/core";
-import { WARDROBE_STYLES } from "@ltm/capabilities";
+import { wardrobeStylesForCatalog } from "@ltm/capabilities";
 
 export const PHOTO_PRICE_VERSION = "photo-retail-cny.v4";
 const PHOTO_TIER_PRICE_VERSION = "photo-retail-cny.v3";
@@ -45,14 +45,14 @@ export function agePhotoProduct(profile: unknown, ages: unknown, imageQuality: u
   return { ...photoProduct(sku), targetAges: [...ages] as number[] };
 }
 
-export function wardrobeSeriesProduct(seriesId: unknown, targetAge: unknown, people: unknown) {
+export function wardrobeSeriesProduct(seriesId: unknown, targetAge: unknown, people: unknown, catalogVersion: unknown = "lifetime-wardrobe.v3") {
   if (typeof seriesId !== "string" || !Number.isInteger(targetAge) || Number(targetAge) < 0 || Number(targetAge) > 100 || (people !== 1 && people !== 2)) {
     throw new DomainError("VALIDATION_FAILED", "wardrobe series requires a valid age and one or two participants");
   }
-  const series = WARDROBE_STYLES.filter(style => style.seriesId === seriesId);
+  const series = wardrobeStylesForCatalog(catalogVersion).filter(style => style.seriesId === seriesId);
   if (!series.length) throw new DomainError("VALIDATION_FAILED", "unknown wardrobe series");
   const eligible = series.filter(style => Number(targetAge) >= (style.minAge ?? 0) && Number(targetAge) <= (style.maxAge ?? 100) && people >= (style.minPeople ?? 1));
   if (!eligible.length) throw new DomainError("VERSION_CONFLICT", "this series has no eligible styles for this age and participant count");
-  return { ...photoProduct("wardrobe-series"), seriesId, seriesTitle: series[0]!.seriesLabel!, targetAge: targetAge as number,
+  return { ...photoProduct("wardrobe-series"), catalogVersion: catalogVersion as string, seriesId, seriesTitle: series[0]!.seriesLabel!, targetAge: targetAge as number,
     imageCount: eligible.length, styleIds: eligible.map(style => style.id), styles: eligible.map(style => ({ id: style.id, title: style.label })) };
 }

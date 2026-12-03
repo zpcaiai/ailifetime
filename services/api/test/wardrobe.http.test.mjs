@@ -20,9 +20,40 @@ for(const couple of [false,true])test(`actual operator wardrobe HTTP ${couple?'c
   try{
     let base=await start();assert.equal((await fetch(base+path)).status,401);
     const context=(await(await fetch(base+path,{headers})).json()).data;assert.equal(context.participants.length,couple?2:1);assert.equal(context.targetAge,37);assert.equal(context.participants.every(p=>!p.authorized),true);
-    assert.equal(context.catalogVersion,'lifetime-wardrobe.v1');assert.equal(context.styles.length,34);
-    assert.equal(context.styles.filter(s=>!s.legacy).length,31);assert.equal(new Set(context.styles.filter(s=>!s.legacy).map(s=>s.seriesId)).size,8);
+    assert.equal(context.catalogVersion,'lifetime-wardrobe.v3');assert.equal(context.styles.length,219);
+    assert.equal(context.styles.filter(s=>!s.legacy).length,216);assert.equal(new Set(context.styles.filter(s=>!s.legacy).map(s=>s.seriesId)).size,24);
+    const displayable = context.styles.filter(style => !style.legacy);
+    for (const style of displayable) {
+      const details = style.description.split(" · ");
+      assert.equal(details.length, 3, style.id);
+      assert.ok(details.every(detail => detail.length > 1), style.id);
+      assert.equal(new Set(details).size, 3, style.id);
+    }
+    assert.equal(new Set(displayable.slice(0, 31).map(style => style.description)).size, 31);
+    assert.equal(displayable.find(style => style.id === "east-pankou-v1").description, "哑光棉布 · 中式小立领 · 细盘扣");
+    assert.match(displayable.find(style => style.id === "winter-puffer-v1").description, /分段绗缝/u);
+    assert.ok(context.styles.filter(style => style.legacy).every(style => style.description === style.label));
+    assert.equal(context.series.length,24);assert.equal(new Set(context.series.map(s=>s.category)).size,6);
+    for(const group of context.series){assert.ok(group.tagline.length>8);assert.equal(group.palette.length,3);assert.ok(context.styles.some(s=>s.seriesId===group.id));}
+    assert.equal(context.styles.find(s=>s.id==='baby-milk-v1').available,false);assert.equal(context.styles.find(s=>s.id==='storybook-forest-v1').available,false);
+    assert.equal(context.styles.find(s=>s.id==='french-tweed-v1').available,true);assert.match(context.styles.find(s=>s.id==='french-tweed-v1').description,/软呢/);
     for(const s of context.styles)assert.equal(s.available,37>=s.minAge&&37<=s.maxAge&&(couple?2:1)>=s.minPeople);
+    const royalResponse = await fetch(base+path+'?catalogVersion=lifetime-wardrobe.v4',{headers});
+    assert.equal(royalResponse.status,200);
+    const royal = (await royalResponse.json()).data;
+    assert.equal(royal.catalogVersion,'lifetime-wardrobe.v4');
+    assert.equal(royal.series.length,26);
+    assert.equal(royal.styles.filter(style=>!style.legacy).length,234);
+    assert.equal(new Set(royal.series.map(group=>group.category)).size,2);
+    assert.ok(royal.styles.filter(style=>!style.legacy).every(style=>style.id.startsWith('royal-')&&style.available));
+    const cinemaResponse = await fetch(base+path+'?catalogVersion=lifetime-wardrobe.v5',{headers});
+    assert.equal(cinemaResponse.status,200);
+    const cinema = (await cinemaResponse.json()).data;
+    assert.equal(cinema.catalogVersion,'lifetime-wardrobe.v5');
+    assert.equal(cinema.series.length,12);
+    assert.equal(cinema.styles.filter(style=>!style.legacy).length,108);
+    for(const category of ['women','men'])assert.equal(cinema.series.filter(group=>group.category===category).length,6);
+    assert.equal((await fetch(base+path+'?catalogVersion=future',{headers})).status,422);
     assert.equal((await request(base,{selections:f.edit.selections})).status,409);
     for(const participantId of f.participantIds){
       const data={command:'consent.grant',input:{id:'wardrobe-self-'+participantId,participantId,grantorCapacity:'self',purpose:'age_transformation',scope:{resource:'media.asset:source',actions:['wardrobe']},policyVersion:'wardrobe-edit-consent-v1'}};
@@ -31,7 +62,7 @@ for(const couple of [false,true])test(`actual operator wardrobe HTTP ${couple?'c
       const stored=f.runtime.listConsents({...f.actor,actorId:participantId}).find(c=>c.scope.actions.includes('wardrobe'));assert.match(stored.policyCatalogSha256,/^[a-f0-9]{64}$/);assert.equal(stored.policyVersion,'wardrobe-edit-consent-v1');
     }
     for(const [index,body] of [{selections:f.edit.selections,sourceAssetId:'attacker'},{selections:f.edit.selections.map(s=>({...s,styleId:'unknown'}))},{selections:[]},{selections:[{participantId:'stranger',styleId:'formal'}]}].entries())assert.equal((await request(base,body,'invalid-'+index)).status,422);
-    for(const id of ['wedding-anniversary-v1','milestone-retirement-v1',...(!couple?['together-knit-v1','newyear-pair-v1']:[])])assert.equal((await request(base,{selections:f.edit.selections.map(s=>({...s,styleId:id}))},'ineligible-'+id)).status,422);
+    for(const id of ['wedding-anniversary-v1','milestone-retirement-v1','heritage-cashmere-v1','baby-milk-v1','storybook-forest-v1',...(!couple?['together-knit-v1','newyear-pair-v1']:[])])assert.equal((await request(base,{selections:f.edit.selections.map(s=>({...s,styleId:id}))},'ineligible-'+id)).status,422);
     const selections=couple?f.edit.selections:f.edit.selections.map(s=>({...s,styleId:'east-pankou-v1'}));
     let response=await request(base,{selections});assert.equal(response.status,200);const job=(await response.json()).data.commandId;
     assert.equal((await(await request(base,{selections})).json()).data.commandId,job);

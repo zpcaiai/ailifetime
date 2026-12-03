@@ -6,6 +6,26 @@ info:
 servers:
   - url: http://127.0.0.1:8080
 paths:
+  /v1/photo-purchases:
+    post:
+      operationId: createPhotoPurchase
+      description: Creates an owned server-priced photo quote. Opposite-self wardrobe orders require current wardrobe and separate opposite_self consent, the account owner's single adult portrait, a closed source/target gender presentation and hairstyle selection, and optionally a nonempty subset of eligible styles in one series. Selecting fewer styles does not reduce the fixed series price. All selections are bound to the paid scope and durable idempotency key. Payment confirmation and existing fulfillment are required before generation; creating a quote is not generation or accepted delivery. Existing age photo orders remain supported.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - $ref: "#/components/parameters/Purpose"
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              oneOf:
+                - $ref: "#/components/schemas/WardrobeSeriesPurchaseInput"
+                - $ref: "#/components/schemas/AgePhotoPurchaseInput"
+      responses:
+        "201":
+          description: Durable quote projection with server amountMinor, expectedCount, scopeSha256, items, and for opposite-self orders oppositeSelf and selectedStyleIds. Appearance and outfit subset survive checkout, retries and account-owned order recovery. No client-supplied price is accepted.
+        default: { $ref: "#/components/responses/Error" }
   /v1/quality/reviews:
     get:
       operationId: listPhotoQualityReviews
@@ -241,9 +261,13 @@ paths:
         schema: { type: integer, minimum: 0, maximum: 100 }
     get:
       operationId: getWardrobeContext
-      description: Owned, accepted generated age photo only. Returns ordered people, current separate wardrobe consent flags and an age-appropriate closed catalog. This is not model execution.
+      description: Owned, accepted generated age photo only. Returns ordered people, wardrobe consent flags and the requested age-appropriate catalog. Use v5 for cinema costumes, v4 for royal costumes and v3 for earlier styles.
       security:
         - bearerAuth: []
+      parameters:
+        - name: catalogVersion
+          in: query
+          schema: { $ref: "#/components/schemas/WardrobeDiscoveryVersion" }
       responses:
         "200":
           description: Context for a separate wardrobe-edit copy.
@@ -253,7 +277,7 @@ paths:
         default: { $ref: "#/components/responses/Error" }
     post:
       operationId: createWardrobeEdit
-      description: Creates a B14 wardrobe-edit-v1 request. Source bytes, original/root command, age and people are server-derived; each person must separately grant action wardrobe under wardrobe-edit-consent-v1. Existing age/transform consent alone is insufficient. Caller cannot provide source URLs, arbitrary prompts, quality claims or prices. Original age photo remains unchanged. No model is run by this HTTP handler.
+      description: Operator-only B14 wardrobe-edit-v1 request; consumers use photo purchases. Source bytes, original/root command, age and people are server-derived; each person must separately grant action wardrobe under wardrobe-edit-consent-v1. Optional oppositeSelf is restricted to the account owner's single adult portrait and additionally requires opposite_self under opposite-self-consent-v1. Existing age/transform or wardrobe consent alone cannot authorize appearance transformation. Caller cannot provide source URLs, arbitrary prompts, quality claims or prices. Original age photo remains unchanged. No model is run by this HTTP handler.
       security:
         - bearerAuth: []
       parameters:
@@ -279,6 +303,7 @@ paths:
                     properties:
                       participantId: { type: string, pattern: '^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$' }
                       styleId: { $ref: "#/components/schemas/WardrobeStyleId" }
+                      oppositeSelf: { $ref: "#/components/schemas/OppositeSelfSelection" }
       responses:
         "200":
           description: Durable command receipt, not an accepted output. Results, bounded retry and original-byte download use the existing timeline paths with the returned commandId.
@@ -948,6 +973,72 @@ components:
         maxLength: 256
         pattern: '^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}$'
   schemas:
+    OppositeSelfHairstyleId:
+      type: string
+      enum: [natural-short-v1, side-part-v1, bob-v1, shoulder-v1, long-straight-v1, soft-waves-v1]
+    OppositeSelfSelection:
+      type: object
+      additionalProperties: false
+      required: [sourceGender, targetGender, hairstyleId]
+      description: User-declared presentation for an AI artistic variation, not inferred gender identity. Direction must be opposite. Used only for a single adult self portrait.
+      properties:
+        sourceGender: { enum: [male, female] }
+        targetGender: { enum: [male, female] }
+        hairstyleId: { $ref: "#/components/schemas/OppositeSelfHairstyleId" }
+      oneOf:
+        - properties:
+            sourceGender: { const: male }
+            targetGender: { const: female }
+        - properties:
+            sourceGender: { const: female }
+            targetGender: { const: male }
+    WardrobeSeriesPurchaseInput:
+      type: object
+      additionalProperties: false
+      required: [sku, sourceRootCommandId, targetAge, seriesId]
+      properties:
+        sku: { const: wardrobe-series }
+        sourceRootCommandId: { type: string, pattern: '^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$' }
+        targetAge: { type: integer, minimum: 0, maximum: 100 }
+        catalogVersion: { $ref: "#/components/schemas/WardrobeDiscoveryVersion" }
+        seriesId: { type: string, maxLength: 48, pattern: '^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$' }
+        oppositeSelf: { $ref: "#/components/schemas/OppositeSelfSelection" }
+        styleIds:
+          type: array
+          minItems: 1
+          maxItems: 9
+          uniqueItems: true
+          description: Optional subset in opposite-self mode only. Must belong to the selected series and be eligible for the portrait. Omission selects all eligible styles. Fixed series price remains unchanged.
+          items: { $ref: "#/components/schemas/WardrobeStyleId" }
+      dependentRequired:
+        styleIds: [oppositeSelf]
+      allOf:
+        - if: { required: [oppositeSelf] }
+          then:
+            properties:
+              targetAge: { minimum: 18 }
+    AgePhotoPurchaseInput:
+      type: object
+      additionalProperties: false
+      required: [sku, generation]
+      properties:
+        sku: { enum: [lifespan-11-standard, lifespan-21-standard, lifespan-11-hd, lifespan-21, selected-age] }
+        generation:
+          type: object
+          additionalProperties: false
+          required: [sourceAssetId, participantIds, targetAges, currentAge, timelineProfile, seed, promptPolicyVersion, illustrativeLabel]
+          properties:
+            sourceAssetId: { type: string }
+            participantIds: { type: array, minItems: 1, maxItems: 2, uniqueItems: true, items: { type: string } }
+            targetAges: { type: array, minItems: 1, maxItems: 101, uniqueItems: true, items: { type: integer, minimum: 0, maximum: 100 } }
+            currentAge: { type: integer, minimum: 0, maximum: 100 }
+            timelineProfile: { enum: [lifespan-11-v1, lifespan-11-couple-v1, lifespan-21-v1, lifespan-21-couple-v1, single-age-v1, single-age-couple-v1] }
+            seed: { type: string }
+            promptPolicyVersion: { type: string }
+            illustrativeLabel: { const: true }
+            templateId: { type: string }
+            participantAges: { type: array, minItems: 2, maxItems: 2, items: { type: integer, minimum: 0, maximum: 100 } }
+            imageQuality: { enum: [standard, hd] }
     QualityResumeAction:
       type: object
       additionalProperties: false
@@ -1013,8 +1104,14 @@ components:
                   status: { enum: [failed, review] }
                   errorCode: { enum: [PROVIDER_TRANSIENT, QUALITY_REJECTED, POLICY_BLOCKED, CANCELLED] }
     WardrobeStyleId:
-      description: Immutable catalog v1 IDs. The three legacy IDs retain their original instructions; new IDs enforce target-age and participant-count eligibility on the server.
-      enum: [casual, formal, traditional, east-pankou-v1, east-song-v1, east-qipao-v1, east-hanfu-v1, retro-eighties-v1, retro-hongkong-v1, retro-denim-v1, retro-white-v1, together-knit-v1, together-white-v1, together-trench-v1, together-silver-v1, daily-white-v1, daily-cream-v1, daily-linen-v1, daily-suit-v1, wedding-simple-v1, wedding-vintage-v1, wedding-chinese-v1, wedding-anniversary-v1, milestone-graduation-v1, milestone-career-v1, milestone-birthday-v1, milestone-retirement-v1, winter-wool-v1, winter-scarf-v1, winter-knit-v1, winter-puffer-v1, newyear-chinese-v1, newyear-red-v1, newyear-pair-v1]
+      description: Select an exact ID from the catalog. The server rejects unregistered IDs and enforces target age and participant count.
+      anyOf:
+        - enum: [casual, formal, traditional, east-pankou-v1, east-song-v1, east-qipao-v1, east-hanfu-v1, retro-eighties-v1, retro-hongkong-v1, retro-denim-v1, retro-white-v1, together-knit-v1, together-white-v1, together-trench-v1, together-silver-v1, daily-white-v1, daily-cream-v1, daily-linen-v1, daily-suit-v1, wedding-simple-v1, wedding-vintage-v1, wedding-chinese-v1, wedding-anniversary-v1, milestone-graduation-v1, milestone-career-v1, milestone-birthday-v1, milestone-retirement-v1, winter-wool-v1, winter-scarf-v1, winter-knit-v1, winter-puffer-v1, newyear-chinese-v1, newyear-red-v1, newyear-pair-v1]
+        - { type: string, maxLength: 128, pattern: '^[a-z][a-z0-9]*(?:-[a-z0-9]+)+-v1$' }
+    WardrobeDiscoveryVersion:
+      type: string
+      enum: [lifetime-wardrobe.v3, lifetime-wardrobe.v4, lifetime-wardrobe.v5]
+      default: lifetime-wardrobe.v3
     WardrobeContextResponse:
       type: object
       additionalProperties: false
@@ -1024,14 +1121,52 @@ components:
         data:
           type: object
           additionalProperties: false
-          required: [sourceAssetId, sourceRootCommandId, sourceCommandId, targetAge, sourceNode, participants, styles, policyVersion, catalogVersion]
+          required: [sourceAssetId, sourceRootCommandId, sourceCommandId, targetAge, sourceNode, participants, styles, series, policyVersion, catalogVersion, oppositeSelf]
+          if:
+            properties: { catalogVersion: { const: lifetime-wardrobe.v4 } }
+          then:
+            properties:
+              styles: { minItems: 237, maxItems: 237 }
+              series: { minItems: 26, maxItems: 26 }
+          else:
+            if:
+              properties: { catalogVersion: { const: lifetime-wardrobe.v5 } }
+            then:
+              properties:
+                styles: { minItems: 111, maxItems: 111 }
+                series: { minItems: 12, maxItems: 12 }
+            else:
+              properties:
+                styles: { minItems: 219, maxItems: 219 }
+                series: { minItems: 24, maxItems: 24 }
           properties:
             sourceAssetId: { type: string }
             sourceRootCommandId: { type: string }
             sourceCommandId: { type: string }
             targetAge: { type: integer, minimum: 0, maximum: 100 }
             policyVersion: { const: wardrobe-edit-consent-v1 }
-            catalogVersion: { const: lifetime-wardrobe.v1 }
+            catalogVersion: { $ref: "#/components/schemas/WardrobeDiscoveryVersion" }
+            oppositeSelf:
+              type: object
+              additionalProperties: false
+              required: [schemaVersion, available, authorized, policyVersion, unavailableReason, hairstyles]
+              properties:
+                schemaVersion: { const: ltm.opposite-self-options.v1 }
+                available: { type: boolean, description: True only for the account owner's single portrait at targetAge 18 or above. }
+                authorized: { type: boolean, description: Current separate opposite_self grant; ordinary wardrobe grant is reported separately. }
+                policyVersion: { const: opposite-self-consent-v1 }
+                unavailableReason: { type: string }
+                hairstyles:
+                  type: array
+                  minItems: 6
+                  maxItems: 6
+                  items:
+                    type: object
+                    additionalProperties: false
+                    required: [id, label]
+                    properties:
+                      id: { $ref: "#/components/schemas/OppositeSelfHairstyleId" }
+                      label: { type: string }
             sourceNode:
               type: object
               additionalProperties: false
@@ -1058,21 +1193,37 @@ components:
                   participantId: { type: string }
                   position: { enum: [single, left, right] }
                   authorized: { type: boolean }
-            styles:
+            series:
               type: array
-              minItems: 34
-              maxItems: 34
               items:
                 type: object
                 additionalProperties: false
-                required: [id, label, seriesId, seriesLabel, minAge, maxAge, minPeople, available, unavailableReason, legacy]
+                required: [id, label, category, categoryLabel, tagline, palette]
+                properties:
+                  id: { type: string }
+                  label: { type: string }
+                  category: { type: string }
+                  categoryLabel: { type: string }
+                  tagline: { type: string }
+                  palette:
+                    type: array
+                    minItems: 3
+                    maxItems: 3
+                    items: { type: string, pattern: '^#[A-Fa-f0-9]{6}$' }
+            styles:
+              type: array
+              items:
+                type: object
+                additionalProperties: false
+                required: [id, label, description, seriesId, seriesLabel, minAge, maxAge, minPeople, available, unavailableReason, legacy]
                 properties:
                   id: { $ref: "#/components/schemas/WardrobeStyleId" }
                   label: { type: string }
-                  seriesId: { enum: [east, retro, together, daily, wedding, milestone, winter, newyear, legacy] }
+                  description: { type: string }
+                  seriesId: { type: string }
                   seriesLabel: { type: string }
                   minAge: { type: integer, minimum: 0, maximum: 100 }
-                  maxAge: { const: 100 }
+                  maxAge: { type: integer, minimum: 0, maximum: 100 }
                   minPeople: { enum: [1, 2] }
                   available: { type: boolean }
                   unavailableReason: { type: string }
@@ -1111,6 +1262,7 @@ components:
                         properties:
                           participantId: { type: string }
                           styleId: { $ref: "#/components/schemas/WardrobeStyleId" }
+                          oppositeSelf: { $ref: "#/components/schemas/OppositeSelfSelection" }
             commandState: { enum: [requested, dispatched, acknowledged, succeeded, failed, cancelled, compensated] }
             reconciliationState: { type: string }
             state: { enum: [ready, partial, pending, blocked] }

@@ -1,6 +1,7 @@
 const api = require("./api");
 const session = require("./session");
 const commerce = require("./commerce");
+const wardrobe = require("./wardrobe-catalog");
 const PRICES = Object.freeze({ "lifespan-11-standard":1990,"lifespan-21-standard":2990,"lifespan-11-hd":2990,"lifespan-21": 4990, "selected-age": 590, "wardrobe-series": 1990 });
 const ALBUMS = Object.freeze({"lifespan-11-standard":Object.freeze({count:11,quality:"standard",size:1536}),"lifespan-21-standard":Object.freeze({count:21,quality:"standard",size:1536}),"lifespan-11-hd":Object.freeze({count:11,quality:"hd",size:2048}),"lifespan-21":Object.freeze({count:21,quality:"hd",size:2048})});
 function album(count,quality) {
@@ -24,17 +25,30 @@ function validPrice(value) {
 const active = new Set();
 const validId = value => typeof value === "string" && /^photo-[a-f0-9]{64}$/.test(value);
 const money = value => `¥${(value / 100).toFixed(2)}`;
+function wardrobeLimit(value) {
+  if (value.catalogVersion === "lifetime-wardrobe.v3" || value.catalogVersion === wardrobe.ROYAL_CATALOG || value.catalogVersion === wardrobe.CINEMA_CATALOG) {
+    return value.priceVersion === "photo-retail-cny.v4" ? 9 : 0;
+  }
+  return value.catalogVersion === undefined || value.catalogVersion === "lifetime-wardrobe.v1" || value.catalogVersion === "lifetime-wardrobe.v2" ? 4 : 0;
+}
 
 function validate(value, expected) {
   if (!value || value.schemaVersion !== "ltm.photo-purchase.v1" || !validId(value.purchaseId) || !validPrice(value) ||
-      !/^[a-f0-9]{64}$/.test(value.scopeSha256) || !Number.isInteger(value.expectedCount) || value.expectedCount < 1 || (value.sku === "wardrobe-series" ? value.expectedCount > 4 || !["east","retro","together","daily","wedding","milestone","winter","newyear"].includes(value.seriesId) : value.expectedCount !== (ALBUMS[value.sku] ? ALBUMS[value.sku].count : 1)) ||
+      !/^[a-f0-9]{64}$/.test(value.scopeSha256) || !Number.isInteger(value.expectedCount) || value.expectedCount < 1 || (value.sku === "wardrobe-series" ? value.expectedCount > wardrobeLimit(value) || !wardrobe.isSeriesId(value.seriesId) || value.seriesId === "legacy" : value.expectedCount !== (ALBUMS[value.sku] ? ALBUMS[value.sku].count : 1)) ||
       !["pending","paid","closed","refunded","failed"].includes(value.paymentState) || !["awaiting_payment","processing","partial","ready","blocked","closed","refunded","failed"].includes(value.state) || !Array.isArray(value.items) || value.items.length !== value.expectedCount || new Set(value.items.map(i => i.itemId)).size !== value.items.length ||
       value.items.some(i => typeof i.itemId !== "string" || !Number.isInteger(i.targetAge) || i.targetAge < 0 || i.targetAge > 100 || !["awaiting_payment","unsubmitted","pending","retrying","ready","failed","review","reconciliation_required"].includes(i.status)) ||
       value.readyCount !== value.items.filter(i => i.status === "ready").length || (value.state === "ready" && value.readyCount !== value.expectedCount)) throw new Error("PHOTO_PURCHASE_INVALID");
   if (ALBUMS[value.sku] && value.items.some((i,n) => i.targetAge !== n*(ALBUMS[value.sku].count===11?10:5))) throw new Error("PHOTO_PURCHASE_SCOPE_CHANGED");
   if (value.sku === "wardrobe-series" && value.items.some(i => !i.itemId.startsWith(value.seriesId + "-") || i.targetAge !== value.items[0].targetAge)) throw new Error("PHOTO_PURCHASE_SCOPE_CHANGED");
-  if (value.checkout && (value.checkout.checkoutId !== value.purchaseId || value.checkout.amountMinor !== value.amountMinor || value.checkout.currency !== value.currency || value.checkout.scopeSha256 !== value.scopeSha256)) throw new Error("PHOTO_CHECKOUT_CHANGED");
-  if (expected && ["purchaseId","sku","amountMinor","currency","priceVersion","expectedCount","scopeSha256","seriesId","imageQuality","imageWidth","imageHeight","retentionDays"].some(key => value[key] !== expected[key])) throw new Error("PHOTO_PURCHASE_SCOPE_CHANGED");
+  if (value.oppositeSelf !== undefined) {
+    require("../policies/opposite-self").parse(value.oppositeSelf);
+    if (value.sku !== "wardrobe-series" || !Array.isArray(value.selectedStyleIds) || value.selectedStyleIds.length !== value.expectedCount ||
+        value.items.some((item, index) => item.itemId !== value.selectedStyleIds[index] || item.targetAge < 18)) throw new Error("PHOTO_PURCHASE_SCOPE_CHANGED");
+  } else if (value.selectedStyleIds !== undefined) throw new Error("PHOTO_PURCHASE_SCOPE_CHANGED");
+  if (expected && (JSON.stringify(value.oppositeSelf === undefined ? null : require("../policies/opposite-self").parse(value.oppositeSelf)) !== JSON.stringify(expected.oppositeSelf === undefined ? null : require("../policies/opposite-self").parse(expected.oppositeSelf)) ||
+      JSON.stringify(value.selectedStyleIds ?? null) !== JSON.stringify(expected.selectedStyleIds ?? null))) throw new Error("PHOTO_PURCHASE_SCOPE_CHANGED");
+  if (value.checkout && (value.checkout.checkoutId !== value.purchaseId || value.checkout.amountMinor !== value.amountMinor || value.checkout.currency !== value.currency || value.checkout.scopeSha256 !== value.scopeSha256 || (value.checkout.provider !== undefined && value.checkout.provider !== "elmpay"))) throw new Error("PHOTO_CHECKOUT_CHANGED");
+  if (expected && ["purchaseId","sku","amountMinor","currency","priceVersion","catalogVersion","expectedCount","scopeSha256","seriesId","imageQuality","imageWidth","imageHeight","retentionDays"].some(key => value[key] !== expected[key])) throw new Error("PHOTO_PURCHASE_SCOPE_CHANGED");
   return value;
 }
 async function call(path, data, key) {
@@ -44,6 +58,9 @@ async function call(path, data, key) {
 async function create(input, key) {
   const value=validate(await call("/v1/photo-purchases", input, key));
   if (value.sku !== input.sku || (input.generation?.imageQuality !== undefined && value.imageQuality !== input.generation.imageQuality)) throw new Error("PHOTO_PURCHASE_SCOPE_CHANGED");
+  if (input.sku === "wardrobe-series" && (value.seriesId !== input.seriesId || value.sourceRootCommandId !== input.sourceRootCommandId || value.items.some(item => item.targetAge !== input.targetAge))) throw new Error("PHOTO_PURCHASE_SCOPE_CHANGED");
+  if (JSON.stringify(value.oppositeSelf === undefined ? null : require("../policies/opposite-self").parse(value.oppositeSelf)) !== JSON.stringify(input.oppositeSelf === undefined ? null : require("../policies/opposite-self").parse(input.oppositeSelf))) throw new Error("PHOTO_PURCHASE_SCOPE_CHANGED");
+  if (input.styleIds !== undefined && (!Array.isArray(input.styleIds) || JSON.stringify([...input.styleIds].sort()) !== JSON.stringify([...value.selectedStyleIds ?? []].sort()))) throw new Error("PHOTO_PURCHASE_SCOPE_CHANGED");
   return value;
 }
 async function get(id) { if (!validId(id)) throw new Error("PHOTO_PURCHASE_INVALID"); const value = validate(await call(`/v1/photo-purchases/${id}`)); if (value.purchaseId !== id) throw new Error("PHOTO_PURCHASE_SCOPE_CHANGED"); return value; }
@@ -76,6 +93,7 @@ async function execute(value, options = {}) {
     }
     current();let purchase = await operation(expected, "checkout");current();purchase = await operation(purchase, "confirm");current();
     if (purchase.paymentState === "pending") {
+      if (purchase.checkout && purchase.checkout.provider === "elmpay") throw new Error("ELMPAY_CHECKOUT_CHANNEL_UNAVAILABLE");
       await commerce.requestPayment({ checkoutId: purchase.purchaseId }, intent => {
         current();if (intent.amountMinor !== expected.amountMinor || intent.currency !== expected.currency) throw new Error("PHOTO_PAYMENT_AMOUNT_CHANGED");
       });
@@ -97,6 +115,7 @@ async function retry(id, itemId, attempt) {
 }
 function errorText(error) {
   const code = error && error.message || "";
+  if (code === "ELMPAY_CHECKOUT_CHANNEL_UNAVAILABLE") return "ElmPay 收银台尚未开通，订单已保留，请到「我的订单」稍后继续；不会切换支付渠道。";
   if (code === "PAYMENT_USER_CANCELLED") return "已取消付款，订单会保留，可以稍后继续。";
   if (code === "PHOTO_PAYMENT_CONFIRMATION_PENDING" || code === "PHOTO_BACKGROUND_RECOVERY_REQUIRED") return "订单已保留，请到「我的订单」核对并继续，避免重复付款。";
   if (/PHOTO_.*CHANGED|PHOTO_.*INVALID/.test(code)) return "订单金额或照片范围未通过核对，请刷新后重试。";

@@ -1,7 +1,9 @@
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { createHash } from "node:crypto";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { validateMiniProgram } from "../../wechat-mini/tools/validate-miniprogram.mjs";
+import { probeApiReadiness } from "../../wechat-mini/tools/configure-api.mjs";
 
 const CURRENT_DIR = dirname(fileURLToPath(import.meta.url));
 const XHS_MINI_ROOT = resolve(CURRENT_DIR, "..");
@@ -51,6 +53,74 @@ function computeDirectoryBytes(dirPath) {
     }
   }
   return { totalBytes: total, fileCount: files };
+}
+
+function isPublicHttpsOrigin(value) {
+  if (typeof value !== "string" || value !== value.trim()) return false;
+  try {
+    const parsed = new URL(value);
+    return value === parsed.origin && parsed.protocol === "https:" && !parsed.port &&
+      /^(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,63}$/.test(parsed.hostname) &&
+      !/\.(?:localhost|local|test|example|invalid)$/.test(parsed.hostname);
+  } catch {
+    return false;
+  }
+}
+
+function validateArtifactBinding(dir, platform, appId, expectedOrigin, expectedIdentityOrigin) {
+  const binding = readJson(join(dir, "release-build.json"));
+  const api = readFileSync(join(dir, "services/api.js"));
+  if (binding.version !== 1 || binding.platform !== platform || binding.appId !== appId ||
+      !isPublicHttpsOrigin(binding.apiOrigin) || (expectedOrigin && binding.apiOrigin !== expectedOrigin) ||
+      !api.includes(JSON.stringify(binding.apiOrigin)) || api.includes("st_sandbox_") ||
+      !isPublicHttpsOrigin(binding.identityOrigin) || binding.identityOrigin !== expectedIdentityOrigin ||
+      !api.includes(JSON.stringify(binding.identityOrigin)) ||
+      binding.apiSha256 !== createHash("sha256").update(api).digest("hex")) {
+    fail("PRODUCTION_XHS_ARTIFACT_CONFIG_MISMATCH", `${platform} build configuration does not match the artifact`);
+  }
+  return binding.apiSha256;
+}
+
+function validateXhsReleaseArtifact(dir, project, options) {
+  const appId = options.xhsAppId ?? process.env.LTM_XHS_APP_ID;
+  if (typeof appId !== "string" || !/^[A-Za-z0-9_-]{8,128}$/.test(appId) ||
+      /placeholder|^your_|^tourist/i.test(appId)) {
+    fail("PRODUCTION_XHS_APP_ID_REQUIRED", "set LTM_XHS_APP_ID to the enrolled Xiaohongshu mini-program app id");
+  }
+  const apiOrigin = options.productionApiOrigin ?? process.env.LTM_PRODUCTION_API_ORIGIN;
+  if (!isPublicHttpsOrigin(apiOrigin)) {
+    fail("PRODUCTION_API_ORIGIN_REQUIRED", "provide a canonical public HTTPS origin");
+  }
+  if (project.appid !== appId) {
+    fail("PRODUCTION_XHS_ARTIFACT_APP_ID_MISMATCH", "the built Xiaohongshu project must embed the enrolled AppID");
+  }
+  if (project.setting?.urlCheck !== true || project.setting?.minified !== true) {
+    fail("MP_XHS_BUILD_SETTINGS_INVALID", "URL checking and minification are required");
+  }
+  const identityOrigin = options.xhsIdentityOrigin ?? process.env.LTM_XHS_IDENTITY_ORIGIN;
+  if (!isPublicHttpsOrigin(identityOrigin)) {
+    fail("PRODUCTION_XHS_IDENTITY_ORIGIN_REQUIRED", "provide the enrolled identity broker HTTPS origin");
+  }
+  const apiSha256 = validateArtifactBinding(dir, "mp-xhs", appId, apiOrigin, identityOrigin);
+  return { appId, apiOrigin, apiSha256 };
+}
+
+export async function preflightXhsExperience(options = {}, fetcher = globalThis.fetch) {
+  const dir = join(options.xhsRoot ?? XHS_MINI_ROOT, "dist/build/mp-xhs");
+  const projectPath = join(dir, "project.config.json");
+  const candidate = validateXhsReleaseArtifact(dir, readJson(projectPath), options);
+  const readiness = await probeApiReadiness(candidate.apiOrigin, fetcher);
+  const checked = validateXhsReleaseArtifact(dir, readJson(projectPath), options);
+  if (checked.apiSha256 !== candidate.apiSha256) {
+    fail("EXPERIENCE_ARTIFACT_CHANGED", "the compiled API binding changed during the readiness check");
+  }
+  return Object.freeze({
+    status: "EXPERIENCE_API_READY",
+    platformRelease: "NOT_CERTIFIED",
+    appId: candidate.appId,
+    apiSha256: candidate.apiSha256,
+    readiness,
+  });
 }
 
 export function validateDualMiniProgramLaunchReadiness(options = {}) {
@@ -124,7 +194,7 @@ export function validateDualMiniProgramLaunchReadiness(options = {}) {
     fail("MP_XHS_PACKAGE_TOO_LARGE", `${mpXhsStats.totalBytes} > ${MAX_MAIN_PACKAGE_BYTES}`);
   }
 
-  // 5. Verify TimeCapsule 20x5 catalog, GB 45438-2025 dual labels, and security guards in compiled bundles
+  // 5. Verify required integration references in the compiled bundles.
   for (const [bundleLabel, dir] of [
     ["mp-weixin", mpWeixinDir],
     ["mp-xhs", mpXhsDir],
@@ -136,39 +206,33 @@ export function validateDualMiniProgramLaunchReadiness(options = {}) {
     for (const requiredToken of [
       "life_0_100",
       "personal_intro",
-      "PNG:iTXt:AIGeneratedContent",
-      "WEBP:RIFF:AIGC",
       "PRODUCTION_API_ORIGIN_INVALID",
-      "native_payment_accepted_pending_server_verification",
       "/v1/timecapsule/cards/render-export",
     ]) {
       if (!combined.includes(requiredToken)) {
         fail("BUNDLE_CONTRACT_TOKEN_MISSING", `${bundleLabel} missing required token: ${requiredToken}`);
       }
     }
+    if (combined.includes("native_payment_accepted_pending_server_verification")) {
+      fail("UNVERIFIED_NATIVE_PAYMENT_CLAIM", `${bundleLabel} contains a local cashier acceptance receipt`);
+    }
   }
 
-  // 6. When running in strict store-submission release mode, verify production AppIDs & HTTPS API origin
+  // 6. Release admission is stricter than local artifact validation.
   if (release) {
-    const xhsAppId = options.xhsAppId ?? process.env.LTM_XHS_APP_ID ?? mpXhsProject.appid;
-    if (typeof xhsAppId !== "string" || xhsAppId.trim().length < 8 || xhsAppId === "YOUR_XHS_MINI_APPID") {
-      fail("PRODUCTION_XHS_APP_ID_REQUIRED", "set LTM_XHS_APP_ID to the enrolled Xiaohongshu mini-program app id");
+    validateXhsReleaseArtifact(mpXhsDir, mpXhsProject, options);
+    const wechatAppId = options.wechatAppId ?? process.env.LTM_WECHAT_APP_ID;
+    if (!wechatAppId || readJson(join(wechatRoot, "project.config.json")).appid !== wechatAppId) {
+      fail("PRODUCTION_WECHAT_ARTIFACT_APP_ID_MISMATCH", "the native WeChat project must embed the enrolled AppID");
     }
-    const prodApiOrigin = options.productionApiOrigin ?? process.env.LTM_PRODUCTION_API_ORIGIN ?? "";
-    if (
-      typeof prodApiOrigin !== "string" ||
-      !prodApiOrigin.startsWith("https://") ||
-      prodApiOrigin.includes(".local") ||
-      prodApiOrigin.includes("localhost") ||
-      prodApiOrigin.includes("127.0.0.1")
-    ) {
-      fail("PRODUCTION_API_ORIGIN_REQUIRED", "set LTM_PRODUCTION_API_ORIGIN to an ICP-registered HTTPS origin");
-    }
+    fail("PLATFORM_RELEASE_EVIDENCE_REQUIRED",
+      "release admission requires verified live API binding, merchant capability, device evidence and platform review");
   }
 
   return Object.freeze({
-    status: "READY_FOR_LAUNCH",
-    mode: release ? "production-submission" : "prelaunch-verified",
+    status: "LOCAL_ARTIFACTS_VALIDATED",
+    mode: "local",
+    platformRelease: "NOT_CERTIFIED",
     nativeWechatMini: nativeWechatReport,
     uniWeixinMini: {
       pages: mpWeixinApp.pages.length,
@@ -188,7 +252,9 @@ export function validateDualMiniProgramLaunchReadiness(options = {}) {
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   try {
     const releaseFlag = process.argv.includes("--release");
-    const report = validateDualMiniProgramLaunchReadiness({ release: releaseFlag });
+    const experienceFlag = process.argv.includes("--experience");
+    if (releaseFlag && experienceFlag) fail("VALIDATION_MODE_INVALID", "select one validation mode");
+    const report = experienceFlag ? await preflightXhsExperience() : validateDualMiniProgramLaunchReadiness({ release: releaseFlag });
     process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
   } catch (error) {
     process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);

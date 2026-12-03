@@ -9,8 +9,15 @@ import { MiniProgramValidationError, validateMiniProgram } from "./validate-mini
 
 test("the checked-in mini-program has complete pages and fail-closed controls", () => {
   const result = validateMiniProgram();
-  assert.equal(result.pages, 11);
-  assert.ok(JSON.parse(readFileSync(new URL("../miniprogram/app.json", import.meta.url))).pages.includes("pages/wardrobe/index"));
+  assert.equal(result.pages, 12);
+  const app = JSON.parse(readFileSync(new URL("../miniprogram/app.json", import.meta.url)));
+  assert.deepEqual(app.subpackages, [
+    {root:"pages/wardrobe",pages:["index"]},
+    {root:"pages/wardrobe-cinema",pages:["index"]}
+  ]);
+  assert.ok(result.packages.main > 0 && result.packages.main <= 2_000_000);
+  assert.ok(result.packages["pages/wardrobe"] > 0 && result.packages["pages/wardrobe"] <= 2_000_000);
+  assert.ok(result.packages["pages/wardrobe-cinema"] > 0 && result.packages["pages/wardrobe-cinema"] <= 2_000_000);
   const cover = readFileSync(new URL("../miniprogram/assets/wardrobe-invite.png", import.meta.url));
   assert.deepEqual([...cover.subarray(0,8)], [137,80,78,71,13,10,26,10]);
   assert.equal(cover.readUInt32BE(16),500);assert.equal(cover.readUInt32BE(20),400);
@@ -163,7 +170,6 @@ test("resumable upload overrides a product-operation session for create, chunks,
     getExtConfigSync: () => ({ apiBaseUrl: "https://api.product.cn", apiAllowedOrigins: ["https://api.product.cn"] }),
     getAccountInfoSync: () => ({ miniProgram: { envVersion: "release", appId: "wx0123456789abcdef" } }),
     getRandomValues: (value) => { value.fill(7); },
-    arrayBufferToBase64: () => "AQIDBA==",
     getFileSystemManager: () => ({
       readFile: (input) => input.success({ data: Uint8Array.from({ length: input.length }, (_, index) => index + 1).buffer }),
     }),
@@ -208,6 +214,8 @@ test("resumable upload overrides a product-operation session for create, chunks,
     "/v1/uploads/upload-2/cancel",
   ]);
   assert.equal(requests.every(({ header }) => header["X-Purpose"] === "age_transformation"), true);
+  assert.deepEqual([...new Uint8Array(requests[1].data)], [1, 2, 3, 4]);
+  assert.equal(requests[1].header["X-Chunk-Sha256"], "9f64a747e1b97f131fabb6b447296c9b6f0201e79fb3c5356e6c77e89b6a806a");
 });
 
 test("mini incremental SHA-256 matches the standard vector across chunk boundaries", () => {
