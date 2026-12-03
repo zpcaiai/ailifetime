@@ -226,6 +226,7 @@ test("configured builds embed the target AppID and HTTPS origin without simulate
     { code: "PRODUCTION_XHS_ARTIFACT_CONFIG_MISMATCH" });
   await verifyCompiledOrderPage(join(root, "dist", "build", "mp-xhs"), t);
   await verifyCompiledPhotoStudio(join(root, "dist", "build", "mp-xhs"));
+  await verifyCompiledPhotoHistory(join(root, "dist", "build", "mp-xhs"));
 });
 
 async function verifyCompiledPhotoStudio(dir) {
@@ -248,6 +249,7 @@ async function verifyCompiledPhotoStudio(dir) {
       watch: (_, handler) => { watcher = handler; }, onBeforeUnmount: handler => { unmount = handler; },
       onMounted: handler => { mount = handler; },
       e: (...objects) => Object.assign({}, ...objects), o: handler => handler, t: value => value, unref: value => value,
+      f: (items, render) => items.map(render),
     };
     const services = {
       '../common/vendor.js': vendor,
@@ -297,6 +299,62 @@ async function verifyCompiledPhotoStudio(dir) {
     assert.equal(refreshes, dispose ? 0 : 1);
     if (!dispose) assert.ok(Object.values(render()).includes(order.purchaseId));
   }
+}
+
+async function verifyCompiledPhotoHistory(dir) {
+  const template = readFileSync(join(dir, 'components/LivePhotoStudio.xhsml'), 'utf8');
+  const button = label => {
+    const match = new RegExp('bindtap="\\{\\{(\\w+)\\}\\}"[^>]*>' + label + '</button>').exec(template);
+    assert.ok(match, label + ' missing'); return match[1];
+  };
+  const restoreBinding = /bindtap="\{\{\w+\.(\w+)\}\}"[^>]*>查看照片订单<\/button>/.exec(template);
+  assert.ok(restoreBinding, 'history row restore entrypoint missing');
+  const id = 'photo-' + '8'.repeat(64), unsupportedId = 'photo-' + '9'.repeat(64);
+  const row = { purchaseId: id, title: '合成照片订单', sku: 'selected-age', priceVersion: 'photo-retail-cny.v3',
+    amountMinor: 590, currency: 'CNY', expectedCount: 1, paymentState: 'pending', createdAt: '2026-12-04T00:00:00.000Z' };
+  const detail = { ...row, schemaVersion: 'ltm.photo-purchase.v1', scopeSha256: 'b'.repeat(64),
+    state: 'awaiting_payment', readyCount: 0, items: [{ itemId: 'age-62', targetAge: 62, status: 'awaiting_payment' }] };
+  const calls = [];
+  const request = async (path, options) => {
+    assert.equal(options.method, 'GET'); calls.push(path);
+    if (path === '/v1/session') return { session: { authenticationState: 'server_verified', purpose: 'age_transformation',
+      actorId: 'fixture-consumer', roles: ['consumer'] } };
+    if (path === '/v1/photo-purchases') return { data: { items: [row, { ...row, purchaseId: unsupportedId,
+      sku: 'lifespan-21', amountMinor: 4990, expectedCount: 21 }], nextCursor: null } };
+    assert.equal(path, '/v1/photo-purchases/' + id); return { data: detail };
+  };
+  const generation = {};
+  runInNewContext(readFileSync(join(dir, 'services/real-photo-generation.js'), 'utf8'), { exports: generation });
+  for (let boot = 0; boot < 2; boot++) {
+    let component, mount, hidden;
+    const props = { active: true };
+    const vendor = { defineComponent: c => c, _export_sfc: c => c, ref: value => ({ value }),
+      watch: (_, fn) => { hidden = fn; }, onBeforeUnmount() {}, onMounted: fn => { mount = fn; },
+      e: (...objects) => Object.assign({}, ...objects), o: fn => fn, t: value => value, unref: value => value,
+      f: (items, render) => items.map(render) };
+    const ports = { '../common/vendor.js': vendor, '../services/api.js': { photoRequestForCurrentSession: () => request },
+      '../services/real-photo-upload.js': {}, '../services/real-photo-generation.js': generation,
+      '../utils/xhs-platform.js': {}, '../services/real-photo-export.js': { reconcileXhsPhotoExports() {} },
+      '../sdk/index.js': {} };
+    runInNewContext(readFileSync(join(dir, 'components/LivePhotoStudio.js'), 'utf8'), {
+      xhs: { createComponent(value) { component = value; } },
+      require(path) { assert.ok(ports[path], path); return ports[path]; },
+    });
+    const render = component.setup(props); mount();
+    await render()[button('查询我的照片订单')]();
+    const rows = Object.values(render()).find(Array.isArray);
+    assert.equal(rows.length, 2);
+    const selected = rows.find(row => Object.values(row).includes(id));
+    assert.equal(typeof selected[restoreBinding[1]], 'function');
+    await selected[restoreBinding[1]]();
+    assert.ok(Object.values(render()).includes(id));
+    await render()[button('开始新照片')]();
+    assert.ok(!Object.values(render()).includes(id));
+    props.active = false; hidden(false);
+    assert.ok(!Object.values(render()).some(value => Array.isArray(value) && value.length));
+  }
+  assert.equal(calls.filter(path => path === '/v1/photo-purchases/' + id).length, 2);
+  assert.ok(!calls.some(path => /fulfill|confirm|checkout/.test(path)));
 }
 
 async function verifyExperienceReadiness(options, origin, t) {

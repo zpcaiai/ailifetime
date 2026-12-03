@@ -68,6 +68,102 @@ function loadExporter(xhs) {
 
 const loadExport = xhs => loadExporter(xhs).saveXhsPhotoResult;
 
+test('XHS studio restores real HTTP history without local media caching or payment; hidden and stale replies are discarded', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'ltm-xhs-studio-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const ids = ['a', 'b', 'c'].map(c => 'photo-' + c.repeat(64));
+  const summary = (purchaseId, sku = 'selected-age') => ({ purchaseId, sku, title: '合成照片订单',
+    priceVersion: 'photo-retail-cny.v3', amountMinor: 590, currency: 'CNY', expectedCount: sku === 'selected-age' ? 1 : 21,
+    paymentState: 'pending', createdAt: '2026-12-03T00:00:00.000Z' });
+  let mode = '', release, entered, current = true;
+  const calls = [];
+  const firstPage = { items: [summary(ids[0]), summary(ids[1], 'lifespan-21')], nextCursor: ids[1] };
+  const server = createServer((req, res) => {
+    calls.push([req.method, req.url]); res.setHeader('Content-Type', 'application/json');
+    const send = data => res.end(JSON.stringify(data));
+    if (req.url === '/v1/session') return send({ session: { authenticationState: 'server_verified',
+      purpose: 'age_transformation', actorId: 'fixture-consumer', roles: ['consumer'] } });
+    if (req.url === '/v1/photo-purchases') {
+      if (mode === 'pending-list') { release = () => send({ data: firstPage }); entered(); return; }
+      return send({ data: firstPage });
+    }
+    if (req.url.includes('?cursor=')) return send({ data: {
+      items: [summary(mode === 'duplicate' ? ids[0] : ids[2])], nextCursor: mode === 'cycle' ? ids[1] : null,
+    } });
+    const detail = { data: { ...selectedAgeFields(), schemaVersion: 'ltm.photo-purchase.v1', purchaseId: ids[0],
+      sku: 'selected-age', currency: 'CNY', amountMinor: mode === 'price-change' ? 591 : 590,
+      paymentState: 'pending', state: 'awaiting_payment', readyCount: 0 } };
+    if (mode === 'pending-detail') { release = () => send(detail); entered(); return; }
+    send(detail);
+  });
+  server.listen(0, '127.0.0.1'); await once(server, 'listening');
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  const request = async (path, options = {}) => {
+    if (!current) throw new Error('MINI_PROGRAM_SESSION_CHANGED');
+    const result = await (await fetch(`http://127.0.0.1:${server.address().port}${path}`, { method: options.method ?? 'POST' })).json();
+    if (!current) throw new Error('MINI_PROGRAM_SESSION_CHANGED');
+    return result;
+  };
+  const hooks = {}, props = { active: true };
+  const fs = { mkdirSync, readdirSync, readFileSync, rmdirSync, unlinkSync, writeFileSync,
+    getFileInfo() { assert.fail('history must not read private image files'); } };
+  const native = { env: { USER_DATA_PATH: dir }, getFileSystemManager: () => fs,
+    saveImageToPhotosAlbum() { assert.fail('history must never save a photo implicitly'); } };
+  const ports = {
+    vue: { defineComponent: c => c, ref: value => ({ value }),
+      watch: (_, handler) => { hooks.change = handler; }, onMounted: handler => { hooks.mount = handler; },
+      onBeforeUnmount: handler => { hooks.unmount = handler; } },
+    '../services/api': { photoRequestForCurrentSession: () => request, createIdempotencyKey: prefix => prefix + '-fixture' },
+    '../services/real-photo-upload': {}, '../services/real-photo-generation': loadGeneration(),
+    '../services/real-photo-export': loadExporter(native),
+    '../utils/xhs-platform': { exchangePlatformSession() { assert.fail('history must not exchange a new platform identity'); } },
+  };
+  const compiler = require('vue/compiler-sfc');
+  const descriptor = compiler.parse(readFileSync(new URL('../src/components/LivePhotoStudio.vue', import.meta.url), 'utf8')).descriptor;
+  const compiled = ts.transpileModule(compiler.compileScript(descriptor, { id: 'xhs-history-unit' }).content,
+    { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText;
+  const exports = {};
+  runInNewContext(compiled, { exports, require(path) { assert.ok(ports[path], path); return ports[path]; } });
+  const ui = exports.default.setup(props, { expose() {} }); hooks.mount();
+  await ui.loadHistory();
+  assert.equal(ui.history.value.length, 2);
+  assert.equal(ui.history.value[1].sku, 'lifespan-21');
+  const beforeUnsupported = calls.length;
+  await ui.restoreHistory(ui.history.value[1]);
+  assert.equal(calls.length, beforeUnsupported);
+  await ui.loadHistory(false);
+  assert.equal(ui.history.value.length, 3);
+  await ui.restoreHistory(ui.history.value[0]);
+  assert.equal(ui.purchase.value.purchaseId, ids[0]);
+  assert.equal(ui.purchase.value.targetAge, 62);
+  ui.newPhoto(); assert.equal(ui.purchase.value, null); assert.equal(ui.asset.value, null); assert.equal(ui.accepted.value, false);
+  await ui.loadHistory(); mode = 'price-change';
+  await ui.restoreHistory(ui.history.value[0]);
+  assert.equal(ui.purchase.value, null);
+  assert.ok(ui.message.value.includes('无法恢复'));
+  for (const fault of ['cycle', 'duplicate']) {
+    mode = ''; await ui.loadHistory(); mode = fault;
+    await ui.loadHistory(false);
+    assert.equal(ui.history.value.length, 0);
+    assert.ok(ui.message.value.includes('历史订单'));
+  }
+  mode = ''; await ui.loadHistory(); current = false;
+  await ui.loadHistory(false);
+  assert.equal(ui.history.value.length, 0);
+  current = true;
+  for (const fault of ['pending-list', 'pending-detail']) {
+    mode = ''; if (fault === 'pending-detail') await ui.loadHistory();
+    const ready = new Promise(resolve => { entered = resolve; }); mode = fault;
+    const pending = fault === 'pending-list' ? ui.loadHistory() : ui.restoreHistory(ui.history.value[0]);
+    await ready; props.active = false; hooks.change(false); release(); await pending;
+    assert.equal(ui.history.value.length, 0); assert.equal(ui.purchase.value, null);
+    props.active = true; hooks.change(true);
+  }
+  hooks.unmount();
+  assert.ok(calls.every(([method]) => method === 'GET'));
+  assert.deepEqual(readdirSync(dir), []);
+});
+
 test('XHS reads authenticated paginated photo history without hiding unsupported products', async t => {
   const journey = loadGeneration();
   const purchaseId = 'photo-' + '6'.repeat(64), nextId = 'photo-' + '7'.repeat(64);
