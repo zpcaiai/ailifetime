@@ -463,6 +463,7 @@ test("generation job polling uses the same age-transformation purpose as the cre
   runInNewContext(readFileSync(new URL("../miniprogram/pages/job/index.js", import.meta.url), "utf8"), {
     Page: (definition) => { page = definition; },
     require: () => ({
+      requireSession: () => ({ actorId: "synthetic-job-owner", tenantId: "synthetic-tenant", accessToken: "synthetic-token" }),
       requestForPurpose: async (path, purpose, options) => {
         calls.push({ path, purpose, options });
         return { data: { commandState: "succeeded", state: "pending", reconciliationState: "clear" } };
@@ -697,7 +698,7 @@ function loadJobPage(request) {
   const timers = new Map();
   runInNewContext(readFileSync(new URL("../miniprogram/pages/job/index.js", import.meta.url), "utf8"), {
     Page: (definition) => { page = definition; },
-    require: () => ({ requestForPurpose: request }),
+    require: () => ({ requestForPurpose: request, requireSession: () => ({ actorId: "synthetic-job-owner", tenantId: "synthetic-tenant", accessToken: "synthetic-token" }) }),
     wx: { switchTab() {} },
     setTimeout: (callback) => { timers.set(++timerId, callback); return timerId; },
     clearTimeout: (id) => timers.delete(id),
