@@ -7,6 +7,11 @@ import { test } from "node:test";
 import { runInNewContext } from "node:vm";
 import { MiniProgramValidationError, validateMiniProgram } from "./validate-miniprogram.mjs";
 
+function stableSessionPort(purpose) {
+  const current = Object.freeze({ accessToken: "a".repeat(20), purpose });
+  return { requireSession: () => current, clear() {} };
+}
+
 test("the checked-in mini-program has complete pages and fail-closed controls", () => {
   const result = validateMiniProgram();
   assert.equal(result.pages, 12);
@@ -87,7 +92,7 @@ test("release validation accepts an explicitly enrolled app id shape", () => {
 
 test("release API configuration accepts only an enrolled canonical public HTTPS origin", () => {
   const api = loadMiniCommonJs("../miniprogram/services/api.js", {
-    require: () => ({ requireSession: () => ({ accessToken: "a".repeat(20), purpose: "product_operation" }), clear() {} }),
+    require: () => stableSessionPort("product_operation"),
     wx: {
       getExtConfigSync: () => ({ apiBaseUrl: "https://api.product.cn", apiAllowedOrigins: ["https://api.product.cn"] }),
       getAccountInfoSync: () => ({ miniProgram: { envVersion: "release", appId: "wx0123456789abcdef" } }),
@@ -106,7 +111,7 @@ test("release API configuration accepts only an enrolled canonical public HTTPS 
 test("mini API caller cannot override bearer, purpose, or workload headers", () => {
   let requests = 0;
   const api = loadMiniCommonJs("../miniprogram/services/api.js", {
-    require: () => ({ requireSession: () => ({ accessToken: "a".repeat(20), purpose: "product_operation" }), clear() {} }),
+    require: () => stableSessionPort("product_operation"),
     wx: {
       getExtConfigSync: () => ({ apiBaseUrl: "https://api.product.cn", apiAllowedOrigins: ["https://api.product.cn"] }),
       getAccountInfoSync: () => ({ miniProgram: { envVersion: "release", appId: "wx0123456789abcdef" } }),
@@ -121,7 +126,7 @@ test("mini API caller cannot override bearer, purpose, or workload headers", () 
 
 test("mini API preserves the closed server error code", async () => {
   const api = loadMiniCommonJs("../miniprogram/services/api.js", {
-    require: () => ({ requireSession: () => ({ accessToken: "a".repeat(20), purpose: "product_operation" }), clear() {} }),
+    require: () => stableSessionPort("product_operation"),
     wx: {
       getExtConfigSync: () => ({ apiBaseUrl: "https://api.product.cn", apiAllowedOrigins: ["https://api.product.cn"] }),
       getAccountInfoSync: () => ({ miniProgram: { envVersion: "release", appId: "wx0123456789abcdef" } }),
@@ -134,7 +139,7 @@ test("mini API preserves the closed server error code", async () => {
 test("mini API exposes only the closed per-operation purpose overrides", async () => {
   let sent;
   const api = loadMiniCommonJs("../miniprogram/services/api.js", {
-    require: () => ({ requireSession: () => ({ accessToken: "a".repeat(20), purpose: "age_transformation" }), clear() {} }),
+    require: () => stableSessionPort("age_transformation"),
     wx: {
       getExtConfigSync: () => ({ apiBaseUrl: "https://api.product.cn", apiAllowedOrigins: ["https://api.product.cn"] }),
       getAccountInfoSync: () => ({ miniProgram: { envVersion: "release", appId: "wx0123456789abcdef" } }),
@@ -202,7 +207,7 @@ test("resumable upload overrides a product-operation session for create, chunks,
     },
   };
   const api = loadMiniCommonJs("../miniprogram/services/api.js", {
-    require: () => ({ requireSession: () => ({ accessToken: "a".repeat(20), purpose: "product_operation" }), clear() {} }),
+    require: () => stableSessionPort("product_operation"),
     wx: wxRuntime,
   });
   const sha256 = loadMiniCommonJs("../miniprogram/services/sha256.js", {});

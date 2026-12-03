@@ -61,3 +61,52 @@ test('actual HTTP and file upload never sends a chunk or completion under a repl
     assert.equal(f.current.actorId, 'other'); assert.equal(f.cleared, 0);
   } finally { await new Promise(resolve => server.close(resolve)); fs.rmSync(directory, { recursive: true, force: true }); }
 });
+
+function actualSessionTransport() {
+  const app = { globalData: {} }, calls = [];
+  const wx = {
+    getExtConfigSync: () => ({ apiBaseUrl: 'http://127.0.0.1' }),
+    getAccountInfoSync: () => ({ miniProgram: { envVersion: 'develop' } }),
+    request: input => calls.push(input), removeStorageSync() {},
+  };
+  const owner = { accessToken: 'synthetic-owner-token-00001', actorId: 'owner', tenantId: 'tenant',
+    roles: ['consumer'], purpose: 'age_transformation', expiresAt: new Date(Date.now() + 3600000).toISOString() };
+  const sessionModule = { exports: {} }, apiModule = { exports: {} };
+  runInNewContext(readFileSync(new URL('../miniprogram/services/session.js', import.meta.url), 'utf8'),
+    { module: sessionModule, getApp: () => app, wx, Error });
+  runInNewContext(readFileSync(new URL('../miniprogram/services/api.js', import.meta.url), 'utf8'),
+    { module: apiModule, require: () => sessionModule.exports, wx, Error, URL });
+  sessionModule.exports.set(owner);
+  return { api: apiModule.exports, session: sessionModule.exports, calls, owner };
+}
+
+test('real session logout and identical-token re-login never revive old success,401 or failure callbacks', async () => {
+  for (const outcome of ['success', 'unauthorized', 'network']) {
+    const f = actualSessionTransport();
+    const pending = f.api.request('/v1/session', { method: 'GET' });
+    const before = f.session.get();
+    f.session.clear();
+    f.session.set(f.owner);
+    const replacement = f.session.get();
+    assert.notEqual(before, replacement);
+    assert.equal(before.accessToken, replacement.accessToken);
+    if (outcome === 'network') f.calls[0].fail({ errMsg: 'timeout' });
+    else f.calls[0].success({ statusCode: outcome === 'success' ? 200 : 401, data: { error: { code: 'TOKEN_EXPIRED' }, private: 'old' } });
+    await assert.rejects(pending, /SESSION_CHANGED/);
+    assert.equal(f.session.get(), replacement);
+    const fresh = f.api.request('/v1/session', { method: 'GET' });
+    f.calls[1].success({ statusCode: 200, data: { current: true } });
+    assert.deepEqual(await fresh, { current: true });
+  }
+});
+
+test('real session reinstall blocks an old multi-step closure before sending even when all credential fields match', async () => {
+  const f = actualSessionTransport();
+  const bound = f.api.boundRequestForPurpose('age_transformation');
+  const first = bound('/v1/uploads', { data: { fileSize: 4 } });
+  f.calls[0].success({ statusCode: 200, data: { uploadId: 'owned-upload' } });
+  await first;
+  f.session.set(f.owner);
+  assert.throws(() => bound('/v1/uploads/owned-upload/complete', { data: {} }), /SESSION_CHANGED/);
+  assert.equal(f.calls.length, 1);
+});

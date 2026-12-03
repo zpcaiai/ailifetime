@@ -59,13 +59,13 @@ function boundRequestForPurpose(purpose) {
 }
 
 function capture(value) {
-  return { accessToken: value.accessToken, actorId: value.actorId, tenantId: value.tenantId };
+  return { session: value, accessToken: value.accessToken, actorId: value.actorId, tenantId: value.tenantId };
 }
 
 function assertCurrent(binding) {
   if (!binding) return;
   const current = session.requireSession();
-  if (current.accessToken !== binding.accessToken || current.actorId !== binding.actorId || current.tenantId !== binding.tenantId) {
+  if (current !== binding.session || current.accessToken !== binding.accessToken || current.actorId !== binding.actorId || current.tenantId !== binding.tenantId) {
     throw new Error("SESSION_CHANGED");
   }
 }
