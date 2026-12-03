@@ -236,7 +236,7 @@ async function verifyCompiledPhotoStudio(dir) {
     return match[1];
   };
   for (const dispose of [false, true]) {
-    let component, watcher, unmount, completeSave, saveIsCurrent, refreshes = 0, saves = 0;
+    let component, watcher, unmount, mount, completeSave, saveIsCurrent, refreshes = 0, saves = 0, reconciles = 0;
     const refs = [];
     const order = { purchaseId: 'photo-' + '4'.repeat(64), amountMinor: 590, paymentState: 'paid', readyCount: 1,
       result: { downloadPath: '/bound-result' } };
@@ -246,6 +246,7 @@ async function verifyCompiledPhotoStudio(dir) {
       defineComponent: value => value, _export_sfc: value => value,
       ref(value) { const ref = { value }; refs.push(ref); return ref; },
       watch: (_, handler) => { watcher = handler; }, onBeforeUnmount: handler => { unmount = handler; },
+      onMounted: handler => { mount = handler; },
       e: (...objects) => Object.assign({}, ...objects), o: handler => handler, t: value => value, unref: value => value,
     };
     const services = {
@@ -258,7 +259,8 @@ async function verifyCompiledPhotoStudio(dir) {
         createXhsPhotoPurchase: async () => order,
         refreshXhsPhotoPurchase: async () => { refreshes++; return order; },
       },
-      '../services/real-photo-export.js': { saveXhsPhotoResult(received, quote, key, isCurrent) {
+      '../services/real-photo-export.js': { reconcileXhsPhotoExports() { reconciles++; },
+        saveXhsPhotoResult(received, quote, key, isCurrent) {
         assert.equal(received, request);
         assert.equal(quote.purchaseId, order.purchaseId);
         assert.ok(key.startsWith('xhs-export-'));
@@ -272,6 +274,9 @@ async function verifyCompiledPhotoStudio(dir) {
       require(path) { assert.ok(services[path], path); return services[path]; },
     });
     const render = component.setup(props);
+    assert.equal(typeof mount, 'function');
+    mount();
+    assert.equal(reconciles, 1);
     refs[0].value = true;
     // The upload button label is a dynamic text binding in compiled XHSML.
     const uploadBinding = /bindtap="\{\{(\w+)\}\}"[^>]*>\{\{\w+\}\}<\/button>/.exec(template)[1];

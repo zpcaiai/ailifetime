@@ -27,7 +27,7 @@
 </template>
 
 <script setup lang="ts">
-import { onBeforeUnmount, ref, watch } from 'vue';
+import { onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { apiClient, createIdempotencyKey, photoRequestForCurrentSession, setAccessToken } from '../services/api';
 import { chooseAndUploadXhsPhoto, type PhotoRequest } from '../services/real-photo-upload';
 import {
@@ -35,7 +35,7 @@ import {
   verifiedPhotoActor, type PhotoPurchase,
 } from '../services/real-photo-generation';
 import { exchangePlatformSession } from '../utils/xhs-platform';
-import { saveXhsPhotoResult } from '../services/real-photo-export';
+import { reconcileXhsPhotoExports, saveXhsPhotoResult } from '../services/real-photo-export';
 
 const props = defineProps<{ active: boolean }>();
 const accepted = ref(false);
@@ -62,9 +62,17 @@ function clearMedia() {
 
 watch(() => props.active, (active) => {
   if (!active) clearMedia();
-  else if (purchaseId && !busy.value) void refresh();
+  else if (!busy.value) {
+    if (reconcileLocalPhotos() && purchaseId) void refresh();
+  }
 });
+onMounted(reconcileLocalPhotos);
 onBeforeUnmount(() => { disposed = true; clearMedia(); });
+
+function reconcileLocalPhotos(): boolean {
+  try { reconcileXhsPhotoExports(); return true; }
+  catch { message.value = '本地照片清理未完成，请重新打开小程序后重试。'; return false; }
+}
 
 function acceptConsent(event: { detail: { value: string[] } }) {
   accepted.value = event.detail.value.includes('self');
