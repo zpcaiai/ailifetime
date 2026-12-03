@@ -50,7 +50,7 @@ function loadGeneration() {
   return exports;
 }
 
-function loadExport(xhs) {
+function loadExporter(xhs) {
   const source = readFileSync(new URL('../src/services/real-photo-export.ts', import.meta.url), 'utf8');
   const program = ts.transpileModule(source, {
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
@@ -58,8 +58,45 @@ function loadExport(xhs) {
   const exports = {};
   runInNewContext(program, { exports, xhs, ArrayBuffer, Uint8Array, setTimeout, clearTimeout,
     require(path) { assert.equal(path, './real-photo-generation'); return loadGeneration(); } });
-  return exports.saveXhsPhotoResult;
+  return exports;
 }
+
+const loadExport = xhs => loadExporter(xhs).saveXhsPhotoResult;
+
+test('XHS reconciles only marked owned export remnants before allowing more private writes', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'ltm-xhs-recover-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const owned = join(dir, 'ltm-export-crashed');
+  const foreign = join(dir, 'ltm-export-other');
+  mkdirSync(owned); mkdirSync(foreign);
+  writeFileSync(join(owned, '.owner'), 'ltm.private-photo-export.v1\n');
+  writeFileSync(join(owned, 'result.jpg'), 'synthetic-private-media');
+  writeFileSync(join(foreign, 'photo.jpg'), 'unrelated');
+  const fs = { mkdirSync, readdirSync, readFileSync, rmdirSync, unlinkSync, writeFileSync, getFileInfo() {} };
+  const native = { env: { USER_DATA_PATH: dir }, getFileSystemManager: () => fs, saveImageToPhotosAlbum() {} };
+  const exporter = loadExporter(native);
+  fs.unlinkSync = () => { throw new Error('DENIED'); };
+  assert.throws(() => exporter.reconcileXhsPhotoExports(), { message: 'PHOTO_EXPORT_CLEANUP_FAILED' });
+  await assert.rejects(exporter.saveXhsPhotoResult(() => assert.fail('cleanup failure must block network'),
+    { purchaseId: 'photo-' + '3'.repeat(64), amountMinor: 590 }, 'new-export', () => true),
+  { message: 'PHOTO_EXPORT_CLEANUP_FAILED' });
+  assert.equal(readFileSync(join(owned, 'result.jpg'), 'utf8'), 'synthetic-private-media');
+  fs.unlinkSync = unlinkSync;
+  exporter.reconcileXhsPhotoExports();
+  assert.deepEqual(readdirSync(dir), ['ltm-export-other']);
+  assert.equal(readFileSync(join(foreign, 'photo.jpg'), 'utf8'), 'unrelated');
+  exporter.reconcileXhsPhotoExports();
+  let release;
+  const pending = exporter.saveXhsPhotoResult(() => new Promise(resolve => { release = resolve; }),
+    { purchaseId: 'photo-' + '3'.repeat(64), amountMinor: 590 }, 'pending-export', () => true);
+  assert.throws(() => exporter.reconcileXhsPhotoExports(), { message: 'PHOTO_EXPORT_BUSY' });
+  await assert.rejects(exporter.saveXhsPhotoResult(() => assert.fail('concurrent operation'),
+    { purchaseId: 'photo-' + '3'.repeat(64), amountMinor: 590 }, 'other-export', () => true),
+  { message: 'PHOTO_EXPORT_BUSY' });
+  release({ data: {} });
+  await assert.rejects(pending, { message: 'PHOTO_PURCHASE_INVALID' });
+  exporter.reconcileXhsPhotoExports();
+});
 
 test('XHS export reads fresh authorized bytes, verifies disk SHA256, saves explicitly and removes private files', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'ltm-xhs-export-'));
@@ -96,7 +133,7 @@ test('XHS export reads fresh authorized bytes, verifies disk SHA256, saves expli
     return data;
   };
   const fs = {
-    mkdirSync, rmdirSync, unlinkSync, readdirSync,
+    mkdirSync, rmdirSync, unlinkSync, readdirSync, readFileSync,
     writeFileSync(path, data) {
       writeFileSync(path, Buffer.from(data));
       if (mode === 'write-failure') throw new Error('DISK_FULL');
