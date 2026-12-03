@@ -33,3 +33,32 @@ test('XHS session exchanges reject superseded identity responses while public te
   await assert.rejects(f.api.requestLive({ path: 'https://api.fixture.product.cn/v1/orders/one', method: 'GET', headers: { Authorization: 'Bearer old-token' } }), /MINI_PROGRAM_SESSION_CHANGED/);
   assert.equal(f.calls.length, 2);
 });
+test('XHS studio never installs a hidden login or restarts authentication after a session change', async () => {
+  const compiler = require('vue/compiler-sfc');
+  const descriptor = compiler.parse(readFileSync(new URL('../src/components/LivePhotoStudio.vue', import.meta.url), 'utf8')).descriptor;
+  const code = ts.transpileModule(compiler.compileScript(descriptor, { id: 'login-lifecycle' }).content,
+    { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText;
+  for (const mode of ['exchange-hide', 'exchange-unmount', 'verification-hide', 'session-changed']) {
+    const hooks = {}; let release, entered, exchanges = 0, installs = 0, uploads = 0;
+    const ready = new Promise(resolve => { entered = resolve; });
+    const api = { photoRequestForCurrentSession() { if (mode !== 'verification-hide') throw new Error(mode === 'session-changed'
+      ? 'MINI_PROGRAM_SESSION_CHANGED' : 'MINI_PROGRAM_LOGIN_REQUIRED'); return async () => ({}); },
+      setAccessToken() { installs++; }, createIdempotencyKey: prefix => prefix + '-synthetic', apiClient: {} };
+    const ports = { vue: { defineComponent: c => c, ref: value => ({ value }), watch: (_, h) => { hooks.watch = h; },
+      onMounted: h => { hooks.mount = h; }, onBeforeUnmount: h => { hooks.unmount = h; } },
+      '../services/api': api,
+      '../services/real-photo-upload': { async chooseAndUploadXhsPhoto() { uploads++; return { assetId: 'private-asset' }; } },
+      '../services/real-photo-generation': { verifiedPhotoActor() { entered(); return new Promise((resolve, reject) => { release = () => reject(new Error('API_HTTP_401')); }); } },
+      '../services/real-photo-export': { reconcileXhsPhotoExports() {} },
+      '../utils/xhs-platform': { async exchangePlatformSession() { exchanges++; if (mode === 'session-changed' || mode === 'verification-hide') return { platform: 'mp-xhs', access_token: 'late-token' };
+        entered(); return new Promise(resolve => { release = () => resolve({ platform: 'mp-xhs', access_token: 'late-token' }); }); } } };
+    const exports = {}; runInNewContext(code, { exports, Error, require: path => { assert.ok(ports[path], path); return ports[path]; } });
+    const props = { active: true }, ui = exports.default.setup(props, { expose() {} }); hooks.mount(); ui.accepted.value = true;
+    const pending = ui.uploadPhoto();
+    if (mode !== 'session-changed') { await ready;
+      if (mode === 'exchange-unmount') hooks.unmount(); else { props.active = false; hooks.watch(false); } release(); }
+    await pending; assert.equal(installs, 0); assert.equal(uploads, 0);
+    assert.equal(exchanges, mode.startsWith('exchange') ? 1 : 0);
+    assert.equal(ui.asset.value, null); hooks.unmount();
+  }
+});

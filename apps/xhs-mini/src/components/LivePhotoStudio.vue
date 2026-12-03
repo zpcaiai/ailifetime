@@ -114,18 +114,26 @@ function acceptConsent(event: { detail: { value: string[] } }) {
   accepted.value = event.detail.value.includes('self');
 }
 
-async function connectedRequest(): Promise<{ request: PhotoRequest; actorId: string }> {
+async function connectedRequest(isCurrent: () => boolean): Promise<{ request: PhotoRequest; actorId: string }> {
+  const check = () => { if (!isCurrent()) throw new Error('PHOTO_OPERATION_CANCELLED'); };
+  check();
   try {
     const request = photoRequestForCurrentSession();
-    return { request, actorId: await verifiedPhotoActor(request) };
+    const actorId = await verifiedPhotoActor(request);
+    check();
+    return { request, actorId };
   } catch (error) {
+    check();
     if (!(error instanceof Error) ||
-        !['MINI_PROGRAM_LOGIN_REQUIRED', 'MINI_PROGRAM_SESSION_CHANGED', 'API_HTTP_401'].includes(error.message)) throw error;
+        !['MINI_PROGRAM_LOGIN_REQUIRED', 'API_HTTP_401'].includes(error.message)) throw error;
     const session = await exchangePlatformSession(request => apiClient.exchangeMiniProgramSession(request));
+    check();
     if (session?.platform !== 'mp-xhs') throw new Error('MINI_PROGRAM_LOGIN_REQUIRED');
     setAccessToken(session.access_token);
     const request = photoRequestForCurrentSession();
-    return { request, actorId: await verifiedPhotoActor(request) };
+    const actorId = await verifiedPhotoActor(request);
+    check();
+    return { request, actorId };
   }
 }
 
@@ -147,7 +155,7 @@ async function run(operation: (isCurrent: () => boolean) => Promise<void>, failu
 async function uploadPhoto() {
   if (!accepted.value || asset.value) return;
   await run(async (isCurrent) => {
-    const connection = await connectedRequest();
+    const connection = await connectedRequest(isCurrent);
     const uploaded = await chooseAndUploadXhsPhoto(connection.request, createIdempotencyKey('xhs-upload'), isCurrent);
     if (isCurrent()) asset.value = { ...connection, ...uploaded };
   }, '暂时无法上传。请确认登录，并选择 4 MiB 以内、至少 512×512 的本人 JPEG 照片。');
@@ -178,7 +186,7 @@ async function refresh() {
   const id = purchaseId;
   if (!id) return;
   await run(async (isCurrent) => {
-    const { request } = await connectedRequest();
+    const { request } = await connectedRequest(isCurrent);
     const result = await refreshXhsPhotoPurchase(request, id, purchaseQuote);
     if (isCurrent()) purchase.value = result;
   }, '暂时无法查询订单。');
@@ -188,7 +196,7 @@ async function fulfill() {
   const id = purchaseId;
   if (!id || purchase.value?.paymentState !== 'paid') return;
   await run(async (isCurrent) => {
-    const { request } = await connectedRequest();
+    const { request } = await connectedRequest(isCurrent);
     if (!isCurrent()) return;
     const result = await fulfillXhsPhotoPurchase(request, id, purchaseQuote);
     if (isCurrent()) purchase.value = result;
@@ -199,7 +207,7 @@ async function saveResult() {
   const quoted = purchaseQuote;
   if (!quoted || !purchase.value?.result) return;
   await run(async (isCurrent) => {
-    const { request } = await connectedRequest();
+    const { request } = await connectedRequest(isCurrent);
     await saveXhsPhotoResult(request, quoted, createIdempotencyKey('xhs-export'), isCurrent);
     if (isCurrent()) message.value = '已保存到相册。';
   }, '未能确认保存完成，请检查相册权限后重试；若已保存，请勿重复操作。');
@@ -212,7 +220,7 @@ async function loadHistory(reset = true) {
     const captured = reset ? null : historyRequest;
     if (reset) clearHistory();
     try {
-      const request = captured ?? (await connectedRequest()).request;
+      const request = captured ?? (await connectedRequest(isCurrent)).request;
       if (!isCurrent()) return;
       const page = await listXhsPhotoPurchases(request, cursor);
       if (!isCurrent()) return;
