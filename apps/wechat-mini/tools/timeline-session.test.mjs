@@ -43,3 +43,25 @@ test('private media rejects switched sessions at download401, file read and perm
     }
   } finally { await media.clearAll(); await new Promise(resolve => server.close(resolve)); fs.rmSync(directory, { recursive: true, force: true }); }
 });
+test('private cleanup refuses unrelated paths and blocks new writes after a real unlink failure until recovery', async () => {
+  const directory = fs.mkdtempSync(join(tmpdir(), 'timeline-cleanup-')), foreign = join(directory, 'unrelated.png'); fs.writeFileSync(foreign, bytes);
+  let denied = false, downloads = 0;
+  const filesystem = { stat: input => input.success({ stats: fs.statSync(input.path) }),
+    readFile: input => input.success({ data: Uint8Array.from(fs.readFileSync(input.filePath).subarray(input.position, input.position + input.length)).buffer }),
+    unlink(input) { if (denied) { input.fail({ errMsg: 'permission denied' }); return; } try { fs.unlinkSync(input.filePath); input.success(); } catch { input.fail(); } } };
+  const wx = { env: { USER_DATA_PATH: directory }, getFileSystemManager: () => filesystem,
+    getRandomValues: input => input.success({ randomValues: randomFillSync(new Uint8Array(16)).buffer }),
+    downloadFile(input) { downloads++; fs.writeFileSync(input.filePath, bytes); input.success({ statusCode: 200, filePath: input.filePath }); },
+    getImageInfo: input => input.success({ width: 1, height: 1 }) };
+  const media = load('timeline-media', { wx, require: name => ({ './api': { configuration: () => ({ baseUrl: 'http://127.0.0.1' }) },
+    './session': { requireSession: () => ({ accessToken: 'synthetic-token' }) }, './sha256': load('sha256', {}), './privacy': {} }[name]) });
+  const node = { status: 'ready', downloadPath: '/v1/timelines/root/nodes/0/image', asset: {
+    sha256: createHash('sha256').update(bytes).digest('hex'), byteLength: bytes.length, width: 1, height: 1 } };
+  try {
+    assert.equal(await media.remove(foreign), false); assert.deepEqual(fs.readFileSync(foreign), bytes);
+    const path = await media.download(node); denied = true; assert.equal(await media.remove(path), false);
+    await assert.rejects(media.download(node), /TIMELINE_PRIVATE_CLEANUP_FAILED/); assert.equal(downloads, 1); assert.ok(fs.existsSync(path));
+    denied = false; assert.equal(await media.clearAll(), true); assert.equal(fs.existsSync(path), false);
+    const next = await media.download(node); assert.equal(downloads, 2); assert.ok(fs.existsSync(next)); assert.ok(fs.existsSync(foreign));
+  } finally { denied = false; await media.clearAll(); fs.rmSync(directory, { recursive: true, force: true }); }
+});

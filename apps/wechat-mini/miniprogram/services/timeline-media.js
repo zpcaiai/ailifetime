@@ -4,12 +4,18 @@ const privacy = require("./privacy");
 const { createSha256 } = require("./sha256");
 const files = new Set();
 let epoch = 0;
+let cleanupBlocked = false;
 
 function remove(path) {
+  if (!files.has(path)) return Promise.resolve(false);
   return new Promise((resolve) => wx.getFileSystemManager().unlink({ filePath: path,
-    success() { files.delete(path); resolve(true); }, fail() { resolve(false); } }));
+    success() { files.delete(path); if (files.size === 0) cleanupBlocked = false; resolve(true); },
+    fail() { cleanupBlocked = true; resolve(false); } }));
 }
-async function clearAll() { epoch++; await Promise.all([...files].map(remove)); }
+async function clearAll() {
+  epoch++; await Promise.all([...files].map(remove)); cleanupBlocked = files.size > 0;
+  return !cleanupBlocked;
+}
 function call(fn, input) { return new Promise((resolve, reject) => fn({ ...input, success: resolve, fail: reject })); }
 function assertCurrent(snapshot, generation) {
   const current = session.requireSession();
@@ -18,6 +24,7 @@ function assertCurrent(snapshot, generation) {
   }
 }
 async function download(node) {
+  if (cleanupBlocked && !(await clearAll())) throw new Error("TIMELINE_PRIVATE_CLEANUP_FAILED");
   if (!node || node.status !== "ready" || !node.asset || !/^\/v1\/timelines\/[A-Za-z0-9][A-Za-z0-9._:-]{0,127}\/nodes\/\d{1,3}\/image$/.test(node.downloadPath) ||
       !/^[a-f0-9]{64}$/.test(node.asset.sha256) || !Number.isSafeInteger(node.asset.byteLength) || node.asset.byteLength < 1 || node.asset.byteLength > 25 * 1024 * 1024) throw new Error("TIMELINE_IMAGE_UNAVAILABLE");
   const generation = epoch, activeSession = session.requireSession();
@@ -71,7 +78,10 @@ async function download(node) {
     if (info.width !== node.asset.width || info.height !== node.asset.height) throw new Error("TIMELINE_IMAGE_DIMENSIONS_MISMATCH");
     assertCurrent(activeSession, generation);
     return path;
-  } catch (error) { await remove(path); throw error; }
+  } catch (error) {
+    if (files.has(path) && !(await remove(path))) throw new Error("TIMELINE_PRIVATE_CLEANUP_FAILED");
+    throw error;
+  }
 }
 async function save(node, signal = {cancelled: false}) {
   const generation = epoch, activeSession = session.requireSession();
@@ -87,7 +97,7 @@ async function save(node, signal = {cancelled: false}) {
   } catch (error) {
     if (/auth|permission|denied/i.test(String(error && error.errMsg))) throw new Error("ALBUM_PERMISSION_REQUIRED");
     throw error instanceof Error ? error : new Error("ALBUM_SAVE_FAILED");
-  } finally { await remove(path); }
+  } finally { if (files.has(path) && !(await remove(path))) throw new Error("TIMELINE_PRIVATE_CLEANUP_FAILED"); }
 }
 async function openAlbumSettings() {
   const activeSession = session.requireSession(), generation = epoch;
