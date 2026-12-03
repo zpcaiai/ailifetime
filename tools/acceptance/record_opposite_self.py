@@ -11,6 +11,20 @@ import subprocess
 from types import SimpleNamespace
 
 
+def tracked_input_roots(root: Path, cli_path: Path):
+    roots = {"coordination": {"root": str(cli_path.parent),
+                               "files": [cli_path.name, "ai_progress_narrow_scope.py"]}}
+    # Pin tracked native inputs; generated dist/temp files remain outside.
+    for folder in ("packages", "services/api", "apps/wechat-mini", "infra/postgres", "infra/photo-service"):
+        paths = subprocess.check_output(["git", "ls-files", "-z", "--", folder],
+                                        cwd=root, timeout=10).decode().split("\0")
+        roots[folder.replace("/", "-")] = {
+            "root": str(root / folder),
+            "files": [str(Path(path).relative_to(folder)) for path in paths if path],
+        }
+    return roots
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--coordination-cli", type=Path, required=True)
@@ -30,17 +44,7 @@ def main():
         worktree, files, binding = coordination.completion_context(context, task)
     Store, _, _ = coordination.completion_engine()
     store = Store(progress / "execution-evidence")
-    roots = {"coordination": {"root": str(cli_path.parent),
-                               "files": [cli_path.name, "ai_progress_narrow_scope.py"]}}
-    # The Python subject invokes native Node tests: pin their tracked inputs too.
-    # Generated dist/temp files stay outside the snapshot, so real builds can run.
-    for folder in ("packages", "services/api", "apps/wechat-mini", "infra/postgres"):
-        paths = subprocess.check_output(["git", "ls-files", "-z", "--", folder],
-                                        cwd=root, timeout=10).decode().split("\0")
-        roots[folder.replace("/", "-")] = {
-            "root": str(root / folder),
-            "files": [str(Path(path).relative_to(folder)) for path in paths if path],
-        }
+    roots = tracked_input_roots(root, cli_path)
     # Existing, validated engine option; default/global/log limits stay intact.
     profile = store.enroll(
         task=args.task_id, owner=coordination.normalize_agent(args.agent), worktree=worktree,
