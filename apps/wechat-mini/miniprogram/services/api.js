@@ -95,7 +95,7 @@ function send(path, options, binding, authenticatedPurpose) {
           const code = response.data && response.data.error && typeof response.data.error.code === "string"
             ? response.data.error.code
             : `HTTP_${response.statusCode}`;
-          if (response.statusCode === 401) session.clear();
+          if (response.statusCode === 401 && binding) session.clear();
           reject(new Error(code));
           return;
         }

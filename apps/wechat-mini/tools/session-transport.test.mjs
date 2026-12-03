@@ -110,3 +110,24 @@ test('real session reinstall blocks an old multi-step closure before sending eve
   assert.throws(() => bound('/v1/uploads/owned-upload/complete', { data: {} }), /SESSION_CHANGED/);
   assert.equal(f.calls.length, 1);
 });
+
+for (const replace of [false, true]) {
+  test(`public401 never revokes an authenticated session (replacement=${replace})`, async () => {
+    const f = actualSessionTransport();
+    const pending = f.api.publicRequest('/v1/auth/wechat/session', { data: { code: 'synthetic-code' } });
+    assert.equal(f.calls[0].header.Authorization, undefined);
+    assert.equal(f.calls[0].header['X-Purpose'], undefined);
+    if (replace) {
+      f.session.clear();
+      f.session.set({ ...f.owner, actorId: 'replacement', accessToken: 'synthetic-replacement-token-00001' });
+    }
+    const active = f.session.get();
+    f.calls[0].success({ statusCode: 401, data: { error: { code: 'LOGIN_CODE_REJECTED' } } });
+    await assert.rejects(pending, /LOGIN_CODE_REJECTED/);
+    assert.equal(f.session.get(), active);
+    const protectedRequest = f.api.request('/v1/session', { method: 'GET' });
+    f.calls[1].success({ statusCode: 401, data: { error: { code: 'TOKEN_REVOKED' } } });
+    await assert.rejects(protectedRequest, /TOKEN_REVOKED/);
+    assert.equal(f.session.get(), null);
+  });
+}
