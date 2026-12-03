@@ -458,13 +458,19 @@ async function verifyCompiledOrderPage(dir, t) {
   let token;
   let state = "awaiting-payment";
   let queries = 0;
+  const sessionApi = {}, sessionSdk = {};
+  runInNewContext(readFileSync(join(dir, "sdk/index.js"), "utf8"), { exports: sessionSdk });
+  runInNewContext(readFileSync(join(dir, "services/api.js"), "utf8"), {
+    exports: sessionApi, require: path => path.includes("vendor") ? vendor : sessionSdk,
+  });
   const api = {
     IS_SANDBOX_MODE: false,
     getCurrentPlatformChannel: () => "mp-xhs",
     getLatestShareId: () => "",
     getTrackedShare: () => null,
     purgeEphemeralMediaCache() {},
-    setAccessToken: value => { token = value; },
+    captureSessionContinuity: sessionApi.captureSessionContinuity,
+    setAccessToken: value => { token = value; sessionApi.setAccessToken(value); },
     apiClient: {
       async exchangeMiniProgramSession(body) {
         assert.deepEqual({ ...body }, { platform: "mp-xhs", js_code: "native-fixture-code" });
