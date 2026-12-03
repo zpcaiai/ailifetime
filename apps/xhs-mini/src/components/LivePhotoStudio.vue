@@ -32,7 +32,7 @@ import { apiClient, createIdempotencyKey, photoRequestForCurrentSession, setAcce
 import { chooseAndUploadXhsPhoto, type PhotoRequest } from '../services/real-photo-upload';
 import {
   createXhsPhotoPurchase, fulfillXhsPhotoPurchase, PHOTO_CONSENT_TEXT, refreshXhsPhotoPurchase,
-  verifiedPhotoActor, type PhotoPurchase,
+  verifiedPhotoActor, type PhotoPurchase, type PhotoQuote,
 } from '../services/real-photo-generation';
 import { exchangePlatformSession } from '../utils/xhs-platform';
 import { reconcileXhsPhotoExports, saveXhsPhotoResult } from '../services/real-photo-export';
@@ -47,7 +47,7 @@ const asset = ref<{ assetId: string; actorId: string; request: PhotoRequest } | 
 const quoteInput = ref<{ key: string; currentAge: number; targetAge: number } | null>(null);
 const purchase = ref<PhotoPurchase | null>(null);
 let purchaseId: string | null = null;
-let purchaseQuote: Pick<PhotoPurchase, 'purchaseId' | 'amountMinor'> | undefined;
+let purchaseQuote: PhotoQuote | undefined;
 let pageVersion = 0;
 let disposed = false;
 
@@ -132,7 +132,8 @@ async function quote() {
       assetId: source.assetId, actorId: source.actorId, currentAge: intent.currentAge, targetAge: intent.targetAge,
     }, intent.key, isCurrent);
     purchaseId = result.purchaseId;
-    purchaseQuote = { purchaseId: result.purchaseId, amountMinor: result.amountMinor };
+    purchaseQuote = { purchaseId: result.purchaseId, amountMinor: result.amountMinor,
+      scopeSha256: result.scopeSha256, priceVersion: result.priceVersion, targetAge: result.targetAge };
     if (isCurrent()) purchase.value = result;
   }, '未取得报价，请保留当前照片和年龄后重试。');
 }

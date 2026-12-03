@@ -5,10 +5,15 @@ export const PHOTO_CONSENT_TEXT = '用途=AI年龄主题艺术创作;声明=非�
 
 const identifier = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 const purchasePattern = /^photo-[a-f0-9]{64}$/;
+const paymentStates = ['pending', 'paid', 'closed', 'refunded', 'failed'];
+const purchaseStates = ['awaiting_payment', 'processing', 'partial', 'ready', 'blocked', 'closed', 'refunded', 'failed'];
 
 export interface PhotoPurchase {
   purchaseId: string;
   amountMinor: number;
+  scopeSha256: string;
+  priceVersion: string;
+  targetAge: number;
   state: string;
   paymentState: string;
   readyCount: number;
@@ -49,7 +54,8 @@ function object(value: unknown): Record<string, unknown> {
   return value as Record<string, unknown>;
 }
 
-type PhotoQuote = Pick<PhotoPurchase, 'purchaseId' | 'amountMinor'>;
+export type PhotoQuote = Pick<PhotoPurchase, 'purchaseId' | 'amountMinor'> &
+  Partial<Pick<PhotoPurchase, 'scopeSha256' | 'priceVersion' | 'targetAge'>>;
 
 function purchase(response: unknown, expectedId?: string, expectedQuote?: PhotoQuote): PhotoPurchase {
   const data = object(object(response).data);
@@ -57,7 +63,10 @@ function purchase(response: unknown, expectedId?: string, expectedQuote?: PhotoQ
       typeof data.purchaseId !== 'string' || !purchasePattern.test(data.purchaseId) ||
       (expectedId && data.purchaseId !== expectedId) || typeof data.amountMinor !== 'number' ||
       !Number.isSafeInteger(data.amountMinor) || data.amountMinor < 1 ||
-      typeof data.state !== 'string' || typeof data.paymentState !== 'string' ||
+      typeof data.scopeSha256 !== 'string' || !/^[a-f0-9]{64}$/.test(data.scopeSha256) ||
+      typeof data.priceVersion !== 'string' || !identifier.test(data.priceVersion) || data.expectedCount !== 1 ||
+      typeof data.state !== 'string' || !purchaseStates.includes(data.state) ||
+      typeof data.paymentState !== 'string' || !paymentStates.includes(data.paymentState) ||
       (data.readyCount !== 0 && data.readyCount !== 1)) {
     throw new Error('PHOTO_PURCHASE_INVALID');
   }
@@ -65,7 +74,19 @@ function purchase(response: unknown, expectedId?: string, expectedQuote?: PhotoQ
     throw new Error('PHOTO_QUOTE_CHANGED');
   }
   const result = readyResult(data);
+  if (!Array.isArray(data.items) || data.items.length !== 1 || !data.items[0] ||
+      !Number.isInteger(data.items[0].targetAge) || data.items[0].targetAge < 0 || data.items[0].targetAge > 100 ||
+      data.items[0].itemId !== `age-${data.items[0].targetAge}` ||
+      !['awaiting_payment', 'unsubmitted', 'pending', 'retrying', 'ready', 'failed', 'review', 'reconciliation_required'].includes(data.items[0].status) ||
+      data.readyCount !== Number(data.items[0].status === 'ready') || (data.state === 'ready' && data.readyCount !== 1)) {
+    throw new Error('PHOTO_PURCHASE_INVALID');
+  }
+  const targetAge = data.items[0].targetAge as number;
+  if (expectedQuote && ((expectedQuote.scopeSha256 !== undefined && expectedQuote.scopeSha256 !== data.scopeSha256) ||
+      (expectedQuote.priceVersion !== undefined && expectedQuote.priceVersion !== data.priceVersion) ||
+      (expectedQuote.targetAge !== undefined && expectedQuote.targetAge !== targetAge))) throw new Error('PHOTO_QUOTE_CHANGED');
   return { purchaseId: data.purchaseId, amountMinor: data.amountMinor, state: data.state,
+    scopeSha256: data.scopeSha256, priceVersion: data.priceVersion, targetAge,
     paymentState: data.paymentState, readyCount: data.readyCount, ...(result ? { result } : {}) };
 }
 
@@ -106,10 +127,12 @@ export async function createXhsPhotoPurchase(
     draftId: `${key}-draft`, sourceAssetId: assetId, templateId, participantIds: [actorId], targetAges: [targetAge],
     composition: { sourceAssetIds: [assetId], layout: 'timeline' }, illustrativeLabel: true,
   });
-  return purchase(await post('/v1/photo-purchases', 'purchase', { sku: 'selected-age', generation: {
+  const quoted = purchase(await post('/v1/photo-purchases', 'purchase', { sku: 'selected-age', generation: {
     sourceAssetId: assetId, templateId, participantIds: [actorId], targetAges: [targetAge], currentAge,
     timelineProfile: 'single-age-v1', seed: `${key}-seed`, promptPolicyVersion: 'age-policy-v1', illustrativeLabel: true,
   } }));
+  if (quoted.targetAge !== targetAge) throw new Error('PHOTO_QUOTE_CHANGED');
+  return quoted;
 }
 
 export async function refreshXhsPhotoPurchase(request: PhotoRequest, purchaseId: string, expectedQuote?: PhotoQuote): Promise<PhotoPurchase> {

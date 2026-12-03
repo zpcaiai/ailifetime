@@ -16,6 +16,11 @@ const program = ts.transpileModule(source, {
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
 }).outputText;
 
+function selectedAgeFields(targetAge = 62) {
+  return { scopeSha256: '9'.repeat(64), priceVersion: 'photo-retail-cny.v3', expectedCount: 1,
+    items: [{ itemId: `age-${targetAge}`, targetAge, status: 'awaiting_payment', commandId: null, downloadPath: null }] };
+}
+
 function platform(path, declaredSize) {
   return {
     chooseImage: ({ success }) => success({ tempFilePaths: [path] }),
@@ -63,6 +68,41 @@ function loadExporter(xhs) {
 
 const loadExport = xhs => loadExporter(xhs).saveXhsPhotoResult;
 
+test('XHS HTTP quote recovery binds scope hash, price version and requested age through fulfillment', async t => {
+  const journey = loadGeneration(), purchaseId = 'photo-' + '5'.repeat(64);
+  let patch = {};
+  const server = createServer((req, res) => {
+    res.setHeader('Content-Type', 'application/json');
+    if (req.url === '/v1/capabilities/B07') res.end(JSON.stringify({ data: { state: 'persisted' } }));
+    else res.end(JSON.stringify({ data: { ...selectedAgeFields(), schemaVersion: 'ltm.photo-purchase.v1', purchaseId,
+      sku: 'selected-age', currency: 'CNY', amountMinor: 590, state: 'processing', paymentState: 'paid', readyCount: 0, ...patch } }));
+  });
+  server.listen(0, '127.0.0.1'); await once(server, 'listening');
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  const request = async (path, options = {}) => {
+    const response = await fetch(`http://127.0.0.1:${server.address().port}${path}`, {
+      method: options.method ?? 'POST', body: options.body === undefined ? undefined : JSON.stringify(options.body),
+    });
+    return response.json();
+  };
+  const quote = await journey.refreshXhsPhotoPurchase(request, purchaseId);
+  assert.equal(quote.targetAge, 62);
+  assert.equal(quote.scopeSha256, '9'.repeat(64));
+  assert.equal(quote.priceVersion, 'photo-retail-cny.v3');
+  for (patch of [{ scopeSha256: 'a'.repeat(64) }, { priceVersion: 'photo-retail-cny.v2' }, selectedAgeFields(63)]) {
+    await assert.rejects(journey.refreshXhsPhotoPurchase(request, purchaseId, quote), { message: 'PHOTO_QUOTE_CHANGED' });
+    await assert.rejects(journey.fulfillXhsPhotoPurchase(request, purchaseId, quote), { message: 'PHOTO_QUOTE_CHANGED' });
+  }
+  patch = {};
+  await assert.rejects(journey.createXhsPhotoPurchase(request,
+    { assetId: 'available-asset', actorId: 'fixture-actor', currentAge: 34, targetAge: 61 }, 'wrong-age', () => true),
+  { message: 'PHOTO_QUOTE_CHANGED' });
+  for (patch of [{ scopeSha256: 'bad' }, { priceVersion: '' }, { state: 'invented' }, { paymentState: 'invented' },
+    { expectedCount: 2 }, { items: [] }]) {
+    await assert.rejects(journey.refreshXhsPhotoPurchase(request, purchaseId), { message: 'PHOTO_PURCHASE_INVALID' });
+  }
+});
+
 test('XHS reconciles only marked owned export remnants before allowing more private writes', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'ltm-xhs-recover-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
@@ -107,7 +147,7 @@ test('XHS export reads fresh authorized bytes, verifies disk SHA256, saves expli
   const image = { id: 'image-result', sha256: createHash('sha256').update(bytes).digest('hex'),
     mimeType: 'image/jpeg', byteLength: bytes.length, width: 600, height: 600 };
   let mode = '', visible = true, reads = 0, downloads = 0, saved = 0;
-  const order = () => ({ data: { schemaVersion: 'ltm.photo-purchase.v1', sku: 'selected-age', currency: 'CNY',
+  const order = () => ({ data: { ...selectedAgeFields(), schemaVersion: 'ltm.photo-purchase.v1', sku: 'selected-age', currency: 'CNY',
     purchaseId, amountMinor: 590, state: 'ready', paymentState: 'paid', readyCount: 1,
     items: [{ itemId: 'age-62', commandId, targetAge: 62, status: 'ready', asset: image, downloadPath }] } });
   const server = createServer((req, res) => {
@@ -128,7 +168,9 @@ test('XHS export reads fresh authorized bytes, verifies disk SHA256, saves expli
       return mode === 'not-binary' ? {} : result;
     }
     const data = await res.json();
-    if (mode === 'not-ready') data.data.readyCount = 0;
+    if (mode === 'not-ready') {
+      data.data.readyCount = 0; data.data.state = 'processing'; data.data.items[0].status = 'pending';
+    }
     if (mode === 'changed' && reads === 2) data.data.items[0].asset.sha256 = 'f'.repeat(64);
     return data;
   };
@@ -193,8 +235,8 @@ test('XHS ready result is bound to the purchased command, age and verified image
   const asset = { id: 'image-result', sha256: 'a'.repeat(64), mimeType: 'image/jpeg', byteLength: 512,
     width: 600, height: 600 };
   const item = { itemId: 'age-62', commandId, targetAge: 62, status: 'ready', asset, downloadPath };
-  const data = { schemaVersion: 'ltm.photo-purchase.v1', purchaseId, sku: 'selected-age', currency: 'CNY',
-    amountMinor: 590, state: 'completed', paymentState: 'paid', readyCount: 1, items: [item] };
+  const data = { ...selectedAgeFields(), schemaVersion: 'ltm.photo-purchase.v1', purchaseId, sku: 'selected-age', currency: 'CNY',
+    amountMinor: 590, state: 'ready', paymentState: 'paid', readyCount: 1, items: [item] };
   const read = patch => journey.refreshXhsPhotoPurchase(async () => ({ data: { ...data, ...patch } }), purchaseId);
   const result = await read({});
   assert.equal(result.result.downloadPath, downloadPath);
@@ -211,7 +253,7 @@ test('XHS ready result is bound to the purchased command, age and verified image
     { items: [{ ...item, asset: { ...asset, width: 0 } }] },
     { paymentState: 'pending' },
   ]) await assert.rejects(read(patch), { message: 'PHOTO_RESULT_INVALID' });
-  assert.equal((await read({ readyCount: 0 })).result, undefined);
+  assert.equal((await read({ readyCount: 0, state: 'processing', items: [{ ...item, status: 'pending' }] })).result, undefined);
 });
 
 test('XHS file bytes, checksum and range reach a real HTTP receiver; loss of visibility cancels', async t => {
@@ -278,7 +320,7 @@ test('XHS sends self-consent, media intake and server quote over HTTP, and fulfi
     const bytes = Buffer.concat(parts);
     calls.push({ path: req.url, method: req.method, idempotency: req.headers['idempotency-key'],
       body: bytes.length ? JSON.parse(bytes) : null });
-    const data = { schemaVersion: 'ltm.photo-purchase.v1', purchaseId, sku: 'selected-age', currency: 'CNY',
+    const data = { ...selectedAgeFields(), schemaVersion: 'ltm.photo-purchase.v1', purchaseId, sku: 'selected-age', currency: 'CNY',
       amountMinor: 590, state: paymentState === 'paid' ? 'processing' : 'awaiting_payment', paymentState, readyCount: 0 };
     const response = req.url === '/v1/session' ? { session: {
       authenticationState: 'server_verified', roles: ['consumer'], actorId: 'fixture-consumer', purpose: 'age_transformation',
@@ -332,7 +374,7 @@ test('XHS order recovery and fulfillment retain the quoted amount and order', as
     const fulfilling = req.url.endsWith('/fulfill');
     if (fulfilling) fulfillCalls++;
     res.setHeader('content-type', 'application/json');
-    res.end(JSON.stringify({ data: { schemaVersion: 'ltm.photo-purchase.v1', purchaseId: returnedId,
+    res.end(JSON.stringify({ data: { ...selectedAgeFields(), schemaVersion: 'ltm.photo-purchase.v1', purchaseId: returnedId,
       sku: 'selected-age', currency: 'CNY', amountMinor: fulfilling ? fulfilledAmount : amountMinor,
       state: 'processing', paymentState: 'paid', readyCount: 0 } }));
   });
