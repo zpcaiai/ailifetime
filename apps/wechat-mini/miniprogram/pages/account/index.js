@@ -33,11 +33,14 @@ Page({
     } catch (error) { this.setData({ error: error instanceof Error ? error.message : "SESSION_REFRESH_FAILED" }); }
   },
   async logout() {
+    const wasVisible = this._visible;
     this.clearPrivacy(); this._privacyIntent = null;
+    const logoutEpoch = this._privacyEpoch;
     try {
       await api.request("/v1/auth/session/logout", { data: {}, headers: { "Idempotency-Key": api.idempotencyKey("logout") } });
       session.clear(); getApp().globalData.policy = null; this.project();
     } catch (error) {
+      if (this._privacyEpoch === logoutEpoch) this._visible = wasVisible;
       if (session.get()) this.setData({ error: error instanceof Error ? error.message : "SESSION_LOGOUT_FAILED" });
       else { getApp().globalData.policy = null; this.project(); }
     }

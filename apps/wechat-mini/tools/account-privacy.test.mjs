@@ -34,3 +34,8 @@ test('account ignores hidden and switched-session replies and never writes on re
  f.page.onShow();await f.pending('session');assert.equal(f.page.data.privacyCases.length,0);
  f.page.onUnload();assert.equal(f.page.data.privacyCases.length,0);assert.equal(f.calls.length,1);
 });
+test('failed logout clears old receipts and preserves visible privacy access for the still-authenticated owner',async()=>{
+ const f=pageFixture();f.fail=false;await f.page.withdrawPrivacy();assert.equal(f.page.data.privacyCases.length,1);
+ await f.page.logout();assert.equal(f.page.data.privacyCases.length,0);
+ await f.page.withdrawPrivacy();assert.equal(f.calls.length,2);
+});
