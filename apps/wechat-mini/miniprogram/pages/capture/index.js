@@ -6,9 +6,11 @@ Page({
   data: { accepted: false, preview: "", details: "", busy: false, choosing: false, progress: 0, error: "" },
   epoch: 0, active: false,
   file: null,
+  fileOwner: null,
   cancellation: null,
   onShow() {
     this.active = true;
+    if (this.file && !this.context(this.fileOwner)) this.finish(this.epoch, this.fileOwner, {});
     if (!session.get()) wx.navigateTo({ url: "/pages/auth/index" });
   },
   onHide() { this.active = false; this.epoch++; this.cancel(); this.clearLocal(); this.setData({ accepted: false, busy: false, choosing: false }); },
@@ -17,58 +19,75 @@ Page({
   async choose() {
     if (this.data.busy || this.data.choosing || !this.active) return;
     if (!this.data.accepted) { this.setData({error: "请先确认照片使用授权。"}); return; }
+    const current = session.get();
+    if (!current) { this.clearLocal(); this.setData({accepted: false, error: "请先登录后再选择照片。"}); return; }
+    const owner = { actorId: current.actorId, tenantId: current.tenantId, accessToken: current.accessToken };
     const epoch = ++this.epoch; let sanitizedPath = "";
     this.setData({choosing: true, error: ""});
     try {
       await privacy.requireAuthorization();
-      if (!this.active || epoch !== this.epoch || !this.data.accepted) return;
+      if (!this.current(epoch, owner)) return;
       const result = await new Promise((resolve, reject) => wx.chooseMedia({ count: 1, mediaType: ["image"], sourceType: ["album", "camera"], sizeType: ["original"], success: resolve, fail: reject }));
       const original = result.tempFiles && result.tempFiles[0] && result.tempFiles[0].tempFilePath;
       if (!original) throw new Error("MEDIA_SELECTION_EMPTY");
-      if (!this.active || epoch !== this.epoch) return;
+      if (!this.current(epoch, owner)) return;
       const candidate = await upload.sanitize(original);
       if (!candidate || candidate === original) throw new Error("MEDIA_SANITIZATION_INVALID");
       sanitizedPath = candidate;
-      if (!this.active || epoch !== this.epoch) return;
+      if (!this.current(epoch, owner)) return;
       const file = await upload.preflight(sanitizedPath);
-      if (!this.active || epoch !== this.epoch || !this.data.accepted) return;
+      if (!this.current(epoch, owner)) return;
       if (this.file && this.file.path !== sanitizedPath) this.remove(this.file.path);
       this.file = file;
+      this.fileOwner = owner;
       this.setData({ preview: sanitizedPath, details: `${this.file.width}×${this.file.height} · ${Math.ceil(this.file.size / 1024)} KB`, error: "" });
     } catch (error) {
-      if (this.active && epoch === this.epoch) {
+      if (this.current(epoch, owner)) {
         if (/PRIVACY/.test(error.message || "")) this.clearLocal();
         this.setData({ error: "未能选取清晰照片，请重新选择并确认使用授权。" });
       }
     } finally {
       if (sanitizedPath && this.file?.path !== sanitizedPath) this.remove(sanitizedPath);
-      if (this.active && epoch === this.epoch) this.setData({choosing: false});
+      this.finish(epoch, owner, {choosing: false});
     }
   },
   async upload() {
     if (!this.file || this.data.busy || this.data.choosing || !this.active) return;
     if (!this.data.accepted) { this.setData({error: "请先确认照片使用授权。"}); return; }
+    const owner = this.fileOwner;
+    if (!this.context(owner)) { this.finish(this.epoch, owner, {}); return; }
     const epoch = ++this.epoch, cancellation = { cancelled: false };
     this.cancellation = cancellation;
     this.setData({ busy: true, progress: 0, error: "" });
     try {
-      const result = await upload.resumableUpload(this.file, (progress) => { if (this.active && epoch === this.epoch) this.setData({ progress }); }, cancellation);
-      if (!this.active || epoch !== this.epoch || cancellation.cancelled) return;
+      const result = await upload.resumableUpload(this.file, (progress) => { if (this.current(epoch, owner)) this.setData({ progress }); }, cancellation);
+      if (!this.current(epoch, owner) || cancellation.cancelled) return;
       if (!result || typeof result.assetId !== "string") throw new Error("UPLOAD_COMPLETION_INVALID");
       const assetId = result.assetId;
       this.clearLocal();
       wx.navigateTo({ url: `/pages/editor/index?assetId=${encodeURIComponent(assetId)}` });
     } catch (error) {
-      if (this.active && epoch === this.epoch) this.setData({ error: cancellation.cancelled ? "上传已取消，可以重新上传。" : "上传未完成，请重试；不会开始生成照片。" });
+      if (this.current(epoch, owner)) this.setData({ error: cancellation.cancelled ? "上传已取消，可以重新上传。" : "上传未完成，请重试；不会开始生成照片。" });
     } finally {
       if (this.cancellation === cancellation) this.cancellation = null;
-      if (this.active && epoch === this.epoch) this.setData({ busy: false });
+      this.finish(epoch, owner, {busy: false});
     }
   },
   cancel() { if (this.cancellation) this.cancellation.cancelled = true; },
+  context(owner) {
+    const current = session.get();
+    return current && owner && current.actorId === owner.actorId && current.tenantId === owner.tenantId && current.accessToken === owner.accessToken;
+  },
+  current(epoch, owner) { return this.active && epoch === this.epoch && this.data.accepted && this.context(owner); },
+  finish(epoch, owner, state) {
+    if (!this.active || epoch !== this.epoch) return;
+    if (!this.context(owner)) { this.clearLocal(); state = {...state, accepted: false, error: "登录状态已变化，请重新选择照片。"}; }
+    this.setData(state);
+  },
   clearLocal() {
     const path = this.file && this.file.path;
     this.file = null;
+    this.fileOwner = null;
     this.setData({ preview: "", details: "", progress: 0 });
     if (path) this.remove(path);
   },
