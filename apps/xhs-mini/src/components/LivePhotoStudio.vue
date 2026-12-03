@@ -16,7 +16,7 @@
     <view v-if="purchase" class="card">
       <text class="copy">订单 {{ purchase.purchaseId }}</text>
       <text class="copy">金额 ¥{{ (purchase.amountMinor / 100).toFixed(2) }}</text>
-      <text class="copy">{{ purchase.readyCount === 1 ? '生成结果已就绪' : purchase.paymentState === 'paid' ? '付款已确认' : '等待服务端确认付款' }}</text>
+      <text class="copy">{{ ['closed', 'refunded', 'failed'].includes(purchase.paymentState) ? paymentLabel(purchase.paymentState) : purchase.readyCount === 1 ? '生成结果已就绪' : purchase.paymentState === 'paid' ? '付款已确认' : '等待服务端确认付款' }}</text>
       <button :disabled="busy" @click="refresh">刷新订单</button>
       <button v-if="purchase.paymentState === 'paid' && !purchase.readyCount" :disabled="busy" @click="fulfill">提交或恢复生成</button>
       <button v-if="purchase.result" :disabled="busy" @click="saveResult">保存 AI 照片到相册</button>

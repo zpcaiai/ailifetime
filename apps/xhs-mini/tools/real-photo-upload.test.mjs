@@ -68,6 +68,39 @@ function loadExporter(xhs) {
 
 const loadExport = xhs => loadExporter(xhs).saveXhsPhotoResult;
 
+test('XHS terminal photo orders remain readable but never expose or export retained media', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'ltm-xhs-terminal-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const purchaseId = 'photo-' + '0'.repeat(64), commandId = purchaseId + ':age';
+  const downloadPath = `/v1/timelines/${encodeURIComponent(commandId)}/nodes/62/image`;
+  let state = 'refunded';
+  const calls = [];
+  const server = createServer((req, res) => {
+    calls.push([req.method, req.url]); res.setHeader('Content-Type', 'application/json');
+    res.end(JSON.stringify({ data: { ...selectedAgeFields(), schemaVersion: 'ltm.photo-purchase.v1', purchaseId,
+      sku: 'selected-age', currency: 'CNY', amountMinor: 590, state, paymentState: state, readyCount: 1,
+      items: [{ itemId: 'age-62', targetAge: 62, status: 'ready', commandId, downloadPath,
+        asset: { id: 'retained-image', sha256: 'a'.repeat(64), mimeType: 'image/jpeg', width: 600, height: 600, byteLength: 512 } }] } }));
+  });
+  server.listen(0, '127.0.0.1'); await once(server, 'listening');
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  const request = async (path, options) => (await fetch(`http://127.0.0.1:${server.address().port}${path}`, { method: options.method })).json();
+  const fs = { mkdirSync, readdirSync, readFileSync, rmdirSync, unlinkSync, writeFileSync,
+    getFileInfo() { assert.fail('terminal order read private bytes'); } };
+  const native = { env: { USER_DATA_PATH: dir }, getFileSystemManager: () => fs,
+    saveImageToPhotosAlbum() { assert.fail('terminal order exported retained media'); } };
+  const journey = loadGeneration(), quote = { purchaseId, amountMinor: 590 }, save = loadExport(native);
+  for (state of ['refunded', 'closed', 'failed']) {
+    const order = await journey.refreshXhsPhotoPurchase(request, purchaseId);
+    assert.equal(order.paymentState, state);
+    assert.equal(order.result, undefined);
+    await assert.rejects(journey.fulfillXhsPhotoPurchase(request, purchaseId, quote), { message: 'PHOTO_PAYMENT_NOT_CONFIRMED' });
+    await assert.rejects(save(request, quote, 'terminal-' + state, () => true), { message: 'PHOTO_RESULT_NOT_READY' });
+  }
+  assert.ok(calls.every(([method, path]) => method === 'GET' && path === '/v1/photo-purchases/' + purchaseId));
+  assert.deepEqual(readdirSync(dir), []);
+});
+
 test('XHS studio restores real HTTP history without local media caching or payment; hidden and stale replies are discarded', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'ltm-xhs-studio-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));

@@ -29,7 +29,8 @@ export interface PhotoResult {
 
 function readyResult(data: Record<string, unknown>): PhotoResult | undefined {
   if (data.readyCount !== 1) return undefined;
-  if (data.paymentState !== 'paid' || !Array.isArray(data.items) || data.items.length !== 1) {
+  const terminal = ['closed', 'refunded', 'failed'].includes(String(data.paymentState)) && data.state === data.paymentState;
+  if ((data.paymentState !== 'paid' && !terminal) || !Array.isArray(data.items) || data.items.length !== 1) {
     throw new Error('PHOTO_RESULT_INVALID');
   }
   const item = data.items[0];
@@ -128,7 +129,7 @@ function purchase(response: unknown, expectedId?: string, expectedQuote?: PhotoQ
       (expectedQuote.targetAge !== undefined && expectedQuote.targetAge !== targetAge))) throw new Error('PHOTO_QUOTE_CHANGED');
   return { purchaseId: data.purchaseId, amountMinor: data.amountMinor, state: data.state,
     scopeSha256: data.scopeSha256, priceVersion: data.priceVersion, targetAge,
-    paymentState: data.paymentState, readyCount: data.readyCount, ...(result ? { result } : {}) };
+    paymentState: data.paymentState, readyCount: data.readyCount, ...(result && data.paymentState === 'paid' ? { result } : {}) };
 }
 
 export async function verifiedPhotoActor(request: PhotoRequest): Promise<string> {
