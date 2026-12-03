@@ -2990,6 +2990,14 @@ async function requestLive<T>(req: HttpTransportRequest, baseUrl = DEFAULT_API_B
 }
 
 export function photoRequestForCurrentSession(): PhotoRequest {
+  return requestForCapturedMiniSession('age_transformation');
+}
+
+export function privacyRequestForCurrentSession(): PhotoRequest {
+  return requestForCapturedMiniSession('privacy_rights');
+}
+
+function requestForCapturedMiniSession(purpose: 'age_transformation' | 'privacy_rights'): PhotoRequest {
   const token = currentAccessToken;
   if (IS_SANDBOX_MODE || getCurrentPlatformChannel() !== 'mp-xhs' || !token) {
     throw new Error('MINI_PROGRAM_LOGIN_REQUIRED');
@@ -3003,7 +3011,7 @@ export function photoRequestForCurrentSession(): PhotoRequest {
         'Content-Type': 'application/json',
         ...options.headers,
         Authorization: `Bearer ${token}`,
-        'X-Purpose': 'age_transformation',
+        'X-Purpose': purpose,
       },
       body: options.body,
     }, DEFAULT_API_BASE_URL, options.responseType);

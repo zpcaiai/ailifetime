@@ -410,6 +410,11 @@ async function verifyCompiledIdentityRequest(dir, identityOrigin) {
   assert.equal(requests[1].method, 'GET');
   assert.equal(requests[1].header.Authorization, 'Bearer previous-business-access-token');
   assert.equal(requests[1].header['X-Purpose'], 'age_transformation');
+  const privacyRequest = api.privacyRequestForCurrentSession();
+  await privacyRequest('/v1/queries', { body: { query: 'rights-request.list', input: { limit: 50 } },
+    headers: { 'X-Purpose': 'commerce' } });
+  assert.equal(requests.at(-1).header['X-Purpose'], 'privacy_rights');
+  assert.equal(requests.at(-1).header.Authorization, 'Bearer previous-business-access-token');
   vendor.index.request = options => requests.push(options);
   const pending = photoRequest(path, { method: 'GET', responseType: 'arraybuffer' });
   api.setAccessToken('new-account-token');
@@ -418,6 +423,8 @@ async function verifyCompiledIdentityRequest(dir, identityOrigin) {
   const count = requests.length;
   await assert.rejects(photoRequest(path, { method: 'GET', responseType: 'arraybuffer' }),
     { message: 'MINI_PROGRAM_SESSION_CHANGED' });
+  assert.equal(requests.length, count);
+  await assert.rejects(privacyRequest('/v1/queries', { body: {} }), { message: 'MINI_PROGRAM_SESSION_CHANGED' });
   assert.equal(requests.length, count);
 }
 
