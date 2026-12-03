@@ -214,6 +214,11 @@ export function setAccessToken(token: string | null): void {
   currentAccessToken = token;
 }
 
+export function captureSessionContinuity(): () => boolean {
+  const token = currentAccessToken;
+  return () => currentAccessToken === token;
+}
+
 export function getLatestShareId(): string {
   return latestShareId;
 }
