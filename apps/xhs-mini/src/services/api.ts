@@ -2957,7 +2957,7 @@ export function compilePhotobookLayoutManifest(params: {
   };
 }
 
-async function requestLive<T>(req: HttpTransportRequest, baseUrl = DEFAULT_API_BASE_URL): Promise<T> {
+async function requestLive<T>(req: HttpTransportRequest, baseUrl = DEFAULT_API_BASE_URL, responseType?: 'arraybuffer'): Promise<T> {
   validateProductionApiOrigin(baseUrl, false);
   const path = req.path.slice(baseUrl.length);
   if (!req.path.startsWith(baseUrl) || !path.startsWith('/v1/')) {
@@ -2973,6 +2973,7 @@ async function requestLive<T>(req: HttpTransportRequest, baseUrl = DEFAULT_API_B
       header: req.headers,
       data: req.body as Record<string, unknown> | undefined,
       timeout: 15000,
+      ...(responseType ? { responseType, dataType: '其他' } : {}),
       success: (res) => {
         if (res.statusCode >= 200 && res.statusCode < 300) {
           resolve(res.data as T);
@@ -3005,7 +3006,7 @@ export function photoRequestForCurrentSession(): PhotoRequest {
         'X-Purpose': 'age_transformation',
       },
       body: options.body,
-    });
+    }, DEFAULT_API_BASE_URL, options.responseType);
     if (currentAccessToken !== token) throw new Error('MINI_PROGRAM_SESSION_CHANGED');
     return result;
   };

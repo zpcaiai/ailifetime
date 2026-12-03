@@ -272,6 +272,23 @@ async function verifyCompiledIdentityRequest(dir, identityOrigin) {
   assert.equal(requests[0].url, identityOrigin + "/v1/mini-program/sessions");
   assert.equal(requests[0].header.Authorization, undefined);
   assert.equal(requests[0].data.js_code, "one-use-fixture-code");
+  const photoRequest = api.photoRequestForCurrentSession();
+  const path = '/v1/timelines/photo-' + '1'.repeat(64) + '%3Aage/nodes/62/image';
+  await photoRequest(path, { method: 'GET', responseType: 'arraybuffer' });
+  assert.equal(requests[1].responseType, 'arraybuffer');
+  assert.equal(requests[1].dataType, '其他');
+  assert.equal(requests[1].method, 'GET');
+  assert.equal(requests[1].header.Authorization, 'Bearer previous-business-access-token');
+  assert.equal(requests[1].header['X-Purpose'], 'age_transformation');
+  vendor.index.request = options => requests.push(options);
+  const pending = photoRequest(path, { method: 'GET', responseType: 'arraybuffer' });
+  api.setAccessToken('new-account-token');
+  requests.at(-1).success({ statusCode: 200, data: new ArrayBuffer(4) });
+  await assert.rejects(pending, { message: 'MINI_PROGRAM_SESSION_CHANGED' });
+  const count = requests.length;
+  await assert.rejects(photoRequest(path, { method: 'GET', responseType: 'arraybuffer' }),
+    { message: 'MINI_PROGRAM_SESSION_CHANGED' });
+  assert.equal(requests.length, count);
 }
 
 async function verifyCompiledOrderPage(dir, t) {

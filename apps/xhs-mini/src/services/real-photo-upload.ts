@@ -2,6 +2,7 @@ export type PhotoRequest = (path: string, options?: {
   method?: 'GET' | 'POST';
   headers?: Record<string, string>;
   body?: unknown;
+  responseType?: 'arraybuffer';
 }) => Promise<unknown>;
 
 // The shared upload contract allows a short final part. Keep this single-part
