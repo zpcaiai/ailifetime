@@ -1,4 +1,5 @@
 let current = null;
+let generation = {};
 const privateUrls = new Set();
 const SESSION_KEYS = ["accessToken", "expiresAt", "tenantId", "actorId", "roles", "purpose"];
 const PROJECTION_KEYS = ["actorId", "tenantId", "roles", "purpose", "stepUp", "guardianVerified", "authenticationState"];
@@ -29,6 +30,7 @@ function set(value) {
     roles: Array.isArray(value.roles) ? Object.freeze([...value.roles]) : Object.freeze([]),
     purpose: value.purpose,
   });
+  generation = {};
   getApp().globalData.session = current;
   return current;
 }
@@ -71,6 +73,7 @@ function requireSession() {
 }
 
 function clear() {
+  generation = {};
   current = null;
   try { getApp().globalData.session = null; } catch {}
   clearPrivateUrls();
@@ -86,4 +89,9 @@ function clearPrivateUrls() {
   privateUrls.clear();
 }
 
-module.exports = { set, bindServerProjection, get, requireSession, clear, trackPrivateUrl, clearPrivateUrls };
+function captureContinuity() {
+  const expectedGeneration = generation, expectedSession = get();
+  return () => generation === expectedGeneration && get() === expectedSession;
+}
+
+module.exports = { set, bindServerProjection, get, requireSession, clear, captureContinuity, trackPrivateUrl, clearPrivateUrls };

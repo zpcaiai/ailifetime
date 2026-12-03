@@ -33,20 +33,21 @@ Page({
   invalidateLogin() {
     this._loginEpoch++;
     const attempt = this._loginAttempt, current = session.get();
-    if (attempt && attempt.owned && (current === null || sameSession(current, attempt.owned))) {
+    if (attempt && attempt.owned && current === attempt.owned) {
       session.clear(); getApp().globalData.policy = null;
     }
     this._loginAttempt = null;
+    this.setData({ busy: false });
   },
   loginCurrent(attempt, allowCleared = false) {
     const current = session.get();
     return this._visible && this.data.accepted && this._loginAttempt === attempt &&
-      attempt.epoch === this._loginEpoch && (sameSession(current, attempt.owned || attempt.baseline) ||
+      attempt.epoch === this._loginEpoch && (attempt.sameSession() ||
         (allowCleared && attempt.owned !== null && current === null));
   },
   async login() {
     if (!this._visible || !this.data.accepted || this.data.busy) return;
-    const attempt = { epoch: this._loginEpoch, baseline: session.get(), owned: null };
+    const attempt = { epoch: this._loginEpoch, baseline: session.get(), owned: null, sameSession: session.captureContinuity() };
     this._loginAttempt = attempt;
     this.setData({ busy: true, error: "", errorCode: "" });
     try {
@@ -60,19 +61,24 @@ Page({
       if (!this.loginCurrent(attempt)) return;
       session.set(result.session);
       attempt.owned = session.get();
+      attempt.sameSession = session.captureContinuity();
+      getApp().globalData.policy = null;
       const verifiedSession = await api.request("/v1/session", { method: "GET" });
       if (!this.loginCurrent(attempt)) return;
       session.bindServerProjection(result.session, verifiedSession);
+      attempt.owned = session.get();
+      attempt.sameSession = session.captureContinuity();
       const manifest = await api.request("/v1/capabilities/visible", { method: "GET" });
       if (!this.loginCurrent(attempt)) return;
       if (!manifest || manifest.schemaVersion !== "ltm.visible-capability-manifest.v1") throw new Error("VISIBLE_MANIFEST_UNSUPPORTED");
       getApp().globalData.policy = manifest;
+      this.setData({ busy: false });
       this._loginAttempt = null;
       wx.navigateBack({ delta: 1 });
     } catch (error) {
       const active = this.loginCurrent(attempt, true), current = session.get();
-      if ((attempt.owned && (current === null || sameSession(current, attempt.owned))) ||
-          (!attempt.owned && attempt.baseline === null && current === null)) {
+      if ((attempt.owned && current === attempt.owned) ||
+          (!attempt.owned && attempt.baseline === null && current === null && attempt.sameSession())) {
         session.clear(); getApp().globalData.policy = null;
       }
       if (!active) return;
@@ -80,13 +86,10 @@ Page({
       const errorCode = Object.prototype.hasOwnProperty.call(LOGIN_MESSAGES, candidate) ? candidate : "LOGIN_FAILED";
       this.setData({ error: LOGIN_MESSAGES[errorCode], errorCode });
     } finally {
-      if (this._loginAttempt === attempt) this._loginAttempt = null;
-      this.setData({ busy: false });
+      if (this._loginAttempt === attempt) {
+        this._loginAttempt = null;
+        this.setData({ busy: false });
+      }
     }
   },
 });
-
-function sameSession(left, right) {
-  return left === null || right === null ? left === right :
-    left.accessToken === right.accessToken && left.actorId === right.actorId && left.tenantId === right.tenantId;
-}

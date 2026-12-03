@@ -57,3 +57,48 @@ test('a current verification401 clears the provisional session and leaves a visi
   assert.equal(f.session.get(), null); assert.equal(f.navigated, 0); assert.equal(f.page.data.errorCode, 'LOGIN_FAILED');
   assert.ok(f.page.data.error.length > 0); assert.equal(f.page.data.busy, false);
 });
+
+test('native login does not exchange a code after a login/logout returns to the same null state', async () => {
+  const f = fixture(), pending = f.page.login();
+  f.session.set(loginSession()); f.session.clear();
+  f.login.success({ code: 'superseded-native-code' }); await setImmediate();
+  if (f.requests[0]) f.requests[0].success({ statusCode: 503, data: {} });
+  await pending;
+  assert.equal(f.requests.length, 0); assert.equal(f.session.get(), null); assert.equal(f.navigated, 0);
+});
+
+test('an exchange response cannot install a session after a null-state ABA', async () => {
+  const f = fixture(), candidate = loginSession(), pending = f.page.login();
+  f.login.success({ code: 'superseded-exchange-code' }); await setImmediate();
+  f.session.set(loginSession('synthetic-external-session-token')); f.session.clear();
+  f.requests[0].success({ statusCode: 200, data: { session: candidate } }); await setImmediate();
+  if (f.requests[1]) { f.requests[1].success({ statusCode: 200, data: verified(candidate) }); await setImmediate(); }
+  if (f.requests[2]) f.requests[2].success({ statusCode: 200, data: { schemaVersion: 'ltm.visible-capability-manifest.v1' } });
+  await pending;
+  assert.equal(f.requests.length, 1); assert.equal(f.session.get(), null); assert.equal(f.navigated, 0);
+});
+
+for (const stage of ['projection', 'manifest', 'hide']) {
+  test(`provisional login cleanup preserves an identically reinstalled session at ${stage}`, async () => {
+    const f = fixture(), candidate = loginSession(), pending = f.page.login();
+    f.login.success({ code: 'synthetic-native-code' }); await setImmediate();
+    f.requests[0].success({ statusCode: 200, data: { session: candidate } }); await setImmediate();
+    if (stage === 'manifest') { f.requests[1].success({ statusCode: 200, data: verified(candidate) }); await setImmediate(); }
+    const replacement = f.session.set({ ...candidate });
+    if (stage === 'hide') f.page.onHide();
+    const index = stage === 'manifest' ? 2 : 1;
+    f.requests[index].success({ statusCode: 503, data: {} }); await pending;
+    assert.equal(f.session.get(), replacement); assert.equal(f.navigated, 0);
+    assert.equal(f.app.globalData.policy, null);
+  });
+}
+
+test('a hidden login releases busy and its old finally cannot unlock a newer native login', async () => {
+  const f = fixture(), first = f.page.login(), oldNative = f.login;
+  f.page.onHide(); f.page.onShow();
+  const second = f.page.login(), newNative = f.login;
+  oldNative.success({ code: 'obsolete-native-code' }); await first;
+  assert.notEqual(newNative, oldNative); assert.equal(f.page.data.busy, true); assert.equal(f.requests.length, 0);
+  newNative.fail({ errMsg: 'cancelled' }); await second;
+  assert.equal(f.page.data.busy, false); assert.equal(f.navigated, 0);
+});
