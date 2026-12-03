@@ -35,8 +35,9 @@ test("ElmPay acceptance rejects unsafe inputs and keeps formal modes behind HTTP
     productionApiOrigin: "https://127.0.0.1:" + server.address().port,
     intent: { orderId: "22222222-2222-4222-8222-222222222222", checkoutId: marker, amountMinor: 1990 },
     productionOidcFile: join(dir, "never-read") }), { mode: 0o600 });
-  async function fails(mode, phase, observations) {
-    await assert.rejects(run(process.execPath, [script, mode, configPath], {
+  async function fails(mode, phase, observations, path = configPath) {
+    await assert.rejects(run(process.execPath, [script, mode, path], {
+      cwd: dir,
       env: { PATH: process.env.PATH, NODE_EXTRA_CA_CERTS: certPath }, timeout: 5000,
     }), error => {
       assert.equal(error.code, 1);
@@ -53,6 +54,8 @@ test("ElmPay acceptance rejects unsafe inputs and keeps formal modes behind HTTP
   await fails("ledger", "formal-config", {});
   assert.equal(requests.length, 0);
   await chmod(configPath, 0o600);
+  await fails("ledger", "formal-config", {}, marker + ".json");
+  assert.equal(requests.length, 0);
   for (const mode of ["ledger", "renew", "rotate", "callback"]) {
     await fails(mode, "production-readiness", { readinessStatus: 503 });
   }

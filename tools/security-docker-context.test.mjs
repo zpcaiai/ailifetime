@@ -104,11 +104,18 @@ test("every production Dockerfile copies the repository only behind the shared c
   }
 });
 
-test("every production runtime uses the pinned package-manager-free distroless Node image", () => {
-  const runtimeImage = "gcr.io/distroless/nodejs26-debian13:nonroot@sha256:9b945e92c1b5463a4b75f11e8417515e4bea7355f6adfd79ec220fbbe905dda8";
+test("every production runtime uses exact pinned inputs, no tooling and a nonroot user", () => {
+  const base = "cgr.dev/chainguard/node:latest@sha256:d33f3c8d96a230358551e4fe707ea41aad4869cee6d139315e888daa455cda05";
+  const preparer = "cgr.dev/chainguard/node:latest-dev@sha256:35a6eb96f6e34b540d0313255868648910d96a94486841744d01b4397dd92f86";
   for (const file of PRODUCTION_DOCKERFILES) {
     const dockerfile = readFileSync(file, "utf8");
-    assert.match(dockerfile, new RegExp(`^FROM ${runtimeImage} AS runtime$`, "mu"));
+    assert.ok(dockerfile.split("\n").includes(`FROM ${base} AS runtime-base`), file);
+    assert.ok(dockerfile.split("\n").includes(`FROM ${preparer} AS build`), file);
+    assert.ok(dockerfile.split("\n").includes(`FROM ${preparer} AS runtime-root`), file);
+    assert.match(dockerfile, /^RUN apk --root \/runtime-root --no-network --no-scripts del npm-12 node-gyp busybox/mu);
+    assert.match(dockerfile, /^FROM scratch AS runtime$/mu);
+    assert.match(dockerfile, /^COPY --from=runtime-root \/runtime-root\/ \/$/mu);
+    assert.match(dockerfile, /^ENTRYPOINT \["\/usr\/bin\/node"/mu);
     assert.match(dockerfile, /^USER 10001:10001$/mu);
     assert.doesNotMatch(dockerfile.split(/^FROM .* AS runtime$/mu)[1] ?? "", /\b(?:npm|pnpm|corepack)\b/u);
   }
