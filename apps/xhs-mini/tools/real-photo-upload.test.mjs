@@ -45,6 +45,42 @@ function load(xhs) {
   return exports.chooseAndUploadXhsPhoto;
 }
 
+test('XHS native compression bounds the longest edge and preserves original proportions',async t=>{
+ const directory=mkdtempSync(join(tmpdir(),'xhs-image-proportion-'));t.after(()=>rmSync(directory,{recursive:true,force:true}));
+ const bytes=Buffer.from([255,216,255,224,1,2,3,4,255,217]);
+ for(const[width,height,expected]of [[4000,3000,[2048,1536]],[3000,4000,[1536,2048]],[8192,2048,[2048,512]],[640,800,[640,800]]]){
+  const path=join(directory,'source.jpg'),clean=join(directory,'compressed.jpg');writeFileSync(path,bytes);let options;
+  const native=platform(path);
+  native.compressImage=input=>{options=input;writeFileSync(clean,bytes);input.success({tempFilePath:clean});};
+  native.getImageInfo=input=>input.success({type:'jpeg',width:input.src===path?width:expected[0],height:input.src===path?height:expected[1]});
+  const request=async route=>route==='/v1/uploads'?{uploadId:'upload-fixture',nextOffset:0,chunkBytes:5242880}:route.endsWith('/chunks')?{nextOffset:bytes.length}:{uploadId:'upload-fixture',assetId:'asset-fixture',state:'available'};
+  const result=await load(native)(request,'aspect-boundary',()=>true);
+  assert.equal(result.assetId,'asset-fixture');assert.deepEqual([options.compressedWidth,options.compressedHeight],expected);
+ }
+});
+
+test('XHS invalid source dimensions stop before compression or an API request',async t=>{
+ const directory=mkdtempSync(join(tmpdir(),'xhs-invalid-source-'));t.after(()=>rmSync(directory,{recursive:true,force:true}));
+ const path=join(directory,'source.jpg');writeFileSync(path,Buffer.from([255,216,255,224,1,2,3,4,255,217]));
+ for(const width of [0,-1,1.5,Infinity,NaN,65536]){
+  const native=platform(path);let compressed=0,requests=0;
+  native.getImageInfo=input=>input.success({type:'jpeg',width,height:1024});
+  native.compressImage=input=>{compressed++;input.success({tempFilePath:path});};
+  await assert.rejects(load(native)(async()=>{requests++;return{};},'invalid-source',()=>true),{message:'PHOTO_SOURCE_INVALID'});
+  assert.equal(compressed,0);assert.equal(requests,0);
+ }
+});
+
+test('XHS cancellation during source inspection cannot start native compression',async t=>{
+ const directory=mkdtempSync(join(tmpdir(),'xhs-source-cancel-'));t.after(()=>rmSync(directory,{recursive:true,force:true}));
+ const path=join(directory,'source.jpg');writeFileSync(path,Buffer.from([255,216,255,224,1,2,3,4,255,217]));
+ const native=platform(path);let visible=true,compressed=0,requests=0;
+ native.getImageInfo=input=>{visible=false;input.success({type:'jpeg',width:2048,height:1024});};
+ native.compressImage=input=>{compressed++;input.success({tempFilePath:path});};
+ await assert.rejects(load(native)(async()=>{requests++;return{};},'source-inspect-cancel',()=>visible),{message:'PHOTO_UPLOAD_CANCELLED'});
+ assert.equal(compressed,0);assert.equal(requests,0);
+});
+
 function loadGeneration() {
   const generationSource = readFileSync(new URL('../src/services/real-photo-generation.ts', import.meta.url), 'utf8');
   const output = ts.transpileModule(generationSource, {
