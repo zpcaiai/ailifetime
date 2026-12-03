@@ -50,6 +50,35 @@ function loadGeneration() {
   return exports;
 }
 
+test('XHS ready result is bound to the purchased command, age and verified image metadata', async () => {
+  const journey = loadGeneration();
+  const purchaseId = 'photo-' + '2'.repeat(64);
+  const commandId = purchaseId + ':age';
+  const downloadPath = `/v1/timelines/${encodeURIComponent(commandId)}/nodes/62/image`;
+  const asset = { id: 'image-result', sha256: 'a'.repeat(64), mimeType: 'image/jpeg', byteLength: 512,
+    width: 600, height: 600 };
+  const item = { itemId: 'age-62', commandId, targetAge: 62, status: 'ready', asset, downloadPath };
+  const data = { schemaVersion: 'ltm.photo-purchase.v1', purchaseId, sku: 'selected-age', currency: 'CNY',
+    amountMinor: 590, state: 'completed', paymentState: 'paid', readyCount: 1, items: [item] };
+  const read = patch => journey.refreshXhsPhotoPurchase(async () => ({ data: { ...data, ...patch } }), purchaseId);
+  const result = await read({});
+  assert.equal(result.result.downloadPath, downloadPath);
+  assert.equal(result.result.sha256, asset.sha256);
+  assert.equal(result.result.mimeType, 'image/jpeg');
+  assert.equal(result.result.byteLength, 512);
+  for (const patch of [
+    { items: undefined }, { items: [item, item] }, { items: [{ ...item, commandId: 'other:age' }] },
+    { items: [{ ...item, targetAge: 63 }] }, { items: [{ ...item, status: 'processing' }] },
+    { items: [{ ...item, downloadPath: 'https://untrusted.invalid/image.jpg' }] },
+    { items: [{ ...item, asset: { ...asset, sha256: 'bad' } }] },
+    { items: [{ ...item, asset: { ...asset, mimeType: 'text/html' } }] },
+    { items: [{ ...item, asset: { ...asset, byteLength: 25 * 1024 * 1024 + 1 } }] },
+    { items: [{ ...item, asset: { ...asset, width: 0 } }] },
+    { paymentState: 'pending' },
+  ]) await assert.rejects(read(patch), { message: 'PHOTO_RESULT_INVALID' });
+  assert.equal((await read({ readyCount: 0 })).result, undefined);
+});
+
 test('XHS file bytes, checksum and range reach a real HTTP receiver; loss of visibility cancels', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'ltm-xhs-upload-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));

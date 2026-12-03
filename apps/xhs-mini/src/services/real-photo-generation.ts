@@ -12,6 +12,36 @@ export interface PhotoPurchase {
   state: string;
   paymentState: string;
   readyCount: number;
+  result?: PhotoResult;
+}
+
+export interface PhotoResult {
+  downloadPath: string;
+  sha256: string;
+  mimeType: 'image/jpeg' | 'image/png';
+  byteLength: number;
+}
+
+function readyResult(data: Record<string, unknown>): PhotoResult | undefined {
+  if (data.readyCount !== 1) return undefined;
+  if (data.paymentState !== 'paid' || !Array.isArray(data.items) || data.items.length !== 1) {
+    throw new Error('PHOTO_RESULT_INVALID');
+  }
+  const item = data.items[0];
+  const asset = item?.asset;
+  if (!item || item.status !== 'ready' || item.commandId !== `${data.purchaseId}:age` ||
+      !Number.isInteger(item.targetAge) || item.targetAge < 0 || item.targetAge > 100 ||
+      item.itemId !== `age-${item.targetAge}` ||
+      item.downloadPath !== `/v1/timelines/${encodeURIComponent(item.commandId)}/nodes/${item.targetAge}/image` ||
+      !asset || typeof asset.id !== 'string' || !identifier.test(asset.id) ||
+      typeof asset.sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(asset.sha256) ||
+      !['image/jpeg', 'image/png'].includes(asset.mimeType) || !Number.isSafeInteger(asset.byteLength) ||
+      asset.byteLength < 1 || asset.byteLength > 25 * 1024 * 1024 ||
+      !Number.isInteger(asset.width) || asset.width < 1 || asset.width > 8192 ||
+      !Number.isInteger(asset.height) || asset.height < 1 || asset.height > 8192) {
+    throw new Error('PHOTO_RESULT_INVALID');
+  }
+  return { downloadPath: item.downloadPath, sha256: asset.sha256, mimeType: asset.mimeType, byteLength: asset.byteLength };
 }
 
 function object(value: unknown): Record<string, unknown> {
@@ -34,8 +64,9 @@ function purchase(response: unknown, expectedId?: string, expectedQuote?: PhotoQ
   if (expectedQuote && (expectedQuote.purchaseId !== data.purchaseId || expectedQuote.amountMinor !== data.amountMinor)) {
     throw new Error('PHOTO_QUOTE_CHANGED');
   }
+  const result = readyResult(data);
   return { purchaseId: data.purchaseId, amountMinor: data.amountMinor, state: data.state,
-    paymentState: data.paymentState, readyCount: data.readyCount };
+    paymentState: data.paymentState, readyCount: data.readyCount, ...(result ? { result } : {}) };
 }
 
 export async function verifiedPhotoActor(request: PhotoRequest): Promise<string> {
