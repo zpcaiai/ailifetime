@@ -17,7 +17,7 @@ test('private media rejects switched sessions at download401, file read and perm
   const server = createServer((req, res) => { requests.push(req.headers.authorization); res.statusCode = mode === '401' ? 401 : 200; res.end(bytes); });
   server.listen(0, '127.0.0.1'); await once(server, 'listening');
   const baseUrl = 'http://127.0.0.1:' + server.address().port;
-  const filesystem = { stat: input => input.success({ stats: fs.statSync(input.path) }),
+  const filesystem = { readdirSync: path => fs.readdirSync(path), stat: input => input.success({ stats: fs.statSync(input.path) }),
     readFile(input) { const part = fs.readFileSync(input.filePath).subarray(input.position, input.position + input.length);
       if (mode === 'read') switchSession(); input.success({ data: Uint8Array.from(part).buffer }); },
     unlink(input) { try { fs.unlinkSync(input.filePath); input.success(); } catch { input.fail(); } } };
@@ -46,7 +46,7 @@ test('private media rejects switched sessions at download401, file read and perm
 test('private cleanup refuses unrelated paths and blocks new writes after a real unlink failure until recovery', async () => {
   const directory = fs.mkdtempSync(join(tmpdir(), 'timeline-cleanup-')), foreign = join(directory, 'unrelated.png'); fs.writeFileSync(foreign, bytes);
   let denied = false, downloads = 0;
-  const filesystem = { stat: input => input.success({ stats: fs.statSync(input.path) }),
+  const filesystem = { readdirSync: path => fs.readdirSync(path), stat: input => input.success({ stats: fs.statSync(input.path) }),
     readFile: input => input.success({ data: Uint8Array.from(fs.readFileSync(input.filePath).subarray(input.position, input.position + input.length)).buffer }),
     unlink(input) { if (denied) { input.fail({ errMsg: 'permission denied' }); return; } try { fs.unlinkSync(input.filePath); input.success(); } catch { input.fail(); } } };
   const wx = { env: { USER_DATA_PATH: directory }, getFileSystemManager: () => filesystem,

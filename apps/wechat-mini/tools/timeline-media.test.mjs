@@ -3,7 +3,7 @@ import test from 'node:test';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
 import { createHash,randomFillSync } from 'node:crypto';
-import { readFileSync,writeFileSync,mkdtempSync,rmSync,unlinkSync,statSync,copyFileSync,existsSync } from 'node:fs';
+import { readFileSync,writeFileSync,mkdtempSync,rmSync,unlinkSync,statSync,copyFileSync,existsSync,readdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { runInNewContext } from 'node:vm';
@@ -14,6 +14,7 @@ test('actual HTTP/filesystem with cross-realm native buffers verifies original b
   const server=createServer((request,response)=>{assert.equal(request.headers.authorization,'Bearer test-memory-session');assert.equal(request.headers['x-purpose'],'age_transformation');response.setHeader('content-type','image/png');response.end(image);});
   server.listen(0,'127.0.0.1');await once(server,'listening');const baseUrl=`http://127.0.0.1:${server.address().port}`;
   const filesystem={stat({path,success}){success({stats:statSync(path)});},readFile({filePath,position,length,success}){const value=readFileSync(filePath).subarray(position,position+length);const binary=runInNewContext('Uint8Array.from(bytes).buffer',{bytes:[...value]});assert.equal(binary instanceof ArrayBuffer,false);success({data:spoof?{byteLength:length,[Symbol.toStringTag]:'ArrayBuffer'}:binary});},unlink({filePath,success,fail}){try{if(denyUnlink)throw new Error('permission denied');unlinkSync(filePath);success();}catch{fail();}}};
+  filesystem.readdirSync=readdirSync;
   const wx={env:{USER_DATA_PATH:directory},getRandomValues(options){assert.equal(options.length,16);assert.equal(typeof options.success,'function');queueMicrotask(()=>{randomHook();if(randomMode==='fail')options.fail({errMsg:'getRandomValues:fail'});else{const bytes=randomFillSync(new Uint8Array(randomMode==='short'?15:16));const binary=runInNewContext('Uint8Array.from(bytes).buffer',{bytes:[...bytes]});options.success({randomValues:randomMode==='spoof'?{byteLength:16,[Symbol.toStringTag]:'ArrayBuffer'}:binary});}});},getFileSystemManager:()=>filesystem,
     downloadFile(options){assert.ok(options.filePath.startsWith(directory+'/ltm-timeline-'));fetch(options.url,{headers:options.header}).then(async response=>{const path=options.filePath;count++;downloads.push(path);writeFileSync(path,Buffer.from(await response.arrayBuffer()));options.success({statusCode:response.status,filePath:path});}).catch(options.fail);},
     getImageInfo({success}){success({width:1,height:1});},saveImageToPhotosAlbum({filePath,success,fail}){if(deny)fail({errMsg:'auth deny'});else{copyFileSync(filePath,join(directory,'album.png'));success({});}}};
