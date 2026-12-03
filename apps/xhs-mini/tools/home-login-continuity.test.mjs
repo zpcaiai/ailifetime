@@ -15,14 +15,14 @@ function fixture(hold){
  }]);
  const transformed=ts.transpileModule(ts.createPrinter().printFile(buildFlag.transformed[0]),{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022}}).outputText;buildFlag.dispose();
  const apiTree=ts.createSourceFile('api.ts',readFileSync(new URL('../src/services/api.ts',import.meta.url),'utf8'),ts.ScriptTarget.Latest,true,ts.ScriptKind.TS);
- const predicate=apiTree.statements.find(n=>n.name?.text==='captureSessionContinuity');
- const tokenContext={currentAccessToken:'synthetic-old-token',exports:{}};
- if(predicate)runInNewContext(ts.transpileModule(predicate.getText(apiTree),{compilerOptions:{module:ts.ModuleKind.CommonJS}}).outputText,tokenContext);
+ const predicates=apiTree.statements.filter(n=>['setAccessToken','captureSessionContinuity'].includes(n.name?.text));
+ const tokenContext={currentAccessToken:'synthetic-old-token',currentSessionGeneration:{},exports:{}};
+ runInNewContext(ts.transpileModule(predicates.map(n=>n.getText(apiTree)).join('\n'),{compilerOptions:{module:ts.ModuleKind.CommonJS}}).outputText,tokenContext);
  const hooks={},calls=[],exports={},releases=[];let entered,held=false;
  const ready=new Promise(resolve=>entered=resolve);
  async function step(stage,value){calls.push(stage);if(stage===hold&&!held){held=true;entered();await new Promise(resolve=>releases.push(resolve));}return value;}
  const api={IS_SANDBOX_MODE:false,getCurrentPlatformChannel:()=> 'mp-xhs',captureSessionContinuity:()=>tokenContext.exports.captureSessionContinuity(),
-  setAccessToken:value=>{tokenContext.currentAccessToken=value;calls.push(value===null?'clear':'install');},
+  setAccessToken:value=>{tokenContext.exports.setAccessToken(value);calls.push(value===null?'clear':'install');},
   apiClient:{exchangeMiniProgramSession:()=>step('exchange',{access_token:'synthetic-candidate'}),createGuestSession:()=>step('guest')},
   BUILTIN_PORTRAIT_TEMPLATES:[],TIMECAPSULE_CATEGORIES:[],TIMECAPSULE_STYLES:[],TIMECAPSULE_TEMPLATES:[],WORLD_LANDMARK_50_TEMPLATES:[],WORLD_LANDMARK_REGIONS:[]};
  const ports={vue:{defineComponent:c=>c,ref:value=>({value}),computed:fn=>({get value(){return fn();}}),onMounted:f=>hooks.mount=f},
@@ -31,7 +31,7 @@ function fixture(hold){
   '../../utils/xhs-platform':{async exchangePlatformSession(exchange){await step('native');return exchange({platform:'mp-xhs',js_code:'synthetic-code'});}}};
  runInNewContext(transformed,{exports,Error,require:name=>{assert.ok(ports[name],name);return ports[name];}});
  const ui=exports.default.setup({},{expose(){}});hooks.onShow?.();
- return {ui,hooks,calls,ready,releases,token:()=>tokenContext.currentAccessToken,change:()=>tokenContext.currentAccessToken='synthetic-newer-token'};
+ return {ui,hooks,calls,ready,releases,token:()=>tokenContext.currentAccessToken,change:()=>tokenContext.exports.setAccessToken('synthetic-newer-token'),clear:()=>tokenContext.exports.setAccessToken(null)};
 }
 for(const stage of ['native','exchange'])for(const mode of ['hide','unload','hide-show','session'])test(`XHS home rejects ${stage} result after ${mode}`,async()=>{
  const f=fixture(stage),pending=f.ui.handleInitSession();await f.ready;
@@ -43,4 +43,8 @@ for(const stage of ['native','exchange'])for(const mode of ['hide','unload','hid
 test('XHS home retains explicit foreground login and suppresses concurrent taps',async()=>{
  const f=fixture('native'),pending=f.ui.handleInitSession();await f.ready;await f.ui.handleInitSession();assert.equal(f.calls.filter(s=>s==='native').length,1);
  f.releases[0]();await pending;assert.equal(f.token(),'synthetic-candidate');assert.equal(f.ui.sessionStatus.value,'已登录');assert.equal(f.ui.sessionPending.value,false);
+});
+test('XHS home native login cannot revive after another session logs in and out',async()=>{
+ const f=fixture('native'),pending=f.ui.handleInitSession();await f.ready;f.change();f.clear();f.releases[0]();await pending;
+ assert.equal(f.calls.filter(s=>s==='exchange').length,0);assert.equal(f.token(),null);
 });
