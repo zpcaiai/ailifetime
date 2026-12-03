@@ -20,8 +20,10 @@ async function preflight(path) {
   return { path, width: info.width, height: info.height, size: file.size, digest, digestAlgorithm: "sha256" };
 }
 
-async function sanitize(path) {
+async function sanitize(path, isCurrent = () => true) {
+  if (!isCurrent()) throw new Error("MEDIA_OPERATION_CANCELLED");
   const info = await imageInfo(path);
+  if (!isCurrent()) throw new Error("MEDIA_OPERATION_CANCELLED");
   if (!Number.isSafeInteger(info?.width) || !Number.isSafeInteger(info?.height) ||
       info.width < 1 || info.height < 1 || info.width > 65535 || info.height > 65535) {
     throw new Error("MEDIA_DIMENSIONS_INVALID");

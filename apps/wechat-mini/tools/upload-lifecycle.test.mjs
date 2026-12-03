@@ -138,3 +138,20 @@ test('cancellation while completion is pending never returns the available asset
  await assert.rejects(f.upload.resumableUpload(f.file,()=>{},f.signal),/UPLOAD_CANCELLED/);
  assert.deepEqual(f.calls.map(call=>call.route),['/v1/uploads','/v1/uploads/upload-owned/chunks','/v1/uploads/upload-owned/complete']);
 });
+
+test('sanitization checks current authorization before inspecting or compressing a photo',async()=>{
+ let inspected=0,compressed=0;
+ const wx={getImageInfo:input=>{inspected++;input.success({width:2048,height:1024});},compressImage:input=>{compressed++;input.success({tempFilePath:'/private/clean.jpg'});}};
+ const upload=load('upload.js',{wx,require:()=>({})});
+ await assert.rejects(upload.sanitize('/original.jpg',()=>false),/MEDIA_OPERATION_CANCELLED/);
+ assert.equal(inspected,0);assert.equal(compressed,0);
+});
+
+test('authorization lost during source inspection cannot start native compression',async()=>{
+ let release,compressed=0,current=true;
+ const wx={getImageInfo:input=>{release=input.success;},compressImage:input=>{compressed++;input.success({tempFilePath:'/private/clean.jpg'});}};
+ const upload=load('upload.js',{wx,require:()=>({})});
+ const pending=upload.sanitize('/original.jpg',()=>current);
+ assert.equal(typeof release,'function');current=false;release({width:2048,height:1024});
+ await assert.rejects(pending,/MEDIA_OPERATION_CANCELLED/);assert.equal(compressed,0);
+});
