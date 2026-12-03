@@ -57,6 +57,47 @@ function object(value: unknown): Record<string, unknown> {
 export type PhotoQuote = Pick<PhotoPurchase, 'purchaseId' | 'amountMinor'> &
   Partial<Pick<PhotoPurchase, 'scopeSha256' | 'priceVersion' | 'targetAge'>>;
 
+export interface PhotoPurchaseSummary {
+  purchaseId: string;
+  title: string;
+  sku: string;
+  priceVersion: string;
+  amountMinor: number;
+  paymentState: string;
+  expectedCount: number;
+  createdAt: string;
+}
+
+export async function listXhsPhotoPurchases(request: PhotoRequest, cursor?: string): Promise<{
+  items: PhotoPurchaseSummary[]; nextCursor: string | null;
+}> {
+  if (cursor !== undefined && !purchasePattern.test(cursor)) throw new Error('PHOTO_HISTORY_INVALID');
+  const response = await request('/v1/photo-purchases' + (cursor ? `?cursor=${encodeURIComponent(cursor)}` : ''), { method: 'GET' });
+  const data = object(object(response).data);
+  if (!Array.isArray(data.items) || data.items.length > 25 ||
+      (data.nextCursor !== null && (typeof data.nextCursor !== 'string' ||
+        !purchasePattern.test(data.nextCursor) || data.nextCursor === cursor))) throw new Error('PHOTO_HISTORY_INVALID');
+  const seen = new Set<string>();
+  const items = data.items.map((value: unknown): PhotoPurchaseSummary => {
+    const row = object(value);
+    if (typeof row.purchaseId !== 'string' || !purchasePattern.test(row.purchaseId) || seen.has(row.purchaseId) ||
+        typeof row.title !== 'string' || !row.title.trim() || row.title.length > 200 ||
+        typeof row.sku !== 'string' || !identifier.test(row.sku) ||
+        typeof row.priceVersion !== 'string' || !identifier.test(row.priceVersion) || row.currency !== 'CNY' ||
+        typeof row.amountMinor !== 'number' || !Number.isSafeInteger(row.amountMinor) || row.amountMinor < 1 ||
+        typeof row.expectedCount !== 'number' || !Number.isInteger(row.expectedCount) || row.expectedCount < 1 || row.expectedCount > 100 ||
+        (row.sku === 'selected-age' && row.expectedCount !== 1) ||
+        typeof row.paymentState !== 'string' || !paymentStates.includes(row.paymentState) ||
+        typeof row.createdAt !== 'string' || row.createdAt.length > 64 || !Number.isFinite(Date.parse(row.createdAt))) {
+      throw new Error('PHOTO_HISTORY_INVALID');
+    }
+    seen.add(row.purchaseId);
+    return { purchaseId: row.purchaseId, title: row.title, sku: row.sku, priceVersion: row.priceVersion,
+      amountMinor: row.amountMinor, expectedCount: row.expectedCount, paymentState: row.paymentState, createdAt: row.createdAt };
+  });
+  return { items, nextCursor: data.nextCursor as string | null };
+}
+
 function purchase(response: unknown, expectedId?: string, expectedQuote?: PhotoQuote): PhotoPurchase {
   const data = object(object(response).data);
   if (data.schemaVersion !== 'ltm.photo-purchase.v1' || data.sku !== 'selected-age' || data.currency !== 'CNY' ||

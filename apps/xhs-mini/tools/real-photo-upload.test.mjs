@@ -68,6 +68,43 @@ function loadExporter(xhs) {
 
 const loadExport = xhs => loadExporter(xhs).saveXhsPhotoResult;
 
+test('XHS reads authenticated paginated photo history without hiding unsupported products', async t => {
+  const journey = loadGeneration();
+  const purchaseId = 'photo-' + '6'.repeat(64), nextId = 'photo-' + '7'.repeat(64);
+  const row = { purchaseId, title: '停在某一岁', sku: 'selected-age', priceVersion: 'photo-retail-cny.v3',
+    currency: 'CNY', amountMinor: 590, expectedCount: 1, paymentState: 'paid', createdAt: '2026-12-03T00:00:00.000Z' };
+  let response = { items: [row], nextCursor: purchaseId };
+  const calls = [];
+  const server = createServer((req, res) => {
+    calls.push(req.url); res.setHeader('Content-Type', 'application/json'); res.end(JSON.stringify({ data: response }));
+  });
+  server.listen(0, '127.0.0.1'); await once(server, 'listening');
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  const request = async (path, options) => {
+    assert.equal(options.method, 'GET');
+    return (await fetch(`http://127.0.0.1:${server.address().port}${path}`)).json();
+  };
+  const first = await journey.listXhsPhotoPurchases(request);
+  assert.equal(first.items[0].purchaseId, purchaseId);
+  assert.equal(first.nextCursor, purchaseId);
+  response = { items: [{ ...row, purchaseId: nextId, sku: 'lifespan-21', amountMinor: 4990, expectedCount: 21 }], nextCursor: null };
+  const second = await journey.listXhsPhotoPurchases(request, purchaseId);
+  assert.equal(second.items.length, 1);
+  assert.equal(second.items[0].sku, 'lifespan-21');
+  assert.deepEqual(calls, ['/v1/photo-purchases', '/v1/photo-purchases?cursor=' + purchaseId]);
+  const count = calls.length;
+  await assert.rejects(journey.listXhsPhotoPurchases(request, '../../other'), { message: 'PHOTO_HISTORY_INVALID' });
+  assert.equal(calls.length, count);
+  for (response of [
+    { items: [row, row], nextCursor: null }, { items: Array(26).fill(row), nextCursor: null },
+    { items: [{ ...row, currency: 'USD' }], nextCursor: null },
+    { items: [{ ...row, amountMinor: 1.5 }], nextCursor: null },
+    { items: [{ ...row, createdAt: 'invalid' }], nextCursor: null },
+    { items: [{ ...row, sku: 'selected-age', expectedCount: 2 }], nextCursor: null },
+    { items: [], nextCursor: '../../next' }, { items: [], nextCursor: purchaseId },
+  ]) await assert.rejects(journey.listXhsPhotoPurchases(request, purchaseId), { message: 'PHOTO_HISTORY_INVALID' });
+});
+
 test('XHS HTTP quote recovery binds scope hash, price version and requested age through fulfillment', async t => {
   const journey = loadGeneration(), purchaseId = 'photo-' + '5'.repeat(64);
   let patch = {};
