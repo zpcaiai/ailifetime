@@ -77,11 +77,24 @@ python3 tools/acceptance/record_opposite_self.py \
 
 入口调用执行器现有的 `EvidenceStore.enroll/run/verify` API，为原生 SQL 显式选择
 64 MiB 单文件配额（PostgreSQL WAL 超过默认 1 MB）。配置参与 profile 摘要和回执绑定。
-回执同时固定 packages、API、微信小程序和 PostgreSQL 迁移目录中已跟踪的源码、测试及配置输入。
+回执同时固定 packages、API、微信小程序、核心 SQL 迁移 `infra/postgres` 和照片服务迁移
+`infra/photo-service` 中已跟踪的源码、测试及配置输入；后者包含生成测试实际读取的 `001_media.sql`。
 执行器默认值、1 MB 日志上限、300 秒超时、容量检查、源码/测试摘要、HMAC 验证、
 零失败/零跳过及进程清理规则保持不变；不修改执行器或 Zero-Fake 门禁。
 该回执仍是 `LOCAL_EXECUTED_SELF_ATTESTED / NOT_CERTIFIED`，不表示真实模型视觉效果、
 生产发布或第三方独立验收通过。
+
+可用原执行器验证迁移输入绑定：
+
+```sh
+python3 tools/acceptance/check_receipt_inputs.py \
+  --engine /absolute/path/to/coding_evidence.py \
+  --coordination-cli /absolute/path/to/ai_progress_sync.py
+```
+
+该检查只改动真实输入的临时 Git 副本，用执行器的 `enroll/profile/snapshot` API 证明：
+同一 Git 提交下改动照片迁移会改变输入摘要，原有输入仍受绑定，生成的 dist 文件仍在摘要范围之外。
+它不修改工作区中的迁移，也不替代上述 PostgreSQL/HTTP 生成回归。
 
 PostgreSQL 以前台子进程运行，并验证其 PID/进程组与实际数据目录。这样执行器强制超时时，
 数据库及其子进程也会随工作进程组退出；正常路径仍通过独占数据目录停止自己的实例。
