@@ -1,6 +1,12 @@
 const session = require("../../services/session");
 const upload = require("../../services/upload");
 const privacy = require("../../services/privacy");
+const MEDIA_MESSAGES = Object.freeze({
+  MEDIA_SIZE_INVALID: "照片压缩后仍过大，请选择较小的照片后重试。",
+  MEDIA_RESOLUTION_TOO_LOW: "照片清晰度不足，请选择宽高均不少于512像素的照片。",
+  MEDIA_DIMENSIONS_INVALID: "无法读取照片尺寸，请重新选择有效照片。",
+  SANITIZED_MEDIA_MUST_BE_JPEG: "暂不支持此照片格式，请选择JPEG照片。",
+});
 
 Page({
   data: { accepted: false, preview: "", details: "", busy: false, choosing: false, progress: 0, error: "" },
@@ -43,8 +49,10 @@ Page({
       this.setData({ preview: sanitizedPath, details: `${this.file.width}×${this.file.height} · ${Math.ceil(this.file.size / 1024)} KB`, error: "" });
     } catch (error) {
       if (this.current(epoch, owner)) {
-        if (/PRIVACY/.test(error.message || "")) this.clearLocal();
-        this.setData({ error: "未能选取清晰照片，请重新选择并确认使用授权。" });
+        const code = error && typeof error.message === "string" ? error.message : "";
+        if (/PRIVACY/.test(code)) this.clearLocal();
+        this.setData({ error: Object.prototype.hasOwnProperty.call(MEDIA_MESSAGES, code)
+          ? MEDIA_MESSAGES[code] : "未能选取清晰照片，请重新选择并确认使用授权。" });
       }
     } finally {
       if (sanitizedPath && this.file?.path !== sanitizedPath) this.remove(sanitizedPath);

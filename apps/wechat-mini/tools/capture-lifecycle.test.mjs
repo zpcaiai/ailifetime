@@ -21,3 +21,14 @@ test('capture cancels hidden upload and fences late progress/completion from nav
  const g=page();g.p.data.accepted=true;await g.p.choose();await g.p.upload();assert.match(g.navigations[0],/assetId=asset/);assert.ok(g.removed.includes('/clean-1'));
  f.p.onShow();f.p.data.busy=true;f.p.consentChanged({detail:{value:[]}});assert.equal(f.p.data.busy,false);assert.equal(f.p.data.choosing,false);
 });
+
+test('capture reports closed size, resolution and format failures without losing the original or uploading',async()=>{
+ const expected={MEDIA_SIZE_INVALID:'照片压缩后仍过大，请选择较小的照片后重试。',MEDIA_RESOLUTION_TOO_LOW:'照片清晰度不足，请选择宽高均不少于512像素的照片。',MEDIA_DIMENSIONS_INVALID:'无法读取照片尺寸，请重新选择有效照片。',SANITIZED_MEDIA_MUST_BE_JPEG:'暂不支持此照片格式，请选择JPEG照片。'};
+ for(const[code,message]of Object.entries(expected)){
+  const f=page({preflight:async()=>{throw Error(code);}});f.p.data.accepted=true;await f.p.choose();
+  assert.equal(f.p.data.error,message);assert.equal(f.p.file,null);assert.equal(f.p.data.preview,'');
+  assert.deepEqual(f.removed,['/clean-1']);assert.ok(!f.removed.includes('/original'));assert.equal(f.calls.length,0);assert.equal(f.navigations.length,0);
+ }
+ const f=page({preflight:async()=>{throw Error('private://photo?token=must-never-display');}});f.p.data.accepted=true;await f.p.choose();
+ assert.equal(f.p.data.error,'未能选取清晰照片，请重新选择并确认使用授权。');assert.ok(!f.p.data.error.includes('token='));
+});
