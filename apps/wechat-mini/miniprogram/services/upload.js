@@ -3,7 +3,9 @@ const { createSha256 } = require("./sha256");
 
 // Five MiB is the minimum non-final multipart part size used by production object stores.
 const CHUNK_BYTES = 5 * 1024 * 1024;
-const MAX_BYTES = 25 * 1024 * 1024;
+// Stay below the default serverless ingress ceiling. All native-client uploads
+// fit one final S3 part; the server's non-final multipart minimum stays intact.
+const MAX_BYTES = 4 * 1024 * 1024;
 
 async function preflight(path) {
   const [info, file] = await Promise.all([imageInfo(path), fileStat(path)]);
@@ -17,12 +19,21 @@ async function preflight(path) {
 }
 
 async function sanitize(path) {
-  const result = await call(wx.compressImage, { src: path, quality: 95, compressedWidth: 4096, compressedHeight: 4096 });
+  const info = await imageInfo(path);
+  if (!Number.isSafeInteger(info?.width) || !Number.isSafeInteger(info?.height) ||
+      info.width < 1 || info.height < 1 || info.width > 65535 || info.height > 65535) {
+    throw new Error("MEDIA_DIMENSIONS_INVALID");
+  }
+  const scale = Math.min(1, 2048 / Math.max(info.width, info.height));
+  const result = await call(wx.compressImage, { src: path, quality: 88,
+    compressedWidth: Math.max(1, Math.round(info.width * scale)),
+    compressedHeight: Math.max(1, Math.round(info.height * scale)) });
   return result.tempFilePath;
 }
 
 async function resumableUpload(file, onProgress, signal = { cancelled: false }) {
   if (signal.cancelled) throw new Error("UPLOAD_CANCELLED");
+  if (!Number.isSafeInteger(file?.size) || file.size < 1 || file.size > MAX_BYTES) throw new Error("MEDIA_SIZE_INVALID");
   const request = api.boundRequestForPurpose("age_transformation");
   const created = await request("/v1/uploads", {
     data: {

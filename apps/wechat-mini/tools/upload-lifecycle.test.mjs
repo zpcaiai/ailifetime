@@ -24,3 +24,55 @@ test('actual HTTP/file upload accepts native-realm bytes and cancels after final
   spoof=true;await assert.rejects(upload.preflight(path),/MEDIA_READ_LENGTH_MISMATCH/);
  }finally{await new Promise(r=>server.close(r));rmSync(dir,{recursive:true,force:true});}
 });
+
+test('compression preserves portrait and landscape proportions without enlarging a small source',async()=>{
+ for(const [width,height,expected]of [[4000,3000,[2048,1536]],[3000,4000,[1536,2048]],[8192,2048,[2048,512]],[640,800,[640,800]]]){
+  let compressed;
+  const wx={getImageInfo:input=>input.success({width,height,type:'jpeg'}),compressImage:input=>{compressed=input;input.success({tempFilePath:'/private/compressed.jpg'});}};
+  const upload=load('upload.js',{wx,require:()=>({})});
+  assert.equal(await upload.sanitize('/original.jpg'),'/private/compressed.jpg');
+  assert.deepEqual([compressed.compressedWidth,compressed.compressedHeight],expected);
+ }
+});
+
+test('invalid source dimensions fail before native compression',async()=>{
+ for(const width of [0,-1,1.5,Infinity,NaN,65536]){
+  let compressed=0;
+  const upload=load('upload.js',{require:()=>({}),wx:{getImageInfo:input=>input.success({width,height:1024}),compressImage:input=>{compressed++;input.success({tempFilePath:'/bad'});}}});
+  await assert.rejects(upload.sanitize('/source.jpg'),/MEDIA_DIMENSIONS_INVALID/);assert.equal(compressed,0);
+ }
+});
+
+test('photos above4MiB are rejected before preflight reads or upload-session creation',async()=>{
+ const directory=mkdtempSync(join(tmpdir(),'upload-size-boundary-')),path=join(directory,'too-large.jpg');
+ writeFileSync(path,Buffer.alloc(4*1024*1024+1));let reads=0,requests=0;
+ const wx={getImageInfo:input=>input.success({type:'jpeg',width:2048,height:2048}),getFileSystemManager:()=>({stat:input=>input.success({stats:statSync(input.path)}),readFile:input=>{reads++;const b=readFileSync(path).subarray(input.position,input.position+input.length);input.success({data:Uint8Array.from(b).buffer});}})};
+ const sha=load('sha256.js',{}),api={idempotencyKey:p=>p,boundRequestForPurpose:()=>async()=>{requests++;return{uploadId:'upload',nextOffset:4*1024*1024+1,assetId:'unexpected'};}};
+ const upload=load('upload.js',{wx,require:n=>n==='./api'?api:sha});
+ try{
+  await assert.rejects(upload.preflight(path),/MEDIA_SIZE_INVALID/);assert.equal(reads,0);
+  await assert.rejects(upload.resumableUpload({path,size:4*1024*1024+1,digest:'a'.repeat(64),digestAlgorithm:'sha256'},()=>{}),/MEDIA_SIZE_INVALID/);
+  assert.equal(requests,0);
+ }finally{rmSync(directory,{recursive:true,force:true});}
+});
+
+test('an exact4MiB synthetic JPEG passes file hashing and HTTP ingress in a single final multipart part',async()=>{
+ const {createRequire}=await import('node:module');const jpeg=createRequire(new URL('../../../services/client-integration-broker/package.json',import.meta.url))('jpeg-js');
+ const pixels=Buffer.alloc(512*512*4,127),encoded=jpeg.encode({data:pixels,width:512,height:512},80).data;
+ const padding=[];let remaining=4*1024*1024-encoded.length;
+ while(remaining){let size=Math.min(65537,remaining);if(remaining-size>0&&remaining-size<4)size-=4-(remaining-size);const segment=Buffer.alloc(size,32);segment[0]=255;segment[1]=254;segment.writeUInt16BE(size-2,2);padding.push(segment);remaining-=size;}
+ const bytes=Buffer.concat([encoded.subarray(0,2),...padding,encoded.subarray(2)]);
+ const decoded=jpeg.decode(bytes,{useTArray:true});assert.equal(decoded.width,512);assert.equal(decoded.height,512);
+ const directory=mkdtempSync(join(tmpdir(),'upload-ingress-')),path=join(directory,'synthetic.jpg');writeFileSync(path,bytes);
+ const sizes=[],digests=[],progress=[];let rejected=0;
+ const server=createServer(async(req,res)=>{const chunks=[];let size=0;for await(const b of req){size+=b.length;chunks.push(b);}if(size>4500000){rejected++;res.writeHead(413);res.end();return;}
+  if(req.url.endsWith('/chunks')){sizes.push(size);digests.push(createHash('sha256').update(Buffer.concat(chunks)).digest('hex'));assert.equal(req.headers['content-range'],`bytes 0-${bytes.length-1}/${bytes.length}`);}
+  res.setHeader('content-type','application/json');res.end(JSON.stringify(req.url==='/v1/uploads'?{uploadId:'upload',nextOffset:0}:req.url.endsWith('/chunks')?{nextOffset:bytes.length}:{assetId:'synthetic-asset'}));});
+ server.listen(0,'127.0.0.1');await once(server,'listening');
+ const api={idempotencyKey:p=>p,boundRequestForPurpose:()=>async(route,options)=>{const response=await fetch('http://127.0.0.1:'+server.address().port+route,{method:'POST',headers:options.headers,body:route.endsWith('/chunks')?Buffer.from(options.data):JSON.stringify(options.data)});assert.equal(response.ok,true);return response.json();}};
+ const wx={getImageInfo:input=>input.success({type:'jpeg',width:512,height:512}),getFileSystemManager:()=>({stat:input=>input.success({stats:statSync(input.path)}),readFile:input=>{const part=readFileSync(input.filePath).subarray(input.position,input.position+input.length);input.success({data:Uint8Array.from(part).buffer});}})};
+ const sha=load('sha256.js',{}),upload=load('upload.js',{wx,require:n=>n==='./api'?api:sha});
+ try{const file=await upload.preflight(path);const result=await upload.resumableUpload(file,value=>progress.push(value));
+  assert.equal(result.assetId,'synthetic-asset');assert.deepEqual(sizes,[4*1024*1024]);assert.deepEqual(digests,[file.digest]);assert.deepEqual(progress,[100]);assert.equal(rejected,0);
+ }finally{await new Promise(resolve=>server.close(resolve));rmSync(directory,{recursive:true,force:true});}
+});
