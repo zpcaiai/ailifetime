@@ -112,13 +112,27 @@ export class PhotoPurchaseService {
       ownerActorId: actor.actorId, processingPurpose: actor.purpose, data: { kind: "photo_command_binding.v1", purchaseId: record.id, itemId: item.itemId, commandId: item.commandId }, idempotencyKey: `photo-binding:${item.commandId}` });
   }
 
-  async authorizeRetry(actor: ActorContext, commandId: string): Promise<void> {
+  private async authorizePurchasedCommand(actor: ActorContext, commandId: string): Promise<void> {
     let binding: RecordEnvelope;
     try { binding = await this.runtime.getRecord(actor, PHOTO_COMMAND_BINDING_COLLECTION, commandId); }
-    catch (error) { if (error instanceof DomainError && error.code === "RESOURCE_NOT_FOUND") return; throw error; }
+    catch (error) {
+      if (error instanceof DomainError && error.code === "RESOURCE_NOT_FOUND") {
+        if (/^photo-[a-f0-9]{64}:age$/.test(commandId)) throw new DomainError("AUTH_FORBIDDEN", "purchased command binding is missing");
+        return;
+      }
+      throw error;
+    }
     if (binding.data.kind !== "photo_command_binding.v1" || typeof binding.data.purchaseId !== "string") throw new DomainError("AUTH_FORBIDDEN", "invalid paid command binding");
     const purchase = await this.paid(actor, binding.data.purchaseId);
     if (!this.planned(actor,purchase).some(item => item.commandId === commandId && item.itemId === binding.data.itemId)) throw new DomainError("AUTH_FORBIDDEN", "command does not belong to the paid purchase");
+  }
+
+  async authorizeRetry(actor: ActorContext, commandId: string): Promise<void> {
+    await this.authorizePurchasedCommand(actor, commandId);
+  }
+
+  async authorizeDelivery(actor: ActorContext, commandId: string): Promise<void> {
+    await this.authorizePurchasedCommand(actor, commandId);
   }
 
   private async load(actor: ActorContext, id: string) {
@@ -177,7 +191,7 @@ export class PhotoPurchaseService {
 
   private async paid(actor: ActorContext, id: string) {
     const record = await this.refreshPayment(actor, id);
-    if (record.data.paymentState !== "paid" || !record.data.paymentProof) throw new DomainError("VERSION_CONFLICT", "payment has not been confirmed; generation has not started");
+    if (record.data.paymentState !== "paid" || !record.data.paymentProof) throw new DomainError("VERSION_CONFLICT", "current purchase payment does not authorize this operation");
     return record;
   }
 
