@@ -23,12 +23,17 @@ async function fixture(t,purpose){
 }
 for(const purpose of ['age_transformation','privacy_rights']){
  for(const name of ['Authorization','authorization','AUTHORIZATION','aUtHoRiZaTiOn','X-Purpose','x-purpose','X-PURPOSE','x-PuRpOsE'])
-  test(`XHS ${purpose} rejects caller ${name} before native HTTP dispatch`,async t=>{
+  test(`XHS ${purpose} strips caller ${name} and keeps one fixed identity on actual HTTP`,async t=>{
    const f=await fixture(t,purpose);
-   await assert.rejects(f.request('/v1/session',{method:'GET',headers:{[name]:'synthetic-conflicting-owner-or-purpose'}}),{message:'MINI_PROGRAM_RESERVED_HEADER'});
-   assert.equal(f.nativeCalls.length,0);assert.equal(f.rows.length,0);
+   const headers={[name]:'synthetic-conflicting-owner-or-purpose'};
+   await f.request('/v1/session',{method:'GET',headers});
+   assert.deepEqual(headers,{[name]:'synthetic-conflicting-owner-or-purpose'});
+   assert.equal(f.nativeCalls.length,1);assert.equal(f.rows.length,1);
+   assert.equal(Object.keys(f.nativeCalls[0].header).filter(key=>key.toLowerCase()==='authorization').length,1);
+   assert.equal(Object.keys(f.nativeCalls[0].header).filter(key=>key.toLowerCase()==='x-purpose').length,1);
+   assert.equal(f.rows[0].authorization,'Bearer synthetic-captured-owner');assert.equal(f.rows[0].purpose,purpose);
    await f.request('/v1/session',{method:'GET'});
-   assert.equal(f.rows.length,1);assert.equal(f.rows[0].authorization,'Bearer synthetic-captured-owner');assert.equal(f.rows[0].purpose,purpose);
+   assert.equal(f.rows.length,2);assert.equal(f.rows[1].authorization,'Bearer synthetic-captured-owner');assert.equal(f.rows[1].purpose,purpose);
   });
  test(`XHS ${purpose} preserves legitimate headers and the captured identity`,async t=>{
   const f=await fixture(t,purpose);

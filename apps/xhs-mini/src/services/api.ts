@@ -3021,8 +3021,8 @@ function requestForCapturedMiniSession(purpose: 'age_transformation' | 'privacy_
   return async (path, options = {}) => {
     if (!sameSession()) throw new Error('MINI_PROGRAM_SESSION_CHANGED');
     const callerHeaders = { ...options.headers };
-    if (Object.keys(callerHeaders).some(name => ['authorization', 'x-purpose'].includes(name.toLowerCase()))) {
-      throw new Error('MINI_PROGRAM_RESERVED_HEADER');
+    for (const name of Object.keys(callerHeaders)) {
+      if (['authorization', 'x-purpose'].includes(name.toLowerCase())) delete callerHeaders[name];
     }
     const result = await requestLive<unknown>({
       path: `${DEFAULT_API_BASE_URL}${path}`,
