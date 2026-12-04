@@ -1,7 +1,32 @@
 const session = require("../../services/session");
 const upload = require("../../services/upload");
 const privacy = require("../../services/privacy");
+const CLEANUP_MESSAGE = "临时照片尚未清理完成，请重试；完成清理前不能继续选择或上传。";
+// These references cover this script runtime only, not crash recovery.
+const ownedCopies = new Set();
+const pendingCleanup = new Set();
+function discardCopy(path) {
+  if (!ownedCopies.has(path)) return true;
+  try {
+    if (wx.getFileSystemManager().unlinkSync(path) === false) {
+      pendingCleanup.add(path);
+      return false;
+    }
+    ownedCopies.delete(path);
+    pendingCleanup.delete(path);
+    return true;
+  } catch {
+    pendingCleanup.add(path);
+    return false;
+  }
+}
+function retryCleanup() {
+  let ready = true;
+  for (const path of pendingCleanup) if (!discardCopy(path)) ready = false;
+  return ready;
+}
 const MEDIA_MESSAGES = Object.freeze({
+  MEDIA_CLEANUP_FAILED: CLEANUP_MESSAGE,
   MEDIA_SIZE_INVALID: "照片压缩后仍过大，请选择较小的照片后重试。",
   MEDIA_RESOLUTION_TOO_LOW: "照片清晰度不足，请选择宽高均不少于512像素的照片。",
   MEDIA_DIMENSIONS_INVALID: "无法读取照片尺寸，请重新选择有效照片。",
@@ -13,6 +38,7 @@ Page({
   epoch: 0, active: false,
   file: null,
   fileOwner: null,
+  completedUpload: null,
   cancellation: null,
   onShow() {
     this.active = true;
@@ -27,6 +53,7 @@ Page({
     if (!this.data.accepted) { this.setData({error: "请先确认照片使用授权。"}); return; }
     const current = session.get();
     if (!current) { this.clearLocal(); this.setData({accepted: false, error: "请先登录后再选择照片。"}); return; }
+    if (!this.cleanupReady()) return;
     const owner = { actorId: current.actorId, tenantId: current.tenantId, accessToken: current.accessToken, isCurrent: session.captureContinuity() };
     const epoch = ++this.epoch; let sanitizedPath = "";
     this.setData({choosing: true, error: ""});
@@ -38,12 +65,14 @@ Page({
       if (!original) throw new Error("MEDIA_SELECTION_EMPTY");
       if (!this.current(epoch, owner)) return;
       const candidate = await upload.sanitize(original, () => this.current(epoch, owner));
-      if (!candidate || candidate === original) throw new Error("MEDIA_SANITIZATION_INVALID");
+      if (typeof candidate !== "string" || !candidate || candidate === original) throw new Error("MEDIA_SANITIZATION_INVALID");
+      ownedCopies.add(candidate);
       sanitizedPath = candidate;
       if (!this.current(epoch, owner)) return;
       const file = await upload.preflight(sanitizedPath);
       if (!this.current(epoch, owner)) return;
-      if (this.file && this.file.path !== sanitizedPath) this.remove(this.file.path);
+      if (this.file && this.file.path !== sanitizedPath && !this.clearLocal()) throw new Error("MEDIA_CLEANUP_FAILED");
+      this.completedUpload = null;
       this.file = file;
       this.fileOwner = owner;
       this.setData({ preview: sanitizedPath, details: `${this.file.width}×${this.file.height} · ${Math.ceil(this.file.size / 1024)} KB`, error: "" });
@@ -55,7 +84,9 @@ Page({
           ? MEDIA_MESSAGES[code] : "未能选取清晰照片，请重新选择并确认使用授权。" });
       }
     } finally {
-      if (sanitizedPath && this.file?.path !== sanitizedPath) this.remove(sanitizedPath);
+      if (sanitizedPath && this.file?.path !== sanitizedPath && !this.remove(sanitizedPath) && this.current(epoch, owner)) {
+        this.setData({error: CLEANUP_MESSAGE});
+      }
       this.finish(epoch, owner, {choosing: false});
     }
   },
@@ -64,18 +95,27 @@ Page({
     if (!this.data.accepted) { this.setData({error: "请先确认照片使用授权。"}); return; }
     const owner = this.fileOwner;
     if (!this.context(owner)) { this.finish(this.epoch, owner, {}); return; }
+    if (this.completedUpload && this.completedUpload.owner !== owner) {
+      this.clearLocal();
+      this.setData({accepted: false, error: "登录状态已变化，请重新选择照片。"});
+      return;
+    }
+    if (!this.cleanupReady()) return;
     const epoch = ++this.epoch, cancellation = { cancelled: false };
     this.cancellation = cancellation;
     this.setData({ busy: true, progress: 0, error: "" });
     try {
-      const result = await upload.resumableUpload(this.file, (progress) => { if (this.current(epoch, owner) && !cancellation.cancelled) this.setData({ progress }); }, cancellation);
+      const result = this.completedUpload || await upload.resumableUpload(this.file, (progress) => { if (this.current(epoch, owner) && !cancellation.cancelled) this.setData({ progress }); }, cancellation);
       if (!this.current(epoch, owner) || cancellation.cancelled) return;
       if (!result || typeof result.assetId !== "string") throw new Error("UPLOAD_COMPLETION_INVALID");
       const assetId = result.assetId;
+      this.completedUpload = { assetId, owner };
+      if (!this.remove(this.file.path)) throw new Error("MEDIA_CLEANUP_FAILED");
       this.clearLocal();
       wx.navigateTo({ url: `/pages/editor/index?assetId=${encodeURIComponent(assetId)}` });
     } catch (error) {
-      if (this.current(epoch, owner)) this.setData({ error: cancellation.cancelled ? "上传已取消，可以重新上传。" : "上传未完成，请重试；不会开始生成照片。" });
+      if (this.current(epoch, owner)) this.setData({ error: error?.message === "MEDIA_CLEANUP_FAILED" ? CLEANUP_MESSAGE
+        : cancellation.cancelled ? "上传已取消，可以重新上传。" : "上传未完成，请重试；不会开始生成照片。" });
     } finally {
       if (this.cancellation === cancellation) this.cancellation = null;
       this.finish(epoch, owner, {busy: false});
@@ -96,8 +136,16 @@ Page({
     const path = this.file && this.file.path;
     this.file = null;
     this.fileOwner = null;
+    this.completedUpload = null;
     this.setData({ preview: "", details: "", progress: 0 });
-    if (path) this.remove(path);
+    const cleaned = !path || this.remove(path);
+    if (!cleaned) this.setData({error: CLEANUP_MESSAGE});
+    return cleaned;
   },
-  remove(path) { wx.getFileSystemManager().unlink({filePath: path, fail() {}}); },
+  cleanupReady() {
+    if (retryCleanup()) return true;
+    this.setData({error: CLEANUP_MESSAGE});
+    return false;
+  },
+  remove(path) { return discardCopy(path); },
 });
