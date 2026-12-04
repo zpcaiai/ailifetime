@@ -11,7 +11,7 @@ const ts = require('typescript');
 export function loadPrivacy() {
   const code = readFileSync(new URL('../src/services/real-privacy-rights.ts', import.meta.url), 'utf8');
   const program = ts.transpileModule(code, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText;
-  const exports = {}; runInNewContext(program, { exports }); return exports;
+  const exports = {}; runInNewContext(program, { exports },{filename:new URL('../src/services/real-privacy-rights.ts',import.meta.url).href+'#rights-parent'}); return exports;
 }
 export function privacyCase(requestId = 'rights-fixture-request-0001', requestType = 'delete') {
   return { requestId, requestType, subjectReference: 'subject_' + 'a'.repeat(16), requestedProcessingPurpose: 'all',
@@ -20,6 +20,38 @@ export function privacyCase(requestId = 'rights-fixture-request-0001', requestTy
     tasks: [{ taskId: 'rights-task-1', target: 'object_storage', assetReference: null, state: 'pending', attempts: 0 }],
     review: { approvals: 0, denials: 0, requiredDistinctReviewers: 2 } };
 }
+
+for(const parent of [undefined,null,'',false,0,{},[], 'rights-fixture-request-0001','../foreign'])test(`XHS appeal projection rejects invalid parent ${JSON.stringify(parent)}`,()=>{
+  const row={...privacyCase(),requestType:'appeal',parentRequestId:parent,status:'review_pending',tasks:[],
+    progress:{total:0,pending:0,succeeded:0,blocked:0,failed:0}};
+  assert.throws(()=>loadPrivacy().projectPrivacyCase(row),{message:'PRIVACY_RESPONSE_INVALID'});
+});
+for(const parent of ['',false,0,{},[], 'rights-prior-request-0001'])test(`XHS non-appeal projection rejects extraneous parent ${JSON.stringify(parent)}`,()=>{
+  assert.throws(()=>loadPrivacy().projectPrivacyCase({...privacyCase(),parentRequestId:parent}),{message:'PRIVACY_RESPONSE_INVALID'});
+});
+test('XHS privacy keeps legacy missing/null parents and accepts a valid prior appeal',()=>{
+  const client=loadPrivacy();assert.equal(client.projectPrivacyCase(privacyCase()).requestType,'delete');
+  assert.equal(client.projectPrivacyCase({...privacyCase(),parentRequestId:null}).requestType,'delete');
+  assert.equal(client.projectPrivacyCase({...privacyCase(),requestType:'appeal',parentRequestId:'rights-prior-request-0001',
+    status:'review_pending',tasks:[],progress:{total:0,pending:0,succeeded:0,blocked:0,failed:0}}).requestType,'appeal');
+});
+for(const phase of ['submit','list'])test(`XHS ${phase} validates parent binding on actual HTTP`,async t=>{
+  const client=loadPrivacy(),key='rights-parent-http-0001';let malformed=false;
+  const server=createServer(async(req,res)=>{
+    for await(const chunk of req)void chunk;
+    const appeal={...privacyCase('rights-appeal-http-0001','appeal'),status:'review_pending',tasks:[],
+      progress:{total:0,pending:0,succeeded:0,blocked:0,failed:0},parentRequestId:malformed?null:'rights-prior-request-0001'};
+    res.setHeader('content-type','application/json');res.end(JSON.stringify(req.url==='/v1/session'?{
+      session:{authenticationState:'server_verified',actorId:'verified-consumer',tenantId:'verified-tenant',roles:['consumer'],purpose:'privacy_rights'}}:
+      req.url==='/v1/commands'?{data:{value:{...privacyCase(key),parentRequestId:malformed?'foreign-parent':null}}}:{data:[appeal]}));
+  });
+  server.listen(0,'127.0.0.1');await once(server,'listening');t.after(async()=>{server.closeAllConnections();await new Promise(resolve=>server.close(resolve));});
+  const request=async(path,options={})=>(await fetch(`http://127.0.0.1:${server.address().port}${path}`,{
+    method:options.method??'POST',headers:options.headers,body:options.body===undefined?undefined:JSON.stringify(options.body)})).json();
+  const invoke=()=>phase==='submit'?client.submitPrivacyForSelf(request,'delete',key,()=>true):client.listPrivacyRequests(request,()=>true);
+  const value=await invoke();assert.equal(phase==='submit'?value.requestId:value[0].requestType,phase==='submit'?key:'appeal');
+  malformed=true;await assert.rejects(invoke(),{message:'PRIVACY_RESPONSE_INVALID'});
+});
 
 test('privacy adapter uses canonical HTTP commands/queries with the verified self and stable request ID', async t => {
   const client = loadPrivacy(), calls = [], key = 'rights-fixture-request-0001';

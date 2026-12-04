@@ -41,6 +41,10 @@ export function projectPrivacyCase(value: unknown): PrivacyCase {
       typeof row.subjectReference !== 'string' || !/^subject_[a-f0-9]{16}$/.test(row.subjectReference) ||
       typeof row.requestedProcessingPurpose !== 'string' || !/^[a-z][a-z0-9_:-]{0,119}$/.test(row.requestedProcessingPurpose) ||
       !Array.isArray(row.tasks) || row.tasks.length > 20_000 || r.requiredDistinctReviewers !== 2) return invalid();
+  const parentRequestId = row.parentRequestId === undefined ? null : row.parentRequestId;
+  if (row.requestType === 'appeal') {
+    if (typeof parentRequestId !== 'string' || !id.test(parentRequestId) || parentRequestId === row.requestId) return invalid();
+  } else if (parentRequestId !== null) return invalid();
   const progress = { total: integer(p.total), succeeded: integer(p.succeeded), pending: integer(p.pending),
     blocked: integer(p.blocked), failed: integer(p.failed) };
   const counts = { total: row.tasks.length, succeeded: 0, pending: 0, blocked: 0, failed: 0 };
