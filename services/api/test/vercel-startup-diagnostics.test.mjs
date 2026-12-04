@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { spawn } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+
+const root = fileURLToPath(new URL('../../../', import.meta.url));
 
 const marker = 'synthetic-private-marker-do-not-log';
 const isolated = {
@@ -39,7 +42,7 @@ async function observe(environment) {
         live:{status:live.status,body:liveBody},catalog:{status:catalog.status,count:catalogBody.data.products.length}}));
     } finally {await new Promise(resolve=>server.close(resolve));await app.close();}
   `;
-  const child=spawn(process.execPath,['--input-type=module','-e',program],{cwd:process.cwd(),stdio:['ignore','pipe','pipe']});
+  const child=spawn(process.execPath,['--input-type=module','-e',program],{cwd:root,stdio:['ignore','pipe','pipe']});
   let stdout='',stderr='',overflow=false;
   const timer=setTimeout(()=>child.kill('SIGKILL'),15_000);
   for(const [stream,append] of [[child.stdout,v=>{stdout+=v;}],[child.stderr,v=>{stderr+=v;}]]) {
