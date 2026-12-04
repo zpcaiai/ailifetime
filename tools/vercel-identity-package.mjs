@@ -20,7 +20,7 @@ export async function packageWechatIdentity(output){
  if(packageManager!=='pnpm@10.12.4')throw new Error('reviewed pnpm package manager required');
  await writeFile(join(output,'package.json'),JSON.stringify({name:'ailifetime-wechat-identity',private:true,type:'module',packageManager,engines:{node:'26.x'},dependencies},null,2)+'\n',{flag:'wx'});
  await writeFile(join(output,'pnpm-lock.yaml'),dependencyLock,{flag:'wx'});
- await writeFile(join(output,'vercel.json'),JSON.stringify({version:2,regions:['sin1'],installCommand:'pnpm install --frozen-lockfile --ignore-scripts',functions:{'api/index.mjs':{maxDuration:30}},rewrites:[{source:'/(.*)',destination:'/api/index'}]},null,2)+'\n',{flag:'wx'});
+ await writeFile(join(output,'vercel.json'),JSON.stringify({version:2,regions:['sin1'],installCommand:'pnpm install --frozen-lockfile --ignore-scripts',functions:{'api/index.mjs':{maxDuration:30,installCommand:'pnpm install --frozen-lockfile --ignore-scripts'}},rewrites:[{source:'/(.*)',destination:'/api/index'}]},null,2)+'\n',{flag:'wx'});
  const files=[];for(const name of ['api/index.mjs','package.json','pnpm-lock.yaml','vercel.json']){const bytes=await readFile(join(output,name));files.push({name,bytes:bytes.length,sha256:createHash('sha256').update(bytes).digest('hex')});}return {output,files};
 }
 if(process.argv[1]&&resolve(process.argv[1])===fileURLToPath(import.meta.url)){

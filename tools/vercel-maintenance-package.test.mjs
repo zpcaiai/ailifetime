@@ -29,6 +29,7 @@ test('actual deployed API composition preserves baseline catalog/gates and indep
   for(const path of ['/health/ready','/v1/session']){const x=await fetch(aa+path),y=await fetch(bb+path);assert.equal(x.status,503);assert.equal(y.status,x.status);assert.deepEqual(await y.json(),await x.json());}
   assert.equal((await fetch(bb+'/internal/media-cleanup')).status,401);
   assert.equal(config.installCommand,'pnpm install --frozen-lockfile --ignore-scripts');
+  assert.equal(config.functions['api/index.mjs'].installCommand,'pnpm install --frozen-lockfile --ignore-scripts');
   await assert.rejects(packageMaintenance(base,out,digest,lockDigest),/EEXIST/);
  }finally{for(const s of [a,b])if(s?.listening)await new Promise(r=>s.close(r));await rm(dir,{recursive:true,force:true});}
 });

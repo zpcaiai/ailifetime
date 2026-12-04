@@ -19,6 +19,7 @@ test('actual isolated identity bundle serves real HTTP and refuses missing produ
   const config=JSON.parse(await readFile(join(output,'vercel.json'),'utf8'));assert.equal(config.crons,undefined);assert.deepEqual(config.regions,['sin1']);assert.equal(config.functions['api/index.mjs'].maxDuration,30);
   const pkg=JSON.parse(await readFile(join(output,'package.json'),'utf8'));assert.deepEqual(Object.keys(pkg.dependencies).sort(),['jose','pg']);assert.equal(pkg.engines.node,'26.x');
   assert.equal(pkg.packageManager,'pnpm@10.12.4');assert.equal(config.installCommand,'pnpm install --frozen-lockfile --ignore-scripts');
+  assert.equal(config.functions['api/index.mjs'].installCommand,'pnpm install --frozen-lockfile --ignore-scripts');
   validateVercelDependencyLock(await readFile(join(output,'pnpm-lock.yaml'),'utf8'),pkg.dependencies);
   const args=['install','--offline','--frozen-lockfile','--ignore-scripts','--ignore-workspace'];
   if(process.env.LTM_VERCEL_TEST_STORE)args.push('--store-dir='+process.env.LTM_VERCEL_TEST_STORE);
