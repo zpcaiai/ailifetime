@@ -6,9 +6,12 @@ import { fileURLToPath } from 'node:url';
 const root = fileURLToPath(new URL('../../../', import.meta.url));
 
 const marker = 'synthetic-private-marker-do-not-log';
+const previewDatabase = new URL('postgresql://db.example.test/preview?sslmode=verify-full');
+previewDatabase.username = 'fixture';
+previewDatabase.password = marker;
 const isolated = {
   VERCEL_ENV: 'preview', LTM_VERCEL_PREVIEW_PROFILE: 'staging', LTM_AUTH_MODE: 'oidc',
-  LTM_MINIAPP_PREVIEW_DATABASE_URL: `postgresql://fixture:${marker}@db.example.test/preview?sslmode=verify-full`,
+  LTM_MINIAPP_PREVIEW_DATABASE_URL: previewDatabase.toString(),
   LTM_MINIAPP_PREVIEW_PHOTO_S3_ENDPOINT: 'https://objects.example.test',
   LTM_MINIAPP_PREVIEW_PHOTO_S3_REGION: 'ap-southeast-1',
   LTM_MINIAPP_PREVIEW_PHOTO_S3_BUCKET: 'synthetic-preview',
