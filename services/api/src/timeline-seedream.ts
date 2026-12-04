@@ -4,6 +4,8 @@ import { requireWardrobeSource } from "@ltm/capabilities";
 import { assertQualityTrafficAllowed, canonicalJson, DomainError, parseTimelineImageAsset, type ActorContext, type JsonObject, type LifeTimeMachineRuntimePort, type TimelineImageAsset } from "@ltm/core";
 import type { TimelineArtifactReader } from "./timeline-artifacts.js";
 import { SeedreamImageGenerator, SEEDREAM_MODEL } from "./seedream.js";
+import { PHOTO_COMMAND_BINDING_COLLECTION, PHOTO_PURCHASE_COLLECTION } from "./photo-purchases.js";
+import { wardrobeCommandId } from "./wardrobe.js";
 
 const sha = (value: string | Uint8Array) => createHash("sha256").update(value).digest("hex");
 function invalid(message: string): never { throw new DomainError("VALIDATION_FAILED", message); }
@@ -15,6 +17,36 @@ function object(value: unknown): JsonObject {
 export class TimelineSeedreamService {
   constructor(private readonly runtime: LifeTimeMachineRuntimePort, private readonly originals: TimelineArtifactReader,
     private readonly outputs: TimelineArtifactReader, private readonly generator: SeedreamImageGenerator) {}
+
+  private async assertPurchase(actor: ActorContext, commandId: string, ownerActorId: string) {
+    let binding;
+    try { binding = await this.runtime.getRecord(actor, PHOTO_COMMAND_BINDING_COLLECTION, commandId); }
+    catch (error) {
+      // Historic non-commerce commands have no purchase binding. Other lookup
+      // failures must never grant generation access.
+      if (error instanceof DomainError && error.code === "RESOURCE_NOT_FOUND") {
+        if (/^photo-[a-f0-9]{64}:age$/.test(commandId)) throw new DomainError("AUTH_FORBIDDEN", "generation purchase binding is missing");
+        return;
+      }
+      throw error;
+    }
+    const denied = () => { throw new DomainError("AUTH_FORBIDDEN", "generation purchase binding is invalid"); };
+    if (binding.ownerActorId !== ownerActorId || binding.data.kind !== "photo_command_binding.v1" || binding.data.commandId !== commandId || typeof binding.data.purchaseId !== "string") return denied();
+    const purchase = await this.runtime.getRecord(actor, PHOTO_PURCHASE_COLLECTION, binding.data.purchaseId);
+    if (purchase.ownerActorId !== ownerActorId || purchase.data.kind !== "photo_purchase.v1") return denied();
+    if (purchase.data.paymentState !== "paid" || !purchase.data.paymentProof) throw new DomainError("VERSION_CONFLICT", "generation payment is no longer confirmed");
+    const scope = object(purchase.data.scope), request = object(purchase.data.request), checkout = object(purchase.data.checkout), proof = object(purchase.data.paymentProof);
+    if (purchase.data.scopeSha256 !== sha(canonicalJson([scope, request])) || checkout.schemaVersion !== "ltm.photo-checkout.v1" || checkout.checkoutId !== purchase.id ||
+        typeof checkout.orderId !== "string" || !checkout.orderId || proof.orderId !== checkout.orderId || typeof proof.reference !== "string" || !proof.reference ||
+        (checkout.provider === "elmpay" && proof.reference !== checkout.orderId) || checkout.scopeSha256 !== purchase.data.scopeSha256 ||
+        checkout.currency !== "CNY" || scope.currency !== "CNY" || checkout.amountMinor !== scope.amountMinor || !Number.isSafeInteger(scope.amountMinor) || Number(scope.amountMinor) <= 0) return denied();
+    const owner = { ...actor, actorId: ownerActorId };
+    const belongs = scope.sku === "wardrobe-series"
+      ? Array.isArray(scope.styleIds) && scope.styleIds.includes(binding.data.itemId!) && typeof request.sourceRootCommandId === "string" && typeof request.targetAge === "number" &&
+        commandId === wardrobeCommandId(owner, request.sourceRootCommandId, request.targetAge, `${purchase.id}:${binding.data.itemId}`)
+      : binding.data.itemId === "age" && commandId === `${purchase.id}:age`;
+    if (!belongs) return denied();
+  }
 
   private async load(actor: ActorContext, commandId: string, targetAge: number) {
     if (!actor.roles.includes("service_account") || actor.purpose !== "age_transformation") throw new DomainError("AUTH_FORBIDDEN", "generation requires an age-transformation service account");
@@ -33,10 +65,14 @@ export class TimelineSeedreamService {
     if (typeof sourceId !== "string" || plan.sourceAssetId !== sourceId || !Array.isArray(plan.nodes)) return invalid("generation source binding is missing");
     const matches = plan.nodes.map(object).filter(n => n.targetAge === targetAge);
     if (matches.length !== 1 || matches[0]!.sourceAssetId !== sourceId || typeof matches[0]!.seed !== "string" || typeof matches[0]!.ageInstruction !== "string") return invalid("generation node is missing or ambiguous");
+    let purchasedCommandId = commandId;
     if (command.data.retryOfCommandId !== undefined) {
       const root = await this.runtime.getRecord(actor, "generation.timeline-commands", String(command.data.retryOfCommandId));
       if (["cancelled","compensated"].includes(String(root.data.commandState)) || root.data._externalDecisionState === "frozen" || root.data._externalReconciliationState === "reconciliation_required" || root.ownerActorId !== command.ownerActorId || root.data.sourceAssetId !== sourceId || !isDeepStrictEqual(root.participantIds, command.participantIds)) throw new DomainError("VERSION_CONFLICT", "generation retry parent binding changed");
+      if (root.data.retryOfCommandId !== undefined) throw new DomainError("VERSION_CONFLICT", "generation retry parent must be the original command");
+      purchasedCommandId = root.id;
     }
+    await this.assertPurchase(actor, purchasedCommandId, command.ownerActorId);
     const intake = await this.runtime.getRecord(actor, "media.intake-results", sourceId);
     if (intake.data.batchId !== "B07" || intake.data.executionState !== "persisted" || intake.ownerActorId !== command.ownerActorId || intake.data.assetId !== sourceId ||
         intake.data.mimeType !== "image/jpeg" || intake.data.magicVerified !== true || intake.data.metadataStripped !== true || intake.data.malwareState !== "clean" || intake.data.participantMapComplete !== true ||
