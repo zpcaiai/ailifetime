@@ -65,7 +65,7 @@ async function create(input, key) {
   if (input.styleIds !== undefined && (!Array.isArray(input.styleIds) || JSON.stringify([...input.styleIds].sort()) !== JSON.stringify([...value.selectedStyleIds ?? []].sort()))) throw new Error("PHOTO_PURCHASE_SCOPE_CHANGED");
   return value;
 }
-async function get(id) { if (!validId(id)) throw new Error("PHOTO_PURCHASE_INVALID"); const value = validate(await call(`/v1/photo-purchases/${id}`)); if (value.purchaseId !== id) throw new Error("PHOTO_PURCHASE_SCOPE_CHANGED"); return value; }
+async function get(id, expected = undefined) { if (!validId(id)) throw new Error("PHOTO_PURCHASE_INVALID"); const value = validate(await call(`/v1/photo-purchases/${id}`), expected); if (value.purchaseId !== id) throw new Error("PHOTO_PURCHASE_SCOPE_CHANGED"); return value; }
 async function operation(value, action, data = {}) { return validate(await call(`/v1/photo-purchases/${value.purchaseId}/${action}`, data), value); }
 async function listPage(cursor) {
   if (cursor !== undefined && cursor !== null && !validId(cursor)) throw new Error("PHOTO_ORDERS_INVALID");

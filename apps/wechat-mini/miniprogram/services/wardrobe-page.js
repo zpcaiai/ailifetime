@@ -25,9 +25,10 @@ module.exports = (defaultCatalog = ROYAL_CATALOG, reference) => ({
   ...reference,
   // Keep gallery position separate from the selected generation scope.
   data: { ...appearanceData({}), hairstyles: [], oppositeDisclosure: "", generationCount: 0, rootId: "", targetAge: 0, context: null, people: [], styles: [], series: [], visibleSeries: [], categories: [], categoryId: "all", seriesQuery: "", onlyAvailable: false, styleCount: 0, availableSeriesCount: 0, selectedSeries: null, templateStyles: [], focusedTemplate: null, templatePosition: 0, sourcePath: "", resultPath: "", commandId: "", result: null, accepted: false, busy: false, albumPermissionDenied: false, error: "", message: "", selectedSeriesId: "daily", bundleStyles: [], bundleCount: 0, purchaseId: "", seriesPurchase: null, seriesItems: [], retailPriceSeries: purchases.money(purchases.PRICES["wardrobe-series"]), priceSeries: purchases.money(purchases.PRICES["wardrobe-series"]), seriesSaved: 0 },
-  active: false, epoch: 0, timer: null, intent: null,
+  active: false, epoch: 0, timer: null, intent: null, purchaseBinding: null, purchaseDisposed: false,
   async onLoad(options) {
     const openingEpoch = ++this.epoch;
+    this.purchaseBinding = null; this.purchaseDisposed = false;
     this.seriesSavedKeys = new Set();
     if (reference) this.setData({referenceEnabled: true});
     if (options.purchaseId) {
@@ -40,6 +41,7 @@ module.exports = (defaultCatalog = ROYAL_CATALOG, reference) => ({
         const current = session.get();
         if (!current || current.actorId !== owner.actorId || current.tenantId !== owner.tenantId) throw new Error("PHOTO_ACCOUNT_CHANGED");
         if (purchase.sku !== "wardrobe-series") throw new Error("PHOTO_PURCHASE_INVALID");
+        this.rememberPurchase(purchase, owner);
         options = { ...options, rootId: purchase.sourceRootCommandId, age: String(purchase.items[0].targetAge) };
         this.purchaseCatalog = isNewCatalog(purchase.catalogVersion) ? purchase.catalogVersion : LEGACY_CATALOG;
         if (catalogRoute(this.purchaseCatalog) !== catalogRoute(defaultCatalog)) {
@@ -55,6 +57,11 @@ module.exports = (defaultCatalog = ROYAL_CATALOG, reference) => ({
     this.active = true; await this.refresh();
   },
   onShow() {
+    if (this.purchaseDisposed) return;
+    if (this.purchaseBinding) {
+      try { this.purchaseSnapshot(this.data.purchaseId || this.intent?.purchaseId); }
+      catch (error) { this.showError(error); return; }
+    }
     if (this.data.rootId && !this.active && session.get()) {
       if (this.intent?.commandId && !this.data.commandId) this.setData({commandId: this.intent.commandId});
       if (this.intent?.purchaseId && !this.data.purchaseId) this.setData({purchaseId: this.intent.purchaseId});
@@ -62,7 +69,21 @@ module.exports = (defaultCatalog = ROYAL_CATALOG, reference) => ({
     }
   },
   onHide() { this.active = false; this.epoch++; this.stop(); this.clearViews(); },
-  onUnload() { this.onHide(); },
+  onUnload() { this.purchaseDisposed = true; this.purchaseBinding = null; this.onHide(); },
+  purchaseSnapshot(id) {
+    const binding = this.purchaseBinding;
+    if (!binding) return undefined;
+    const current = session.requireSession();
+    if (current.actorId !== binding.actorId || current.tenantId !== binding.tenantId) throw new Error("PHOTO_ACCOUNT_CHANGED");
+    if (binding.purchase.purchaseId !== id) throw new Error("PHOTO_PURCHASE_SCOPE_CHANGED");
+    return binding.purchase;
+  },
+  rememberPurchase(purchase, owner) {
+    if (this.purchaseDisposed) return;
+    const current = session.requireSession();
+    if (current.actorId !== owner.actorId || current.tenantId !== owner.tenantId) throw new Error("PHOTO_ACCOUNT_CHANGED");
+    this.purchaseBinding = { actorId: owner.actorId, tenantId: owner.tenantId, purchase: JSON.parse(JSON.stringify(purchase)) };
+  },
   stop() { if (this.timer) clearTimeout(this.timer); this.timer = null; },
   async clearViews() {
     const paths = [this.data.sourcePath, this.data.resultPath, ...this.data.seriesItems.map(item => item.localPath)];
@@ -157,7 +178,7 @@ module.exports = (defaultCatalog = ROYAL_CATALOG, reference) => ({
     if (!this.active || this.data.busy) return false;
     if (this.intent?.uncertain) { this.setData({error:"上次订单尚待核对，请先按原选择继续，避免重复付款。"}); return false; }
     const paths = [this.data.resultPath, ...this.data.seriesItems.map(item => item.localPath)].filter(Boolean);
-    this.stop(); this.intent = null; this.loadedCommandId = "";
+    this.stop(); this.intent = null; this.purchaseBinding = null; this.loadedCommandId = "";
     this.setData({...patch,purchaseId:"",commandId:"",result:null,resultPath:"",seriesPurchase:null,seriesItems:[],seriesSaved:0,accepted:false,error:"",message:"",priceSeries:this.data.retailPriceSeries});
     this.updateBundle(); await Promise.all(paths.map(path => media.remove(path))); return true;
   },
@@ -236,7 +257,7 @@ module.exports = (defaultCatalog = ROYAL_CATALOG, reference) => ({
     };
     if (id !== this.data.selectedSeriesId) {
       const paths = this.data.seriesItems.map(item => item.localPath).filter(Boolean);
-      this.intent = null;
+      this.intent = null; this.purchaseBinding = null;
       this.setData({ selectedSeriesId: id, priceSeries: this.data.retailPriceSeries, purchaseId: "", seriesPurchase: null, seriesItems: [], seriesSaved: 0 });
       this.updateBundle(showSelection, group.matchedStyleIds);
       await Promise.all(paths.map(path => media.remove(path)));
@@ -247,7 +268,9 @@ module.exports = (defaultCatalog = ROYAL_CATALOG, reference) => ({
     }
   },
   async loadSeries(epoch) {
-    const purchase = await purchases.get(this.data.purchaseId);
+    if (epoch !== this.epoch || !this.active) return;
+    const owner = session.requireSession();
+    const purchase = await purchases.get(this.data.purchaseId, this.purchaseSnapshot(this.data.purchaseId));
     if (epoch !== this.epoch || !this.active) return;
     const appearance = appearanceData(purchase);
     const all = this.data.styles.filter(style => style.seriesId === purchase.seriesId && style.available);
@@ -257,6 +280,7 @@ module.exports = (defaultCatalog = ROYAL_CATALOG, reference) => ({
     if (purchase.sku !== "wardrobe-series" || purchase.sourceRootCommandId !== this.data.rootId ||
         (oldCatalog ? purchase.expectedCount < 1 || purchase.expectedCount > 4 : purchase.catalogVersion !== this.data.context.catalogVersion || purchase.expectedCount !== allowed.length) || purchase.items.length !== purchase.expectedCount ||
         purchase.items.some(item => item.targetAge !== this.data.targetAge || !allowed.some(style => style.id === item.itemId)) || new Set(purchase.items.map(item => item.itemId)).size !== purchase.expectedCount) throw new Error("PHOTO_PURCHASE_INVALID");
+    this.rememberPurchase(purchase, owner);
     const previous = this.data.seriesItems, items = [], created = [];
     try {
       for (const item of purchase.items) {
@@ -339,13 +363,14 @@ module.exports = (defaultCatalog = ROYAL_CATALOG, reference) => ({
       if (epoch !== this.epoch || !this.active) return;
       intent.uncertain = true;
       const version = this.data.context.catalogVersion;
-      const purchase = intent.purchaseId ? await purchases.get(intent.purchaseId) : await purchases.create({sku: "wardrobe-series",sourceRootCommandId: this.data.rootId,targetAge: this.data.targetAge,seriesId: this.data.selectedSeriesId,
+      const purchase = intent.purchaseId ? await purchases.get(intent.purchaseId, this.purchaseSnapshot(intent.purchaseId)) : await purchases.create({sku: "wardrobe-series",sourceRootCommandId: this.data.rootId,targetAge: this.data.targetAge,seriesId: this.data.selectedSeriesId,
         ...(isNewCatalog(version) ? {catalogVersion: version} : {}),...selection},intent.key);
       intent.purchaseId = purchase.purchaseId;
       this.purchaseCatalog = isNewCatalog(version) ? version : LEGACY_CATALOG;
-      if (epoch !== this.epoch || !this.active) return;
       const purchasedAppearance = purchase.oppositeSelf === undefined ? null : require("../policies/opposite-self").parse(purchase.oppositeSelf);
       if (JSON.stringify(purchasedAppearance) !== JSON.stringify(oppositeSelf ?? null) || (oppositeSelf && JSON.stringify(purchase.selectedStyleIds) !== JSON.stringify(selection.styleIds))) throw new Error("PHOTO_PURCHASE_SCOPE_CHANGED");
+      this.rememberPurchase(purchase, actor);
+      if (epoch !== this.epoch || !this.active) return;
       this.setData({purchaseId: purchase.purchaseId,commandId: ""});
       await purchases.execute(purchase,{isCurrent: () => this.active && epoch === this.epoch});
       intent.uncertain = false;
@@ -422,11 +447,14 @@ module.exports = (defaultCatalog = ROYAL_CATALOG, reference) => ({
         await api.requestForPurpose("/v1/commands", "age_transformation", { data: { command: "consent.withdraw", input: { consentId: grant.id, expectedVersion: grant.version, reason: "用户撤回本原照的换装授权" } }, headers: { "Idempotency-Key": api.idempotencyKey("wardrobe-withdraw") } });
       }
       if (epoch !== this.epoch || !this.active) return;
-      await this.clearViews(); this.intent = null; this.setData({ commandId: "", purchaseId: "", message: action === "opposite_self" ? "已撤回异性形象授权；原年龄照片和普通换装授权未改动。" : "已撤回本人的换装授权；原年龄照片授权未改动。" });
+      await this.clearViews(); this.intent = null; this.purchaseBinding = null; this.setData({ commandId: "", purchaseId: "", message: action === "opposite_self" ? "已撤回异性形象授权；原年龄照片和普通换装授权未改动。" : "已撤回本人的换装授权；原年龄照片授权未改动。" });
     } catch (error) { if (epoch === this.epoch && this.active) await this.showError(error); }
     finally { if (epoch === this.epoch && this.active) this.setData({ busy: false }); }
   },
   async showError(error) {
+    if (["PHOTO_ACCOUNT_CHANGED", "AUTHENTICATION_CONTEXT_CHANGED", "AUTHENTICATION_REQUIRED"].includes(codeOf(error)) || (authorizationFailure(error) && codeOf(error) !== "CONSENT_REQUIRED")) {
+      this.purchaseBinding = null; this.intent = null; this.setData({rootId:"",purchaseId:"",commandId:""});
+    }
     if ((authorizationFailure(error) && codeOf(error) !== "CONSENT_REQUIRED") || /CONTEXT_INVALID|RESULT_INVALID|COMMAND_INVALID|PHOTO_.*(?:INVALID|CHANGED)/.test(codeOf(error))) await this.clearViews();
     const code = codeOf(error);
     const message = code === "ALBUM_PERMISSION_REQUIRED" ? "请在微信设置中允许保存到相册，再重试。" :
