@@ -32,7 +32,14 @@ export default async function handler(request,response){
    await xhsAuthority.handle(request,response);
   }else{
    authority??=new WechatIdentityAuthority(environment);
-   await authority.handle(request,response);
+   // The authority invokes this only after authenticating the ready request.
+   // Keep peer construction lazy so public routes and rejected requests do not
+   // initialize an unrelated provider or touch its database.
+   const peerReadiness=environment.LTM_XHS_APP_ID?async()=>{
+    xhsAuthority??=new WechatIdentityAuthority(environment,undefined,'xhs');
+    await xhsAuthority.ready();
+   }:undefined;
+   await authority.handle(request,response,peerReadiness);
   }
  }
  catch{response.statusCode=503;response.setHeader('content-type','application/json; charset=utf-8');response.setHeader('cache-control','private, no-store');response.end(JSON.stringify({error:{code:'IDENTITY_NOT_CONFIGURED'}}));}
