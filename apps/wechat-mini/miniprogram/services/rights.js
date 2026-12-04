@@ -102,6 +102,9 @@ function project(value) {
       Object.keys(counts).some(key => counts[key] !== result.progress[key]) ||
       Date.parse(result.dueAt) < Date.parse(result.submittedAt) ||
       (result.completedAt !== null && Date.parse(result.completedAt) < Date.parse(result.submittedAt)) ||
+      result.review.approvals + result.review.denials > 2 ||
+      (result.status !== 'completed' && result.completedAt !== null) ||
+      (result.status === 'denied' && (result.progress.total !== result.progress.succeeded || result.review.denials !== 2)) ||
       (result.status === 'completed' && (result.completedAt === null || result.progress.total !== result.progress.succeeded ||
         result.review.approvals < 2 || result.review.denials !== 0))) invalidProjection();
   return result;

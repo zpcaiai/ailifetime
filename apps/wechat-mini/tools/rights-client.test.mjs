@@ -12,6 +12,72 @@ function receipt(id='rights-native-request-0001') {
 function load(api) { const module={exports:{}};runInNewContext(readFileSync(new URL('../miniprogram/services/rights.js',import.meta.url),'utf8'),
   {module,require:()=>api,Error},{filename:new URL('../miniprogram/services/rights.js',import.meta.url).href+'#rights-parent'});return module.exports; }
 
+function deniedReceipt() {
+  const row=receipt();return {...row,status:'denied',tasks:row.tasks.map(task=>({...task,state:'succeeded'})),
+    progress:{total:1,succeeded:1,pending:0,blocked:0,failed:0},review:{approvals:0,denials:2,requiredDistinctReviewers:2}};
+}
+for(const [name,patch] of [
+  ['no-review',{review:{approvals:0,denials:0,requiredDistinctReviewers:2}}],
+  ['single-denial',{review:{approvals:0,denials:1,requiredDistinctReviewers:2}}],
+  ['split-review',{review:{approvals:1,denials:1,requiredDistinctReviewers:2}}],
+  ['excess-denials',{review:{approvals:0,denials:3,requiredDistinctReviewers:2}}],
+  ['excess-approvals',{status:'completed',completedAt:receipt().dueAt,review:{approvals:3,denials:0,requiredDistinctReviewers:2}}],
+  ['unfinished-propagation',{tasks:receipt().tasks,progress:receipt().progress}],
+]) test('privacy terminal projection rejects '+name,()=>{
+  assert.throws(()=>load({}).project({...deniedReceipt(),...patch}),/RIGHTS_PROJECTION_INVALID/);
+});
+for(const status of ['propagation_pending','review_pending','awaiting_second_review','escalated','denied'])test('privacy '+status+' cannot carry completion time',()=>{
+  assert.throws(()=>load({}).project({...deniedReceipt(),status,completedAt:receipt().dueAt}),/RIGHTS_PROJECTION_INVALID/);
+});
+test('privacy projection preserves actual review stages and legitimate terminal outcomes',()=>{
+  const client=load({}),done=deniedReceipt();assert.equal(client.project(receipt()).status,'propagation_pending');
+  for(const [status,approvals,denials] of [['review_pending',0,0],['awaiting_second_review',0,1],['escalated',1,1],['denied',0,2],['completed',2,0]]){
+    const value={...done,status,completedAt:status==='completed'?done.dueAt:null,review:{approvals,denials,requiredDistinctReviewers:2}};
+    assert.equal(client.project(value).status,status);
+  }
+});
+test('privacy denial follows real signed propagation, distinct reviewers and durable SQLite reopen',async()=>{
+  const [{LifeTimeMachineRuntime,participantEvidenceScope,rightsTaskEvidenceScope,signExternalEvidence},
+    {generateKeyPairSync,createHash},{mkdtempSync,rmSync},{tmpdir},{join}]=await Promise.all([
+    import('../../../packages/core/dist/index.js'),import('node:crypto'),import('node:fs'),import('node:os'),import('node:path')]);
+  const directory=mkdtempSync(join(tmpdir(),'privacy-terminal-')),pair=generateKeyPairSync('ed25519'),
+    privateKey=pair.privateKey.export({type:'pkcs8',format:'pem'}).toString(),issuedAt=new Date(Date.now()-60000).toISOString(),
+    expiresAt=new Date(Date.now()+3600000).toISOString();
+  const trusted={issuer:'terminal-test-authority',provider:'terminal-test-processor',keyId:'terminal-test-key',algorithm:'Ed25519',
+    publicKeyPem:pair.publicKey.export({type:'spki',format:'pem'}).toString(),allowedScopes:['identity.*','B04:rights-task-receipt:v1:*'],allowedEnvironments:['sandbox']};
+  const options={databasePath:join(directory,'runtime.sqlite'),evidencePolicy:'development',evidenceEnvironment:'sandbox',trustedEvidenceKeys:[trusted],allowLegacyConsentPolicy:true};
+  const service={actorId:'terminal-service',tenantId:'terminal-tenant',roles:['platform_admin','service_account'],purpose:'privacy_rights',stepUp:true,requestId:'terminal-service-request'},
+    actor={...service,actorId:'terminal-owner',roles:['consumer'],stepUp:false};let runtime=new LifeTimeMachineRuntime(options);const client=load({});
+  function evidence(evidenceId,scope,artifactSha256){const value=signExternalEvidence({version:'ltm.external-evidence.v1',evidenceId,
+    tenantId:service.tenantId,issuer:trusted.issuer,provider:trusted.provider,environment:'sandbox',scope,artifactSha256,issuedAt,expiresAt,
+    nonce:'terminal-nonce-'+evidenceId,replayPolicy:'single_use',algorithm:'Ed25519',keyId:trusted.keyId},privateKey);
+    runtime.registerExternalEvidence({...service,operationId:'register-'+evidenceId},{evidence:value,idempotencyKey:'register-'+evidenceId});}
+  try{
+    const mutation={operation:'participant.register',tenantId:service.tenantId,participantId:'terminal-person',ownerActorId:actor.actorId,minorStatus:'adult',expiresAt,expectedVersion:null};
+    evidence('terminal-person-evidence',participantEvidenceScope(mutation),'1'.repeat(64));
+    runtime.registerParticipant({...service,operationId:'terminal-register-person'},{...mutation,evidenceId:'terminal-person-evidence',idempotencyKey:'terminal-register-person'});
+    const requestId='terminal-rights-request-0001';let projection=runtime.submitRightsRequest(actor,{requestId,participantId:mutation.participantId,
+      requestType:'access',requestedProcessingPurpose:'all',idempotencyKey:'terminal-submit'}).value;
+    assert.equal(projection.progress.total,8);
+    for(const [index,task]of projection.tasks.entries()){
+      const resultSha256=createHash('sha256').update('terminal-target-'+index).digest('hex'),providerOccurredAt=new Date().toISOString(),evidenceId='terminal-receipt-'+index;
+      evidence(evidenceId,rightsTaskEvidenceScope({tenantId:service.tenantId,requestId,task:{taskId:task.taskId,target:task.target,operation:'access',assetId:null},
+        outcome:'succeeded',resultSha256,providerOccurredAt,errorCode:null}),resultSha256);
+      projection=runtime.recordRightsTaskReceipt({...service,operationId:'terminal-record-'+index},{requestId,taskId:task.taskId,outcome:'succeeded',
+        resultSha256,providerOccurredAt,evidenceId,idempotencyKey:'terminal-record-'+index}).value;
+    }
+    assert.equal(projection.status,'review_pending');
+    for(const index of [1,2]){
+      projection=runtime.reviewRightsRequest({...service,actorId:'terminal-reviewer-'+index,roles:['privacy_officer'],operationId:'terminal-review-'+index},
+        {requestId,decision:'deny',reasonCode:'REQUEST_NOT_APPLICABLE',caseReference:'terminal-review-case',idempotencyKey:'terminal-review-'+index}).value;
+      assert.equal(client.project(projection).status,index===1?'awaiting_second_review':'denied');
+    }
+    assert.equal(projection.review.denials,2);assert.equal(projection.review.approvals,0);assert.equal(projection.completedAt,null);
+    runtime.close();runtime=new LifeTimeMachineRuntime(options);
+    assert.deepEqual(client.project(runtime.getRightsRequest(actor,requestId)),client.project(projection));
+  }finally{runtime.close();rmSync(directory,{recursive:true,force:true});}
+});
+
 for(const parent of [undefined,null,'',false,0,{},[], 'rights-native-request-0001','../foreign'])test(`appeal projection rejects invalid parent ${JSON.stringify(parent)}`,()=>{
   const client=load({}),row={...receipt(),requestType:'appeal',parentRequestId:parent,status:'review_pending',tasks:[],
     progress:{total:0,pending:0,succeeded:0,blocked:0,failed:0}};
