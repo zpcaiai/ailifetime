@@ -11,6 +11,7 @@ import { runInNewContext } from 'node:vm';
 import './purchase-owner.test.mjs';
 import './captured-headers.test.mjs';
 import './studio-consent.test.mjs';
+import './export-cleanup.test.mjs';
 
 const require = createRequire(new URL('../package.json', import.meta.url));
 const ts = require('typescript');
