@@ -336,6 +336,9 @@ def validate_command_receipts(
         spec = expected_specs[index] if index < len(expected_specs) else {}
         if receipt.get("schema_version") != RECEIPT_SCHEMA:
             errors.append(f"command receipt {index} schema is invalid")
+        child_pid = receipt.get("child_pid")
+        if type(child_pid) is not int or child_pid <= 0:
+            errors.append(f"command receipt {index} child_pid must be a positive integer")
         if receipt.get("batch_id") != expected_batch or receipt.get("execution_nonce") != record.get("execution_nonce"):
             errors.append(f"command receipt {index} belongs to another execution")
         if receipt.get("command_index") != index:
