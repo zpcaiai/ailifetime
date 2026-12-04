@@ -21,7 +21,7 @@ function json(response: ServerResponse,status: number,body: unknown): void {
   response.statusCode=status;response.setHeader("content-type","application/json; charset=utf-8");response.setHeader("cache-control","private, no-store");response.end(JSON.stringify(body));
 }
 function required(env: NodeJS.ProcessEnv,key: string): string {
-  const value=env[key];if (!value?.trim()) throw new Error("CONFIGURATION_INVALID");return value;
+  const value=env[key];if (!value?.trim()) throw new MissingVercelConfiguration(key);return value;
 }
 function cronAllowed(request: IncomingMessage,env: NodeJS.ProcessEnv): boolean {
   const secret=env.CRON_SECRET,actual=request.headers.authorization;
@@ -52,6 +52,26 @@ export async function materializeVercelConfiguration(environment: NodeJS.Process
   } catch(error) {await close();throw error;}
 }
 const photoStorageFields = ["ENDPOINT", "REGION", "BUCKET", "ACCESS_KEY_ID", "SECRET_ACCESS_KEY"] as const;
+const brokerOriginFields = ["LTM_WECHAT_IDENTITY_BROKER_URL", "LTM_WECHAT_PLATFORM_BROKER_URL", "LTM_UPLOAD_BROKER_URL"] as const;
+class MissingVercelConfiguration extends Error {
+  constructor(readonly field: string) { super("CONFIGURATION_INVALID"); }
+}
+
+function startupFailureDiagnostic(error: unknown, env: NodeJS.ProcessEnv) {
+  // Never serialize an exception: URL parsers and provider errors can carry
+  // credentials in message, input, cause, code or stack. Emit fixed names only.
+  const codes = ["CONFIGURATION_INVALID", "STAGING_PREVIEW_CONFIGURATION_INVALID",
+    "STAGING_PREVIEW_BROKER_ORIGIN_INVALID", "STAGING_PREVIEW_REQUIRED_DEPENDENCY_MISSING",
+    "STAGING_PREVIEW_TRUST_SCOPE_INVALID"] as const;
+  const code = codes.find(candidate => error instanceof Error && error.message === candidate) ?? "STARTUP_FAILED";
+  const staging = env.APP_ENV === "staging";
+  const fields = ["DATABASE_URL", ...photoStorageFields.map(field => `LTM_PHOTO_S3_${field}`), ...brokerOriginFields];
+  const field = error instanceof MissingVercelConfiguration ? fields.find(candidate => candidate === error.field) : undefined;
+  const sourceField = staging && field === "DATABASE_URL" ? "LTM_MINIAPP_PREVIEW_DATABASE_URL" :
+    staging && field?.startsWith("LTM_PHOTO_S3_") ? `LTM_MINIAPP_PREVIEW_${field.slice(4)}` : field;
+  return { event: "api_startup_failed", environment: staging ? "staging" : "production", code,
+    ...(sourceField === undefined ? {} : { field: sourceField }) };
+}
 
 export function vercelRuntimeEnvironment(environment: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...environment, APP_ENV: "production",
@@ -107,7 +127,7 @@ export function loadVercelStartupConfiguration(
       env.LTM_AUTH_MODE !== "oidc") {
     throw new Error("STAGING_PREVIEW_CONFIGURATION_INVALID");
   }
-  for (const name of ["LTM_WECHAT_IDENTITY_BROKER_URL", "LTM_WECHAT_PLATFORM_BROKER_URL", "LTM_UPLOAD_BROKER_URL"]) {
+  for (const name of brokerOriginFields) {
     const origin = new URL(required(env, name));
     if (origin.protocol !== "https:" || origin.username || origin.password ||
         origin.search || origin.hash || origin.pathname !== "/" || !origin.hostname.includes(".")) {
@@ -192,7 +212,10 @@ export function createVercelHandler(environment: NodeJS.ProcessEnv,productRoot: 
       catch {json(response,503,{error:{code:"MEDIA_CLEANUP_UNAVAILABLE"}});}return;
     }
     try {
-      api ??= initialize().catch(async error=>{await materialized?.close();throw error;});
+      api ??= initialize().catch(async error=>{
+        console.error(JSON.stringify(startupFailureDiagnostic(error,env)));
+        await materialized?.close();throw error;
+      });
       const {server}=await api;
       if (request.method==="GET" && url.pathname==="/health/ready") {
         const photo=media();
