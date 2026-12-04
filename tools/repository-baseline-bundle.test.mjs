@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, rmSync, copyFileSync, symlinkSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, rmSync, symlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -41,7 +41,9 @@ test('bundle cannot bypass existing output symlink rejection', t => {
 });
 test('bundle refuses generated payload above its fixed 16 MiB limit', t => {
   const dir = temporary(t); mkdirSync(join(dir, '.ai-life-time-machine/skill-package/manifests'), { recursive: true });
-  copyFileSync(join(root, '.ai-life-time-machine/skill-package/manifests/batches.json'), join(dir, '.ai-life-time-machine/skill-package/manifests/batches.json'));
-  writeFileSync(join(dir, 'package.json'), JSON.stringify({ name: 'synthetic-size-boundary', scripts: { build: 'x'.repeat(16 * 1024 * 1024) } }));
+  const batches = JSON.parse(readFileSync(join(root, '.ai-life-time-machine/skill-package/manifests/batches.json'), 'utf8'));
+  batches[0].skill = 'x'.repeat(16 * 1024 * 1024);
+  writeFileSync(join(dir, '.ai-life-time-machine/skill-package/manifests/batches.json'), JSON.stringify(batches));
+  writeFileSync(join(dir, 'package.json'), JSON.stringify({ name: 'synthetic-size-boundary', scripts: {} }));
   assert.throws(() => collectRepositoryBaseline({ root: dir, outputDirectory: join(dir, 'output'), emitBundle: true }), /BASELINE_BUNDLE_TOO_LARGE/);
 });
