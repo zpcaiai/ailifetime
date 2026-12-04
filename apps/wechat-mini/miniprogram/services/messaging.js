@@ -5,7 +5,7 @@ function operation(options = {}) {
   const value = session.requireSession(), owner = {actorId: value.actorId, tenantId: value.tenantId, accessToken: value.accessToken};
   return () => {
     const now = session.get();
-    if (!now || now.actorId !== owner.actorId || now.tenantId !== owner.tenantId || now.accessToken !== owner.accessToken) throw new Error("MESSAGING_SESSION_CHANGED");
+    if (!now || now !== value || now.actorId !== owner.actorId || now.tenantId !== owner.tenantId || now.accessToken !== owner.accessToken) throw new Error("MESSAGING_SESSION_CHANGED");
     if (options.isCurrent && !options.isCurrent()) throw new Error("MESSAGING_OPERATION_CANCELLED");
   };
 }
