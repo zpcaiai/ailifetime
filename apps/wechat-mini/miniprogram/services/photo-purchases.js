@@ -85,7 +85,7 @@ async function execute(value, options = {}) {
   if (!Number.isInteger(attempts) || attempts < 1 || attempts > 40 || !Number.isInteger(intervalMs) || intervalMs < 0 || intervalMs > 5000) throw new Error("PHOTO_PAYMENT_POLL_INVALID");
   function current() {
     const now = session.get();
-    if (!now || now.actorId !== owner.actorId || now.tenantId !== owner.tenantId) throw new Error("PHOTO_ACCOUNT_CHANGED");
+    if (!now || now !== initial || now.actorId !== owner.actorId || now.tenantId !== owner.tenantId) throw new Error("PHOTO_ACCOUNT_CHANGED");
     if (options.isCurrent && !options.isCurrent()) throw new Error("PHOTO_BACKGROUND_RECOVERY_REQUIRED");
   }
   if (active.has(expected.purchaseId)) throw new Error("PHOTO_PURCHASE_IN_PROGRESS");
