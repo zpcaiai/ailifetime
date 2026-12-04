@@ -153,7 +153,17 @@ async function run(operation: (isCurrent: () => boolean) => Promise<void>, failu
   busy.value = true;
   message.value = '';
   try { await operation(isCurrent); }
-  catch { if (isCurrent()) message.value = failure; }
+  catch (error) {
+    if (isCurrent()) {
+      if (error instanceof Error && ['MINI_PROGRAM_SESSION_CHANGED', 'MINI_PROGRAM_LOGIN_REQUIRED', 'API_HTTP_401', 'API_HTTP_403'].includes(error.message)) {
+        purchaseId = null;
+        purchaseQuote = undefined;
+        purchaseRequest = null;
+        clearMedia();
+        message.value = '登录或授权已变化，请重新查询自己的订单。';
+      } else message.value = failure;
+    }
+  }
   finally {
     busy.value = false;
     // A return while this operation was pending could not refresh in the watch.

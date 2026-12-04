@@ -42,11 +42,15 @@ function snapshot() {
 async function fixture(t) {
   const directory = mkdtempSync(join(tmpdir(), 'xhs-order-owner-'));
   const rows = [], saved = [], hooks = {}, props = { active: true };
+  let authFailure = 0;
   const server = createServer(async (req, res) => {
     for await (const chunk of req) { assert.ok(chunk.length >= 0); }
     const row = { path: req.url, method: req.method, authorization: req.headers.authorization };
     rows.push(row);
     res.setHeader('content-type', 'application/json');
+    if (authFailure && req.url.includes(purchaseId)) {
+      res.writeHead(authFailure); res.end(JSON.stringify({ error: { code: 'SYNTHETIC_REJECTION' } })); return;
+    }
     if (req.url.includes(purchaseId) && row.authorization !== 'Bearer synthetic-owner-A') {
       res.writeHead(403); res.end(JSON.stringify({ error: { code: 'NOT_OWNER' } })); return;
     }
@@ -108,7 +112,8 @@ async function fixture(t) {
     while (ui.busy.value && performance.now() < end) await new Promise(resolve => setImmediate(resolve));
     assert.equal(ui.busy.value, false);
   }
-  return { ui, api, hooks, props, rows, saved, directory, accept, idle, loginCalls: () => loginCalls };
+  return { ui, api, hooks, props, rows, saved, directory, accept, idle, loginCalls: () => loginCalls,
+    rejectOrder: status => { authFailure = status; } };
 }
 async function action(f, name) {
   if (name !== 'return') { await f.ui[name](); return; }
@@ -123,7 +128,9 @@ for (const source of ['quote', 'history']) {
         else f.api.setAccessToken(change === 'switch' ? 'synthetic-owner-B' : null);
         await action(f, operation);
         assert.deepEqual(f.rows.slice(before), [], 'No old order or automatic login may be sent under a replacement session');
-        assert.equal(f.loginCalls(), 0); assert.equal(f.saved.length, 0); f.hooks.unmount();
+        assert.equal(f.loginCalls(), 0); assert.equal(f.saved.length, 0);
+        assert.equal(f.ui.purchase.value, null, 'An invalid owner cannot retain the prior private order in the visible UI');
+        f.hooks.unmount();
       });
     }
     test(`XHS ${source} ${operation} keeps its accepted owner while the same session remains current`, async t => {
@@ -141,5 +148,22 @@ for (const source of ['quote', 'history']) {
     if (reset === 'newPhoto') f.ui.newPhoto(); else f.hooks.unmount();
     await f.ui.refresh(); assert.deepEqual(f.rows.slice(before), []); assert.equal(f.ui.purchase.value, null);
     f.hooks.unmount();
+  });
+  for (const status of [401, 403]) for (const operation of ['refresh', 'fulfill', 'saveResult']) {
+    test(`XHS ${source} ${operation} releases rejected owner after HTTP${status}`, async t => {
+      const f = await fixture(t); await f.accept(source); f.rejectOrder(status);
+      await action(f, operation);
+      assert.equal(f.ui.purchase.value, null); assert.equal(f.ui.history.value.length, 0);
+      assert.equal(f.saved.length, 0);
+      const before = f.rows.length; f.rejectOrder(0); await f.ui.refresh();
+      assert.equal(f.rows.length, before, 'A rejected binding cannot be silently retried'); f.hooks.unmount();
+    });
+  }
+  test(`XHS ${source} retains its accepted order for recovery after a temporary HTTP500`, async t => {
+    const f = await fixture(t); await f.accept(source); f.rejectOrder(500); await f.ui.refresh();
+    assert.equal(f.ui.purchase.value?.purchaseId, purchaseId);
+    const before = f.rows.length; f.rejectOrder(0); await f.ui.refresh();
+    assert.ok(f.rows.length > before); assert.equal(f.ui.purchase.value?.purchaseId, purchaseId);
+    assert.equal(f.rows.at(-1).authorization, 'Bearer synthetic-owner-A'); f.hooks.unmount();
   });
 }
