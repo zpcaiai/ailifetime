@@ -41,7 +41,7 @@ test('actual HTTP and file upload never sends a chunk or completion under a repl
     for await (const ignored of req) assert.ok(ignored.length > 0);
     calls.push({ path: req.url, token: req.headers.authorization });
     res.setHeader('Content-Type', 'application/json');
-    res.end(JSON.stringify(req.url === '/v1/uploads' ? { uploadId: 'owned-upload', nextOffset: 0 } : { nextOffset: 4 }));
+    res.end(JSON.stringify(req.url === '/v1/uploads' ? { uploadId: 'owned-upload', nextOffset: 0, chunkBytes: 5 * 1024 * 1024 } : { nextOffset: 4 }));
   }); server.listen(0, '127.0.0.1'); await once(server, 'listening');
   try {
     const f = transport({ base: 'http://127.0.0.1:' + server.address().port,
