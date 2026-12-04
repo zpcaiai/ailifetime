@@ -20,17 +20,24 @@ function configuration() {
 }
 
 function productionOrigin(value) {
-  let parsed;
-  try { parsed = new URL(value); } catch { throw new Error("PRODUCTION_API_CONFIGURATION_REQUIRED"); }
-  const hostname = parsed.hostname.toLowerCase();
+  if (typeof value !== "string" || value.length === 0) {
+    throw new Error("PRODUCTION_API_CONFIGURATION_REQUIRED");
+  }
+  if (value.length > 268 || /[\s\u0000-\u001f\u007f-\u009f\\]/.test(value)) {
+    throw new Error("PRODUCTION_API_CONFIGURATION_INVALID");
+  }
+  const authority = /^https:\/\/([a-z0-9.-]+)(?::([0-9]{1,5}))?\/?$/i.exec(value);
+  if (!authority) throw new Error("PRODUCTION_API_CONFIGURATION_INVALID");
+  const hostname = authority[1].toLowerCase();
+  const port = authority[2] === undefined ? 443 : Number(authority[2]);
   const reserved = hostname === "localhost" || hostname.endsWith(".localhost") || hostname.endsWith(".local") ||
     hostname.endsWith(".test") || hostname.endsWith(".example") || hostname.endsWith(".invalid") ||
     /^\d{1,3}(?:\.\d{1,3}){3}$/.test(hostname) || hostname.includes(":");
-  if (parsed.protocol !== "https:" || parsed.username || parsed.password || parsed.pathname !== "/" ||
-      parsed.search || parsed.hash || reserved || !/^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/.test(hostname)) {
+  if (port < 1 || port > 65535 || reserved ||
+      !/^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/.test(hostname)) {
     throw new Error("PRODUCTION_API_CONFIGURATION_INVALID");
   }
-  return parsed.origin;
+  return `https://${hostname}${port === 443 ? "" : `:${port}`}`;
 }
 
 function publicRequest(path, options = {}) {
