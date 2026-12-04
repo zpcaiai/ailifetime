@@ -39,7 +39,7 @@ function publicRequest(path, options = {}) {
 
 function request(path, options = {}) {
   const authenticatedSession = session.requireSession();
-  return send(path, options, authenticatedSession.accessToken, authenticatedSession.purpose);
+  return send(path, options, authenticatedSession.accessToken, authenticatedSession.purpose, authenticatedSession);
 }
 
 function requestForPurpose(path, purpose, options = {}) {
@@ -48,14 +48,26 @@ function requestForPurpose(path, purpose, options = {}) {
     return Promise.reject(new Error("UNSUPPORTED_EXPLICIT_PURPOSE"));
   }
   const authenticatedSession = session.requireSession();
-  return send(path, options, authenticatedSession.accessToken, purpose);
+  return send(path, options, authenticatedSession.accessToken, purpose, authenticatedSession);
 }
 
-function send(path, options, accessToken, authenticatedPurpose) {
+function send(path, options, accessToken, authenticatedPurpose, authenticatedSession) {
   if (!/^\/[A-Za-z0-9/_?&=.%:-]*$/.test(path) || path.includes("..")) return Promise.reject(new Error("INVALID_API_PATH"));
   const config = configuration();
   const callerHeaders = safeCallerHeaders(options.headers || {});
+  const owner = authenticatedSession && Object.freeze({ accessToken, actorId: authenticatedSession.actorId,
+    tenantId: authenticatedSession.tenantId, purpose: authenticatedSession.purpose });
   return new Promise((resolve, reject) => {
+    function rejectChangedContext() {
+      if (!owner) return false;
+      let current;
+      try { current = session.requireSession(); }
+      catch { reject(new Error("AUTHENTICATION_CONTEXT_CHANGED")); return true; }
+      if (["accessToken", "actorId", "tenantId", "purpose"].some(key => current[key] !== owner[key])) {
+        reject(new Error("AUTHENTICATION_CONTEXT_CHANGED")); return true;
+      }
+      return false;
+    }
     wx.request({
       url: `${config.baseUrl}${path}`,
       method: options.method || "POST",
@@ -69,17 +81,19 @@ function send(path, options, accessToken, authenticatedPurpose) {
         ...(accessToken ? { "X-Purpose": authenticatedPurpose } : {}),
       },
       success(response) {
+        if (rejectChangedContext()) return;
         if (response.statusCode < 200 || response.statusCode >= 300) {
           const code = response.data && response.data.error && typeof response.data.error.code === "string"
             ? response.data.error.code
             : `HTTP_${response.statusCode}`;
-          if (response.statusCode === 401) session.clear();
+          if (response.statusCode === 401 && owner) session.clear();
           reject(new Error(code));
           return;
         }
         resolve(response.data);
       },
       fail(error) {
+        if (rejectChangedContext()) return;
         const message = typeof error?.errMsg === "string" ? error.errMsg.toLowerCase() : "";
         const code = message.includes("not in domain list") ? "NETWORK_DOMAIN_NOT_ENROLLED"
           : ["ssl", "tls", "certificate", "证书"].some(part => message.includes(part)) ? "NETWORK_TLS_FAILED"

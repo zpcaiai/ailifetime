@@ -49,6 +49,8 @@ function validate(value, expected) {
       JSON.stringify(value.selectedStyleIds ?? null) !== JSON.stringify(expected.selectedStyleIds ?? null))) throw new Error("PHOTO_PURCHASE_SCOPE_CHANGED");
   if (value.checkout && (value.checkout.checkoutId !== value.purchaseId || value.checkout.amountMinor !== value.amountMinor || value.checkout.currency !== value.currency || value.checkout.scopeSha256 !== value.scopeSha256)) throw new Error("PHOTO_CHECKOUT_CHANGED");
   if (expected && ["purchaseId","sku","amountMinor","currency","priceVersion","catalogVersion","expectedCount","scopeSha256","seriesId","imageQuality","imageWidth","imageHeight","retentionDays"].some(key => value[key] !== expected[key])) throw new Error("PHOTO_PURCHASE_SCOPE_CHANGED");
+  if (expected && ((value.sourceRootCommandId ?? null) !== (expected.sourceRootCommandId ?? null) ||
+      value.items.some((item, index) => item.itemId !== expected.items?.[index]?.itemId || item.targetAge !== expected.items?.[index]?.targetAge))) throw new Error("PHOTO_PURCHASE_SCOPE_CHANGED");
   return value;
 }
 async function call(path, data, key) {
@@ -63,7 +65,7 @@ async function create(input, key) {
   if (input.styleIds !== undefined && (!Array.isArray(input.styleIds) || JSON.stringify([...input.styleIds].sort()) !== JSON.stringify([...value.selectedStyleIds ?? []].sort()))) throw new Error("PHOTO_PURCHASE_SCOPE_CHANGED");
   return value;
 }
-async function get(id) { if (!validId(id)) throw new Error("PHOTO_PURCHASE_INVALID"); const value = validate(await call(`/v1/photo-purchases/${id}`)); if (value.purchaseId !== id) throw new Error("PHOTO_PURCHASE_SCOPE_CHANGED"); return value; }
+async function get(id, expected = undefined) { if (!validId(id)) throw new Error("PHOTO_PURCHASE_INVALID"); const value = validate(await call(`/v1/photo-purchases/${id}`), expected); if (value.purchaseId !== id) throw new Error("PHOTO_PURCHASE_SCOPE_CHANGED"); return value; }
 async function operation(value, action, data = {}) { return validate(await call(`/v1/photo-purchases/${value.purchaseId}/${action}`, data), value); }
 async function listPage(cursor) {
   if (cursor !== undefined && cursor !== null && !validId(cursor)) throw new Error("PHOTO_ORDERS_INVALID");
