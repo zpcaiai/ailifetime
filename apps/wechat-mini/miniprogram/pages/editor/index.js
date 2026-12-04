@@ -17,7 +17,7 @@ Page({
   onUnload() { this.onHide(); this.clearOwner(); },
   ownerCurrent(owner) {
     const now = session.get();
-    return Boolean(now && owner && now.actorId === owner.actorId && now.tenantId === owner.tenantId && now.accessToken === owner.accessToken);
+    return Boolean(now && owner && now === owner && now.actorId === owner.actorId && now.tenantId === owner.tenantId && now.accessToken === owner.accessToken);
   },
   clearOwner() {
     this.epoch++; this.assetOwner = null; this.submission = null; this.generationRun = null;
@@ -27,7 +27,7 @@ Page({
     if (!session.get()) { wx.navigateTo({ url: "/pages/auth/index" }); return; }
     if (typeof options.assetId !== "string" || !/^[A-Za-z0-9._:-]{1,128}$/.test(options.assetId)) { this.setData({ error: "ASSET_ID_INVALID" }); return; }
     const current = session.get();
-    this.assetOwner = { actorId: current.actorId, tenantId: current.tenantId, accessToken: current.accessToken };
+    this.assetOwner = current;
     this.setData({ assetId: options.assetId, participantId: current ? current.actorId : "" });
   },
   subjectChanged(event) { this.setData({ subjectMode: event.currentTarget.dataset.value, consentAccepted: false }); },
@@ -91,7 +91,7 @@ Page({
     const submission = this.submission;
     const initial = session.get();
     if (!initial) { this.clearOwner(); return; }
-    const owner = this.assetOwner || { actorId: initial.actorId, tenantId: initial.tenantId, accessToken: initial.accessToken };
+    const owner = this.assetOwner || initial;
     this.assetOwner = owner;
     const epoch = ++this.epoch, run = {};
     const isCurrent = () => this.active && epoch === this.epoch && this.ownerCurrent(owner) && this.data.consentAccepted;
