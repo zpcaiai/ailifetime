@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { mkdtempSync,readFileSync,rmSync,writeFileSync,statSync,utimesSync,symlinkSync,unlinkSync } from 'node:fs';
+import { mkdtempSync,readFileSync,rmSync,writeFileSync,statSync,utimesSync,symlinkSync,unlinkSync,cpSync,existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -80,4 +80,18 @@ test('invalid JavaScript never receives a positive origin-analysis cache entry',
  for(let i=0;i<2;i++)assert.throws(()=>verifyNativeAlbumPreviewConfiguration(output),/PREVIEW_JS_SYNTAX_INVALID/);
  writeFileSync(path,'module.exports=42;\n');assert.doesNotThrow(()=>verifyNativeAlbumPreviewConfiguration(output));
  assert.equal(verifyNativeAlbumPreviewConfiguration(output).originAnalysis.parsedFiles,0);
+});
+
+for(const kind of ['dot-prefixed child','output parent alias','source alias','outside sibling'])test(`preview output containment: ${kind}`,t=>{
+ const directory=mkdtempSync(join(tmpdir(),'native-output-boundary-'));
+ t.after(()=>rmSync(directory,{recursive:true,force:true}));
+ const source=join(directory,'source');cpSync(fileURLToPath(new URL('../apps/wechat-mini',import.meta.url)),source,{recursive:true});
+ const alias=join(directory,'alias');symlinkSync(source,alias);
+ const sourceRoot=kind==='source alias'?alias:source;
+ const output=kind==='dot-prefixed child'?join(source,'..preview'):kind==='outside sibling'?join(directory,'source-preview'):join(kind==='source alias'?source:alias,'preview');
+ const before=readFileSync(join(source,'miniprogram/app.json'));
+ const prepare=()=>prepareNativeAlbumPreview({sourceRoot,output,apiBaseUrl:'https://album-test.holiness.uk'});
+ if(kind==='outside sibling'){assert.equal(prepare().nativeAcceptance,'NOT_RUN');assert.ok(existsSync(output));}
+ else {assert.throws(prepare,/OUTPUT_MUST_BE_OUTSIDE_SOURCE/);assert.equal(existsSync(output),false);}
+ assert.deepEqual(readFileSync(join(source,'miniprogram/app.json')),before);
 });
