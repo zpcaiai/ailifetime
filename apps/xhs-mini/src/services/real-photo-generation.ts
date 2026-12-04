@@ -30,7 +30,8 @@ export interface PhotoResult {
 function readyResult(data: Record<string, unknown>): PhotoResult | undefined {
   if (data.readyCount !== 1) return undefined;
   const terminal = ['closed', 'refunded', 'failed'].includes(String(data.paymentState)) && data.state === data.paymentState;
-  if ((data.paymentState !== 'paid' && !terminal) || !Array.isArray(data.items) || data.items.length !== 1) {
+  if ((data.paymentState !== 'paid' && !terminal) ||
+      (data.paymentState === 'paid' && data.state !== 'ready') || !Array.isArray(data.items) || data.items.length !== 1) {
     throw new Error('PHOTO_RESULT_INVALID');
   }
   const item = data.items[0];
