@@ -2999,7 +2999,15 @@ async function requestLive<T>(req: HttpTransportRequest, baseUrl = DEFAULT_API_B
         }
         reject(new Error(`API_HTTP_${res.statusCode}`));
       },
-      fail: () => reject(new Error(fenced && !sameSession() ? 'MINI_PROGRAM_SESSION_CHANGED' : 'API_NETWORK_FAILED')),
+      fail: (error) => {
+        if (fenced && !sameSession()) { reject(new Error('MINI_PROGRAM_SESSION_CHANGED')); return; }
+        const message = typeof error?.errMsg === 'string' ? error.errMsg.toLowerCase() : '';
+        const code = message.includes('not in domain list') ? 'NETWORK_DOMAIN_NOT_ENROLLED'
+          : ['ssl', 'tls', 'certificate', '证书'].some(part => message.includes(part)) ? 'NETWORK_TLS_FAILED'
+          : message.includes('timeout') || message.includes('timed out') ? 'NETWORK_TIMEOUT'
+          : 'API_NETWORK_FAILED';
+        reject(new Error(code));
+      },
     });
   });
 }
