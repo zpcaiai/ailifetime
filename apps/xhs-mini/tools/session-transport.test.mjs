@@ -4,6 +4,36 @@ import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { runInNewContext } from 'node:vm';
 const require = createRequire(new URL('../package.json', import.meta.url)), ts = require('typescript');
+const nativeFailures = [
+  ['request:fail url not in domain list', 'NETWORK_DOMAIN_NOT_ENROLLED'],
+  ['REQUEST:FAIL SSL handshake failed', 'NETWORK_TLS_FAILED'],
+  ['request:fail TLS handshake error', 'NETWORK_TLS_FAILED'],
+  ['request:fail certificate expired', 'NETWORK_TLS_FAILED'],
+  ['request:fail 证书验证失败', 'NETWORK_TLS_FAILED'],
+  ['request:fail timeout', 'NETWORK_TIMEOUT'],
+  ['request:fail connection timed out', 'NETWORK_TIMEOUT'],
+  ['request:fail disconnected synthetic-private-detail', 'API_NETWORK_FAILED'],
+  [null, 'API_NETWORK_FAILED'],
+];
+for (const mode of ['private', 'exchange', 'public']) for (const [errMsg, expected] of nativeFailures) {
+  test(`XHS ${mode} native failure is classified as ${expected}: ${errMsg}`, async () => {
+    const f = transport();
+    const path = mode === 'private' ? '/v1/orders/synthetic' : mode === 'exchange' ? '/v1/mini-program/sessions' : '/v1/templates';
+    const pending = f.api.requestLive({ path: 'https://api.fixture.product.cn' + path, method: 'GET',
+      headers: mode === 'private' ? { Authorization: 'Bearer synthetic-xhs-owner-token' } : {} });
+    const rejected = assert.rejects(pending, error => { assert.equal(error.message, expected); return true; });
+    f.calls[0].fail(errMsg === null ? undefined : { errMsg }); await rejected;
+    assert.equal(f.context.currentAccessToken, 'synthetic-xhs-owner-token'); assert.equal(f.calls.length, 1);
+  });
+}
+for (const mode of ['private', 'exchange']) test(`XHS stale ${mode} callback never reads native error details`, async () => {
+  const f = transport(), path = mode === 'private' ? '/v1/orders/synthetic' : '/v1/mini-program/sessions';
+  const pending = f.api.requestLive({ path: 'https://api.fixture.product.cn' + path, method: 'GET',
+    headers: mode === 'private' ? { Authorization: 'Bearer synthetic-xhs-owner-token' } : {} });
+  const rejected = assert.rejects(pending, /MINI_PROGRAM_SESSION_CHANGED/); f.api.setAccessToken('synthetic-new-owner');
+  f.calls[0].fail({ get errMsg() { throw Error('native detail must remain unread'); } }); await rejected;
+  assert.equal(f.context.currentAccessToken, 'synthetic-new-owner');
+});
 function transport(token = 'synthetic-xhs-owner-token') {
   const source = readFileSync(new URL('../src/services/api.ts', import.meta.url), 'utf8');
   const tree = ts.createSourceFile('api.ts', source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
