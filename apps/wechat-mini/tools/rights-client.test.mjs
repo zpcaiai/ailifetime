@@ -10,7 +10,47 @@ function receipt(id='rights-native-request-0001') {
     review:{approvals:0,denials:0,requiredDistinctReviewers:2},explanationCode:'propagation_pending' };
 }
 function load(api) { const module={exports:{}};runInNewContext(readFileSync(new URL('../miniprogram/services/rights.js',import.meta.url),'utf8'),
-  {module,require:()=>api,Error});return module.exports; }
+  {module,require:()=>api,Error},{filename:new URL('../miniprogram/services/rights.js',import.meta.url).href+'#rights-parent'});return module.exports; }
+
+for(const parent of [undefined,null,'',false,0,{},[], 'rights-native-request-0001','../foreign'])test(`appeal projection rejects invalid parent ${JSON.stringify(parent)}`,()=>{
+  const client=load({}),row={...receipt(),requestType:'appeal',parentRequestId:parent,status:'review_pending',tasks:[],
+    progress:{total:0,pending:0,succeeded:0,blocked:0,failed:0}};
+  assert.throws(()=>client.project(row),/RIGHTS_PROJECTION_INVALID/);
+});
+for(const parent of ['',false,0,{},[], 'rights-prior-request-0001'])test(`non-appeal projection rejects extraneous parent ${JSON.stringify(parent)}`,()=>{
+  assert.throws(()=>load({}).project({...receipt(),parentRequestId:parent}),/RIGHTS_PROJECTION_INVALID/);
+});
+test('privacy projection preserves omitted/null legacy parents and valid appeal bindings',()=>{
+  const client=load({});assert.equal(client.project(receipt()).parentRequestId,null);
+  assert.equal(client.project({...receipt(),parentRequestId:null}).parentRequestId,null);
+  const parent='rights-prior-request-0001';assert.equal(client.project({...receipt(),requestType:'appeal',parentRequestId:parent,
+    status:'review_pending',tasks:[],progress:{total:0,pending:0,succeeded:0,blocked:0,failed:0}}).parentRequestId,parent);
+});
+test('self-parent appeal is rejected before any request dispatch',async()=>{
+  let calls=0;const client=load({requestForPurpose:async()=>{calls++;throw new Error('UNEXPECTED_WRITE');}});
+  await assert.rejects(client.submit({participantId:'user',requestType:'appeal',requestedProcessingPurpose:'all',
+    requestId:'rights-self-parent-0001',parentRequestId:'rights-self-parent-0001'}),/RIGHTS_PARENT_INVALID/);
+  assert.equal(calls,0);
+});
+test('appeal submits only its exact parent and rejects a crossed receipt over real HTTP',async t=>{
+  const {createServer}=await import('node:http'),{once}=await import('node:events');
+  const calls=[];let crossed=false;
+  const server=createServer(async(req,res)=>{
+    let bytes='';for await(const chunk of req)bytes+=chunk;const body=JSON.parse(bytes);calls.push(body);
+    res.setHeader('content-type','application/json');res.end(JSON.stringify({data:{value:{...receipt(body.input.requestId),
+      requestType:'appeal',parentRequestId:crossed?'another-prior-request':body.input.parentRequestId,status:'review_pending',
+      tasks:[],progress:{total:0,pending:0,succeeded:0,blocked:0,failed:0}}}}));
+  });
+  server.listen(0,'127.0.0.1');await once(server,'listening');t.after(async()=>{server.closeAllConnections();await new Promise(resolve=>server.close(resolve));});
+  const client=load({requestForPurpose:async(path,purpose,options)=>{
+    assert.equal(purpose,'privacy_rights');return(await fetch(`http://127.0.0.1:${server.address().port}${path}`,{
+      method:'POST',headers:{'content-type':'application/json',...options.headers},body:JSON.stringify(options.data)})).json();
+  }});
+  const input={participantId:'user',requestType:'appeal',requestedProcessingPurpose:'all',requestId:'rights-appeal-request-0001',parentRequestId:'rights-prior-request-0001'};
+  assert.equal((await client.submit(input)).parentRequestId,input.parentRequestId);assert.equal(calls[0].input.parentRequestId,input.parentRequestId);
+  crossed=true;await assert.rejects(client.submit(input),/RIGHTS_RECEIPT_MISMATCH/);
+  const count=calls.length;await assert.rejects(client.submit({...input,parentRequestId:input.requestId}),/RIGHTS_PARENT_INVALID/);assert.equal(calls.length,count);
+});
 test('native privacy service replays a stable request ID and rejects crossed receipts',async()=>{
   const calls=[];let wrong=false;
   const client=load({idempotencyKey:()=> 'generated-native-request-0001',requestForPurpose:async(path,purpose,options)=>{

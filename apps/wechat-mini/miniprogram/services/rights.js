@@ -30,14 +30,18 @@ async function submit(input) {
     payload.correctionFields = correctionFields;
     payload.correctionPayloadSha256 = correctionPayloadSha256;
   }
-  if (requestType === "appeal") payload.parentRequestId = identifier(input.parentRequestId, "RIGHTS_PARENT_INVALID");
+  if (requestType === "appeal") {
+    payload.parentRequestId = identifier(input.parentRequestId, "RIGHTS_PARENT_INVALID");
+    if (payload.parentRequestId === requestId) throw new Error("RIGHTS_PARENT_INVALID");
+  }
   const envelope = await api.requestForPurpose("/v1/commands", "privacy_rights", {
     data: { command: "rights-request.submit", input: payload },
     headers: { "Idempotency-Key": requestId },
   });
   const data = objectValue(envelope && envelope.data, "RIGHTS_RESPONSE_INVALID");
   const result = project(Object.prototype.hasOwnProperty.call(data, "value") ? data.value : data);
-  if (result.requestId !== requestId || result.requestType !== requestType || result.requestedProcessingPurpose !== requestedProcessingPurpose) {
+  if (result.requestId !== requestId || result.requestType !== requestType || result.requestedProcessingPurpose !== requestedProcessingPurpose ||
+      result.parentRequestId !== (payload.parentRequestId ?? null)) {
     throw new Error("RIGHTS_RECEIPT_MISMATCH");
   }
   return result;
@@ -61,6 +65,10 @@ function project(value) {
       typeof source.subjectReference !== "string" || !/^subject_[a-f0-9]{16}$/.test(source.subjectReference) ||
       typeof source.requestedProcessingPurpose !== 'string' || !/^[a-z][a-z0-9_:-]{0,119}$/.test(source.requestedProcessingPurpose) ||
       !Array.isArray(source.tasks) || source.tasks.length > 20000) throw new Error("RIGHTS_PROJECTION_INVALID");
+  const parentRequestId = source.parentRequestId === undefined ? null : source.parentRequestId;
+  if (source.requestType === "appeal") {
+    if (identifier(parentRequestId, "RIGHTS_PROJECTION_INVALID") === requestId) invalidProjection();
+  } else if (parentRequestId !== null) invalidProjection();
   const result = {
     requestId,
     requestType: source.requestType,
@@ -71,7 +79,7 @@ function project(value) {
     dueAt: timestamp(source.dueAt),
     overdue: source.overdue === true,
     completedAt: source.completedAt === null ? null : timestamp(source.completedAt),
-    parentRequestId: source.parentRequestId || null,
+    parentRequestId,
     progress: closedProgress(source.progress),
     tasks: source.tasks.map((raw) => {
       const task = objectValue(raw, "RIGHTS_PROJECTION_INVALID");
