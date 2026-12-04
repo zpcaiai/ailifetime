@@ -1,22 +1,28 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {mkdtemp,readdir,readFile,symlink,rm} from 'node:fs/promises';
+import {mkdtemp,readdir,readFile,rm} from 'node:fs/promises';
 import {join} from 'node:path';
 import {tmpdir} from 'node:os';
 import {fileURLToPath,pathToFileURL} from 'node:url';
 import {createServer} from 'node:http';
 import {once} from 'node:events';
 import {generateKeyPairSync,randomBytes} from 'node:crypto';
+import {spawnSync} from 'node:child_process';
+import {validateVercelDependencyLock} from './vercel-dependency-lock.mjs';
 import {packageWechatIdentity} from './vercel-identity-package.mjs';
 test('actual isolated identity bundle serves real HTTP and refuses missing production credentials without private files',async t=>{
  const directory=await mkdtemp(join(tmpdir(),'identity-artifact-'));let server;
  try{
   const output=join(directory,'artifact'),result=await packageWechatIdentity(output);
-  assert.equal(result.files.length,3);assert.ok(result.files.every(f=>f.bytes>0&&f.sha256.length===64));
-  assert.deepEqual((await readdir(output)).sort(),['api','package.json','vercel.json']);
+  assert.equal(result.files.length,4);assert.ok(result.files.every(f=>f.bytes>0&&f.sha256.length===64));
+  assert.deepEqual((await readdir(output)).sort(),['api','package.json','pnpm-lock.yaml','vercel.json']);
   const config=JSON.parse(await readFile(join(output,'vercel.json'),'utf8'));assert.equal(config.crons,undefined);assert.deepEqual(config.regions,['sin1']);assert.equal(config.functions['api/index.mjs'].maxDuration,30);
   const pkg=JSON.parse(await readFile(join(output,'package.json'),'utf8'));assert.deepEqual(Object.keys(pkg.dependencies).sort(),['jose','pg']);assert.equal(pkg.engines.node,'26.x');
-  await symlink(fileURLToPath(new URL('../services/api/node_modules',import.meta.url)),join(output,'node_modules'));
+  assert.equal(pkg.packageManager,'pnpm@10.12.4');assert.equal(config.installCommand,'pnpm install --frozen-lockfile --ignore-scripts');
+  validateVercelDependencyLock(await readFile(join(output,'pnpm-lock.yaml'),'utf8'),pkg.dependencies);
+  const args=['install','--offline','--frozen-lockfile','--ignore-scripts','--ignore-workspace'];
+  if(process.env.LTM_VERCEL_TEST_STORE)args.push('--store-dir='+process.env.LTM_VERCEL_TEST_STORE);
+  const installed=spawnSync('pnpm',args,{cwd:output,encoding:'utf8',timeout:60000});assert.equal(installed.status,0,installed.stdout+installed.stderr);
   const {default:handler}=await import(pathToFileURL(join(output,'api/index.mjs')).href);
   server=createServer((req,res)=>void handler(req,res));server.listen(0,'127.0.0.1');await once(server,'listening');
   const response=await fetch('http://127.0.0.1:'+server.address().port+'/v1/wechat/sessions',{method:'POST',headers:{'content-type':'application/json'},body:'{}'});
