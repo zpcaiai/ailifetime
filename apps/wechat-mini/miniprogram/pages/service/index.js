@@ -8,14 +8,14 @@ Page({
     const value = session.get();
     if (!value) { this.clear(); wx.navigateTo({ url: "/pages/auth/index" }); return; }
     if (this.owner && !this.sameOwner(this.owner)) this.clear();
-    this.owner = {actorId: value.actorId, tenantId: value.tenantId, accessToken: value.accessToken}; this.active = true;
+    this.owner = value; this.active = true;
   },
   onHide() { this.clear(); },
   onUnload() { this.clear(); },
   clear() { this.active = false; this.epoch++; this.operationRun = null; this.owner = null; this.setData({offer: null, stateText: "", busy: false, error: ""}); },
   sameOwner(owner) {
     const now = session.get();
-    return Boolean(now && owner && now.actorId === owner.actorId && now.tenantId === owner.tenantId && now.accessToken === owner.accessToken);
+    return Boolean(now && owner && now === owner && now.actorId === owner.actorId && now.tenantId === owner.tenantId && now.accessToken === owner.accessToken);
   },
   async run(operation, failure) {
     if (!this.active || this.data.busy) return;
