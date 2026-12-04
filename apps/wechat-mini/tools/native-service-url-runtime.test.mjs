@@ -19,11 +19,11 @@ function client(){
  const wx={getExtConfigSync:()=>({apiBaseUrl:'https://api.product.cn',apiAllowedOrigins:['https://api.product.cn']}),
   getAccountInfoSync:()=>({miniProgram:{envVersion:'release'}}),getRandomValues:bytes=>webcrypto.getRandomValues(bytes),
   request:input=>requests.push(input),openCustomerServiceChat:input=>chat.push(input),removeStorageSync(){}};
- const context=createContext({URL:undefined,URLSearchParams:undefined,Uint8Array,wx,getApp:()=>app});
- assert.equal(runInContext('typeof URL',context),'undefined');
- for(const n of ['session','api','messaging']){context.module={exports:{}};context.require=path=>{
+ for(const n of ['session','api','messaging']){const module={exports:{}};const require=path=>{
   assert.ok(path==='./api'||path==='./session');assert.ok(modules[path.slice(2)]);return modules[path.slice(2)];};
-  runInContext(sources[n],context,{filename:fileURLToPath(new URL(n+'.js',root))});modules[n]=context.module.exports;}
+  const context=createContext({URL:undefined,URLSearchParams:undefined,Uint8Array,wx,getApp:()=>app,module,require});
+  assert.equal(runInContext('typeof URL',context),'undefined');
+  runInContext(sources[n],context,{filename:fileURLToPath(new URL(n+'.js',root))});modules[n]=module.exports;}
  const install=()=>modules.session.set({accessToken:'synthetic-service-owner-token-0001',tenantId:'synthetic-tenant',actorId:'synthetic-owner',
   roles:['consumer'],purpose:'age_transformation',expiresAt:new Date(Date.now()+3600000).toISOString()});install();
  return {...modules,requests,chat,install};
@@ -35,16 +35,19 @@ for(const url of ['https://support.product.cn','https://SUPPORT.PRODUCT.CN/chat'
 });
 test('actual session, API, grant and native chat callback complete without browser URL',async()=>{
  const c=client(),active=c.session.get(),pending=c.messaging.openCustomerService();
+ let failure;pending.catch(error=>{failure=error;});
  assert.equal(c.requests.length,1);assert.equal(c.requests[0].url,'https://api.product.cn/v1/wechat/customer-service-grants');
  assert.equal(c.requests[0].header.Authorization,'Bearer synthetic-service-owner-token-0001');
  assert.equal(c.requests[0].header['X-Purpose'],'customer_support');
  c.requests[0].success({statusCode:200,data:{data:grant()}});await new Promise(resolve=>setImmediate(resolve));
+ if(failure)throw failure;
  assert.equal(c.chat.length,1);assert.equal(c.chat[0].corpId,grant().corpId);assert.equal(c.chat[0].extInfo.url,grant().extInfoUrl);
  c.chat[0].success({});assert.equal((await pending).state,'customer_service_opened');assert.equal(c.session.get(),active);
 });
 test('same-credential reinstallation fences an old native customer-service callback without URL',async()=>{
  const c=client(),pending=c.messaging.openCustomerService();c.requests[0].success({statusCode:200,data:{data:grant()}});
- await new Promise(resolve=>setImmediate(resolve));assert.equal(c.chat.length,1);const replacement=c.install();
+ let failure;pending.catch(error=>{failure=error;});
+ await new Promise(resolve=>setImmediate(resolve));if(failure)throw failure;assert.equal(c.chat.length,1);const replacement=c.install();
  const rejected=assert.rejects(pending,/MESSAGING_SESSION_CHANGED/);c.chat[0].success({});await rejected;assert.equal(c.session.get(),replacement);
 });
 const credentials=new URL('https://support.product.cn/chat');credentials.username='synthetic';credentials.password='synthetic';
