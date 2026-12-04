@@ -35,22 +35,23 @@ function remove(path) {
     const failed = () => { cleanupBlocked = true; resolve(false); };
     try {
       const filesystem = wx.getFileSystemManager();
-      filesystem.unlink({ filePath: path,
-        success() {
-          try {
-            const slash = path.lastIndexOf('/');
-            const names = filesystem.readdirSync(path.slice(0, slash));
-            if (!Array.isArray(names) || names.length > 10000 ||
-                names.some(name => typeof name !== 'string' || name.length > 256) ||
-                names.includes(path.slice(slash + 1))) {
-              failed(); return;
-            }
-            files.delete(path);
-            if (files.size === 0) cleanupBlocked = false;
-            resolve(true);
-          } catch { failed(); }
-        },
-        fail: failed });
+      const confirm = () => {
+        try {
+          const slash = path.lastIndexOf('/');
+          const names = filesystem.readdirSync(path.slice(0, slash));
+          if (!Array.isArray(names) || names.length > 10000 ||
+              names.some(name => typeof name !== 'string' || name.length > 256) ||
+              names.includes(path.slice(slash + 1))) {
+            failed(); return;
+          }
+          files.delete(path);
+          if (files.size === 0) cleanupBlocked = false;
+          resolve(true);
+        } catch { failed(); }
+      };
+      // A previous unlink may have succeeded before its directory read failed.
+      // Both callbacks must reconcile the observed post-image on a later retry.
+      filesystem.unlink({ filePath: path, success: confirm, fail: confirm });
     } catch { failed(); }
   });
 }
