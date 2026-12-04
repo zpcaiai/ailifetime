@@ -41,8 +41,8 @@ async function fixture(t, extension = 'jpg') {
   }
   const filesystem = { mkdirSync: fs.mkdirSync, readdirSync: fs.readdirSync, readFileSync: fs.readFileSync,
     writeFileSync(path, data) { fs.writeFileSync(path, typeof data === 'string' ? data : Buffer.from(data)); },
-    unlinkSync(path) { const result = failure(basename(path) === '.owner' ? 'marker' : 'image', path); if (result.blocked) return result.result; fs.unlinkSync(path); },
-    rmdirSync(path) { const result = failure('directory', path); if (result.blocked) return result.result; fs.rmdirSync(path); },
+    unlinkSync(path) { const result = failure(basename(path) === '.owner' ? 'marker' : 'image', path); if (result.blocked) return result.result; fs.unlinkSync(path); state.afterUnlink?.(path); },
+    rmdirSync(path) { state.beforeRmdir?.(path); const result = failure('directory', path); if (result.blocked) return result.result; fs.rmdirSync(path); },
     getFileInfo(i) { const b = fs.readFileSync(i.filePath); i.success({ size: b.length, digest: createHash('sha256').update(b).digest('hex') }); },
   };
   const generation = {}, exporter = {}; runInNewContext(generationCode, { exports: generation, Error });
@@ -102,4 +102,17 @@ test('XHS unknown owned contents block cleanup without deleting any file', async
 });
 test('XHS foreign ownership marker never authorizes deletion', async t => {
   const f = await fixture(t); f.exporter.reconcileXhsPhotoExports(); assert.equal(f.attempts.length, 0); f.untouched();
+});
+test('XHS a new unknown file during image removal cannot lose the owned marker', async t => {
+  const f = await fixture(t), path = f.owned();
+  f.state.afterUnlink = removed => { if (basename(removed) === 'result.jpg') fs.writeFileSync(join(path, 'foreign.txt'), 'preserve'); };
+  assert.throws(() => f.exporter.reconcileXhsPhotoExports(), { message: 'PHOTO_EXPORT_CLEANUP_FAILED' });
+  assert.equal(fs.readFileSync(join(path, '.owner'), 'utf8'), OWNER); assert.equal(fs.readFileSync(join(path, 'foreign.txt'), 'utf8'), 'preserve');
+  assert.equal(f.attempts.some(x => x.target === 'marker'), false); f.untouched();
+});
+test('XHS failed directory removal cannot overwrite a marker introduced by another writer', async t => {
+  const f = await fixture(t), path = f.owned(); f.state.target = 'directory'; f.state.mode = 'throw';
+  f.state.beforeRmdir = directory => fs.writeFileSync(join(directory, '.owner'), 'new-foreign-owner');
+  assert.throws(() => f.exporter.reconcileXhsPhotoExports(), { message: 'PHOTO_EXPORT_CLEANUP_FAILED' });
+  assert.equal(fs.readFileSync(join(path, '.owner'), 'utf8'), 'new-foreign-owner'); assert.equal(fs.existsSync(join(path, 'result.jpg')), false); f.untouched();
 });
