@@ -61,8 +61,8 @@ export function collectRepositoryBaseline(options = {}) {
     status: commandResults.some((item) => item.status === "failed") ? "FAILED" : "OBSERVED",
   };
 
-  writeArtifacts(outputDirectory, inventory, commandResults, dependencyPlan, risks, report);
-  return Object.freeze({ outputDirectory, report });
+  const bundle = writeArtifacts(outputDirectory, inventory, commandResults, dependencyPlan, risks, report, options.emitBundle === true);
+  return Object.freeze({ outputDirectory, report, ...(options.emitBundle === true ? { bundle } : {}) });
 }
 
 function buildInventory(root, files, packageManifest) {
@@ -201,19 +201,30 @@ function buildRiskRegister(root, files, commandResults) {
   };
 }
 
-function writeArtifacts(outputDirectory, inventory, commands, dependencyPlan, risks, report) {
+function writeArtifacts(outputDirectory, inventory, commands, dependencyPlan, risks, report, emitBundle) {
   mkdirSync(outputDirectory, { recursive: true, mode: 0o700 });
   if (lstatSync(outputDirectory).isSymbolicLink() || !lstatSync(outputDirectory).isDirectory()) {
     throw new Error("baseline output must be a real directory");
   }
   chmodSync(outputDirectory, 0o700);
-  atomicWrite(join(outputDirectory, "inventory.json"), `${JSON.stringify(inventory, null, 2)}\n`);
-  atomicWrite(join(outputDirectory, "command-log.ndjson"), commands.map((item) => JSON.stringify(item)).join("\n") + "\n");
-  atomicWrite(join(outputDirectory, "dependency-plan.json"), `${JSON.stringify(dependencyPlan, null, 2)}\n`);
-  atomicWrite(join(outputDirectory, "risk-register.json"), `${JSON.stringify(risks, null, 2)}\n`);
-  atomicWrite(join(outputDirectory, "baseline-report.json"), `${JSON.stringify(report, null, 2)}\n`);
+  const artifacts = [];
+  let totalBytes = 0;
+  const write = (name, value) => {
+    const bytes = Buffer.from(value, "utf8");
+    if (emitBundle && totalBytes + bytes.length > 16 * 1024 * 1024) throw new Error("BASELINE_BUNDLE_TOO_LARGE");
+    atomicWrite(join(outputDirectory, name), value);
+    if (emitBundle) {
+      totalBytes += bytes.length;
+      artifacts.push({ path: name, bytes: bytes.length, sha256: digest(bytes), base64: bytes.toString("base64") });
+    }
+  };
+  write("inventory.json", `${JSON.stringify(inventory, null, 2)}\n`);
+  write("command-log.ndjson", commands.map((item) => JSON.stringify(item)).join("\n") + "\n");
+  write("dependency-plan.json", `${JSON.stringify(dependencyPlan, null, 2)}\n`);
+  write("risk-register.json", `${JSON.stringify(risks, null, 2)}\n`);
+  write("baseline-report.json", `${JSON.stringify(report, null, 2)}\n`);
   const counts = Object.fromEntries(["passed", "failed", "skipped", "missing"].map((state) => [state, commands.filter((item) => item.status === state).length]));
-  atomicWrite(join(outputDirectory, "baseline-report.md"), [
+  write("baseline-report.md", [
     "# Repository baseline",
     "",
     `- Status: \`${report.status}\``,
@@ -228,6 +239,8 @@ function writeArtifacts(outputDirectory, inventory, commands, dependencyPlan, ri
     "Production provider, legal, penetration-test, disaster-recovery, store, and rollout evidence is outside this local baseline.",
     "",
   ].join("\n"));
+  return emitBundle ? { schemaVersion: "ltm.repository-baseline-bundle.v1", scope: "LOCAL_ENGINEERING_ONLY",
+    sourceCommit: report.inventory.repository.git.head, totalBytes, artifacts } : undefined;
 }
 
 function atomicWrite(path, value) {
@@ -327,10 +340,13 @@ function digestJson(value) {
 
 function parseArguments(arguments_) {
   let outputDirectory;
+  let emitBundle = false;
   const commands = [];
   for (let index = 0; index < arguments_.length; index += 1) {
     const argument = arguments_[index];
-    if (argument === "--output") {
+    if (argument === "--emit-bundle") {
+      emitBundle = true;
+    } else if (argument === "--output") {
       outputDirectory = arguments_[index + 1];
       if (outputDirectory === undefined) throw new Error("--output requires a path");
       index += 1;
@@ -343,7 +359,7 @@ function parseArguments(arguments_) {
       throw new Error(`unknown argument: ${argument}`);
     }
   }
-  return { outputDirectory, commands };
+  return { outputDirectory, commands, emitBundle };
 }
 
 if (process.argv[1] !== undefined && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
@@ -353,8 +369,10 @@ if (process.argv[1] !== undefined && resolve(process.argv[1]) === fileURLToPath(
       root: process.cwd(),
       ...(options.outputDirectory === undefined ? {} : { outputDirectory: options.outputDirectory }),
       commands: options.commands,
+      emitBundle: options.emitBundle,
     });
-    process.stdout.write(`${JSON.stringify({ status: result.report.status, outputDirectory: result.outputDirectory, inventorySha256: result.report.inventorySha256 })}\n`);
+    process.stdout.write(`${JSON.stringify({ status: result.report.status, outputDirectory: result.outputDirectory, inventorySha256: result.report.inventorySha256,
+      ...(options.emitBundle ? { bundle: result.bundle } : {}) })}\n`);
     if (result.report.status === "FAILED") process.exitCode = 1;
   } catch (error) {
     process.stderr.write(`REPOSITORY_BASELINE_FAILED: ${error instanceof Error ? error.message : "unknown error"}\n`);
