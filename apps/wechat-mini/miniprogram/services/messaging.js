@@ -88,11 +88,12 @@ function validateCustomerServiceGrant(value) {
 }
 
 function safeServiceUrl(value) {
-  try {
-    const url = new URL(value);
-    return url.protocol === "https:" && !url.username && !url.password && !url.hash && url.pathname.length < 512 &&
-      /^(?=.{4,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/.test(url.hostname);
-  } catch { return false; }
+  if (typeof value !== "string" || /[^\x21-\x7e]/.test(value) || value.includes("\\")) return false;
+  const parts = /^https:\/\/([a-z0-9.-]+)(?::([0-9]{1,5}))?(\/[^?#]*)?(?:\?[^#]*)?$/i.exec(value);
+  if (!parts) return false;
+  const port = parts[2] === undefined ? 443 : Number(parts[2]);
+  return port >= 1 && port <= 65535 && (parts[3] || "/").length < 512 &&
+    /^(?=.{4,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/.test(parts[1].toLowerCase());
 }
 function identifier(value) { return typeof value === "string" && /^[A-Za-z0-9][A-Za-z0-9._:-]{7,255}$/.test(value); }
 function exact(value, keys) { return value !== null && typeof value === "object" && !Array.isArray(value) && Object.keys(value).sort().join(",") === [...keys].sort().join(","); }
