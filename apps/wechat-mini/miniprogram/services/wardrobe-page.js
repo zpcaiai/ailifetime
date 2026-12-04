@@ -344,7 +344,8 @@ module.exports = (defaultCatalog = ROYAL_CATALOG, reference) => ({
       intent.purchaseId = purchase.purchaseId;
       this.purchaseCatalog = isNewCatalog(version) ? version : LEGACY_CATALOG;
       if (epoch !== this.epoch || !this.active) return;
-      if (JSON.stringify(purchase.oppositeSelf ?? null) !== JSON.stringify(oppositeSelf ?? null) || (oppositeSelf && JSON.stringify(purchase.selectedStyleIds) !== JSON.stringify(selection.styleIds))) throw new Error("PHOTO_PURCHASE_SCOPE_CHANGED");
+      const purchasedAppearance = purchase.oppositeSelf === undefined ? null : require("../policies/opposite-self").parse(purchase.oppositeSelf);
+      if (JSON.stringify(purchasedAppearance) !== JSON.stringify(oppositeSelf ?? null) || (oppositeSelf && JSON.stringify(purchase.selectedStyleIds) !== JSON.stringify(selection.styleIds))) throw new Error("PHOTO_PURCHASE_SCOPE_CHANGED");
       this.setData({purchaseId: purchase.purchaseId,commandId: ""});
       await purchases.execute(purchase,{isCurrent: () => this.active && epoch === this.epoch});
       intent.uncertain = false;
