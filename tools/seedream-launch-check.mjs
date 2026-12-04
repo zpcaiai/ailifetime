@@ -13,15 +13,23 @@ const groups = {
 
 /** Presence is an inventory, never proof of live credentials or service readiness.
  * No value, caller-provided name, request body or secret is returned. */
-export function inspectSeedreamLaunch({environment,names}={}) {
+export function inspectSeedreamLaunch({environment,names,profile='production'}={}) {
+ if(!['production','miniapp-staging-api'].includes(profile))throw Error('Invalid launch inventory profile');
+ const staging=profile==='miniapp-staging-api';
+ if(staging&&environment!==undefined)throw Error('Staging inventory accepts variable names only');
  if((environment===undefined)===(names===undefined))throw Error('Provide environment or variable names');
  if(names!==undefined&&(!Array.isArray(names)||names.length>512||names.some(n=>typeof n!=='string'||!/^[A-Z][A-Z0-9_]{0,127}$/.test(n))))throw Error('Invalid variable name inventory');
  const has=name=>names!==undefined?names.includes(name):typeof environment[name]==='string'&&environment[name].trim().length>0;
+ const selected=staging?{
+  deployment:[['LTM_VERCEL_PREVIEW_PROFILE']],...groups,
+  runtime:groups.runtime.map(alternatives=>alternatives[0]==='DATABASE_URL'?['LTM_MINIAPP_PREVIEW_DATABASE_URL']:alternatives),
+  storage:['ENDPOINT','REGION','BUCKET','ACCESS_KEY_ID','SECRET_ACCESS_KEY'].map(suffix=>['LTM_MINIAPP_PREVIEW_PHOTO_S3_'+suffix]),
+ }:groups;
  const missing=[],conflicts=[];
- for(const [group,requirements] of Object.entries(groups))for(const alternatives of requirements){
+ for(const [group,requirements] of Object.entries(selected))for(const alternatives of requirements){
   const present=alternatives.filter(has);
-  if(!present.length)missing.push({group,oneOf:alternatives});
-  if(present.length>1)conflicts.push({group,oneOf:alternatives});
+  if(!present.length)missing.push({group,oneOf:[...alternatives]});
+  if(present.length>1)conflicts.push({group,oneOf:[...alternatives]});
  }
  const invalid=[];
  if(environment!==undefined){
@@ -35,9 +43,20 @@ export function inspectSeedreamLaunch({environment,names}={}) {
   }
  }
  const blocked=missing.length+conflicts.length+invalid.length>0;
- return {status:blocked?'BLOCKED_INCOMPLETE':names!==undefined?'NAMES_PRESENT_RUNTIME_UNVERIFIED':'STATIC_CONFIGURATION_PRESENT_RUNTIME_UNVERIFIED',mode:names!==undefined?'names-only':'environment',missing,conflicts,invalid,
+ const report={status:blocked?'BLOCKED_INCOMPLETE':names!==undefined?'NAMES_PRESENT_RUNTIME_UNVERIFIED':'STATIC_CONFIGURATION_PRESENT_RUNTIME_UNVERIFIED',mode:names!==undefined?'names-only':'environment',missing,conflicts,invalid,
   runtimeVerification:'NOT_RUN',realGeneration:'NOT_RUN',publishable:false,
   remainingVerification:['restricted SQL role and migrations','signed consent/catalog and trusted evidence','approved live brokers and owner-authorized original','private unversioned object store and deletion schedule','calibrated scorer and B15/B17 publication','Ark model access and bounded real one-image response/readback','provider controller dispatch and WeChat device/domain acceptance']};
+ if(staging){
+  const generation=entry=>['generation','quality'].includes(entry.group);
+  Object.assign(report,{profile,isolationVerification:'NOT_RUN',deploymentVerification:'NOT_RUN',
+   startupInventory:{missing:missing.filter(entry=>!generation(entry)),conflicts:conflicts.filter(entry=>!generation(entry))},
+   generationInventory:{missing:missing.filter(generation),conflicts:conflicts.filter(generation)}});
+  report.remainingVerification.push('Vercel effective deployment VERCEL_ENV=preview and LTM_VERCEL_PREVIEW_PROFILE=staging',
+   'independent Preview database, restricted role and private unversioned bucket credentials',
+   'Preview cleanup/retention approval and execution; Preview packaging does not install production cron',
+   'registered platform HTTPS readiness200 with ready:true; identity service AppIDs and approved secret references');
+ }
+ return report;
 }
 
 if(process.argv[1]&&resolve(process.argv[1])===fileURLToPath(import.meta.url)){
@@ -46,7 +65,9 @@ if(process.argv[1]&&resolve(process.argv[1])===fileURLToPath(import.meta.url)){
   if(args.length===0)input={environment:process.env};
   else if(args.length===2&&args[0]==='--names-json'){
    const bytes=await readFile(args[1]);if(bytes.length>256*1024)throw Error('Inventory too large');input={names:JSON.parse(bytes.toString('utf8'))};
+  }else if(args.length===4&&args[0]==='--profile'&&args[2]==='--names-json'){
+   const bytes=await readFile(args[3]);if(bytes.length>256*1024)throw Error('Inventory too large');input={profile:args[1],names:JSON.parse(bytes.toString('utf8'))};
   }else throw Error('Invalid arguments');
   const report=inspectSeedreamLaunch(input);console.log(JSON.stringify(report,null,2));if(report.status==='BLOCKED_INCOMPLETE')process.exitCode=1;
- }catch{console.error('Launch inventory invalid; use no arguments or --names-json PATH containing variable names only.');process.exitCode=2;}
+ }catch{console.error('Launch inventory invalid; use no arguments, --names-json PATH, or --profile miniapp-staging-api --names-json PATH containing variable names only.');process.exitCode=2;}
 }
