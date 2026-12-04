@@ -37,7 +37,7 @@ function productionOrigin(value) {
       !/^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/.test(hostname)) {
     throw new Error("PRODUCTION_API_CONFIGURATION_INVALID");
   }
-  return "https://" + hostname + (port === 443 ? "" : ":" + port);
+  return value.slice(0, 8).toLowerCase() + hostname + (port === 443 ? "" : ":" + port);
 }
 
 function publicRequest(path, options = {}) {
