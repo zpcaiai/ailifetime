@@ -547,11 +547,15 @@ test("WeChat payment rejects native cancellation and forged amount or terminal s
 test("subscription messages authorize only native-accepted server-enrolled templates and customer service uses a short grant", async () => {
   const offer = { schemaVersion: "ltm.wechat.subscription-offer.v1", offerId: "offer-12345678", revision: 2, templateIds: ["template_identifier_000001", "template_identifier_000002"], expiresAt: new Date(Date.now() + 60_000).toISOString() };
   const calls = []; let subscribeRequest; let serviceRequest;
+  const application = { globalData: {} };
+  const messagingSession = loadMiniCommonJs("../miniprogram/services/session.js", {
+    getApp: () => application, wx: { removeStorageSync() {} },
+  });
+  messagingSession.set({ actorId: "synthetic-messaging-owner", tenantId: "synthetic-tenant", accessToken: "synthetic-messaging-owner-session",
+    expiresAt: new Date(Date.now() + 60_000).toISOString(), roles: ["consumer"], purpose: "age_transformation" });
   const messaging = loadMiniCommonJs("../miniprogram/services/messaging.js", {
-    require: () => ({
+    require: (name) => name === "./session" ? messagingSession : ({
       idempotencyKey: () => "messaging-test-id-000001",
-      get: () => ({actorId: "synthetic-messaging-owner", tenantId: "synthetic-tenant", accessToken: "synthetic-token"}),
-      requireSession: () => ({actorId: "synthetic-messaging-owner", tenantId: "synthetic-tenant", accessToken: "synthetic-token"}),
       requestForPurpose: async (path, purpose, options) => {
         calls.push({ path, purpose, options });
         if (path === "/v1/wechat/subscription-authorizations") return { data: { schemaVersion: "ltm.wechat.subscription-authorization.v1", offerId: offer.offerId, revision: offer.revision, state: "server_recorded", authorizationReferences: ["subscription-authorization-reference-0001"] } };
