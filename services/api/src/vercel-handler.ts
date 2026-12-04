@@ -10,7 +10,7 @@ import { createApiServer } from "./server.js";
 import { B127_PRODUCTION_RELEASE_AUTHORITY_ROLE, loadApiConfiguration } from "./config.js";
 import { ProductionDomainRuntime } from "./domain-runtime.js";
 import { PostgresGeneratedMedia } from "./generated-media.js";
-import { PrivateS3Images } from "./private-s3.js";
+import { PrivateS3Images, assertPrivatePhotoObjectProvider } from "./private-s3.js";
 import { PHOTO_PRICE_VERSION,PHOTO_PRODUCTS } from "./photo-catalog.js";
 import { configuredPhotoScoring } from "./photo-score-config.js";
 import { TimelinePhotoQualityService } from "./timeline-photo-quality.js";
@@ -62,7 +62,7 @@ function startupFailureDiagnostic(error: unknown, env: NodeJS.ProcessEnv) {
   // credentials in message, input, cause, code or stack. Emit fixed names only.
   const codes = ["CONFIGURATION_INVALID", "STAGING_PREVIEW_CONFIGURATION_INVALID",
     "STAGING_PREVIEW_BROKER_ORIGIN_INVALID", "STAGING_PREVIEW_REQUIRED_DEPENDENCY_MISSING",
-    "STAGING_PREVIEW_TRUST_SCOPE_INVALID"] as const;
+    "STAGING_PREVIEW_TRUST_SCOPE_INVALID", "PHOTO_STORAGE_RETENTION_UNSUPPORTED"] as const;
   const code = codes.find(candidate => error instanceof Error && error.message === candidate) ?? "STARTUP_FAILED";
   const staging = env.APP_ENV === "staging";
   const fields = ["DATABASE_URL", ...photoStorageFields.map(field => `LTM_PHOTO_S3_${field}`), ...brokerOriginFields];
@@ -108,6 +108,7 @@ function verifyPreviewIsolation(env: NodeJS.ProcessEnv, configured: NodeJS.Proce
       (originalStorage?.origin === storage.origin && configured.LTM_PHOTO_S3_BUCKET === env.LTM_PHOTO_S3_BUCKET)) {
     throw new Error("STAGING_PREVIEW_CONFIGURATION_INVALID");
   }
+  assertPrivatePhotoObjectProvider(storage);
 }
 
 function decodedDatabaseName(database: URL): string {
