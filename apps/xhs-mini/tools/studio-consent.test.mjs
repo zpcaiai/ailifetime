@@ -149,6 +149,13 @@ test('XHS hiding a pending quote still recovers the same accepted order without 
   assert.equal(f.rows.filter(r => r.path === '/v1/photo-purchases' && r.method === 'POST').length, 1);
   assert.equal(f.rows.filter(r => r.path === '/v1/photo-purchases/' + purchaseId).length, 1);
 });
+test('XHS a queued cancellation after quote completion clears every order recovery reference', async t => {
+  const f = await fixture(t); await f.uploaded(); await f.ui.quote();
+  assert.equal(f.ui.purchase.value.purchaseId, purchaseId); f.consent(false);
+  const before = f.rows.length; await f.ui.refresh(); f.hide(); f.show(); await f.idle();
+  assert.equal(f.rows.length, before); assert.equal(f.ui.purchase.value, null);
+  assert.equal(f.ui.asset.value, null); assert.equal(f.ui.quoteInput.value, null);
+});
 test('XHS stale hidden or disposed consent events cannot grant or cancel a later view', async t => {
   const f = await fixture(t); f.consent(true); f.hide(); f.consent(true); assert.equal(f.ui.accepted.value, false);
   f.show(); f.consent(true); assert.equal(f.ui.accepted.value, true); f.hooks.unmount(); f.consent(true); assert.equal(f.ui.accepted.value, false);
