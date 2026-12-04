@@ -66,6 +66,9 @@ export function projectPrivacyCase(value: unknown): PrivacyCase {
   const review = { approvals: integer(r.approvals), denials: integer(r.denials), requiredDistinctReviewers: 2 as const };
   if (Date.parse(dueAt) < Date.parse(submittedAt) ||
       (completedAt !== null && Date.parse(completedAt) < Date.parse(submittedAt)) ||
+      review.approvals + review.denials > 2 ||
+      (row.status !== 'completed' && completedAt !== null) ||
+      (row.status === 'denied' && (progress.succeeded !== progress.total || review.denials !== 2)) ||
       (row.status === 'completed' && (completedAt === null || progress.succeeded !== progress.total ||
         review.approvals < 2 || review.denials !== 0))) return invalid();
   return { requestId: row.requestId, requestType: row.requestType, status: row.status,

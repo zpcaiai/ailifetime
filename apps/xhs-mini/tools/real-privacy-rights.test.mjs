@@ -21,6 +21,47 @@ export function privacyCase(requestId = 'rights-fixture-request-0001', requestTy
     review: { approvals: 0, denials: 0, requiredDistinctReviewers: 2 } };
 }
 
+function deniedCase() {
+  const row=privacyCase();return {...row,status:'denied',tasks:row.tasks.map(task=>({...task,state:'succeeded'})),
+    progress:{total:1,succeeded:1,pending:0,blocked:0,failed:0},review:{approvals:0,denials:2,requiredDistinctReviewers:2}};
+}
+for(const [name,patch]of [
+  ['no-review',{review:{approvals:0,denials:0,requiredDistinctReviewers:2}}],
+  ['single-denial',{review:{approvals:0,denials:1,requiredDistinctReviewers:2}}],
+  ['split-review',{review:{approvals:1,denials:1,requiredDistinctReviewers:2}}],
+  ['excess-denials',{review:{approvals:0,denials:3,requiredDistinctReviewers:2}}],
+  ['excess-approvals',{status:'completed',completedAt:privacyCase().dueAt,review:{approvals:3,denials:0,requiredDistinctReviewers:2}}],
+  ['unfinished-propagation',{tasks:privacyCase().tasks,progress:privacyCase().progress}],
+])test('XHS terminal projection rejects '+name,()=>{
+  assert.throws(()=>loadPrivacy().projectPrivacyCase({...deniedCase(),...patch}),{message:'PRIVACY_RESPONSE_INVALID'});
+});
+for(const status of ['propagation_pending','review_pending','awaiting_second_review','escalated','denied'])test('XHS '+status+' cannot carry completion time',()=>{
+  assert.throws(()=>loadPrivacy().projectPrivacyCase({...deniedCase(),status,completedAt:privacyCase().dueAt}),{message:'PRIVACY_RESPONSE_INVALID'});
+});
+test('XHS preserves legitimate review stages and both terminal outcomes',()=>{
+  const client=loadPrivacy(),done=deniedCase();assert.equal(client.projectPrivacyCase(privacyCase()).status,'propagation_pending');
+  for(const [status,approvals,denials]of [['review_pending',0,0],['awaiting_second_review',0,1],['escalated',1,1],['denied',0,2],['completed',2,0]]){
+    assert.equal(client.projectPrivacyCase({...done,status,completedAt:status==='completed'?done.dueAt:null,
+      review:{approvals,denials,requiredDistinctReviewers:2}}).status,status);
+  }
+});
+for(const phase of ['submit','list'])test('XHS '+phase+' rejects a false denial on actual HTTP',async t=>{
+  const client=loadPrivacy(),key='terminal-http-request-0001';let falseDenial=false;
+  const server=createServer(async(req,res)=>{
+    for await(const chunk of req)void chunk;const row={...deniedCase(),requestId:key,
+      review:{approvals:0,denials:falseDenial?1:2,requiredDistinctReviewers:2}};
+    res.setHeader('content-type','application/json');res.end(JSON.stringify(req.url==='/v1/session'?{
+      session:{authenticationState:'server_verified',actorId:'verified-consumer',tenantId:'verified-tenant',roles:['consumer'],purpose:'privacy_rights'}}:
+      req.url==='/v1/commands'?{data:{value:row}}:{data:[row]}));
+  });
+  server.listen(0,'127.0.0.1');await once(server,'listening');t.after(async()=>{server.closeAllConnections();await new Promise(resolve=>server.close(resolve));});
+  const request=async(path,options={})=>(await fetch(`http://127.0.0.1:${server.address().port}${path}`,{
+    method:options.method??'POST',headers:options.headers,body:options.body===undefined?undefined:JSON.stringify(options.body)})).json();
+  const invoke=()=>phase==='submit'?client.submitPrivacyForSelf(request,'delete',key,()=>true):client.listPrivacyRequests(request,()=>true);
+  const value=await invoke();assert.equal(phase==='submit'?value.status:value[0].status,'denied');
+  falseDenial=true;await assert.rejects(invoke(),{message:'PRIVACY_RESPONSE_INVALID'});
+});
+
 for(const parent of [undefined,null,'',false,0,{},[], 'rights-fixture-request-0001','../foreign'])test(`XHS appeal projection rejects invalid parent ${JSON.stringify(parent)}`,()=>{
   const row={...privacyCase(),requestType:'appeal',parentRequestId:parent,status:'review_pending',tasks:[],
     progress:{total:0,pending:0,succeeded:0,blocked:0,failed:0}};
