@@ -8,6 +8,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { runInNewContext } from 'node:vm';
+import './purchase-owner.test.mjs';
 
 const require = createRequire(new URL('../package.json', import.meta.url));
 const ts = require('typescript');

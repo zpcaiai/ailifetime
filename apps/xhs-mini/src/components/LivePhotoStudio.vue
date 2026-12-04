@@ -68,6 +68,7 @@ let historyRequest: PhotoRequest | null = null;
 let historyCursors = new Set<string>();
 let purchaseId: string | null = null;
 let purchaseQuote: PhotoQuote | undefined;
+let purchaseRequest: PhotoRequest | null = null;
 let pageVersion = 0;
 let disposed = false;
 
@@ -103,7 +104,13 @@ watch(() => props.active, (active) => {
   }
 });
 onMounted(reconcileLocalPhotos);
-onBeforeUnmount(() => { disposed = true; clearMedia(); });
+onBeforeUnmount(() => {
+  disposed = true;
+  purchaseId = null;
+  purchaseQuote = undefined;
+  purchaseRequest = null;
+  clearMedia();
+});
 
 function reconcileLocalPhotos(): boolean {
   try { reconcileXhsPhotoExports(); return true; }
@@ -177,7 +184,9 @@ async function quote() {
     const result = await createXhsPhotoPurchase(source.request, {
       assetId: source.assetId, actorId: source.actorId, currentAge: intent.currentAge, targetAge: intent.targetAge,
     }, intent.key, isCurrent);
+    if (disposed) return;
     purchaseId = result.purchaseId;
+    purchaseRequest = source.request;
     purchaseQuote = { purchaseId: result.purchaseId, amountMinor: result.amountMinor,
       scopeSha256: result.scopeSha256, priceVersion: result.priceVersion, targetAge: result.targetAge };
     if (isCurrent()) purchase.value = result;
@@ -186,9 +195,9 @@ async function quote() {
 
 async function refresh() {
   const id = purchaseId;
-  if (!id) return;
+  const request = purchaseRequest;
+  if (!id || !request) return;
   await run(async (isCurrent) => {
-    const { request } = await connectedRequest(isCurrent);
     const result = await refreshXhsPhotoPurchase(request, id, purchaseQuote);
     if (isCurrent()) purchase.value = result;
   }, '暂时无法查询订单。');
@@ -196,9 +205,9 @@ async function refresh() {
 
 async function fulfill() {
   const id = purchaseId;
-  if (!id || purchase.value?.paymentState !== 'paid') return;
+  const request = purchaseRequest;
+  if (!id || !request || purchase.value?.paymentState !== 'paid') return;
   await run(async (isCurrent) => {
-    const { request } = await connectedRequest(isCurrent);
     if (!isCurrent()) return;
     const result = await fulfillXhsPhotoPurchase(request, id, purchaseQuote);
     if (isCurrent()) purchase.value = result;
@@ -207,9 +216,9 @@ async function fulfill() {
 
 async function saveResult() {
   const quoted = purchaseQuote;
-  if (!quoted || !purchase.value?.result) return;
+  const request = purchaseRequest;
+  if (!quoted || !request || !purchase.value?.result) return;
   await run(async (isCurrent) => {
-    const { request } = await connectedRequest(isCurrent);
     await saveXhsPhotoResult(request, quoted, createIdempotencyKey('xhs-export'), isCurrent);
     if (isCurrent()) message.value = '已保存到相册。';
   }, '未能确认保存完成，请检查相册权限后重试；若已保存，请勿重复操作。');
@@ -257,10 +266,12 @@ async function restoreHistory(item: PhotoPurchaseSummary) {
     accepted.value = false;
     purchaseId = null;
     purchaseQuote = undefined;
+    purchaseRequest = null;
     try {
       const result = await refreshXhsPhotoPurchase(request, selected.purchaseId, expected);
       if (!isCurrent()) return;
       purchaseId = result.purchaseId;
+      purchaseRequest = request;
       purchaseQuote = { purchaseId: result.purchaseId, amountMinor: result.amountMinor,
         scopeSha256: result.scopeSha256, priceVersion: result.priceVersion, targetAge: result.targetAge };
       purchase.value = result;
@@ -275,6 +286,7 @@ function newPhoto() {
   if (busy.value || disposed || !props.active) return;
   purchaseId = null;
   purchaseQuote = undefined;
+  purchaseRequest = null;
   clearMedia();
   message.value = '可以选择新照片。此前订单可从历史记录重新查询。';
 }
