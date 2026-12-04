@@ -4,7 +4,7 @@
       <text class="title">指定年龄照片</text>
       <text class="copy">{{ PHOTO_CONSENT_TEXT }}</text>
       <checkbox-group @change="acceptConsent">
-        <label><checkbox value="self" :checked="accepted" :disabled="busy || Boolean(asset)" />我已满18岁，是照片中唯一出镜人，并授权处理本次照片</label>
+        <label><checkbox value="self" :checked="accepted" :disabled="!accepted && (busy || Boolean(asset))" />我已满18岁，是照片中唯一出镜人，并授权处理本次照片</label>
       </checkbox-group>
       <button :disabled="busy || !accepted || Boolean(asset)" @click="uploadPhoto">
         {{ asset ? '照片已上传' : '选择并上传照片' }}
@@ -70,6 +70,7 @@ let purchaseId: string | null = null;
 let purchaseQuote: PhotoQuote | undefined;
 let purchaseRequest: PhotoRequest | null = null;
 let pageVersion = 0;
+let consentVersion = 0;
 let disposed = false;
 
 function clearMedia() {
@@ -118,7 +119,18 @@ function reconcileLocalPhotos(): boolean {
 }
 
 function acceptConsent(event: { detail: { value: string[] } }) {
-  accepted.value = event.detail.value.includes('self');
+  if (disposed || !props.active) return;
+  if (event.detail.value.includes('self')) {
+    if (!busy.value && !asset.value) accepted.value = true;
+    return;
+  }
+  if (!accepted.value) return;
+  consentVersion++;
+  purchaseId = null;
+  purchaseQuote = undefined;
+  purchaseRequest = null;
+  clearMedia();
+  message.value = '已停止本次照片操作。已提交的请求可从历史订单查询；撤回服务端授权请前往隐私中心。';
 }
 
 async function connectedRequest(isCurrent: () => boolean): Promise<{ request: PhotoRequest; actorId: string }> {
@@ -182,6 +194,7 @@ async function uploadPhoto() {
 
 async function quote() {
   const source = asset.value;
+  const consent = consentVersion;
   if (!source || !accepted.value) return;
   if (!/^\d{1,3}$/.test(String(currentAge.value).trim()) || !/^\d{1,3}$/.test(String(targetAge.value).trim()) ||
       Number(currentAge.value) < 18 || Number(currentAge.value) > 100 || Number(targetAge.value) > 100) {
@@ -194,7 +207,7 @@ async function quote() {
     const result = await createXhsPhotoPurchase(source.request, {
       assetId: source.assetId, actorId: source.actorId, currentAge: intent.currentAge, targetAge: intent.targetAge,
     }, intent.key, isCurrent);
-    if (disposed) return;
+    if (disposed || consent !== consentVersion) return;
     purchaseId = result.purchaseId;
     purchaseRequest = source.request;
     purchaseQuote = { purchaseId: result.purchaseId, amountMinor: result.amountMinor,
