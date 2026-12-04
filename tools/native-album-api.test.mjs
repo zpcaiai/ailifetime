@@ -5,6 +5,35 @@ import { mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createNativeAlbumService } from './native-album-api.mjs';
+import ts from 'typescript';
+import { syntheticPng as originalImage } from '../services/api/test/timeline-fixtures.mjs';
+import { createNativeAlbumImage } from './native-album-image.mjs';
+
+test('native service uses byte-identical images with lower CPU cost than the frozen fixture', async t=>{
+  const source=ts.createSourceFile('native-album-api.mjs',readFileSync(new URL('./native-album-api.mjs',import.meta.url),'utf8'),ts.ScriptTarget.Latest,true,ts.ScriptKind.JS);
+  const imports=source.statements.filter(ts.isImportDeclaration).flatMap(node=>
+    node.importClause?.namedBindings&&ts.isNamedImports(node.importClause.namedBindings)?node.importClause.namedBindings.elements.filter(e=>e.name.text==='syntheticPng').map(e=>({path:node.moduleSpecifier.text,symbol:(e.propertyName??e.name).text})):[]);
+  assert.equal(imports.length,1);
+  const binding=imports[0];
+  assert.ok((binding.path==='../services/api/test/timeline-fixtures.mjs'&&binding.symbol==='syntheticPng')||(binding.path==='./native-album-image.mjs'&&binding.symbol==='createNativeAlbumImage'));
+  const subject=(await import(new URL(binding.path,import.meta.url)))[binding.symbol];
+  const ages=[...Array.from({length:21},(_,i)=>i*5),37],digests=new Set();
+  for(const age of ages) {
+    const bytes=subject(age,512,512);assert.equal(Buffer.compare(bytes,originalImage(age,512,512)),0);
+    digests.add(createHash('sha256').update(bytes).digest('hex'));
+  }
+  assert.equal(digests.size,22);
+  const measure=fn=>{const start=process.cpuUsage();for(const age of ages)fn(age,512,512);const cpu=process.cpuUsage(start);return cpu.user+cpu.system;};
+  measure(subject);measure(originalImage);
+  const ratios=[];
+  for(let i=0;i<3;i++){const control=measure(originalImage),candidate=measure(subject);ratios.push(candidate/control);t.diagnostic(JSON.stringify({pid:process.pid,controlCpuMicros:control,candidateCpuMicros:candidate}));}
+  ratios.sort((a,b)=>a-b);assert.ok(ratios[1]<0.75,`median CPU ratio ${ratios[1]} must be below 0.75`);
+});
+
+test('native raster rejects out-of-scope inputs before allocation',()=>{
+ for(const args of [[-1],[101],[0.5],['37'],[37,511,512],[37,512,513]])assert.throws(()=>createNativeAlbumImage(...args),/NATIVE_IMAGE_SCOPE_INVALID/);
+ assert.equal(Buffer.compare(createNativeAlbumImage(37),originalImage(37,512,512)),0);
+});
 
 test('real isolated SQLite/API delivers one and21 integrity-bound test images with expiring authentication', {timeout:15000}, async () => {
   const parent = mkdtempSync(join(tmpdir(), 'ltm-native-album-'));
