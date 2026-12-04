@@ -10,14 +10,17 @@ Page({
   onUnload() { this.clearPrivacy(); this._privacyIntent = null; },
   clearPrivacy() {
     this._visible = false; this._privacyEpoch = (this._privacyEpoch || 0) + 1;
+    this._privacySession = null;
     this.setData({ privacyCases: [], privacyMessage: "" });
     session.clearPrivateUrls();
   },
   project() {
     const value = session.get();
     const owner = value ? JSON.stringify([value.tenantId, value.actorId]) : '';
-    if (this._privacyOwner !== owner) {
-      this._privacyEpoch = (this._privacyEpoch || 0) + 1; this._privacyOwner = owner; this._privacyIntent = null;
+    if (this._privacyOwner !== owner || this._privacySession !== value) {
+      this._privacyEpoch = (this._privacyEpoch || 0) + 1;
+      if (this._privacyOwner !== owner) this._privacyIntent = null;
+      this._privacyOwner = owner; this._privacySession = value;
       this.setData({ privacyCases: [], privacyMessage: "" });
     }
     this.setData({ authenticated: value !== null, actorId: value ? value.actorId : "", tenantId: value ? value.tenantId : "", roles: value ? value.roles.join("、") : "" });
@@ -31,20 +34,21 @@ Page({
     const current = () => snapshot && this._authRun === run && this.privacyCurrent(snapshot, epoch);
     const check = () => { if (!current()) throw new Error("SESSION_OPERATION_CANCELLED"); };
     try {
-      snapshot = { ...session.requireSession() };
+      snapshot = session.requireSession();
       const result = await api.request("/v1/auth/session/refresh", { data: {}, headers: { "Idempotency-Key": api.idempotencyKey("refresh") } });
       check();
       if (!result?.session || result.session.actorId !== snapshot.actorId || result.session.tenantId !== snapshot.tenantId) throw new Error("SESSION_REFRESH_SCOPE_CHANGED");
-      session.set(result.session); snapshot = { ...session.requireSession() }; installed = true;
+      session.set(result.session); snapshot = session.requireSession(); installed = true;
       getApp().globalData.policy = null;
       const verifiedSession = await api.request("/v1/session", { method: "GET" });
       check();
       session.bindServerProjection(result.session, verifiedSession);
+      snapshot = session.requireSession();
       const manifest = await api.request("/v1/capabilities/visible", { method: "GET" });
       check(); getApp().globalData.policy = manifest; this.project();
     } catch (error) {
       const visible = current(), value = session.get();
-      if (installed && value && value.actorId === snapshot.actorId && value.tenantId === snapshot.tenantId && value.accessToken === snapshot.accessToken) {
+      if (installed && value && value === snapshot) {
         session.clear(); getApp().globalData.policy = null;
         if (this._visible) this.project();
       }
@@ -59,11 +63,11 @@ Page({
     try {
       await api.request("/v1/auth/session/logout", { data: {}, headers: { "Idempotency-Key": api.idempotencyKey("logout") } });
       const now = session.get();
-      if (!snapshot || !now || now.actorId !== snapshot.actorId || now.tenantId !== snapshot.tenantId || now.accessToken !== snapshot.accessToken) return;
+      if (!snapshot || now !== snapshot) return;
       session.clear(); getApp().globalData.policy = null; this.project();
     } catch (error) {
       const now = session.get();
-      if (snapshot && now && (now.actorId !== snapshot.actorId || now.tenantId !== snapshot.tenantId || now.accessToken !== snapshot.accessToken)) return;
+      if (snapshot && now && now !== snapshot) return;
       if (this._privacyEpoch === logoutEpoch) this._visible = wasVisible;
       if (session.get()) this.setData({ error: error instanceof Error ? error.message : "SESSION_LOGOUT_FAILED" });
       else { getApp().globalData.policy = null; this.project(); }
@@ -73,7 +77,7 @@ Page({
   deletePrivacy() { return this.submitPrivacy('delete'); },
   privacyCurrent(snapshot, epoch) {
     const value = session.get();
-    return this._visible === true && this._privacyEpoch === epoch && value !== null &&
+    return this._visible === true && this._privacyEpoch === epoch && value !== null && value === snapshot &&
       value.actorId === snapshot.actorId && value.tenantId === snapshot.tenantId && value.accessToken === snapshot.accessToken;
   },
   async submitPrivacy(action) {
@@ -125,7 +129,7 @@ Page({
     let snapshot;
     const current = () => snapshot && this._supportRun === run && this.privacyCurrent(snapshot, epoch);
     try {
-      snapshot = { ...session.requireSession() };
+      snapshot = session.requireSession();
       policy.requireCapabilities(["B80"], snapshot.roles);
       const owner = JSON.stringify([snapshot.tenantId, snapshot.actorId]);
       if (!this._supportIntent || this._supportIntent.owner !== owner) this._supportIntent = {
