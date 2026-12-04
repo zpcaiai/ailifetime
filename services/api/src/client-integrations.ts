@@ -3,6 +3,8 @@ import { readFileSync, statSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { DomainError, type ActorContext, type Role } from "@ltm/core";
 import type { WechatPlatformPort } from "./wechat-platform.js";
+import type { ElmPayPhotoPayments } from "./elmpay-photo-payments.js";
+import type { ElmPayWebhook } from "./elmpay-webhook.js";
 
 const MAX_BROKER_RESPONSE_BYTES = 512 * 1024;
 const CLIENT_ROLES = new Set<Role>([
@@ -140,6 +142,10 @@ export interface ClientIntegrationPorts {
   readonly wechatIdentity?: WechatIdentityPort;
   readonly wechatPlatform?: WechatPlatformPort;
   readonly resumableUploads?: ResumableUploadPort;
+  readonly elmPayPhotoPayments?: Pick<ElmPayPhotoPayments, "preparePhotoCheckout" | "getPayment"> &
+    Partial<Pick<ElmPayPhotoPayments, "resolveCapture">>;
+  readonly elmPayWebhook?: ElmPayWebhook;
+  readonly requireElmPayPhotoCheckout?: boolean;
 }
 
 export interface BrokerClientOptions {

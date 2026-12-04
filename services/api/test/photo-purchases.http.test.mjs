@@ -11,14 +11,20 @@ import { wardrobeFixture } from './wardrobe-fixtures.mjs';
 
 // External merchant projection only is synthetic. Actual public HTTP, auth,
 // durable SQLite, capability authorization and generation outbox execute.
-async function serverFor(f,store) {
-  let checkout;const payment={state:'pending',wrongIntent:false};
+async function serverFor(f,store,{elmPay=false,requireElmPay=false}={}) {
+  let checkout;const payment={state:'pending',wrongIntent:false,version:1};
   const platform={
     preparePhotoCheckout:async(_actor,input)=>(checkout={schemaVersion:'ltm.photo-checkout.v1',checkoutId:input.purchaseId,orderId:'merchant-'+input.purchaseId,amountMinor:input.amountMinor,currency:'CNY',scopeSha256:input.scopeSha256}),
     getPayment:async()=>({...checkout,schemaVersion:'ltm.wechat.payment-projection.v1',state:payment.state,version:1,updatedAt:new Date().toISOString(),providerTransactionReference:payment.state==='paid'?'synthetic-merchant-transaction':null}),
     createPayment:async()=>({schemaVersion:'ltm.wechat.payment-intent.v1',checkoutId:checkout.checkoutId,orderId:checkout.orderId,amountMinor:payment.wrongIntent?1:checkout.amountMinor,currency:'CNY',expiresAt:new Date(Date.now()+60000).toISOString(),parameters:{timeStamp:String(Math.floor(Date.now()/1000)),nonceStr:'synthetic-payment-nonce',package:'prepay_id=synthetic_photo_order',signType:'RSA',paySign:'A'.repeat(96)}}),
   };
-  const server=createApiServer({runtime:f.runtime,capabilityRegistry:f.registry,timelineArtifacts:store,appEnvironment:'test',staticDirectory:null,clientIntegrations:{wechatPlatform:platform},
+  const elmPayPhotoPayments = elmPay ? {
+    preparePhotoCheckout: async (actor, input) => ({ ...await platform.preparePhotoCheckout(actor, input), provider: 'elmpay',
+      sessionId: '22222222-2222-4222-8222-222222222222', checkoutUrl: 'https://pay.example.test/', expiresAt: '2099-11-11T16:00:00Z' }),
+    getPayment: async () => ({ ...await platform.getPayment(), version: payment.version,
+      providerTransactionReference: payment.state === 'paid' ? checkout.orderId : null }),
+  } : undefined;
+  const server=createApiServer({runtime:f.runtime,capabilityRegistry:f.registry,timelineArtifacts:store,appEnvironment:'test',staticDirectory:null,clientIntegrations:{wechatPlatform:platform,elmPayPhotoPayments,requireElmPayPhotoCheckout:requireElmPay},
     authenticator:new StaticTokenAuthenticator([{token:'photo-owner-token',actorId:'user',tenantId:'tenant',roles:['consumer'],allowedPurposes:['age_transformation','commerce']},{token:'photo-attacker-token',actorId:'other',tenantId:'tenant',roles:['consumer'],allowedPurposes:['age_transformation','commerce']}])});
   server.listen(0,'127.0.0.1');await once(server,'listening');const base='http://127.0.0.1:'+server.address().port;let sequence=0;
   async function request(path,body,token='photo-owner-token',purpose='age_transformation'){
@@ -27,6 +33,44 @@ async function serverFor(f,store) {
   return{payment,request,close:()=>new Promise(resolve=>server.close(resolve))};
 }
 const single={sku:'selected-age',generation:{sourceAssetId:'source',participantIds:['user'],targetAges:[37],currentAge:30,timelineProfile:'single-age-v1',seed:'http-photo-seed',promptPolicyVersion:'age-policy-v1',illustrativeLabel:true}};
+
+test('ElmPay confirmation starts one authorized command and rejects stale capture after refund', async () => {
+  const f = await timelineFixture(':memory:', { verifiedConsent: true }), s = await serverFor(f, undefined, { elmPay: true });
+  try {
+    const { purchaseId } = (await s.request('/v1/photo-purchases', single)).body.data;
+    const prefix = '/v1/photo-purchases/' + purchaseId;
+    assert.equal((await s.request(prefix + '/checkout', {})).body.data.checkout.provider, 'elmpay');
+    assert.equal((await s.request('/v1/wechat/payments', { checkoutId: purchaseId }, 'photo-owner-token', 'commerce')).status, 409);
+    const pending = await s.request(prefix + '/confirm', {});
+    assert.equal(pending.body.data.paymentState, 'pending');
+    assert.equal(pending.body.data.commandId, null);
+    assert.equal((await s.request(prefix + '/confirm', { paid: true })).status, 422);
+    assert.equal((await s.request(prefix + '/confirm', {}, 'photo-attacker-token')).status, 403);
+    Object.assign(s.payment, { state: 'paid', version: 2 });
+    const first = await s.request(prefix + '/confirm', {});
+    assert.equal(first.status, 200, JSON.stringify(first.body));
+    const command = first.body.data.commandId;
+    assert.equal(command, purchaseId + ':age');
+    assert.equal(f.runtime.getRecord(f.actor, 'generation.timeline-commands', command).version, 1);
+    assert.equal((await s.request(prefix + '/confirm', {})).body.data.commandId, command);
+    assert.equal(f.runtime.getRecord(f.actor, 'generation.timeline-commands', command).version, 1);
+    Object.assign(s.payment, { state: 'refunded', version: 3 });
+    assert.equal((await s.request(prefix + '/confirm', {})).body.data.paymentState, 'refunded');
+    Object.assign(s.payment, { state: 'paid', version: 2 });
+    assert.equal((await s.request(prefix + '/confirm', {})).status, 503);
+    assert.equal((await s.request(prefix)).body.data.paymentState, 'refunded');
+  } finally { await s.close(); f.runtime.close(); }
+});
+
+test('new paid checkout is unavailable without ElmPay when required', async () => {
+  const f = await timelineFixture(), s = await serverFor(f, undefined, { requireElmPay: true });
+  try {
+    const { purchaseId } = (await s.request('/v1/photo-purchases', single)).body.data;
+    const prefix = '/v1/photo-purchases/' + purchaseId;
+    assert.equal((await s.request(prefix + '/checkout', {})).status, 503);
+    assert.equal((await s.request(prefix)).body.data.checkout, null);
+  } finally { await s.close(); f.runtime.close(); }
+});
 for(const count of [11,21])for(const quality of ['standard','hd'])for(const couple of [false,true])test(`four-tier HTTP${count} ${quality} ${couple?'couple':'single'} binds exact paid plan and rejects downgrade`,async()=>{
  const f=await timelineFixture(':memory:',{couple,verifiedConsent:true}),s=await serverFor(f);
  const sku=count===21&&quality==='hd'?'lifespan-21':`lifespan-${count}-${quality}`,ages=Array.from({length:count},(_,i)=>i*(count===11?10:5));
@@ -89,9 +133,9 @@ test('HTTP whole wardrobe series submits every eligible style for one 1990 total
   try{
     const input={sku:'wardrobe-series',sourceRootCommandId:'root',targetAge:37,seriesId:'east'};
     assert.equal((await s.request('/v1/photo-purchases',{...input,styleIds:['east-pankou-v1']})).status,422);
-    const p=(await s.request('/v1/photo-purchases',input)).body.data,prefix='/v1/photo-purchases/'+p.purchaseId;assert.equal(p.amountMinor,1990);assert.equal(p.expectedCount,9);assert.equal(p.sourceRootCommandId,'root');
+    const p=(await s.request('/v1/photo-purchases',input)).body.data,prefix='/v1/photo-purchases/'+p.purchaseId;assert.equal(p.amountMinor,1990);assert.equal(p.priceVersion,'photo-retail-cny.v4');assert.equal(p.expectedCount,9);assert.equal(p.sourceRootCommandId,'root');
     assert.equal((await s.request('/v1/timelines/root/nodes/37/wardrobe',{selections:[{participantId:'user',styleId:'east-pankou-v1'}]})).status,403);
-    await s.request(prefix+'/checkout',{});s.payment.state='paid';const result=await s.request(prefix+'/fulfill',{});assert.equal(result.status,200);assert.equal(result.body.data.items.length,9);assert.equal(new Set(result.body.data.items.map(i=>i.commandId)).size,9);assert.equal(result.body.data.amountMinor,1990);
+    const checkout=await s.request(prefix+'/checkout',{});assert.equal(checkout.body.data.checkout.amountMinor,1990);s.payment.state='paid';const result=await s.request(prefix+'/fulfill',{});assert.equal(result.status,200);assert.equal(result.body.data.items.length,9);assert.equal(new Set(result.body.data.items.map(i=>i.commandId)).size,9);assert.equal(result.body.data.amountMinor,1990);
   }finally{await s.close();f.runtime.close();await rm(dir,{recursive:true,force:true});}
 });
 

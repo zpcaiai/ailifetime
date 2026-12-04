@@ -35,6 +35,8 @@ test('1990 cents buys every eligible style and preserves the v3 wardrobe quote',
   assert.deepEqual(wardrobeSeriesProduct('east',30,1,'lifetime-wardrobe.v1').styleIds,['east-pankou-v1','east-song-v1','east-qipao-v1','east-hanfu-v1']);
   const all=['east','retro','together','daily','wedding','milestone','winter','newyear'].map(id=>wardrobeSeriesProduct(id,50,2));
   assert.equal(all.reduce((sum,p)=>sum+p.imageCount,0),72);
+  const legacy=['east','retro','together','daily','wedding','milestone','winter','newyear'].map(id=>wardrobeSeriesProduct(id,50,2,'lifetime-wardrobe.v1'));
+  assert.equal(legacy.reduce((sum,p)=>sum+p.imageCount,0),31);
   assert.ok(all.every(p=>p.amountMinor===1990 && p.imageCount===p.styles.length && p.styleIds.length===p.imageCount));
 });
 test('series eligibility preserves age and couple restrictions, rejects empty or legacy bundles', () => {

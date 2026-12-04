@@ -203,6 +203,26 @@ async function handleRequest(
     const url = new URL(request.url ?? "/", "http://local.invalid");
     path = url.pathname;
 
+    if (method === "POST" && path === "/v1/webhooks/elmpay") {
+      const webhook = options.clientIntegrations?.elmPayWebhook;
+      const payments = options.clientIntegrations?.elmPayPhotoPayments;
+      if (!webhook || !payments?.resolveCapture) throw new DomainError("EXTERNAL_ADAPTER_UNAVAILABLE", "ElmPay webhook is not configured");
+      if (url.search) throw new DomainError("VALIDATION_FAILED", "ElmPay webhook does not accept query parameters");
+      const body = await readBody(request, Math.min(bodyLimit, 64 * 1024), "application/json");
+      const event = webhook.verify(body, name => {
+        const values = request.headersDistinct[name];
+        return values?.length === 1 ? values[0] : undefined;
+      });
+      if (event) {
+        const payment = await payments.resolveCapture(event);
+        if (payment) await photoPurchases(options).confirmElmPayCapture(webhook.tenantId, payment, event.eventId);
+      }
+      response.statusCode = 204;
+      response.setHeader("cache-control", "no-store");
+      response.end();
+      return;
+    }
+
     if (method === "GET" && path === "/health/live") {
       sendJson(response, 200, { status: "ok", requestId });
       return;
@@ -338,6 +358,10 @@ async function handleRequest(
       if (method === "POST" && photoPurchaseMatch[2]) {
         assertEmptyObject(await readJsonBody(request, bodyLimit), "photo purchase operation"); requireIdempotencyKey(request);
         const action = photoPurchaseMatch[2];
+        const webhook = options.clientIntegrations?.elmPayWebhook;
+        if (action === "checkout" && webhook && actor.tenantId !== webhook.tenantId) {
+          throw new DomainError("EXTERNAL_ADAPTER_UNAVAILABLE", "ElmPay checkout is not configured for this tenant");
+        }
         const data = action === "checkout" ? await purchase.checkout(actor, id) : action === "confirm" ? await purchase.confirm(actor, id) : await purchase.fulfill(actor, id);
         sendJson(response, 200, { data, requestId }); return;
       }
@@ -436,8 +460,10 @@ async function handleRequest(
       // state are deliberately not accepted from the client. The broker resolves
       // all of them from its trusted checkout and identity stores.
       assertExactKeys(body, ["checkoutId"], "request body");
+      const checkoutId = requestIdentifier(body.checkoutId, "checkoutId");
+      if (checkoutId.startsWith("photo-")) await photoPurchases(options).assertWechatCheckout({ ...context, purpose: "age_transformation" }, checkoutId);
       const data = await platform.createPayment(context, {
-        checkoutId: requestIdentifier(body.checkoutId, "checkoutId"),
+        checkoutId,
         idempotencyKey: requireIdempotencyKey(request),
       });
       if (String(body.checkoutId).startsWith("photo-")) await photoPurchases(options).assertIntent({ ...context, purpose: "age_transformation" }, body.checkoutId as string, data);
@@ -1246,7 +1272,8 @@ function photoPurchases(options: ApiServerOptions): PhotoPurchaseService {
   const payments = platform?.preparePhotoCheckout ? {
     preparePhotoCheckout: platform.preparePhotoCheckout.bind(platform), getPayment: platform.getPayment.bind(platform),
   } : undefined;
-  return new PhotoPurchaseService(options.runtime, options.capabilityRegistry, options.timelineArtifacts, payments);
+  return new PhotoPurchaseService(options.runtime, options.capabilityRegistry, options.timelineArtifacts, payments,
+    options.clientIntegrations?.elmPayPhotoPayments, options.clientIntegrations?.requireElmPayPhotoCheckout);
 }
 
 function requireOperatorGeneration(actor: ActorContext): void {

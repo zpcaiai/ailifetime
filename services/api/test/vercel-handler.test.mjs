@@ -4,7 +4,39 @@ import { createServer } from 'node:http';
 import { once } from 'node:events';
 import { readFile,stat,access } from 'node:fs/promises';
 import { dirname } from 'node:path';
-import { createVercelHandler,materializeVercelConfiguration } from '../dist/vercel-handler.js';
+import { generateKeyPairSync } from 'node:crypto';
+import { signConsentPolicyCatalog } from '@ltm/core';
+import { createVercelHandler,materializeVercelConfiguration,loadVercelStartupConfiguration,vercelRuntimeEnvironment } from '../dist/vercel-handler.js';
+
+test('startup configuration forwards diagnostics in both profiles while preview isolation still precedes loading', () => {
+  const configured = {
+    VERCEL_ENV: 'preview', LTM_VERCEL_PREVIEW_PROFILE: 'staging', LTM_AUTH_MODE: 'oidc',
+    DATABASE_URL: 'postgresql://prod:fixture@db.example.test/prod?sslmode=verify-full',
+    LTM_MINIAPP_PREVIEW_DATABASE_URL: 'postgresql://preview:fixture@db.example.test/preview?sslmode=verify-full',
+    LTM_MINIAPP_PREVIEW_PHOTO_S3_ENDPOINT: 'https://preview-objects.example.test',
+    LTM_MINIAPP_PREVIEW_PHOTO_S3_REGION: 'ap-southeast-1',
+    LTM_MINIAPP_PREVIEW_PHOTO_S3_BUCKET: 'preview',
+    LTM_MINIAPP_PREVIEW_PHOTO_S3_ACCESS_KEY_ID: 'fixture',
+    LTM_MINIAPP_PREVIEW_PHOTO_S3_SECRET_ACCESS_KEY: 'fixture',
+    LTM_WECHAT_IDENTITY_BROKER_URL: 'https://identity.example.test',
+    LTM_WECHAT_PLATFORM_BROKER_URL: 'https://platform.example.test',
+    LTM_UPLOAD_BROKER_URL: 'https://upload.example.test',
+    LTM_EVIDENCE_PRIVATE_KEY: 'forbidden-fixture',
+  };
+  for (const VERCEL_ENV of ['preview', 'production']) {
+    const original = { ...configured, VERCEL_ENV }, stages = [];
+    const env = vercelRuntimeEnvironment(original);
+    assert.throws(() => loadVercelStartupConfiguration(env, process.cwd(), original,
+      undefined, stage => stages.push(stage)), /forbidden in the API verifier/);
+    assert.deepEqual(stages, ['evidence_trust']);
+    assert.equal(env.APP_ENV, VERCEL_ENV === 'preview' ? 'staging' : 'production');
+  }
+  const stages = [], env = vercelRuntimeEnvironment(configured);
+  env.DATABASE_URL = configured.DATABASE_URL;
+  assert.throws(() => loadVercelStartupConfiguration(env, process.cwd(), configured,
+    undefined, stage => stages.push(stage)), /STAGING_PREVIEW_CONFIGURATION_INVALID/);
+  assert.deepEqual(stages, []);
+});
 
 test('Vercel materializes exact bounded documents and credentials into owner-only files and removes them on close',async()=>{
  const env={LTM_UPLOAD_BROKER_TOKEN:'synthetic-broker',LTM_PHOTO_SCORER_TOKEN:'synthetic-scorer',
@@ -46,4 +78,84 @@ test('Vercel HTTP entry exposes actual liveness/catalog while missing production
   assert.equal((await fetch(base+'/internal/media-cleanup?limit=100',{headers:{authorization:'Bearer '+secret}})).status,400);
   assert.equal((await fetch(base+'/internal/media-cleanup',{headers:{authorization:'Bearer '+secret}})).status,503);
  }finally{await new Promise(r=>server.close(r));await app.close();}
+});
+
+test('Vercel logs the actual failed startup gate once and keeps the HTTP response generic', async t => {
+  const warning = t.mock.method(console, 'warn', () => {});
+  const marker = 'PRIVATE_VALUE_DO_NOT_LOG';
+  const { publicKey, privateKey } = generateKeyPairSync('ed25519');
+  const publicKeyPem = publicKey.export({ type: 'spki', format: 'pem' }).toString();
+  const issuedAt = new Date(Date.now() - 60_000).toISOString();
+  const expiresAt = new Date(Date.now() + 60_000 * 60).toISOString();
+  const catalog = signConsentPolicyCatalog({
+    schemaVersion: 'ltm.consent-policy-catalog.v1', catalogId: 'local-gate-test',
+    issuer: 'privacy-test-authority', environment: 'production', algorithm: 'Ed25519',
+    keyId: 'local-policy-key', issuedAt, expiresAt,
+    policies: [{
+      policyVersion: 'local-policy-v1', purpose: 'product_operation', locale: 'zh-CN',
+      jurisdictions: ['CN'], resourceKinds: ['record'], allowedActions: ['read'],
+      grantorCapacities: ['self'], minorApplicability: 'adult', disclosureSha256: 'd'.repeat(64),
+      effectiveFrom: issuedAt, effectiveUntil: expiresAt, maxConsentLifetimeSeconds: 3600,
+    }],
+  }, privateKey.export({ type: 'pkcs8', format: 'pem' }).toString());
+  const env = {
+    LTM_AUTH_MODE: 'oidc', LTM_OIDC_ISSUER: 'https://oidc.example.test',
+    LTM_OIDC_AUDIENCE: 'gate-test', LTM_OIDC_JWKS_URL: 'https://oidc.example.test/jwks',
+    LTM_METRICS_TOKEN_SHA256: 'a'.repeat(64),
+    LTM_EVIDENCE_TRUST_KEYS_JSON: JSON.stringify([{
+      issuer: 'evidence-test-authority', provider: 'test-provider', keyId: 'local-evidence-key',
+      algorithm: 'Ed25519', publicKeyPem, allowedScopes: ['local-test'],
+      allowedEnvironments: ['production'],
+    }]),
+    LTM_WECHAT_IDENTITY_BROKER_URL: 'https://identity.example.test',
+    LTM_WECHAT_IDENTITY_TOKEN: marker,
+    LTM_WECHAT_PLATFORM_BROKER_URL: 'https://platform.example.test',
+    LTM_WECHAT_PLATFORM_BROKER_TOKEN: marker,
+    LTM_WECHAT_CUSTOMER_SERVICE_ALLOWED_ORIGINS: 'https://service.example.test',
+    LTM_UPLOAD_BROKER_URL: 'https://upload.example.test',
+    LTM_UPLOAD_BROKER_TOKEN: marker,
+    LTM_CONSENT_POLICY_CATALOG_JSON: JSON.stringify({ ...catalog, catalogId: 'modified-after-signing' }),
+    LTM_CONSENT_POLICY_TRUST_KEYS_JSON: JSON.stringify([{
+      keyId: catalog.keyId, issuer: catalog.issuer, algorithm: 'Ed25519', publicKeyPem,
+      allowedEnvironments: ['production'], notBefore: issuedAt, notAfter: expiresAt,
+    }]),
+    LTM_CONSENT_POLICY_JURISDICTION: 'CN', LTM_CONSENT_POLICY_LOCALE: 'zh-CN',
+  };
+  const cases = [
+    ['invalid evidence', 'evidence_trust', { LTM_EVIDENCE_TRUST_KEYS_JSON: marker }],
+    ['invalid privacy signature', 'privacy_signature', {}],
+    ['malformed privacy document', 'privacy_signature', { LTM_CONSENT_POLICY_CATALOG_JSON: marker }],
+    ['missing platform configuration', 'wechat_platform', { LTM_WECHAT_PLATFORM_BROKER_URL: undefined }],
+    ['invalid platform origin', 'wechat_platform', { LTM_WECHAT_PLATFORM_BROKER_URL: 'https://example.test/' + marker }],
+    ['missing upload configuration', 'upload', { LTM_UPLOAD_BROKER_URL: undefined }],
+    ['invalid upload origin', 'upload', { LTM_UPLOAD_BROKER_URL: 'https://example.test/' + marker }],
+    ['ambiguous upload credential', 'upload', { LTM_UPLOAD_BROKER_TOKEN_FILE: '/private/' + marker }],
+    ['invalid managed ElmPay configuration', 'elmpay_credentials', { LTM_ELMPAY_CREDENTIALS_SECRET_ARN: marker }],
+    ['incomplete ElmPay payment configuration', 'elmpay_credentials', { LTM_ELMPAY_API_ORIGIN: 'https://payments.example.test' }],
+    ['missing general auth configuration', 'api_configuration', { LTM_AUTH_MODE: undefined }],
+  ];
+  for (const [name, stage, overrides] of cases) await t.test(name, async () => {
+    warning.mock.resetCalls();
+    const app = createVercelHandler({ ...env, ...overrides }, process.cwd());
+    const server = createServer((req, res) => void app.handler(req, res));
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    const base = 'http://127.0.0.1:' + server.address().port;
+    try {
+      const responses = await Promise.all(['/health/ready', '/v1/session', '/health/ready'].map(path =>
+        fetch(base + path, { headers: { Authorization: 'Bearer ' + marker } })));
+      for (const response of responses) {
+        assert.equal(response.status, 503);
+        assert.equal(response.headers.get('cache-control'), 'private, no-store');
+        assert.deepEqual(await response.json(), { error: { code: 'BACKEND_NOT_CONFIGURED' }, status: 'not_ready' });
+      }
+      assert.equal(warning.mock.callCount(), 1);
+      const [message] = warning.mock.calls[0].arguments;
+      assert.deepEqual(JSON.parse(message), { event: 'backend_gate_failed', phase: 'startup', stage });
+      assert.ok(!message.includes(marker));
+    } finally {
+      await new Promise(resolve => server.close(resolve));
+      await app.close();
+    }
+  });
 });

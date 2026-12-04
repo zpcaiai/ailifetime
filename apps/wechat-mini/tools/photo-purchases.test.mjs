@@ -6,10 +6,10 @@ import { PHOTO_PRODUCTS } from '../../../services/api/dist/photo-catalog.js';
 import { WARDROBE_SERIES, WARDROBE_STYLES } from '../../../packages/capabilities/dist/wardrobe-plan.js';
 const id='photo-'+'a'.repeat(64),scope='b'.repeat(64);
 function purchase(overrides={}){return{schemaVersion:'ltm.photo-purchase.v1',purchaseId:id,sku:'selected-age',title:'停在某一岁',priceVersion:'photo-retail-cny.v1',amountMinor:590,currency:'CNY',expectedCount:1,seriesId:null,seriesTitle:null,scopeSha256:scope,checkout:null,paymentState:'pending',commandId:null,state:'awaiting_payment',readyCount:0,items:[{itemId:'age-37',targetAge:37,status:'awaiting_payment',attempts:0,canRetry:false,commandId:null,downloadPath:null}],...overrides};}
-function client({confirmStates=['paid'],modal=true,intentAmount=590,afterRequest=()=>{},active=()=>true,orderPage=null}={}){
+function client({confirmStates=['paid'],modal=true,intentAmount=590,afterRequest=()=>{},active=()=>true,orderPage=null,checkoutProvider}={}){
  const calls=[];let native=0,sequence=0,current={actorId:'user',tenantId:'tenant'},confirmed=0;
  const wx={showModal:input=>input.success({confirm:modal}),requestPayment:input=>{native++;input.success();}};
- const checkout={schemaVersion:'ltm.photo-checkout.v1',checkoutId:id,orderId:'merchant-order-12345678',amountMinor:590,currency:'CNY',scopeSha256:scope};
+ const checkout={schemaVersion:'ltm.photo-checkout.v1',checkoutId:id,orderId:'merchant-order-12345678',amountMinor:590,currency:'CNY',scopeSha256:scope,...(checkoutProvider===undefined?{}:{provider:checkoutProvider})};
  const api={idempotencyKey:prefix=>prefix+'-'+(++sequence),requestForPurpose:async(path,purpose,options)=>{
    calls.push({path,purpose,options});afterRequest(path,current);
    if(orderPage && path.startsWith('/v1/photo-purchases') && options.method==='GET')return{data:orderPage};
@@ -51,6 +51,25 @@ test('all24 wardrobe series validate nine-look1990 quotes and refuse unsafe IDs 
 });
 test('an already-paid merchant order resumes without another native payment',async()=>{
  const f=client();const result=await f.p.execute(purchase(),f.options);assert.equal(result.commandId,'generation-1');assert.equal(f.native,0);assert.equal(f.calls.filter(c=>c.path.endsWith('/fulfill')).length,1);
+});
+test('pending ElmPay checkout preserves the order without calling another merchant payment channel',async()=>{
+ const f=client({checkoutProvider:'elmpay',confirmStates:['pending']});
+ await assert.rejects(f.p.execute(purchase(),f.options),/ELMPAY_CHECKOUT_CHANNEL_UNAVAILABLE/);
+ assert.equal(f.native,0);
+ assert.equal(f.calls.filter(c=>c.path==='/v1/wechat/payments').length,0);
+ assert.equal(f.calls.filter(c=>c.path.endsWith('/fulfill')).length,0);
+ const saved=await f.p.get(id);assert.equal(saved.purchaseId,id);assert.equal(saved.checkout.provider,'elmpay');
+ assert.match(f.p.errorText(new Error('ELMPAY_CHECKOUT_CHANNEL_UNAVAILABLE')),/ElmPay/);
+ assert.match(f.p.errorText(new Error('ELMPAY_CHECKOUT_CHANNEL_UNAVAILABLE')),/我的订单/);
+});
+test('server-confirmed ElmPay payment resumes generation without entering any payment channel',async()=>{
+ const f=client({checkoutProvider:'elmpay',confirmStates:['paid']});
+ assert.equal((await f.p.execute(purchase(),f.options)).commandId,'generation-1');
+ assert.equal(f.native,0);assert.equal(f.calls.filter(c=>c.path==='/v1/wechat/payments').length,0);
+ assert.equal(f.calls.filter(c=>c.path.endsWith('/fulfill')).length,1);
+ const unknown=client({checkoutProvider:'unknown',confirmStates:['pending']});
+ await assert.rejects(unknown.p.execute(purchase(),unknown.options),/PHOTO_CHECKOUT_CHANGED/);
+ assert.equal(unknown.native,0);assert.equal(unknown.calls.filter(c=>c.path==='/v1/wechat/payments').length,0);
 });
 test('all four v3 mini quotes bind price/count/resolution and reject changed tier or30day retention',async()=>{
  const f=client();

@@ -6,6 +6,7 @@ import { WardrobeService, wardrobeCommandId } from "./wardrobe.js";
 import { TimelineDeliveryService } from "./timeline-delivery.js";
 import type { TimelineArtifactReader } from "./timeline-artifacts.js";
 import type { WechatPaymentProjection } from "./wechat-platform.js";
+import type { ElmPayPhotoPayments } from "./elmpay-photo-payments.js";
 
 export const PHOTO_PURCHASE_COLLECTION = "commerce.photo-purchases";
 export const PHOTO_COMMAND_BINDING_COLLECTION = "commerce.photo-command-bindings";
@@ -32,7 +33,9 @@ function selectOppositeStyles(scope: JsonObject, selected: unknown): JsonObject 
 
 export class PhotoPurchaseService {
   constructor(private readonly runtime: LifeTimeMachineRuntimePort, private readonly registry: CapabilityRegistry,
-    private readonly artifacts?: TimelineArtifactReader, private readonly payments?: PhotoPurchasePayments) {}
+    private readonly artifacts?: TimelineArtifactReader, private readonly payments?: PhotoPurchasePayments,
+    private readonly elmPay?: Pick<ElmPayPhotoPayments, "preparePhotoCheckout" | "getPayment">,
+    private readonly requireElmPay = false) {}
 
   async create(actor: ActorContext, input: Record<string, unknown>, key: string) {
     let scope: JsonObject, request: JsonObject;
@@ -140,9 +143,10 @@ export class PhotoPurchaseService {
   async checkout(actor: ActorContext, id: string) {
     const record = await this.load(actor, id), scope = record.data.scope as JsonObject;
     await this.bindCommands(actor, record);
-    if (!this.payments) throw new DomainError("EXTERNAL_ADAPTER_UNAVAILABLE", "photo checkout is not configured");
     if (record.data.checkout === null) {
-      const result = await this.payments.preparePhotoCheckout({ ...actor, purpose: "commerce" }, { purchaseId: id, sku: scope.sku as string,
+      const payments = this.elmPay ?? (this.requireElmPay ? undefined : this.payments);
+      if (!payments) throw new DomainError("EXTERNAL_ADAPTER_UNAVAILABLE", "photo checkout is not configured");
+      const result = await payments.preparePhotoCheckout({ ...actor, purpose: "commerce" }, { purchaseId: id, sku: scope.sku as string,
         priceVersion: scope.priceVersion as string, amountMinor: scope.amountMinor as number, currency: "CNY", scopeSha256: record.data.scopeSha256 as string, imageCount: scope.imageCount as number, idempotencyKey: `photo-checkout:${id}` });
       if (result.schemaVersion !== "ltm.photo-checkout.v1" || result.checkoutId !== id || !identifier(result.orderId) || result.amountMinor !== scope.amountMinor || result.currency !== "CNY" || result.scopeSha256 !== record.data.scopeSha256) throw new DomainError("DEPENDENCY_UNAVAILABLE", "merchant checkout changed the purchased scope or amount");
       await this.change(actor, id, "checkout", data => {
@@ -153,25 +157,80 @@ export class PhotoPurchaseService {
     return this.get(actor, id);
   }
 
+  async assertWechatCheckout(actor: ActorContext, id: string) {
+    const checkout = (await this.load(actor, id)).data.checkout as JsonObject | null;
+    if (!checkout || checkout.provider === "elmpay") throw new DomainError("VERSION_CONFLICT", "photo purchase does not have a WeChat merchant checkout");
+  }
+
   async assertIntent(actor: ActorContext, checkoutId: string, intent: { orderId: string; amountMinor: number; currency: string }) {
     const record = await this.load(actor, checkoutId), checkout = record.data.checkout as JsonObject | null, scope = record.data.scope as JsonObject;
     if (!checkout || intent.orderId !== checkout.orderId || intent.amountMinor !== scope.amountMinor || intent.currency !== scope.currency) throw new DomainError("DEPENDENCY_UNAVAILABLE", "payment intent differs from the purchased bundle");
   }
 
+  async confirmElmPayCapture(tenantId: string, payment: WechatPaymentProjection, requestId: string): Promise<void> {
+    const id = payment.checkoutId;
+    if (!/^photo-[a-f0-9]{64}$/.test(id)) throw new DomainError("VALIDATION_FAILED", "invalid ElmPay purchase reference");
+    const lookup: ActorContext = { actorId: "elmpay-webhook", tenantId, requestId, purpose: "age_transformation",
+      roles: ["service_account"], permissions: ["record:read"] };
+    const record = await this.runtime.getRecord(lookup, PHOTO_PURCHASE_COLLECTION, id);
+    const checkout = record.data.checkout as JsonObject | null;
+    const scope = record.data.scope as JsonObject;
+    if (record.data.kind !== "photo_purchase.v1" || !record.ownerActorId || !checkout || checkout.provider !== "elmpay" ||
+        checkout.checkoutId !== id || checkout.orderId !== payment.orderId ||
+        scope.amountMinor !== payment.amountMinor || scope.currency !== payment.currency ||
+        checkout.scopeSha256 !== record.data.scopeSha256 || record.data.scopeSha256 !== digest([scope, record.data.request])) {
+      throw new DomainError("DEPENDENCY_UNAVAILABLE", "ElmPay capture does not match the stored purchase");
+    }
+    // The purchase binds the owner's requested work. Re-enter as that owner
+    // with baseline permissions so current ownership and consent checks still run.
+    const owner: ActorContext = { actorId: record.ownerActorId, tenantId, requestId, purpose: lookup.purpose, roles: ["consumer"] };
+    const confirmed = await this.recordElmPayPayment(owner, id, payment);
+    if (confirmed.data.paymentState === "pending") throw new DomainError("DEPENDENCY_UNAVAILABLE", "ElmPay capture is not settled in full");
+    if (confirmed.data.paymentState === "paid" && confirmed.data.paymentProof) await this.fulfillPaid(owner, confirmed);
+  }
+
   private async refreshPayment(actor: ActorContext, id: string) {
     const record = await this.load(actor, id), checkout = record.data.checkout as JsonObject | null, scope = record.data.scope as JsonObject;
-    if (!this.payments || !checkout) throw new DomainError("EXTERNAL_ADAPTER_UNAVAILABLE", "photo purchase has no prepared merchant checkout");
-    const payment = await this.payments.getPayment({ ...actor, purpose: "commerce" }, { orderId: checkout.orderId as string, requestId: actor.requestId });
+    const isElmPay = checkout?.provider === "elmpay";
+    const payments = isElmPay ? this.elmPay : this.payments;
+    if (!payments || !checkout) throw new DomainError("EXTERNAL_ADAPTER_UNAVAILABLE", "photo purchase has no configured merchant checkout");
+    const payment = await payments.getPayment({ ...actor, purpose: "commerce" }, {
+      orderId: checkout.orderId as string, requestId: actor.requestId, checkoutId: id, amountMinor: scope.amountMinor as number,
+    });
     if (payment.schemaVersion !== "ltm.wechat.payment-projection.v1" || payment.checkoutId !== id || payment.orderId !== checkout.orderId || payment.amountMinor !== scope.amountMinor || payment.currency !== scope.currency) throw new DomainError("DEPENDENCY_UNAVAILABLE", "verified payment does not match purchase");
     if (!["pending", "paid", "closed", "refunded", "failed"].includes(payment.state)) throw new DomainError("DEPENDENCY_UNAVAILABLE", "unknown verified payment state");
+    if (isElmPay) return this.recordElmPayPayment(actor, id, payment);
     await this.change(actor, id, "payment-state", data => data.paymentState === payment.state ? null : { ...data, paymentState: payment.state });
     if (payment.state !== "paid") return this.load(actor, id);
     if (!identifier(payment.providerTransactionReference)) throw new DomainError("DEPENDENCY_UNAVAILABLE", "paid projection has no trusted provider transaction reference");
     return this.change(actor, id, "paid", data => data.paymentProof === null ? { ...data, paymentProof: json({ orderId: payment.orderId, reference: payment.providerTransactionReference, updatedAt: payment.updatedAt }) } : null);
   }
 
+  private recordElmPayPayment(actor: ActorContext, id: string, payment: WechatPaymentProjection) {
+    const reference = payment.providerTransactionReference;
+    if (!Number.isSafeInteger(payment.version) || payment.version < 0 || (payment.state === "paid" && reference !== payment.orderId)) {
+      throw new DomainError("DEPENDENCY_UNAVAILABLE", "ElmPay payment proof is invalid");
+    }
+    return this.change(actor, id, "elmpay-payment", data => {
+      const version = data.elmPayPaymentVersion;
+      if ((data.paymentState === "refunded" && payment.state !== "refunded") ||
+          (typeof version === "number" && (payment.version < version ||
+          (payment.version === version && data.paymentState !== payment.state)))) {
+        throw new DomainError("DEPENDENCY_UNAVAILABLE", "ElmPay payment projection is stale or conflicts with recorded state");
+      }
+      if (payment.version === version) return null;
+      return { ...data, elmPayPaymentVersion: payment.version, paymentState: payment.state,
+        paymentProof: payment.state === "paid"
+          ? json({ orderId: payment.orderId, reference, updatedAt: payment.updatedAt })
+          : null };
+    });
+  }
+
   async confirm(actor: ActorContext, id: string) {
-    await this.refreshPayment(actor, id);
+    const record = await this.refreshPayment(actor, id);
+    if ((record.data.checkout as JsonObject).provider === "elmpay" && record.data.paymentState === "paid" && record.data.paymentProof) {
+      return this.fulfillPaid(actor, record);
+    }
     return this.get(actor, id);
   }
 
@@ -182,11 +241,16 @@ export class PhotoPurchaseService {
   }
 
   async fulfill(actor: ActorContext, id: string) {
-    const record = await this.paid(actor, id), scope = record.data.scope as JsonObject, request = record.data.request as JsonObject;
+    return this.fulfillPaid(actor, await this.paid(actor, id));
+  }
+
+  private async fulfillPaid(actor: ActorContext, record: RecordEnvelope) {
+    const id = record.id, scope = record.data.scope as JsonObject, request = record.data.request as JsonObject;
     await this.bindCommands(actor, record);
     const keys = scope.sku === "wardrobe-series" ? scope.styleIds as string[] : ["age"];
     for (const item of keys) {
       const current = await this.load(actor, id);
+      if (current.data.paymentState !== "paid" || !current.data.paymentProof) throw new DomainError("VERSION_CONFLICT", "payment is no longer confirmed");
       if ((current.data.commands as JsonObject)[item]) continue;
       let commandId: string;
       if (scope.sku === "wardrobe-series") {

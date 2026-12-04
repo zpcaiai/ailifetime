@@ -47,7 +47,7 @@ function validate(value, expected) {
   } else if (value.selectedStyleIds !== undefined) throw new Error("PHOTO_PURCHASE_SCOPE_CHANGED");
   if (expected && (JSON.stringify(value.oppositeSelf === undefined ? null : require("../policies/opposite-self").parse(value.oppositeSelf)) !== JSON.stringify(expected.oppositeSelf === undefined ? null : require("../policies/opposite-self").parse(expected.oppositeSelf)) ||
       JSON.stringify(value.selectedStyleIds ?? null) !== JSON.stringify(expected.selectedStyleIds ?? null))) throw new Error("PHOTO_PURCHASE_SCOPE_CHANGED");
-  if (value.checkout && (value.checkout.checkoutId !== value.purchaseId || value.checkout.amountMinor !== value.amountMinor || value.checkout.currency !== value.currency || value.checkout.scopeSha256 !== value.scopeSha256)) throw new Error("PHOTO_CHECKOUT_CHANGED");
+  if (value.checkout && (value.checkout.checkoutId !== value.purchaseId || value.checkout.amountMinor !== value.amountMinor || value.checkout.currency !== value.currency || value.checkout.scopeSha256 !== value.scopeSha256 || (value.checkout.provider !== undefined && value.checkout.provider !== "elmpay"))) throw new Error("PHOTO_CHECKOUT_CHANGED");
   if (expected && ["purchaseId","sku","amountMinor","currency","priceVersion","catalogVersion","expectedCount","scopeSha256","seriesId","imageQuality","imageWidth","imageHeight","retentionDays"].some(key => value[key] !== expected[key])) throw new Error("PHOTO_PURCHASE_SCOPE_CHANGED");
   return value;
 }
@@ -93,6 +93,7 @@ async function execute(value, options = {}) {
     }
     current();let purchase = await operation(expected, "checkout");current();purchase = await operation(purchase, "confirm");current();
     if (purchase.paymentState === "pending") {
+      if (purchase.checkout && purchase.checkout.provider === "elmpay") throw new Error("ELMPAY_CHECKOUT_CHANNEL_UNAVAILABLE");
       await commerce.requestPayment({ checkoutId: purchase.purchaseId }, intent => {
         current();if (intent.amountMinor !== expected.amountMinor || intent.currency !== expected.currency) throw new Error("PHOTO_PAYMENT_AMOUNT_CHANGED");
       });
@@ -114,6 +115,7 @@ async function retry(id, itemId, attempt) {
 }
 function errorText(error) {
   const code = error && error.message || "";
+  if (code === "ELMPAY_CHECKOUT_CHANNEL_UNAVAILABLE") return "ElmPay 收银台尚未开通，订单已保留，请到「我的订单」稍后继续；不会切换支付渠道。";
   if (code === "PAYMENT_USER_CANCELLED") return "已取消付款，订单会保留，可以稍后继续。";
   if (code === "PHOTO_PAYMENT_CONFIRMATION_PENDING" || code === "PHOTO_BACKGROUND_RECOVERY_REQUIRED") return "订单已保留，请到「我的订单」核对并继续，避免重复付款。";
   if (/PHOTO_.*CHANGED|PHOTO_.*INVALID/.test(code)) return "订单金额或照片范围未通过核对，请刷新后重试。";

@@ -2,7 +2,7 @@
   "$schema": "https://openapi.vercel.sh/vercel.json",
   "version": 2,
   "regions": ["sin1"],
-  "functions": { "api/index.mjs": { "maxDuration": 300 } },
+  "functions": { "api/index.mjs": { "maxDuration": 300, "installCommand": "pnpm install --frozen-lockfile --ignore-scripts" } },
   "rewrites": [{ "source": "/(.*)", "destination": "/api/index" }],
   "crons": [{ "path": "/internal/media-cleanup", "schedule": "15 11 * * *" }]
 }
