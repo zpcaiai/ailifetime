@@ -391,7 +391,8 @@ def run_acceptance_gates(repo: Path, record: dict, batch_id: str) -> dict[str, A
             )
             environment_sha256 = sha256_bytes(canonical_json_bytes(environment))
             timeout_seconds = int(record.get("acceptance_timeout_seconds", 900))
-            for index, (spec, executable) in enumerate(zip(specs, executable_records, strict=True)):
+            for index, spec in enumerate(specs):
+                executable = executable_records[index]
                 argv = list(spec["argv"])
                 actual_argv = [str(executable["resolved_path"]), *argv[1:]]
                 command_started = datetime.now(timezone.utc)
