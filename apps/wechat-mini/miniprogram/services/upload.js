@@ -53,7 +53,8 @@ async function resumableUpload(file, onProgress, signal = { cancelled: false }) 
   // Native photos fit one final S3 part. A partial offset cannot represent a
   // previously accepted non-final part under the server's five-MiB minimum.
   if (!created || typeof created.uploadId !== "string" || !IDENTIFIER.test(created.uploadId) ||
-      (created.nextOffset !== 0 && created.nextOffset !== file.size)) throw new Error("UPLOAD_SESSION_INVALID");
+      (created.nextOffset !== 0 && created.nextOffset !== file.size) ||
+      !Number.isSafeInteger(created.chunkBytes) || created.chunkBytes < file.size) throw new Error("UPLOAD_SESSION_INVALID");
   let offset = created.nextOffset;
   const filesystem = wx.getFileSystemManager();
   while (offset < file.size) {
