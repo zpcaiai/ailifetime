@@ -37,8 +37,8 @@ async function fixture(t) {
   const filesystem = {
     readdirSync(path) {
       if (state.verifying) {
-        if (state.mode === 'scan-throw') throw Error('synthetic-directory-denied');
-        if (state.mode === 'scan-object') return {};
+        if (state.mode === 'scan-throw' || state.mode === 'deleted-scan-throw') throw Error('synthetic-directory-denied');
+        if (state.mode === 'scan-object' || state.mode === 'deleted-scan-object') return {};
         if (state.mode === 'scan-oversized') return Array(10001).fill('unrelated');
         if (state.mode === 'scan-nonstring') return [null];
         if (state.mode === 'scan-long-name') return ['x'.repeat(257)];
@@ -50,7 +50,10 @@ async function fixture(t) {
       if (state.mode === 'unlink-throw') throw Error('synthetic-unlink-throw');
       if (state.mode === 'unlink-fail') { input.fail({}); return; }
       state.verifying = true;
-      if (state.mode === 'ok') fs.unlinkSync(input.filePath);
+      if (state.mode === 'ok' || state.mode.startsWith('deleted-')) {
+        try { fs.unlinkSync(input.filePath); }
+        catch (error) { input.fail(error); return; }
+      }
       input.success();
     },
     stat: input => input.success({ stats: fs.statSync(input.path) }),
@@ -111,3 +114,15 @@ test('WeChat confirmed deletion is idempotent and cannot unlink an unrelated sou
   assert.equal(await f.media.clearAll(), true); await f.media.save(f.node);
   assert.equal(f.saved.length, 1); assert.deepEqual(f.owned(), []); f.unchanged();
 });
+for (const mode of ['deleted-scan-throw', 'deleted-scan-object']) {
+  test(`WeChat ${mode} can reconcile a confirmed missing file after directory reads recover`, async t => {
+    const f = await fixture(t), path = await f.media.download(f.node); f.state.mode = mode;
+    assert.equal(await f.media.remove(path), false); assert.equal(fs.existsSync(path), false);
+    await assert.rejects(f.media.download(f.node), /TIMELINE_PRIVATE_CLEANUP_FAILED/);
+    assert.equal(f.requests.length, 1);
+    f.state.mode = 'ok'; assert.equal(await f.media.clearAll(), true);
+    assert.equal(await f.media.remove(path), false);
+    const next = await f.media.download(f.node); assert.equal(f.requests.length, 2);
+    assert.equal(await f.media.remove(next), true); assert.deepEqual(f.owned(), []); f.unchanged();
+  });
+}
