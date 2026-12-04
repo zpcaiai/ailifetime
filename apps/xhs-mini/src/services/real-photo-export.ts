@@ -8,10 +8,10 @@ type Call<Options, Result> = (options: Options & {
 
 interface ExportFileSystem {
   mkdirSync: (path: string) => void;
-  rmdirSync: (path: string) => void;
+  rmdirSync: (path: string) => unknown;
   readdirSync: (path: string) => string[];
   readFileSync: (path: string, encoding: 'utf8') => string;
-  unlinkSync: (path: string) => void;
+  unlinkSync: (path: string) => unknown;
   writeFileSync: (path: string, data: ArrayBuffer | string) => void;
   getFileInfo: Call<{ filePath: string; digestAlgorithm: 'sha256' }, { size: number; digest: string }>;
 }
@@ -37,10 +37,31 @@ function platform() {
 function clean(fs: ExportFileSystem, directory: string) {
   const entries = fs.readdirSync(directory);
   if (entries.some(name => !['.owner', 'result.jpg', 'result.png'].includes(name))) throw new Error('PHOTO_EXPORT_RECONCILIATION_REQUIRED');
-  for (const name of ['result.jpg', 'result.png', '.owner']) {
-    if (entries.includes(name)) fs.unlinkSync(`${directory}/${name}`);
+  const remove = (name: string) => {
+    if (fs.unlinkSync(`${directory}/${name}`) === false || fs.readdirSync(directory).includes(name)) {
+      throw new Error('PHOTO_EXPORT_DELETE_INCOMPLETE');
+    }
+  };
+  for (const name of ['result.jpg', 'result.png']) {
+    if (entries.includes(name)) remove(name);
   }
-  fs.rmdirSync(directory);
+  const remaining = fs.readdirSync(directory);
+  if (remaining.some(name => name !== '.owner')) throw new Error('PHOTO_EXPORT_RECONCILIATION_REQUIRED');
+  if (remaining.includes('.owner')) remove('.owner');
+  try {
+    const slash = directory.lastIndexOf('/');
+    if (fs.rmdirSync(directory) === false || fs.readdirSync(directory.slice(0, slash)).includes(directory.slice(slash + 1))) {
+      throw new Error('PHOTO_EXPORT_DELETE_INCOMPLETE');
+    }
+  } catch (cause) {
+    // The images are gone, but retain ownership of a directory that could not
+    // be removed. Never overwrite a marker introduced by another writer.
+    if (!fs.readdirSync(directory).includes('.owner')) {
+      fs.writeFileSync(`${directory}/.owner`, OWNER);
+      if (fs.readFileSync(`${directory}/.owner`, 'utf8') !== OWNER) throw new Error('PHOTO_EXPORT_MARKER_RESTORE_FAILED');
+    }
+    throw cause;
+  }
 }
 
 function reconcile(fs: ExportFileSystem, root: string) {
