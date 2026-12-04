@@ -31,9 +31,28 @@ function recoverMarkedFiles() {
 
 function remove(path) {
   if (!files.has(path)) return Promise.resolve(false);
-  return new Promise((resolve) => wx.getFileSystemManager().unlink({ filePath: path,
-    success() { files.delete(path); if (files.size === 0) cleanupBlocked = false; resolve(true); },
-    fail() { cleanupBlocked = true; resolve(false); } }));
+  return new Promise((resolve) => {
+    const failed = () => { cleanupBlocked = true; resolve(false); };
+    try {
+      const filesystem = wx.getFileSystemManager();
+      filesystem.unlink({ filePath: path,
+        success() {
+          try {
+            const slash = path.lastIndexOf('/');
+            const names = filesystem.readdirSync(path.slice(0, slash));
+            if (!Array.isArray(names) || names.length > 10000 ||
+                names.some(name => typeof name !== 'string' || name.length > 256) ||
+                names.includes(path.slice(slash + 1))) {
+              failed(); return;
+            }
+            files.delete(path);
+            if (files.size === 0) cleanupBlocked = false;
+            resolve(true);
+          } catch { failed(); }
+        },
+        fail: failed });
+    } catch { failed(); }
+  });
 }
 async function clearAll() {
   if (clearing) return clearing;
