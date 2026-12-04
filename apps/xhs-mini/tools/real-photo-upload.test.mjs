@@ -9,6 +9,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { runInNewContext } from 'node:vm';
 import './purchase-owner.test.mjs';
+import './captured-headers.test.mjs';
 
 const require = createRequire(new URL('../package.json', import.meta.url));
 const ts = require('typescript');
