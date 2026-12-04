@@ -7,7 +7,7 @@ Page({
   onHide() { this.active = false; this.epoch++; this.consentRun = null; this.setData({busy: false, agreed: false, error: ""}); },
   ownerCurrent(owner) {
     const now = require("../../services/session").get();
-    return Boolean(now && now.actorId === owner.actorId && now.tenantId === owner.tenantId && now.accessToken === owner.accessToken);
+    return Boolean(now && now === owner && now.actorId === owner.actorId && now.tenantId === owner.tenantId && now.accessToken === owner.accessToken);
   },
   onLoad(options = {}) {
     this.epoch++; this.consentRun = null; this.setData({busy: false, agreed: false});
@@ -33,7 +33,7 @@ Page({
     const api = require("../../services/api");
     const wardrobe = this.data.inviteKind === "wardrobe";
     const consentPolicy = wardrobe ? require("../../policies/wardrobe") : require("../../policies/age-transformation");
-    const owner = {actorId: active.actorId, tenantId: active.tenantId, accessToken: active.accessToken};
+    const owner = active;
     const assetId = this.data.assetId, participantId = this.data.participantId, kind = this.data.inviteKind;
     const fingerprint = JSON.stringify([owner.tenantId, owner.actorId, assetId, participantId, kind]);
     if (this._consentFingerprint !== fingerprint) { this.consentId = null; this._consentFingerprint = fingerprint; }
