@@ -1,5 +1,5 @@
 import { lstatSync, realpathSync } from "node:fs";
-import { dirname, isAbsolute, relative, resolve } from "node:path";
+import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { execFileSync } from "node:child_process";
 import { probeApiReadiness, readVerifiedApiConfiguration } from "../tools/configure-api.mjs";
@@ -15,7 +15,9 @@ export function validateReleaseEnvironment(environment = process.env, options = 
   if (typeof keyInput !== "string" || keyInput !== keyInput.trim() || !isAbsolute(keyInput)) throw new Error("PRIVATE_KEY_ABSOLUTE_PATH_REQUIRED");
   const stat = lstatSync(keyInput);
   const privateKeyPath = realpathSync(keyInput);
-  if (!stat.isFile() || stat.isSymbolicLink() || stat.size < 128 || stat.size > 32_768 || (stat.mode & 0o077) !== 0 || !relative(projectRoot, privateKeyPath).startsWith("..")) {
+  const keyRelativePath = relative(projectRoot, privateKeyPath);
+  const outsideProject = keyRelativePath === ".." || keyRelativePath.startsWith(`..${sep}`);
+  if (!stat.isFile() || stat.isSymbolicLink() || stat.size < 128 || stat.size > 32_768 || (stat.mode & 0o077) !== 0 || !outsideProject) {
     throw new Error("PRIVATE_KEY_FILE_UNSAFE");
   }
   const version = environment.LTM_WECHAT_VERSION;
