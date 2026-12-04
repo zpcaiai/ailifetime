@@ -11,7 +11,7 @@ function fixture(stage, reinstall = false) {
   const change = () => { current = session.set(reinstall ? { ...current } : { ...current, actorId: 'other', accessToken: 'synthetic-other-token' }); };
   const transition = name => { calls.push(name); if (stage === name) change(); };
   const wx = { chooseMedia(input) { transition('picker'); input.success({ tempFiles: [{ tempFilePath: original }] }); },
-    getFileSystemManager: () => ({ unlink(input) { removed.push(input.filePath); try { fs.unlinkSync(input.filePath); input.success?.({}); } catch { input.fail?.({}); } } }),
+    getFileSystemManager: () => ({ unlinkSync(filePath) { removed.push(filePath); fs.unlinkSync(filePath); }, unlink(input) { removed.push(input.filePath); try { fs.unlinkSync(input.filePath); input.success?.({}); } catch { input.fail?.({}); } } }),
     navigateTo: input => navigations.push(input.url), removeStorageSync() {} };
   const module = { exports: {} };
   runInNewContext(fs.readFileSync(new URL('../miniprogram/services/session.js', import.meta.url), 'utf8'),
