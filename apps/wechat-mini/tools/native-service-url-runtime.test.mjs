@@ -59,7 +59,8 @@ for(const [name,url]of [['missing',''],['insecure','http://support.product.cn/ch
  ['space',' https://support.product.cn/chat'],['control','https://support.\nproduct.cn/chat'],
  ['backslash','https://support.product.cn\\chat'],['encoded authority','https://%73upport.product.cn/chat']]){
  test('invalid service URL rejects '+name+' before native chat',async()=>{
-  const c=client(),pending=c.messaging.openCustomerService(),rejected=assert.rejects(pending,/CUSTOMER_SERVICE_GRANT_INVALID/);
+  const c=client();assert.throws(()=>c.messaging.validateCustomerServiceGrant(grant(url)),/CUSTOMER_SERVICE_GRANT_INVALID/);
+  const pending=c.messaging.openCustomerService(),rejected=assert.rejects(pending,/CUSTOMER_SERVICE_GRANT_INVALID/);
   c.requests[0].success({statusCode:200,data:{data:grant(url)}});await rejected;assert.equal(c.chat.length,0);
  });
 }
