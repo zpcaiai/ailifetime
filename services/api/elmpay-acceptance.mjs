@@ -8,7 +8,7 @@ import { createInterface } from "node:readline/promises";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 
-const modes = ["local", "ledger", "renew", "rotate", "callback"];
+const modes = ["local", "ready", "ledger", "renew", "rotate", "callback"];
 const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 const digest = value => createHash("sha256").update(value).digest("hex");
 const startedAt = new Date().toISOString();
@@ -63,11 +63,40 @@ function local() {
     summary.fail === 0 && summary.skipped === 0);
 }
 
-async function checkStatus(url, expected, receiptField, options) {
-  const response = await fetch(url, { ...options, redirect: "error", signal: AbortSignal.timeout(10_000) });
+async function checkStatus(url, expected, receiptField, options, redirect = "error") {
+  const response = await fetch(url, { ...options, redirect, signal: AbortSignal.timeout(10_000) });
   observations[receiptField] = response.status;
   await response.body?.cancel();
   requireCondition(response.status === expected);
+}
+
+async function readiness() {
+  phase = "readiness-config";
+  const config = JSON.parse(await privateFile(configPath, 4096));
+  requireCondition(config !== null && typeof config === "object" && !Array.isArray(config) &&
+    Object.keys(config).length === 1 && Object.hasOwn(config, "productionApiOrigin"));
+  const api = origin(config.productionApiOrigin);
+  phase = "production-readiness";
+  // Observe redirects as non-ready HTTP responses; never request their target.
+  await checkStatus(api + "/health/ready", 200, "readinessStatus", { headers: { connection: "close" } }, "manual");
+}
+
+function readinessFailure(error) {
+  if (observations.readinessStatus !== undefined) return "http_status";
+  const categories = new Map([
+    ["ECONNRESET", "connection_reset"], ["ECONNREFUSED", "connection_refused"],
+    ["ENOTFOUND", "dns"], ["EAI_AGAIN", "dns"], ["ETIMEDOUT", "timeout"],
+    ["UND_ERR_CONNECT_TIMEOUT", "timeout"], ["UND_ERR_HEADERS_TIMEOUT", "timeout"],
+    ["DEPTH_ZERO_SELF_SIGNED_CERT", "tls_certificate"], ["SELF_SIGNED_CERT_IN_CHAIN", "tls_certificate"],
+    ["UNABLE_TO_VERIFY_LEAF_SIGNATURE", "tls_certificate"], ["UNABLE_TO_GET_ISSUER_CERT_LOCALLY", "tls_certificate"],
+    ["CERT_HAS_EXPIRED", "tls_certificate"], ["ERR_TLS_CERT_ALTNAME_INVALID", "tls_certificate"],
+  ]);
+  for (let depth = 0; depth < 4 && error; depth++, error = error.cause) {
+    if (error.name === "TimeoutError" || error.name === "AbortError") return "timeout";
+    const category = categories.get(error.code);
+    if (category !== undefined) return category;
+  }
+  return "transport";
 }
 
 function signedHeaders(value, eventId) {
@@ -253,20 +282,25 @@ async function formal() {
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   if (mode === "--help" && !configPath) {
-    process.stdout.write("Usage: node services/api/elmpay-acceptance.mjs local | {ledger|renew|rotate|callback} PRIVATE_CONFIG.json\n");
+    process.stdout.write("Usage: node services/api/elmpay-acceptance.mjs local | {ready|ledger|renew|rotate|callback} PRIVATE_CONFIG.json\n");
   } else {
     let status = "FAIL";
     try {
       requireCondition(modes.includes(mode) && extra.length === 0 && Boolean(configPath) === (mode !== "local"));
       if (mode === "local") local();
+      else if (mode === "ready") await readiness();
       else await formal();
       status = "PASS";
-    } catch {
+    } catch (error) {
+      if (mode === "ready" && phase === "production-readiness") {
+        observations.failureCategory = readinessFailure(error);
+      }
       process.exitCode = 1;
     }
     // Do not serialize errors, order data, JWT claims, endpoint URLs, or secret references.
     process.stdout.write(JSON.stringify({ schema: "ltm.elmpay.acceptance.v1", runId, startedAt,
       finishedAt: new Date().toISOString(), pid: process.pid, mode: modes.includes(mode) ? mode : null,
+      ...(mode === "ready" ? { scope: "READ_ONLY_HTTPS_READINESS", formalOperations: "NOT_RUN" } : {}),
       phase, status, observations }) + "\n");
   }
 }

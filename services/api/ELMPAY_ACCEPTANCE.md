@@ -12,6 +12,16 @@
 node services/api/elmpay-acceptance.mjs local
 ```
 
+商户配置尚未交付时，可独立运行只读 HTTPS 就绪诊断。操作人在工作区外创建自己拥有的 0600 普通文件，内容仅为 `{"productionApiOrigin":"https://ailifetime-private-api.vercel.app"}`，再将其绝对路径赋给 `ELMPAY_READINESS_CONFIG`。相对路径、符号链接、宽松文件权限、HTTP、带凭据／路径／查询／片段的地址及多余配置键均拒绝。
+
+```bash
+node services/api/elmpay-acceptance.mjs ready "$ELMPAY_READINESS_CONFIG"
+```
+
+`ready` 只发送一次无认证的 `GET /health/ready`，使用 `Connection: close` 结束本次探测连接，保持 TLS 验证、10 秒期限且不跟随重定向；它不读取商户凭据、OIDC、AWS Secret 或订单，不查账、不续签、不换证、不投递回调。响应正文、URL、证书内容及原始异常不会写入回执；非 200 记录真实 HTTP 状态，传输异常仅记录封闭类别 `tls_certificate`、`connection_reset`、`connection_refused`、`dns`、`timeout` 或 `transport`。无法确定的 TLS 握手问题保留为 `transport`，不伪装为已定位的服务端故障。
+
+回执明确标记 `scope=READ_ONLY_HTTPS_READINESS`、`formalOperations=NOT_RUN`；只有真实 HTTP200 才退出0，其余退出1。即使此模式通过，也不代表商户、B127、生产变更、真机或出图验收，不能替代下面正式模式的原门禁。`elmpay-readiness.test.mjs` 使用实际子进程和随机端口 HTTPS 验证成功、503／401／重定向、私有文件边界、证书拒绝、连接重置／拒绝和真实超时，原正式模式测试保持不变。
+
 运行正式模式前，发布负责人完成原 B127 和生产变更门禁，商户、AWS、Production 配置通过受控预检，生产 API readiness 实测为 200。管理员在工作区外准备 0600 配置文件，通过环境中的 ELMPAY_ACCEPTANCE_CONFIG 引用其绝对路径。正式执行账户只需读取指定私有文件、指定 AWSCURRENT Secret 和获准支付意图。实际 OIDC、证书信任和 mTLS 校验沿用原服务。
 
 ```json
