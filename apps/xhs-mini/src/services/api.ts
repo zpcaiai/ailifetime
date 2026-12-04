@@ -2994,7 +2994,7 @@ async function requestLive<T>(req: HttpTransportRequest, baseUrl = DEFAULT_API_B
           resolve(res.data as T);
           return;
         }
-        if (res.statusCode === 401 && req.headers.Authorization === `Bearer ${currentAccessToken}`) {
+        if (!isPublic && res.statusCode === 401 && req.headers.Authorization === `Bearer ${currentAccessToken}`) {
           setAccessToken(null);
         }
         reject(new Error(`API_HTTP_${res.statusCode}`));

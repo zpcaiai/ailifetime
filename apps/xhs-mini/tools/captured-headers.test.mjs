@@ -21,6 +21,50 @@ async function fixture(t,purpose){
   {filename:new URL('../src/services/api.ts',import.meta.url).href+'#captured-headers'});
  return{rows,nativeCalls,request:purpose==='privacy_rights'?api.privacyRequestForCurrentSession():api.photoRequestForCurrentSession()};
 }
+
+async function publicResponseFixture(t,privateStatus=200){
+ const rows=[],api={};let enter,release;
+ const ready=new Promise(resolve=>enter=resolve),wait=new Promise(resolve=>release=resolve);
+ const server=createServer(async(req,res)=>{
+  rows.push({path:req.url,authorization:req.headers.authorization});enter();await wait;
+  res.statusCode=req.url==='/v1/session'?privateStatus:401;
+  res.setHeader('content-type','application/json');res.end(JSON.stringify({ok:true}));
+ });
+ server.listen(0,'127.0.0.1');await once(server,'listening');
+ t.after(async()=>{release();server.closeAllConnections();await new Promise(resolve=>server.close(resolve));});
+ const origin='https://api.fixture.product.cn',token='synthetic-original-public-owner';
+ runInNewContext(program+'\nexports.transport = requestLive;\n',{
+  exports:api,Error,currentAccessToken:token,currentSessionGeneration:{},IS_SANDBOX_MODE:false,
+  DEFAULT_API_BASE_URL:origin,getCurrentPlatformChannel:()=> 'mp-xhs',uni:{request(input){
+   assert.ok(input.url.startsWith(origin+'/v1/'));
+   fetch(`http://127.0.0.1:${server.address().port}`+input.url.slice(origin.length),{method:input.method,headers:input.header})
+    .then(async response=>input.success({statusCode:response.status,data:await response.json()}),input.fail);
+  }}},{filename:new URL('../src/services/api.ts',import.meta.url).href+'#captured-headers'});
+ return {api,origin,token,rows,ready,release};
+}
+
+for(const [method,path]of [['GET','/v1/templates'],['GET','/v1/templates/synthetic'],['POST','/v1/guest-sessions'],['POST','/v1/mini-program/sessions']])
+ for(const change of ['none','same','new'])test(`XHS public401 ${path} does not clear login after ${change} installation`,{timeout:15000},async t=>{
+  const f=await publicResponseFixture(t);
+  const pending=f.api.transport({path:f.origin+path,method,headers:{Authorization:'Bearer '+f.token}});
+  await f.ready;
+  const token=change==='new'?'synthetic-replacement-public-owner':f.token;
+  if(change!=='none')f.api.setAccessToken(token);
+  const stillCurrent=f.api.captureSessionContinuity();
+  const rejected=assert.rejects(pending,path==='/v1/mini-program/sessions'&&change!=='none'?/MINI_PROGRAM_SESSION_CHANGED/:/API_HTTP_401/);
+  f.release();await rejected;assert.equal(stillCurrent(),true);
+  assert.equal(f.rows[0].authorization,'Bearer '+f.token);
+  const next=f.api.photoRequestForCurrentSession();await next('/v1/session',{method:'GET'});
+  assert.equal(f.rows[1].authorization,'Bearer '+token);
+ });
+
+for(const reinstall of [false,true])test(`XHS private401 clears only the dispatch owner's session reinstall=${reinstall}`,{timeout:15000},async t=>{
+ const f=await publicResponseFixture(t,401),pending=f.api.photoRequestForCurrentSession()('/v1/session',{method:'GET'});
+ await f.ready;if(reinstall)f.api.setAccessToken(f.token);
+ const stillCurrent=f.api.captureSessionContinuity(),rejected=assert.rejects(pending,reinstall?/MINI_PROGRAM_SESSION_CHANGED/:/API_HTTP_401/);
+ f.release();await rejected;assert.equal(stillCurrent(),reinstall);
+ if(!reinstall)assert.throws(()=>f.api.photoRequestForCurrentSession(),/MINI_PROGRAM_LOGIN_REQUIRED/);
+});
 for(const purpose of ['age_transformation','privacy_rights']){
  for(const name of ['Authorization','authorization','AUTHORIZATION','aUtHoRiZaTiOn','X-Purpose','x-purpose','X-PURPOSE','x-PuRpOsE'])
   test(`XHS ${purpose} strips caller ${name} and keeps one fixed identity on actual HTTP`,async t=>{
