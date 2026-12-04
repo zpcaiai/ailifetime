@@ -26,6 +26,8 @@ coverage/
 playwright-report/
 evidence/**/runtime/private/
 .ai-life-time-machine/state/*.lock
+# Host/worktree-bound orchestration data; never distribute another checkout's root or claims.
+.ai-life-time-machine/state/miniapp-staging-local.json
 
 # Native album test private state and generated output
 .vercel/
