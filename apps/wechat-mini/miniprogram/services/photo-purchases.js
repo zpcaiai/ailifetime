@@ -50,7 +50,8 @@ function validate(value, expected) {
       JSON.stringify(value.selectedStyleIds ?? null) !== JSON.stringify(expected.selectedStyleIds ?? null))) throw new Error("PHOTO_PURCHASE_SCOPE_CHANGED");
   if (value.checkout && (value.checkout.checkoutId !== value.purchaseId || value.checkout.amountMinor !== value.amountMinor || value.checkout.currency !== value.currency || value.checkout.scopeSha256 !== value.scopeSha256)) throw new Error("PHOTO_CHECKOUT_CHANGED");
   if (expected && ["purchaseId","sku","amountMinor","currency","priceVersion","catalogVersion","expectedCount","scopeSha256","seriesId","imageQuality","imageWidth","imageHeight","retentionDays"].some(key => value[key] !== expected[key])) throw new Error("PHOTO_PURCHASE_SCOPE_CHANGED");
-  if (expected && value.items.some((item,index) => item.itemId !== expected.items[index]?.itemId || item.targetAge !== expected.items[index]?.targetAge)) throw new Error("PHOTO_PURCHASE_SCOPE_CHANGED");
+  if (expected && ((value.sourceRootCommandId ?? null) !== (expected.sourceRootCommandId ?? null) ||
+      value.items.some((item, index) => item.itemId !== expected.items?.[index]?.itemId || item.targetAge !== expected.items?.[index]?.targetAge))) throw new Error("PHOTO_PURCHASE_SCOPE_CHANGED");
   return value;
 }
 async function call(path, data, key) {
