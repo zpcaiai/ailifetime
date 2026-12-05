@@ -37,17 +37,34 @@ export async function runRelease(mode, environment = process.env, dependencies =
   if (!/^[0-9a-f]{40}$/.test(commit) || git(["status", "--porcelain"]) !== "") throw new Error("RELEASE_CHECKOUT_NOT_CLEAN");
   const { apiOrigin, sha256: apiConfigurationSha256 } = readVerifiedApiConfiguration(config.projectRoot, config.appid);
   const apiReadiness = mode === "preview" ? await probeApiReadiness(apiOrigin, dependencies.fetch) : undefined;
-  if (apiReadiness && readVerifiedApiConfiguration(config.projectRoot, config.appid).sha256 !== apiConfigurationSha256) {
-    throw new Error("RELEASE_API_CONFIGURATION_CHANGED");
-  }
+  assertReleaseSource(config, git, commit, apiConfigurationSha256);
   const ci = dependencies.ci ?? (await import("miniprogram-ci")).default;
+  assertReleaseSource(config, git, commit, apiConfigurationSha256);
   const project = new ci.Project({ appid: config.appid, type: "miniProgram", projectPath: config.projectRoot, privateKeyPath: config.privateKeyPath, ignores: ["node_modules/**/*", "dist/**/*", "release/**/*", "tools/**/*"] });
+  assertReleaseSource(config, git, commit, apiConfigurationSha256);
   if (mode === "preview") {
     await ci.preview({ project, desc: config.description, setting: secureSetting(), qrcodeFormat: "terminal", pagePath: "pages/home/index", searchQuery: "releaseCandidate=1" });
   } else {
     await ci.upload({ project, version: config.version, desc: config.description, setting: secureSetting(), robot: 1 });
   }
+  try {
+    assertReleaseSource(config, git, commit, apiConfigurationSha256);
+  } catch {
+    const error = new Error("RELEASE_CONTEXT_REQUIRES_RECONCILIATION");
+    Object.assign(error, { code: error.message, requiresReconciliation: true, mode, appid: config.appid,
+      version: config.version, commit, apiConfigurationSha256, providerOperation: `${mode}_returned_unverified` });
+    throw error;
+  }
   return Object.freeze({ schemaVersion: "ltm.wechat.provider-operation.v1", mode, appid: config.appid, version: config.version, commit, apiConfigurationSha256, ...(apiReadiness ? { apiReadiness } : {}), providerOperation: `${mode}_completed`, merchantEvidence: "EVIDENCE_PENDING", deviceEvidence: "EVIDENCE_PENDING", externalCertification: "NOT_CERTIFIED" });
+}
+
+function assertReleaseSource(config, git, commit, apiConfigurationSha256) {
+  if (readVerifiedApiConfiguration(config.projectRoot, config.appid).sha256 !== apiConfigurationSha256) {
+    throw new Error("RELEASE_API_CONFIGURATION_CHANGED");
+  }
+  if (git(["rev-parse", "HEAD"]) !== commit || git(["status", "--porcelain"]) !== "") {
+    throw new Error("RELEASE_CHECKOUT_CHANGED");
+  }
 }
 
 function secureSetting() { return { es6: true, es7: true, minify: true, codeProtect: true, autoPrefixWXSS: true, minifyWXML: true, minifyWXSS: true, minifyJS: true }; }
@@ -55,6 +72,12 @@ function secureSetting() { return { es6: true, es7: true, minify: true, codeProt
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const mode = process.argv[2];
   runRelease(mode).then((result) => process.stdout.write(`${JSON.stringify(result)}\n`)).catch((error) => {
-    process.stderr.write(`${error instanceof Error ? error.message : "WECHAT_RELEASE_FAILED"}\n`); process.exitCode = 1;
+    if (error?.code === "RELEASE_CONTEXT_REQUIRES_RECONCILIATION" && error.requiresReconciliation === true) {
+      const { code, requiresReconciliation, mode, appid, version, commit, apiConfigurationSha256, providerOperation } = error;
+      process.stderr.write(`${JSON.stringify({ code, requiresReconciliation, mode, appid, version, commit, apiConfigurationSha256, providerOperation })}\n`);
+    } else {
+      process.stderr.write(`${error instanceof Error ? error.message : "WECHAT_RELEASE_FAILED"}\n`);
+    }
+    process.exitCode = 1;
   });
 }
