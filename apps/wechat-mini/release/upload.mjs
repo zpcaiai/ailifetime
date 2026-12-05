@@ -38,9 +38,19 @@ export async function runRelease(mode, environment = process.env, dependencies =
   const { apiOrigin, sha256: apiConfigurationSha256 } = readVerifiedApiConfiguration(config.projectRoot, config.appid);
   const apiReadiness = mode === "preview" ? await probeApiReadiness(apiOrigin, dependencies.fetch) : undefined;
   assertReleaseSource(config, git, commit, apiConfigurationSha256);
-  const ci = dependencies.ci ?? (await import("miniprogram-ci")).default;
+  let ci;
+  try {
+    ci = dependencies.ci ?? (await import("miniprogram-ci")).default;
+  } catch {
+    throw new Error("RELEASE_PROVIDER_INITIALIZATION_FAILED");
+  }
   assertReleaseSource(config, git, commit, apiConfigurationSha256);
-  const project = new ci.Project({ appid: config.appid, type: "miniProgram", projectPath: config.projectRoot, privateKeyPath: config.privateKeyPath, ignores: ["node_modules/**/*", "dist/**/*", "release/**/*", "tools/**/*"] });
+  let project;
+  try {
+    project = new ci.Project({ appid: config.appid, type: "miniProgram", projectPath: config.projectRoot, privateKeyPath: config.privateKeyPath, ignores: ["node_modules/**/*", "dist/**/*", "release/**/*", "tools/**/*"] });
+  } catch {
+    throw new Error("RELEASE_PROVIDER_INITIALIZATION_FAILED");
+  }
   assertReleaseSource(config, git, commit, apiConfigurationSha256);
   try {
     if (mode === "preview") {
