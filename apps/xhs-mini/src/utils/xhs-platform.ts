@@ -123,8 +123,12 @@ export async function exchangePlatformSession(
     const login = await performPlatformLogin();
     if (!login) return null;
     const session = await exchange({ platform: login.platform, js_code: login.code });
+    const now = Date.now();
+    const expiresAt = typeof session?.expires_at === 'string' ? Date.parse(session.expires_at) : NaN;
     if (session?.platform !== login.platform || typeof session.access_token !== 'string' ||
-        !/^[!-~]{20,4096}$/.test(session.access_token) || !(Date.parse(session.expires_at) > Date.now())) {
+        !/^[!-~]{20,4096}$/.test(session.access_token) || !Number.isFinite(expiresAt) ||
+        new Date(expiresAt).toISOString() !== session.expires_at ||
+        expiresAt <= now || expiresAt > now + 24 * 60 * 60 * 1000) {
       throw new Error('MINI_PROGRAM_SESSION_INVALID');
     }
     return session;
