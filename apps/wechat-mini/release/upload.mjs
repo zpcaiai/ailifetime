@@ -42,20 +42,28 @@ export async function runRelease(mode, environment = process.env, dependencies =
   assertReleaseSource(config, git, commit, apiConfigurationSha256);
   const project = new ci.Project({ appid: config.appid, type: "miniProgram", projectPath: config.projectRoot, privateKeyPath: config.privateKeyPath, ignores: ["node_modules/**/*", "dist/**/*", "release/**/*", "tools/**/*"] });
   assertReleaseSource(config, git, commit, apiConfigurationSha256);
-  if (mode === "preview") {
-    await ci.preview({ project, desc: config.description, setting: secureSetting(), qrcodeFormat: "terminal", pagePath: "pages/home/index", searchQuery: "releaseCandidate=1" });
-  } else {
-    await ci.upload({ project, version: config.version, desc: config.description, setting: secureSetting(), robot: 1 });
+  try {
+    if (mode === "preview") {
+      await ci.preview({ project, desc: config.description, setting: secureSetting(), qrcodeFormat: "terminal", pagePath: "pages/home/index", searchQuery: "releaseCandidate=1" });
+    } else {
+      await ci.upload({ project, version: config.version, desc: config.description, setting: secureSetting(), robot: 1 });
+    }
+  } catch {
+    throw releaseReconciliationError(mode, config, commit, apiConfigurationSha256, "failed");
   }
   try {
     assertReleaseSource(config, git, commit, apiConfigurationSha256);
   } catch {
-    const error = new Error("RELEASE_CONTEXT_REQUIRES_RECONCILIATION");
-    Object.assign(error, { code: error.message, requiresReconciliation: true, mode, appid: config.appid,
-      version: config.version, commit, apiConfigurationSha256, providerOperation: `${mode}_returned_unverified` });
-    throw error;
+    throw releaseReconciliationError(mode, config, commit, apiConfigurationSha256, "returned");
   }
   return Object.freeze({ schemaVersion: "ltm.wechat.provider-operation.v1", mode, appid: config.appid, version: config.version, commit, apiConfigurationSha256, ...(apiReadiness ? { apiReadiness } : {}), providerOperation: `${mode}_completed`, merchantEvidence: "EVIDENCE_PENDING", deviceEvidence: "EVIDENCE_PENDING", externalCertification: "NOT_CERTIFIED" });
+}
+
+function releaseReconciliationError(mode, config, commit, apiConfigurationSha256, outcome) {
+  const error = new Error("RELEASE_CONTEXT_REQUIRES_RECONCILIATION");
+  Object.assign(error, { code: error.message, requiresReconciliation: true, mode, appid: config.appid,
+    version: config.version, commit, apiConfigurationSha256, providerOperation: `${mode}_${outcome}_unverified` });
+  return error;
 }
 
 function assertReleaseSource(config, git, commit, apiConfigurationSha256) {
