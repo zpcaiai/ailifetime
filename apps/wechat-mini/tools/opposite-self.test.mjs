@@ -83,3 +83,54 @@ for(const version of ['lifetime-wardrobe.v4','lifetime-wardrobe.v5'])test(`${ver
   const reopened=fixture({version});reopened.setOrder(f.order);await reopened.page.onLoad({purchaseId:f.order.purchaseId});
   assert.equal(reopened.page.data.creationMode,'opposite');assert.equal(reopened.page.data.hairstyleId,'side-part-v1');assert.equal(reopened.page.data.generationCount,1);assert.deepEqual(plain(reopened.page.data.selectedStyleIds),[keep]);
 });
+
+const appearanceMemberOrders = [
+  ['sourceGender','targetGender','hairstyleId'], ['sourceGender','hairstyleId','targetGender'],
+  ['targetGender','sourceGender','hairstyleId'], ['targetGender','hairstyleId','sourceGender'],
+  ['hairstyleId','sourceGender','targetGender'], ['hairstyleId','targetGender','sourceGender'],
+];
+for (const version of ['lifetime-wardrobe.v3','lifetime-wardrobe.v4','lifetime-wardrobe.v5']) {
+  for (const members of appearanceMemberOrders) test(`${version} accepts equivalent purchase JSON order ${members.join(',')} and recovers the same order`, async () => {
+    const f=fixture({version});
+    const wire=value=>JSON.parse(JSON.stringify({...value,oppositeSelf:Object.fromEntries(members.map(key=>[key,value.oppositeSelf[key]]))}));
+    const create=f.purchases.create,get=f.purchases.get;
+    f.purchases.create=async(...args)=>wire(await create(...args));
+    f.purchases.get=async(...args)=>wire(await get(...args));
+    await f.page.onLoad({rootId:'root',age:'37'});
+    await f.page.chooseMode(event('mode','opposite'));
+    await f.page.chooseSourceGender(event('gender','male'));
+    await f.page.chooseHairstyle(event('hair','soft-waves-v1'));
+    const selection=plain(f.page.data.selectedStyleIds);
+    f.page.data.accepted=true;await f.page.submit();
+    assert.equal(f.page.data.error,'');
+    assert.equal(f.calls.filter(call=>call.execute).length,1);
+    assert.deepEqual(plain(f.page.data.selectedStyleIds),selection);
+    const key=f.page.intent.key,id=f.page.data.purchaseId;
+    f.page.data.accepted=true;await f.page.submit();
+    assert.equal(f.page.data.error,'');
+    assert.equal(f.calls.filter(call=>call.create).length,1);
+    assert.equal(f.calls.filter(call=>call.execute).length,2);
+    assert.equal(f.page.data.purchaseId,id);assert.equal(f.page.intent.key,key);
+    assert.equal(f.page.data.sourceGender,'male');assert.equal(f.page.data.targetGender,'female');
+    assert.equal(f.page.data.hairstyleId,'soft-waves-v1');
+  });
+  for (const changed of ['direction','hairstyle','garment-order']) test(`${version} rejects changed purchase ${changed} and retains reconciliation`, async () => {
+    const f=fixture({version}),create=f.purchases.create;
+    f.purchases.create=async(...args)=>{
+      const value=await create(...args);
+      if(changed==='direction')value.oppositeSelf={...value.oppositeSelf,sourceGender:'female',targetGender:'male'};
+      if(changed==='hairstyle')value.oppositeSelf={...value.oppositeSelf,hairstyleId:'bob-v1'};
+      if(changed==='garment-order')value.selectedStyleIds.reverse();
+      return value;
+    };
+    await f.page.onLoad({rootId:'root',age:'37'});
+    await f.page.chooseMode(event('mode','opposite'));
+    await f.page.chooseSourceGender(event('gender','male'));
+    await f.page.chooseHairstyle(event('hair','soft-waves-v1'));
+    assert.ok(f.page.data.selectedStyleIds.length>1);
+    f.page.data.accepted=true;await f.page.submit();
+    assert.equal(f.page.data.error,'PHOTO_PURCHASE_SCOPE_CHANGED');
+    assert.equal(f.calls.some(call=>call.execute),false);
+    assert.equal(f.page.intent.uncertain,true);
+  });
+}

@@ -28,7 +28,7 @@ import {
 } from "./contracts.js";
 import { ClientIntegrationBroker } from "./broker.js";
 import { FailClosedMediaSafetyScanner, JpegJsNormalizer } from "./media-security.js";
-import { MediaLifecycleRegistry } from "./media-lifecycle.js";
+import { MediaLifecycleRegistry, developmentMediaLifecycleRegistry } from "./media-lifecycle.js";
 import { createBrokerHttpServer } from "./server.js";
 
 const NOW = new Date("2026-08-24T08:00:00.000Z");
@@ -434,6 +434,32 @@ function fixture(
     wechat,
   };
 }
+
+test("HTTP readiness expires with the loaded lifecycle catalog while liveness stays available", async context => {
+  let now = new Date(NOW);
+  const registry = developmentMediaLifecycleRegistry(now);
+  const { broker } = fixture(new FakeSafetyScanner(), { lifecycleRegistry: registry, clock: () => now });
+  const server = createBrokerHttpServer({
+    broker, workloadAuthenticator: new DigestBearerAuthenticator(["a".repeat(64)]),
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  context.after(() => new Promise<void>(resolve => server.close(() => resolve())));
+  context.after(() => broker.close());
+  const address = server.address();
+  assert.ok(address && typeof address === "object");
+  const origin = `http://127.0.0.1:${address.port}`;
+  const healthy = await fetch(origin + "/health/ready");
+  assert.equal(healthy.status, 200);
+  now = new Date(registry.expiresAt);
+  const expired = await fetch(origin + "/health/ready");
+  assert.equal(expired.status, 503);
+  const body = await expired.json() as { ready: boolean; checks: Record<string, boolean> };
+  assert.equal(body.ready, false);
+  assert.equal(body.checks.mediaLifecyclePolicy, false);
+  assert.equal(body.checks.s3, true);
+  assert.equal((await fetch(origin + "/health/live")).status, 200);
+});
 
 test("WeChat sessions are entirely projected by the enterprise IdP and cached no longer than five minutes", async () => {
   const { broker, store, identity, wechat } = fixture();
@@ -1100,6 +1126,7 @@ test("unconfigured external media scanning fails closed and keeps a retryable ve
       idp: true,
       wechatAppSecret: true,
       mediaSafetyScanner: false,
+      mediaLifecyclePolicy: true,
     },
   });
 });

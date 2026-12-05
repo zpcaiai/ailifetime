@@ -8,6 +8,19 @@
     <view class="detail-row"><text class="caption">所属空间</text><text class="detail-value">{{tenantId}}</text></view>
     <view class="detail-row"><text class="caption">账户角色</text><text class="detail-value">{{roles}}</text></view>
   </view>
+  <view class="card" wx:if="{{authenticated}}">
+    <view class="section-title">隐私权与授权管理</view>
+    <view class="muted">仅处理本人数据。提交将撤回当前同意；下游清理和双人复核以工单为准，提交不表示删除完成。</view>
+    <button class="button danger" bindtap="withdrawPrivacy" disabled="{{privacyBusy}}" loading="{{privacyBusy}}">撤回本人同意</button>
+    <button class="button" bindtap="deletePrivacy" disabled="{{privacyBusy}}">申请删除本人数据</button>
+    <button class="button" bindtap="queryPrivacy" disabled="{{privacyBusy}}">刷新权利工单（最多50条）</button>
+    <view class="status" wx:if="{{privacyMessage}}">{{privacyMessage}}</view>
+    <view class="card" wx:for="{{privacyCases}}" wx:key="requestId">
+      <view>工单：{{item.requestId}}</view><view>状态：{{item.statusText}}</view>
+      <view>传播成功 {{item.progress.succeeded}}/{{item.progress.total}}，待处理 {{item.progress.pending}}，阻塞 {{item.progress.blocked}}，失败 {{item.progress.failed}}</view>
+      <view>复核通过 {{item.review.approvals}}/2，拒绝 {{item.review.denials}}</view><view>目标处理时间：{{item.dueAt}}</view>
+    </view>
+  </view>
   <view class="card account-menu" wx:if="{{authenticated}}">
     <button class="account-menu-item" bindtap="support"><view><view>帮助与反馈</view><text>提交问题与使用反馈</text></view><text class="menu-arrow">↗</text></button>
     <button class="account-menu-item" bindtap="refresh"><view><view>同步账户状态</view><text>更新当前会话与可用功能</text></view><text class="menu-arrow">↻</text></button>

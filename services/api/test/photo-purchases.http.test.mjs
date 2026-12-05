@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createApiServer,StaticTokenAuthenticator } from '../dist/index.js';
 import { FileTimelineArtifactStore } from '../dist/timeline-artifacts.js';
-import { timelineFixture } from './timeline-fixtures.mjs';
+import { timelineFixture, syntheticPng } from './timeline-fixtures.mjs';
 import { wardrobeFixture } from './wardrobe-fixtures.mjs';
 
 // External merchant projection only is synthetic. Actual public HTTP, auth,
@@ -15,7 +15,11 @@ async function serverFor(f,store) {
   let checkout;const payment={state:'pending',wrongIntent:false};
   const platform={
     preparePhotoCheckout:async(_actor,input)=>(checkout={schemaVersion:'ltm.photo-checkout.v1',checkoutId:input.purchaseId,orderId:'merchant-'+input.purchaseId,amountMinor:input.amountMinor,currency:'CNY',scopeSha256:input.scopeSha256}),
-    getPayment:async()=>({...checkout,schemaVersion:'ltm.wechat.payment-projection.v1',state:payment.state,version:1,updatedAt:new Date().toISOString(),providerTransactionReference:payment.state==='paid'?'synthetic-merchant-transaction':null}),
+    getPayment:async()=>{
+      const value={...checkout,schemaVersion:'ltm.wechat.payment-projection.v1',state:payment.state,version:1,updatedAt:new Date().toISOString(),providerTransactionReference:payment.state==='paid'?'synthetic-merchant-transaction':null};
+      if(payment.refundAfterRead){payment.refundAfterRead=false;payment.state='refunded';}
+      return value;
+    },
     createPayment:async()=>({schemaVersion:'ltm.wechat.payment-intent.v1',checkoutId:checkout.checkoutId,orderId:checkout.orderId,amountMinor:payment.wrongIntent?1:checkout.amountMinor,currency:'CNY',expiresAt:new Date(Date.now()+60000).toISOString(),parameters:{timeStamp:String(Math.floor(Date.now()/1000)),nonceStr:'synthetic-payment-nonce',package:'prepay_id=synthetic_photo_order',signType:'RSA',paySign:'A'.repeat(96)}}),
   };
   const server=createApiServer({runtime:f.runtime,capabilityRegistry:f.registry,timelineArtifacts:store,appEnvironment:'test',staticDirectory:null,clientIntegrations:{wechatPlatform:platform},
@@ -24,9 +28,40 @@ async function serverFor(f,store) {
   async function request(path,body,token='photo-owner-token',purpose='age_transformation'){
     const response=await fetch(base+path,{method:body===undefined?'GET':'POST',headers:{authorization:'Bearer '+token,'x-purpose':purpose,'content-type':'application/json','Idempotency-Key':'photo-http-'+(++sequence)},...(body===undefined?{}:{body:JSON.stringify(body)})});return{status:response.status,body:await response.json()};
   }
-  return{payment,request,close:()=>new Promise(resolve=>server.close(resolve))};
+  return{payment,request,base,close:()=>new Promise(resolve=>server.close(resolve))};
 }
 const single={sku:'selected-age',generation:{sourceAssetId:'source',participantIds:['user'],targetAges:[37],currentAge:30,timelineProfile:'single-age-v1',seed:'http-photo-seed',promptPolicyVersion:'age-policy-v1',illustrativeLabel:true}};
+test('purchased timeline downloads recheck paid authority before storage and after refund races',async()=>{
+  const dir=await mkdtemp(join(tmpdir(),'photo-paid-download-'));
+  const store=new FileTimelineArtifactStore(join(dir,'images')),f=await timelineFixture(join(dir,'runtime.sqlite'));
+  let reads=0,refundDuringRead=false,s;
+  const reader={async read(asset,actor){reads++;const bytes=await store.read(asset,actor);if(refundDuringRead)s.payment.state='refunded';return bytes;}};
+  try{
+    s=await serverFor(f,reader);
+    const p=(await s.request('/v1/photo-purchases',single)).body.data,prefix='/v1/photo-purchases/'+p.purchaseId;
+    await s.request(prefix+'/checkout',{});s.payment.state='paid';
+    const fulfilled=(await s.request(prefix+'/fulfill',{})).body.data,root=fulfilled.commandId;
+    const bytes=syntheticPng(37,1024,1024),asset=await store.put('paid-result',bytes,'image/png');
+    f.runtime.applyExternalBusinessEvent(f.service,f.callback(root,'succeeded',{
+      schemaVersion:'ltm.timeline-results.v1',sourceAssetId:'source',planVersion:'age-portrait-plan.v1',aiLabel:true,nodes:[await f.readyNode(asset,37)]}));
+    const timeline='/v1/timelines/'+encodeURIComponent(root),image=timeline+'/nodes/37/image';
+    const headers={authorization:'Bearer photo-owner-token','x-purpose':'age_transformation'};
+    assert.equal((await s.request(timeline)).status,200);
+    const original=await fetch(s.base+image,{headers});assert.equal(original.status,200);assert.deepEqual(Buffer.from(await original.arrayBuffer()),bytes);assert.equal(reads,1);
+    assert.equal((await fetch(s.base+image,{headers:{...headers,authorization:'Bearer photo-attacker-token'}})).status,403);assert.equal(reads,1);
+    for(const state of ['pending','refunded','closed','failed']){
+      s.payment.state=state;
+      const denied=await fetch(s.base+image,{headers});assert.equal(denied.status,409);assert.equal((await denied.json()).error.code,'VERSION_CONFLICT');
+      assert.equal((await s.request(timeline)).status,409);assert.equal(reads,1);
+    }
+    s.payment.state='paid';refundDuringRead=true;
+    const race=await fetch(s.base+image,{headers});assert.equal(race.status,409);assert.equal((await race.json()).error.code,'VERSION_CONFLICT');assert.equal(reads,2);
+    refundDuringRead=false;s.payment.state='paid';s.payment.refundAfterRead=true;
+    assert.equal((await s.request(timeline)).status,409);
+    assert.equal((await s.request('/v1/timelines/photo-'+ 'f'.repeat(64)+'%3Aage')).status,403);
+    assert.equal((await s.request('/v1/timelines/root')).status,200);
+  }finally{if(s)await s.close();f.runtime.close();await rm(dir,{recursive:true,force:true});}
+});
 for(const count of [11,21])for(const quality of ['standard','hd'])for(const couple of [false,true])test(`four-tier HTTP${count} ${quality} ${couple?'couple':'single'} binds exact paid plan and rejects downgrade`,async()=>{
  const f=await timelineFixture(':memory:',{couple,verifiedConsent:true}),s=await serverFor(f);
  const sku=count===21&&quality==='hd'?'lifespan-21':`lifespan-${count}-${quality}`,ages=Array.from({length:count},(_,i)=>i*(count===11?10:5));

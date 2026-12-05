@@ -6,7 +6,8 @@ import { parseArgs } from 'node:util';
 import { DomainError } from '../packages/core/dist/index.js';
 import { createApiServer, StaticTokenAuthenticator } from '../services/api/dist/index.js';
 import { FileTimelineArtifactStore } from '../services/api/dist/timeline-artifacts.js';
-import { timelineFixture, syntheticPng } from '../services/api/test/timeline-fixtures.mjs';
+import { timelineFixture } from '../services/api/test/timeline-fixtures.mjs';
+import { createNativeAlbumImage as syntheticPng } from './native-album-image.mjs';
 
 // An explicitly synthetic transport/permission test dataset. No model is called,
 // and sandbox fixture quality records are not production or image-quality proof.

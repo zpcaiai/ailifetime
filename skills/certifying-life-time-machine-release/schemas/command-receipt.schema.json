@@ -9,7 +9,7 @@
     "argv_sha256", "base_commit", "source_commit", "source_tree", "cwd",
     "environment_policy", "environment_sha256", "environment_keys", "executable",
     "started_at", "completed_at", "duration_ms", "timeout_seconds", "timed_out",
-    "exit_code", "status", "stdout", "stderr", "producer"
+    "exit_code", "status", "stdout", "stderr", "producer", "child_pid"
   ],
   "properties": {
     "schema_version": { "const": "ltm.command-receipt.v1" },
@@ -40,6 +40,7 @@
     "duration_ms": { "type": "integer", "minimum": 0 },
     "timeout_seconds": { "type": "integer", "minimum": 1, "maximum": 3600 },
     "timed_out": { "type": "boolean" },
+    "child_pid": { "type": "integer", "minimum": 1 },
     "exit_code": { "type": "integer" },
     "status": { "enum": ["passed", "failed"] },
     "stdout": { "$ref": "#/$defs/rawStream" },

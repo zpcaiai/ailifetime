@@ -909,7 +909,7 @@ export class ClientIntegrationBroker {
 
   async readiness(): Promise<{
     readonly ready: boolean;
-    readonly checks: Readonly<Record<"redis" | "mediaAssetRegistry" | "s3" | "idp" | "wechatAppSecret" | "mediaSafetyScanner", boolean>>;
+    readonly checks: Readonly<Record<"redis" | "mediaAssetRegistry" | "s3" | "idp" | "wechatAppSecret" | "mediaSafetyScanner" | "mediaLifecyclePolicy", boolean>>;
   }> {
     const [idempotency, uploads, mediaAssetRegistry, s3, idp, wechat, mediaSafetyScanner] = await Promise.all([
       this.dependencies.idempotency.readiness().catch(() => false),
@@ -920,7 +920,13 @@ export class ClientIntegrationBroker {
       this.dependencies.wechat.readiness().catch(() => false),
       this.dependencies.safetyScanner.readiness().catch(() => false),
     ]);
-    const checks = { redis: idempotency && uploads, mediaAssetRegistry, s3, idp, wechatAppSecret: wechat, mediaSafetyScanner } as const;
+    let mediaLifecyclePolicy = true;
+    try { this.#lifecycle.assertCurrent(this.#clock()); }
+    catch (error) {
+      if (!(error instanceof BrokerError) || error.code !== "POLICY_EXPIRED") throw error;
+      mediaLifecyclePolicy = false;
+    }
+    const checks = { redis: idempotency && uploads, mediaAssetRegistry, s3, idp, wechatAppSecret: wechat, mediaSafetyScanner, mediaLifecyclePolicy } as const;
     return { ready: Object.values(checks).every(Boolean), checks };
   }
 

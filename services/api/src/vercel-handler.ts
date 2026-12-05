@@ -10,7 +10,7 @@ import { createApiServer } from "./server.js";
 import { B127_PRODUCTION_RELEASE_AUTHORITY_ROLE, loadApiConfiguration } from "./config.js";
 import { ProductionDomainRuntime } from "./domain-runtime.js";
 import { PostgresGeneratedMedia } from "./generated-media.js";
-import { PrivateS3Images } from "./private-s3.js";
+import { PrivateS3Images, assertPrivatePhotoObjectProvider } from "./private-s3.js";
 import { PHOTO_PRICE_VERSION,PHOTO_PRODUCTS } from "./photo-catalog.js";
 import { configuredPhotoScoring } from "./photo-score-config.js";
 import { TimelinePhotoQualityService } from "./timeline-photo-quality.js";
@@ -21,7 +21,7 @@ function json(response: ServerResponse,status: number,body: unknown): void {
   response.statusCode=status;response.setHeader("content-type","application/json; charset=utf-8");response.setHeader("cache-control","private, no-store");response.end(JSON.stringify(body));
 }
 function required(env: NodeJS.ProcessEnv,key: string): string {
-  const value=env[key];if (!value?.trim()) throw new Error("CONFIGURATION_INVALID");return value;
+  const value=env[key];if (!value?.trim()) throw new MissingVercelConfiguration(key);return value;
 }
 function cronAllowed(request: IncomingMessage,env: NodeJS.ProcessEnv): boolean {
   const secret=env.CRON_SECRET,actual=request.headers.authorization;
@@ -52,6 +52,26 @@ export async function materializeVercelConfiguration(environment: NodeJS.Process
   } catch(error) {await close();throw error;}
 }
 const photoStorageFields = ["ENDPOINT", "REGION", "BUCKET", "ACCESS_KEY_ID", "SECRET_ACCESS_KEY"] as const;
+const brokerOriginFields = ["LTM_WECHAT_IDENTITY_BROKER_URL", "LTM_WECHAT_PLATFORM_BROKER_URL", "LTM_UPLOAD_BROKER_URL"] as const;
+class MissingVercelConfiguration extends Error {
+  constructor(readonly field: string) { super("CONFIGURATION_INVALID"); }
+}
+
+function startupFailureDiagnostic(error: unknown, env: NodeJS.ProcessEnv) {
+  // Never serialize an exception: URL parsers and provider errors can carry
+  // credentials in message, input, cause, code or stack. Emit fixed names only.
+  const codes = ["CONFIGURATION_INVALID", "STAGING_PREVIEW_CONFIGURATION_INVALID",
+    "STAGING_PREVIEW_BROKER_ORIGIN_INVALID", "STAGING_PREVIEW_REQUIRED_DEPENDENCY_MISSING",
+    "STAGING_PREVIEW_TRUST_SCOPE_INVALID", "PHOTO_STORAGE_RETENTION_UNSUPPORTED"] as const;
+  const code = codes.find(candidate => error instanceof Error && error.message === candidate) ?? "STARTUP_FAILED";
+  const staging = env.APP_ENV === "staging";
+  const fields = ["DATABASE_URL", ...photoStorageFields.map(field => `LTM_PHOTO_S3_${field}`), ...brokerOriginFields];
+  const field = error instanceof MissingVercelConfiguration ? fields.find(candidate => candidate === error.field) : undefined;
+  const sourceField = staging && field === "DATABASE_URL" ? "LTM_MINIAPP_PREVIEW_DATABASE_URL" :
+    staging && field?.startsWith("LTM_PHOTO_S3_") ? `LTM_MINIAPP_PREVIEW_${field.slice(4)}` : field;
+  return { event: "api_startup_failed", environment: staging ? "staging" : "production", code,
+    ...(sourceField === undefined ? {} : { field: sourceField }) };
+}
 
 export function vercelRuntimeEnvironment(environment: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...environment, APP_ENV: "production",
@@ -73,17 +93,30 @@ function verifyPreviewIsolation(env: NodeJS.ProcessEnv, configured: NodeJS.Proce
   for (const field of photoStorageFields) required(env, `LTM_PHOTO_S3_${field}`);
   const originalDatabase = configured.DATABASE_URL ? new URL(configured.DATABASE_URL) : undefined;
   const originalStorage = configured.LTM_PHOTO_S3_ENDPOINT ? new URL(configured.LTM_PHOTO_S3_ENDPOINT) : undefined;
+  // pg decodes the database component before connecting. Compare the same
+  // logical identifier, so URI spelling cannot disguise the production DB.
+  const databaseName = decodedDatabaseName(database);
+  const originalDatabaseName = originalDatabase ? decodedDatabaseName(originalDatabase) : undefined;
   if (database.protocol !== "postgresql:" || !database.hostname || !database.username || database.pathname.length < 2 ||
       !database.password || database.hash || (database.port && database.port !== "5432") ||
       database.searchParams.getAll("sslmode").join(",") !== "verify-full" ||
       [...database.searchParams].some(([key, value]) => key !== "sslmode" &&
         !(key === "channel_binding" && value === "require")) ||
-      (originalDatabase?.hostname === database.hostname && originalDatabase.pathname === database.pathname) ||
+      (originalDatabase?.hostname === database.hostname && originalDatabaseName === databaseName) ||
       storage.protocol !== "https:" || !storage.hostname || storage.username || storage.password ||
       storage.search || storage.hash || storage.pathname !== "/" ||
       (originalStorage?.origin === storage.origin && configured.LTM_PHOTO_S3_BUCKET === env.LTM_PHOTO_S3_BUCKET)) {
     throw new Error("STAGING_PREVIEW_CONFIGURATION_INVALID");
   }
+  assertPrivatePhotoObjectProvider(storage);
+}
+
+function decodedDatabaseName(database: URL): string {
+  try {
+    const name = decodeURIComponent(database.pathname.slice(1));
+    if (!name || name.includes("\u0000")) throw new Error("invalid database name");
+    return name;
+  } catch { throw new Error("STAGING_PREVIEW_CONFIGURATION_INVALID"); }
 }
 
 export function loadVercelStartupConfiguration(
@@ -95,7 +128,7 @@ export function loadVercelStartupConfiguration(
       env.LTM_AUTH_MODE !== "oidc") {
     throw new Error("STAGING_PREVIEW_CONFIGURATION_INVALID");
   }
-  for (const name of ["LTM_WECHAT_IDENTITY_BROKER_URL", "LTM_WECHAT_PLATFORM_BROKER_URL", "LTM_UPLOAD_BROKER_URL"]) {
+  for (const name of brokerOriginFields) {
     const origin = new URL(required(env, name));
     if (origin.protocol !== "https:" || origin.username || origin.password ||
         origin.search || origin.hash || origin.pathname !== "/" || !origin.hostname.includes(".")) {
@@ -125,7 +158,14 @@ export function createVercelHandler(environment: NodeJS.ProcessEnv,productRoot: 
   let api: Promise<{server: Server;close():Promise<void>}>|undefined;
   let materialized: Awaited<ReturnType<typeof materializeVercelConfiguration>>|undefined;
   let storage: {media:PostgresGeneratedMedia;pool:Pool;objects:PrivateS3Images}|undefined;
+  function assertRuntimeProfile() {
+    if (env.VERCEL_ENV === "preview" &&
+        (env.APP_ENV !== "staging" || env.LTM_VERCEL_PREVIEW_PROFILE !== "staging")) {
+      throw new Error("STAGING_PREVIEW_CONFIGURATION_INVALID");
+    }
+  }
   function media() {
+    assertRuntimeProfile();
     if (storage) return storage;
     verifyPreviewIsolation(env, environment);
     const connectionString=required(env,"DATABASE_URL"),url=new URL(connectionString);
@@ -135,6 +175,7 @@ export function createVercelHandler(environment: NodeJS.ProcessEnv,productRoot: 
     storage={media:new PostgresGeneratedMedia(pool,objects),pool,objects};return storage;
   }
   async function initialize() {
+    assertRuntimeProfile();
     materialized=await materializeVercelConfiguration(env);
     const effectiveEnv=materialized.environment;
     const configuration=loadVercelStartupConfiguration(effectiveEnv,productRoot,environment);
@@ -172,7 +213,10 @@ export function createVercelHandler(environment: NodeJS.ProcessEnv,productRoot: 
       catch {json(response,503,{error:{code:"MEDIA_CLEANUP_UNAVAILABLE"}});}return;
     }
     try {
-      api ??= initialize().catch(async error=>{await materialized?.close();throw error;});
+      api ??= initialize().catch(async error=>{
+        console.error(JSON.stringify(startupFailureDiagnostic(error,env)));
+        await materialized?.close();throw error;
+      });
       const {server}=await api;
       if (request.method==="GET" && url.pathname==="/health/ready") {
         const photo=media();
