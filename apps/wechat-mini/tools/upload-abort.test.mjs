@@ -16,7 +16,7 @@ const pendingMessage = '上传状态尚未确认，请先核对作品或联系�
 function load(relative, environment) {
   const path = fileURLToPath(new URL('../miniprogram/' + relative, import.meta.url));
   const module = { exports: {} };
-  runInNewContext(readFileSync(path, 'utf8'), { module, Error, URL, ArrayBuffer, Uint8Array, ...environment }, { filename: path });
+  runInNewContext(readFileSync(path, 'utf8'), { module, Error, URL, ArrayBuffer, Uint8Array, setTimeout, clearTimeout, ...environment }, { filename: path });
   return module.exports;
 }
 
@@ -50,7 +50,7 @@ async function fixture(t) {
   const wx = {
     getExtConfigSync: () => ({ apiBaseUrl: 'http://127.0.0.1:' + server.address().port }),
     getAccountInfoSync: () => ({ miniProgram: { envVersion: 'develop' } }),
-    getRandomValues: bytes => randomFillSync(bytes), removeStorageSync() {},
+    getRandomValues: input => queueMicrotask(() => input.success({ randomValues: randomFillSync(new Uint8Array(input.length)).buffer })), removeStorageSync() {},
     getFileSystemManager() {
       if (state.read === 'filesystem') throw new Error('MEDIA_FILESYSTEM_FAILED');
       return { readFile(input) {
