@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { readFileSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
+import { randomBytes } from 'node:crypto';
+import { sessionFixture } from './session-continuity-harness.mjs';
 function receipt(id='rights-native-request-0001') {
   return { requestId:id, requestType:'withdraw', subjectReference:'subject_'+ 'a'.repeat(16), requestedProcessingPurpose:'all',
     status:'propagation_pending', submittedAt:'2026-12-04T00:00:00Z',dueAt:'2026-12-05T00:00:00Z',completedAt:null,
@@ -9,8 +11,48 @@ function receipt(id='rights-native-request-0001') {
     tasks:[{taskId:'task-1',target:'object_storage',state:'pending',attempts:0,assetReference:null}],
     review:{approvals:0,denials:0,requiredDistinctReviewers:2},explanationCode:'propagation_pending' };
 }
-function load(api) { const module={exports:{}};runInNewContext(readFileSync(new URL('../miniprogram/services/rights.js',import.meta.url),'utf8'),
-  {module,require:()=>api,Error},{filename:new URL('../miniprogram/services/rights.js',import.meta.url).href+'#rights-parent'});return module.exports; }
+function load(api) { const module={exports:{}},port={...api,boundRequestForPurpose:purpose=>(path,options)=>api.requestForPurpose(path,purpose,options)};
+  runInNewContext(readFileSync(new URL('../miniprogram/services/rights.js',import.meta.url),'utf8'),
+  {module,require:()=>port,Error},{filename:new URL('../miniprogram/services/rights.js',import.meta.url).href+'#rights-parent'});return module.exports; }
+
+const rightsInput = () => ({ participantId: 'self', requestType: 'withdraw', requestedProcessingPurpose: 'all' });
+function releaseRightsEntropy(f, index = 0) {
+  const input = f.native.entropy[index]; assert.equal(input?.length, 16); assert.equal(typeof input.success, 'function');
+  const bytes = randomBytes(16); input.success({ randomValues: Uint8Array.from(bytes).buffer }); return bytes.toString('hex');
+}
+test('native rights entropy completes before a private HTTP write and supplies the same request/header ID', async t => {
+  const f = await sessionFixture(t, { deferEntropy: true }), rights = f.load('services/rights.js'), pending = rights.submit(rightsInput()); pending.catch(() => {});
+  assert.equal(f.native.entropy.length, 1); assert.equal(f.calls.length, 0);
+  const suffix = releaseRightsEntropy(f), result = await pending;
+  assert.equal(f.calls.length, 1); assert.equal(f.calls[0].purpose, 'privacy_rights');
+  assert.ok(result.requestId.startsWith('rights-')); assert.ok(result.requestId.endsWith(suffix));
+  assert.equal(f.calls[0].idempotency, result.requestId); assert.equal(f.calls[0].data.input.requestId, result.requestId);
+  assert.equal(result.status, 'propagation_pending');
+});
+for (const clear of [false, true]) test(`native rights entropy blocks replacement identity clear=${clear}`, async t => {
+  const f = await sessionFixture(t, { deferEntropy: true }), pending = f.load('services/rights.js').submit(rightsInput()); pending.catch(() => {});
+  assert.equal(f.native.entropy.length, 1); const replacement = f.reinstall(clear);
+  const checked = assert.rejects(pending, /SESSION_CHANGED/); releaseRightsEntropy(f); await checked;
+  assert.equal(f.calls.length, 0); assert.equal(f.session.get(), replacement);
+});
+test('native rights entropy failure sends nothing and explicit retry can submit once', async t => {
+  const f = await sessionFixture(t, { deferEntropy: true }), rights = f.load('services/rights.js'), pending = rights.submit(rightsInput()); pending.catch(() => {});
+  assert.equal(f.native.entropy.length, 1); const checked = assert.rejects(pending, /SECURE_RANDOM_FAILED/);
+  f.native.entropy[0].fail({ errMsg: 'synthetic entropy failure' }); await checked; assert.equal(f.calls.length, 0);
+  const retry = rights.submit(rightsInput()); assert.equal(f.native.entropy.length, 2); releaseRightsEntropy(f, 1);
+  assert.equal((await retry).status, 'propagation_pending'); assert.equal(f.calls.length, 1);
+});
+test('native rights explicit intent ID remains stable without requesting new entropy', async t => {
+  const f = await sessionFixture(t, { deferEntropy: true }), requestId = 'synthetic-existing-rights-intent';
+  const result = await f.load('services/rights.js').submit({ ...rightsInput(), requestId });
+  assert.equal(f.native.entropy.length, 0); assert.equal(result.requestId, requestId);
+  assert.equal(f.calls[0].idempotency, requestId);
+});
+test('native rights automatic callback uses crypto bytes in the default HTTP fixture', async t => {
+  const f = await sessionFixture(t), result = await f.load('services/rights.js').submit(rightsInput());
+  assert.equal(f.native.entropy.length, 1); assert.match(result.requestId, /^rights-\d+-[0-9a-f]{32}$/);
+  assert.equal(f.calls[0].idempotency, result.requestId); assert.equal(f.calls.length, 1);
+});
 
 function deniedReceipt() {
   const row=receipt();return {...row,status:'denied',tasks:row.tasks.map(task=>({...task,state:'succeeded'})),

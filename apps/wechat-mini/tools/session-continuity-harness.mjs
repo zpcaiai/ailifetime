@@ -7,8 +7,8 @@ import { runInNewContext } from 'node:vm';
 
 // Actual client modules and HTTP; platform dialogs and backend DTOs are synthetic.
 // This does not qualify an official device, provider or production authorization.
-export async function sessionFixture(t) {
-  const app={globalData:{policy:null}},cache=new Map(),calls=[],native={subscribe:[],chat:[],modal:[]};
+export async function sessionFixture(t, options = {}) {
+  const app={globalData:{policy:null}},cache=new Map(),calls=[],native={subscribe:[],chat:[],modal:[],entropy:[]};
   const manifest={schemaVersion:'ltm.visible-capability-manifest.v1',count:1,requestId:'synthetic-manifest',
     capabilities:[{batchId:'B80',skill:'support',operation:'create',permission:'support:create',portalId:'consumer',
       mode:'resource',requirements:Array.from({length:5},(_,i)=>`B80-R0${i+1}`),requiresExternalEvidence:false}],
@@ -25,7 +25,7 @@ export async function sessionFixture(t) {
   const server=createServer(async(req,res)=>{
     const chunks=[];for await(const chunk of req)chunks.push(chunk);
     const data=chunks.length?JSON.parse(Buffer.concat(chunks)):undefined,stage=stageFor(req.url,data);
-    calls.push({stage,path:req.url,data,authorization:req.headers.authorization,purpose:req.headers['x-purpose']});
+    calls.push({stage,path:req.url,data,authorization:req.headers.authorization,purpose:req.headers['x-purpose'],idempotency:req.headers['idempotency-key']});
     const value=session.get();
     let body;
     if(stage==='refresh')body={session:{...value,accessToken:'synthetic-refreshed-session-token'}};
@@ -54,7 +54,12 @@ export async function sessionFixture(t) {
   t.after(async()=>{gate?.release();server.closeAllConnections();await new Promise(resolve=>server.close(resolve));});
   const origin=`http://127.0.0.1:${server.address().port}`;
   const wx={getExtConfigSync:()=>({apiBaseUrl:origin}),getAccountInfoSync:()=>({miniProgram:{envVersion:'develop'}}),
-    getRandomValues:array=>webcrypto.getRandomValues(array),removeStorageSync(){},navigateTo(){},navigateBack(){},switchTab(){},
+    getRandomValues(input){
+      // Preserve the old test port until its remaining callers are migrated.
+      if(ArrayBuffer.isView(input))return webcrypto.getRandomValues(input);
+      native.entropy.push(input);
+      if(!options.deferEntropy)queueMicrotask(()=>input.success({randomValues:webcrypto.getRandomValues(new Uint8Array(input.length)).buffer}));
+    },removeStorageSync(){},navigateTo(){},navigateBack(){},switchTab(){},
     requestSubscribeMessage:input=>native.subscribe.push(input),openCustomerServiceChat:input=>native.chat.push(input),
     showModal:input=>native.modal.push(input),request(input){
       fetch(input.url,{method:input.method,headers:input.header,...(input.data===undefined?{}:{body:JSON.stringify(input.data)})})
@@ -65,7 +70,7 @@ export async function sessionFixture(t) {
     const url=new URL(path,root);assert.ok(url.href.startsWith(root.href));
     if(cache.has(url.href))return cache.get(url.href).exports;
     const module={exports:{}};cache.set(url.href,module);
-    runInNewContext(readFileSync(url,'utf8'),{module,exports:module.exports,Error,URL,Uint8Array,setTimeout,
+    runInNewContext(readFileSync(url,'utf8'),{module,exports:module.exports,Error,URL,Uint8Array,setTimeout,clearTimeout,
       getApp:()=>app,wx,Page:value=>{page=value;},require:name=>{
         assert.ok(name.startsWith('.'));return load(new URL(name+'.js',url).href);
       }},{filename:url.pathname});

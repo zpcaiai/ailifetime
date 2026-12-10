@@ -16,7 +16,8 @@ async function submit(input) {
   if (requestedProcessingPurpose !== "all" && !/^[a-z][a-z0-9_:-]{0,119}$/.test(requestedProcessingPurpose)) {
     throw new Error("RIGHTS_PURPOSE_INVALID");
   }
-  const requestId = input.requestId === undefined ? api.idempotencyKey("rights") : identifier(input.requestId, "RIGHTS_REQUEST_ID_INVALID");
+  const request = api.boundRequestForPurpose("privacy_rights");
+  const requestId = input.requestId === undefined ? await api.idempotencyKey("rights", { native: true }) : identifier(input.requestId, "RIGHTS_REQUEST_ID_INVALID");
   if (requestId.length < 16) throw new Error("RIGHTS_REQUEST_ID_INVALID");
   const payload = { requestId, participantId, requestType, requestedProcessingPurpose };
   if (requestType === "correction") {
@@ -34,7 +35,7 @@ async function submit(input) {
     payload.parentRequestId = identifier(input.parentRequestId, "RIGHTS_PARENT_INVALID");
     if (payload.parentRequestId === requestId) throw new Error("RIGHTS_PARENT_INVALID");
   }
-  const envelope = await api.requestForPurpose("/v1/commands", "privacy_rights", {
+  const envelope = await request("/v1/commands", {
     data: { command: "rights-request.submit", input: payload },
     headers: { "Idempotency-Key": requestId },
   });
