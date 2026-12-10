@@ -15,18 +15,18 @@ console.log(JSON.stringify(admission));assert.ok(admission.load1<=64&&admission.
 const grant=(url='https://support.product.cn/chat?ticket=synthetic')=>({schemaVersion:'ltm.wechat.customer-service-grant.v1',
  corpId:'ww0123456789abcdef',extInfoUrl:url,ticketId:'synthetic-ticket',expiresAt:new Date(Date.now()+60000).toISOString()});
 function client(){
- const requests=[],chat=[],app={globalData:{}},modules={};
+ const requests=[],chat=[],app={globalData:{}},modules={};let enter;const requested=new Promise(resolve=>enter=resolve);
  const wx={getExtConfigSync:()=>({apiBaseUrl:'https://api.product.cn',apiAllowedOrigins:['https://api.product.cn']}),
-  getAccountInfoSync:()=>({miniProgram:{envVersion:'release'}}),getRandomValues:bytes=>webcrypto.getRandomValues(bytes),
-  request:input=>requests.push(input),openCustomerServiceChat:input=>chat.push(input),removeStorageSync(){}};
+  getAccountInfoSync:()=>({miniProgram:{envVersion:'release'}}),getRandomValues:input=>input.success({randomValues:webcrypto.getRandomValues(new Uint8Array(input.length)).buffer}),
+  request:input=>{requests.push(input);enter();},openCustomerServiceChat:input=>chat.push(input),removeStorageSync(){}};
  for(const n of ['session','api','messaging']){const module={exports:{}};const require=path=>{
   assert.ok(path==='./api'||path==='./session');assert.ok(modules[path.slice(2)]);return modules[path.slice(2)];};
-  const context=createContext({URL:undefined,URLSearchParams:undefined,Uint8Array,wx,getApp:()=>app,module,require});
+  const context=createContext({URL:undefined,URLSearchParams:undefined,Uint8Array,setTimeout,clearTimeout,wx,getApp:()=>app,module,require});
   assert.equal(runInContext('typeof URL',context),'undefined');
   runInContext(sources[n],context,{filename:fileURLToPath(new URL(n+'.js',root))});modules[n]=module.exports;}
  const install=()=>modules.session.set({accessToken:'synthetic-service-owner-token-0001',tenantId:'synthetic-tenant',actorId:'synthetic-owner',
   roles:['consumer'],purpose:'age_transformation',expiresAt:new Date(Date.now()+3600000).toISOString()});install();
- return {...modules,requests,chat,install};
+ return {...modules,requests,chat,install,requested};
 }
 for(const url of ['https://support.product.cn','https://SUPPORT.PRODUCT.CN/chat','HTTPS://support.product.cn/chat',
  'https://support.product.cn:443/chat','https://support.product.cn:8443/chat?case=synthetic',
@@ -36,6 +36,7 @@ for(const url of ['https://support.product.cn','https://SUPPORT.PRODUCT.CN/chat'
 test('actual session, API, grant and native chat callback complete without browser URL',async()=>{
  const c=client(),active=c.session.get(),pending=c.messaging.openCustomerService();
  let failure;pending.catch(error=>{failure=error;});
+ await c.requested;
  assert.equal(c.requests.length,1);assert.equal(c.requests[0].url,'https://api.product.cn/v1/wechat/customer-service-grants');
  assert.equal(c.requests[0].header.Authorization,'Bearer synthetic-service-owner-token-0001');
  assert.equal(c.requests[0].header['X-Purpose'],'customer_support');
@@ -45,7 +46,7 @@ test('actual session, API, grant and native chat callback complete without brows
  c.chat[0].success({});assert.equal((await pending).state,'customer_service_opened');assert.equal(c.session.get(),active);
 });
 test('same-credential reinstallation fences an old native customer-service callback without URL',async()=>{
- const c=client(),pending=c.messaging.openCustomerService();c.requests[0].success({statusCode:200,data:{data:grant()}});
+ const c=client(),pending=c.messaging.openCustomerService();await c.requested;c.requests[0].success({statusCode:200,data:{data:grant()}});
  let failure;pending.catch(error=>{failure=error;});
  await new Promise(resolve=>setImmediate(resolve));if(failure)throw failure;assert.equal(c.chat.length,1);const replacement=c.install();
  const rejected=assert.rejects(pending,/MESSAGING_SESSION_CHANGED/);c.chat[0].success({});await rejected;assert.equal(c.session.get(),replacement);
@@ -61,6 +62,6 @@ for(const [name,url]of [['missing',''],['insecure','http://support.product.cn/ch
  test('invalid service URL rejects '+name+' before native chat',async()=>{
   const c=client();assert.throws(()=>c.messaging.validateCustomerServiceGrant(grant(url)),/CUSTOMER_SERVICE_GRANT_INVALID/);
   const pending=c.messaging.openCustomerService(),rejected=assert.rejects(pending,/CUSTOMER_SERVICE_GRANT_INVALID/);
-  c.requests[0].success({statusCode:200,data:{data:grant(url)}});await rejected;assert.equal(c.chat.length,0);
+  await c.requested;c.requests[0].success({statusCode:200,data:{data:grant(url)}});await rejected;assert.equal(c.chat.length,0);
  });
 }
