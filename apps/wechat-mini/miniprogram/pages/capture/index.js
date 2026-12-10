@@ -2,6 +2,7 @@ const session = require("../../services/session");
 const upload = require("../../services/upload");
 const privacy = require("../../services/privacy");
 const CLEANUP_MESSAGE = "临时照片尚未清理完成，请重试；完成清理前不能继续选择或上传。";
+const UPLOAD_PENDING_MESSAGE = "上传状态尚未确认，请先核对作品或联系客服，暂勿重复上传。";
 // These references cover this script runtime only, not crash recovery.
 const ownedCopies = new Set();
 const pendingCleanup = new Set();
@@ -114,7 +115,8 @@ Page({
       this.clearLocal();
       wx.navigateTo({ url: `/pages/editor/index?assetId=${encodeURIComponent(assetId)}` });
     } catch (error) {
-      if (this.current(epoch, owner)) this.setData({ error: error?.message === "MEDIA_CLEANUP_FAILED" ? CLEANUP_MESSAGE
+      if (this.current(epoch, owner)) this.setData({ error: error?.requiresReconciliation === true ? UPLOAD_PENDING_MESSAGE
+        : error?.message === "MEDIA_CLEANUP_FAILED" ? CLEANUP_MESSAGE
         : cancellation.cancelled ? "上传已取消，可以重新上传。" : "上传未完成，请重试；不会开始生成照片。" });
     } finally {
       if (this.cancellation === cancellation) this.cancellation = null;

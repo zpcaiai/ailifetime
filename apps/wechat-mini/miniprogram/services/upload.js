@@ -40,7 +40,8 @@ async function resumableUpload(file, onProgress, signal = { cancelled: false }) 
   if (!Number.isSafeInteger(file?.size) || file.size < 1 || file.size > MAX_BYTES) throw new Error("MEDIA_SIZE_INVALID");
   if (file.digestAlgorithm !== "sha256" || typeof file.digest !== "string" || !SHA256.test(file.digest)) throw new Error("MEDIA_DIGEST_INVALID");
   const request = api.boundRequestForPurpose("age_transformation");
-  const created = await request("/v1/uploads", {
+  let created;
+  try { created = await request("/v1/uploads", {
     data: {
       fileSize: file.size,
       fileDigest: file.digest,
@@ -49,22 +50,23 @@ async function resumableUpload(file, onProgress, signal = { cancelled: false }) 
       clientRequestId: api.idempotencyKey("wechat-upload"),
     },
     headers: { "Idempotency-Key": api.idempotencyKey("upload-create") },
-  });
+  }); } catch (error) { throw uploadReconciliationError(error); }
   // Native photos fit one final S3 part. A partial offset cannot represent a
   // previously accepted non-final part under the server's five-MiB minimum.
   if (!created || typeof created.uploadId !== "string" || !IDENTIFIER.test(created.uploadId) ||
       (created.nextOffset !== 0 && created.nextOffset !== file.size) ||
-      !Number.isSafeInteger(created.chunkBytes) || created.chunkBytes < file.size) throw new Error("UPLOAD_SESSION_INVALID");
+      !Number.isSafeInteger(created.chunkBytes) || created.chunkBytes < file.size) throw uploadReconciliationError(new Error("UPLOAD_SESSION_INVALID"));
+  let completionDispatched = false;
+  try {
   let offset = created.nextOffset;
   const filesystem = wx.getFileSystemManager();
   while (offset < file.size) {
     if (signal.cancelled) {
-      await request(`/v1/uploads/${encodeURIComponent(created.uploadId)}/cancel`, { data: {}, headers: { "Idempotency-Key": api.idempotencyKey("upload-cancel") } });
       throw new Error("UPLOAD_CANCELLED");
     }
     const length = Math.min(CHUNK_BYTES, file.size - offset);
-    const bytes = await readChunk(filesystem, file.path, offset, length).catch(async error => { await checkCancelled(created.uploadId, signal, request); throw error; });
-    await checkCancelled(created.uploadId, signal, request);
+    const bytes = await readChunk(filesystem, file.path, offset, length);
+    await checkCancelled(signal);
     const chunkDigest = createSha256();
     chunkDigest.update(new Uint8Array(bytes));
     const result = await request(`/v1/uploads/${encodeURIComponent(created.uploadId)}/chunks`, {
@@ -81,7 +83,8 @@ async function resumableUpload(file, onProgress, signal = { cancelled: false }) 
     offset = result.nextOffset;
     onProgress(Math.floor(offset * 100 / file.size));
   }
-  await checkCancelled(created.uploadId, signal, request);
+  await checkCancelled(signal);
+  completionDispatched = true;
   const completed = await request(`/v1/uploads/${encodeURIComponent(created.uploadId)}/complete`, {
     data: { fileDigest: file.digest, digestAlgorithm: file.digestAlgorithm },
     headers: { "Idempotency-Key": `${created.uploadId}-complete` },
@@ -92,11 +95,26 @@ async function resumableUpload(file, onProgress, signal = { cancelled: false }) 
   if (!completed || completed.uploadId !== created.uploadId || completed.state !== "available" ||
       typeof completed.assetId !== "string" || !IDENTIFIER.test(completed.assetId)) throw new Error("UPLOAD_COMPLETION_INVALID");
   return completed;
+  } catch (error) {
+    if (completionDispatched) throw uploadReconciliationError(error, created.uploadId);
+    try {
+      await request(`/v1/uploads/${encodeURIComponent(created.uploadId)}/cancel`, { data: {}, headers: { "Idempotency-Key": api.idempotencyKey("upload-cancel") } });
+    } catch {
+      throw uploadReconciliationError(error, created.uploadId);
+    }
+    throw error;
+  }
 }
-async function checkCancelled(uploadId, signal, request) {
+async function checkCancelled(signal) {
   if (!signal.cancelled) return;
-  await request(`/v1/uploads/${encodeURIComponent(uploadId)}/cancel`, { data: {}, headers: { "Idempotency-Key": api.idempotencyKey("upload-cancel") } });
   throw new Error("UPLOAD_CANCELLED");
+}
+
+function uploadReconciliationError(error, uploadId) {
+  const result = new Error(typeof error?.message === "string" ? error.message : "UPLOAD_FAILED");
+  result.requiresReconciliation = true;
+  if (typeof uploadId === "string" && IDENTIFIER.test(uploadId)) result.uploadId = uploadId;
+  return result;
 }
 
 function imageInfo(src) { return call(wx.getImageInfo, { src }); }
