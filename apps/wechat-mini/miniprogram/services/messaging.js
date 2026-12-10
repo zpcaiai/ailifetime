@@ -24,9 +24,12 @@ async function requestSubscriptions(offerValue, options = {}) {
   check();
   const acceptedTemplateIds = offer.templateIds.filter((templateId) => native && native[templateId] === "accept");
   if (acceptedTemplateIds.length === 0) return Object.freeze({ state: "not_authorized", authorizationReferences: Object.freeze([]) });
+  const key = await api.idempotencyKey("wechat-subscribe", { native: true });
+  check();
+  validateOffer(offer);
   const response = await api.requestForPurpose("/v1/wechat/subscription-authorizations", "notifications", {
     data: { offerId: offer.offerId, revision: offer.revision, acceptedTemplateIds },
-    headers: { "Idempotency-Key": api.idempotencyKey("wechat-subscribe") },
+    headers: { "Idempotency-Key": key },
   });
   check();
   const value = response && response.data;
@@ -41,9 +44,11 @@ async function requestSubscriptions(offerValue, options = {}) {
 
 async function openCustomerService(options = {}) {
   const check = operation(options); check();
+  const key = await api.idempotencyKey("wechat-customer-service", { native: true });
+  check();
   const response = await api.requestForPurpose("/v1/wechat/customer-service-grants", "customer_support", {
     data: {},
-    headers: { "Idempotency-Key": api.idempotencyKey("wechat-customer-service") },
+    headers: { "Idempotency-Key": key },
   });
   check();
   const grant = validateCustomerServiceGrant(response && response.data);
@@ -58,9 +63,11 @@ async function submitMinimalTicket(input, options = {}) {
       typeof input.message !== "string" || input.message !== input.message.trim() || input.message.length < 5 || input.message.length > 1000 || /(?:Bearer\s|https?:\/\/|file:|wxid_)/i.test(input.message)) {
     throw new Error("SUPPORT_TICKET_INPUT_INVALID");
   }
+  const key = await api.idempotencyKey("support-ticket", { native: true });
+  check();
   const response = await api.requestForPurpose("/v1/commands", "customer_support", {
     data: { command: "support-ticket.create", input: { ...input, attachmentReferences: [], privacySensitive: false } },
-    headers: { "Idempotency-Key": api.idempotencyKey("support-ticket") },
+    headers: { "Idempotency-Key": key },
   });
   check();
   const value = response && response.data;
