@@ -10,14 +10,31 @@ function install() {
     const previous = pendingResolver;
     pendingResolver = resolve;
     pendingRequestId = ++requestSequence;
+    const requestId = pendingRequestId, attempt = activeAuthorization;
+    const ownsRequest = () => pendingResolver === resolve && pendingRequestId === requestId;
     authorized = false;
     const application = getApp();
     application.globalData.privacyRequest = { requestId: pendingRequestId, referrer: eventInfo && typeof eventInfo.referrer === "string" ? eventInfo.referrer : "private-api" };
     if (previous) previous({ event: "disagree" });
-    if (pendingResolver !== resolve) return;
+    if (!ownsRequest()) return;
     resolve({ event: "exposureAuthorization" });
-    if (pendingResolver !== resolve) return;
-    wx.navigateTo({ url: "/pages/privacy/index" });
+    if (!ownsRequest()) return;
+    let navigationSettled = false;
+    const navigationFailed = () => {
+      if (navigationSettled) return;
+      navigationSettled = true;
+      if (!ownsRequest()) return;
+      pendingResolver = null; pendingRequestId = null;
+      application.globalData.privacyRequest = null;
+      if (activeAuthorization === attempt) {
+        authorized = false;
+        if (attempt) attempt.cancel("PRIVACY_AUTHORIZATION_FAILED");
+      }
+      resolve({ event: "disagree" });
+    };
+    try {
+      wx.navigateTo({ url: "/pages/privacy/index", success: () => { navigationSettled = true; }, fail: navigationFailed });
+    } catch { navigationFailed(); }
   });
 }
 
