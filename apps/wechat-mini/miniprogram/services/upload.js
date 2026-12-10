@@ -98,7 +98,8 @@ async function resumableUpload(file, onProgress, signal = { cancelled: false }) 
   } catch (error) {
     if (completionDispatched) throw uploadReconciliationError(error, created.uploadId);
     try {
-      await request(`/v1/uploads/${encodeURIComponent(created.uploadId)}/cancel`, { data: {}, headers: { "Idempotency-Key": api.idempotencyKey("upload-cancel") } });
+      const cancelled = await request(`/v1/uploads/${encodeURIComponent(created.uploadId)}/cancel`, { data: {}, headers: { "Idempotency-Key": api.idempotencyKey("upload-cancel") } });
+      if (cancelled?.cancelled !== true) throw new Error("UPLOAD_ABORT_UNCONFIRMED");
     } catch {
       throw uploadReconciliationError(error, created.uploadId);
     }

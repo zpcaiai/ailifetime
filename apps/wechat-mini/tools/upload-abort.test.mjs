@@ -168,3 +168,36 @@ for (const scenario of ['cancel-cleanup', 'completion']) test(`capture page repo
   assert.equal(page.data.error, pendingMessage); assert.equal(page.data.busy, false);
   assert.equal(page.completedUpload, null); assert.deepEqual(readFileSync(f.file.path), photo);
 });
+
+// Corrupt only the platform response boundary after the real HTTP cancel has
+// returned. Actual API/session/upload/page modules and the original owner stay.
+function overrideAbortReply(f, data) {
+  const send = f.wx.request;
+  f.wx.request = input => send(input.url.endsWith('/cancel') ? {
+    ...input, success: result => input.success({ ...result, data }),
+  } : input);
+}
+for (const [label, response] of [
+  ['null', null], ['missing', undefined], ['empty', {}], ['false', { cancelled: false }],
+  ['string', { cancelled: 'true' }], ['number', { cancelled: 1 }],
+]) {
+  test(`abort confirmation ${label} cannot erase a primary upload failure`, async t => {
+    const f = await fixture(t); overrideAbortReply(f, response); f.state.read = 'fail';
+    await assert.rejects(f.run(), error => {
+      assert.equal(error.message, 'MEDIA_READ_FAILED'); assert.equal(error.requiresReconciliation, true);
+      assert.equal(error.uploadId, 'owned-upload'); return true;
+    });
+    assert.deepEqual(routes(f), ['/v1/uploads', '/v1/uploads/owned-upload/cancel']); assertBound(f);
+  });
+  test(`capture treats abort confirmation ${label} as pending`, async t => {
+    const f = await fixture(t); overrideAbortReply(f, response); const page = f.page(); f.state.read = 'cancel';
+    await page.upload(); assert.equal(page.data.error, pendingMessage);
+    assert.equal(page.completedUpload, null); assert.equal(page.data.busy, false);
+    assert.equal(routes(f).filter(route => route.endsWith('/cancel')).length, 1); assertBound(f);
+  });
+}
+test('strict true cancellation confirmation retains the recoverable original error', async t => {
+  const f = await fixture(t); overrideAbortReply(f, { cancelled: true, requestId: 'synthetic-confirmed' }); f.state.read = 'fail';
+  await assert.rejects(f.run(), error => { assert.equal(error.message, 'MEDIA_READ_FAILED'); assert.notEqual(error.requiresReconciliation, true); return true; });
+  assert.deepEqual(routes(f), ['/v1/uploads', '/v1/uploads/owned-upload/cancel']); assertBound(f);
+});
