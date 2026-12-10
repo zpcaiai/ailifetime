@@ -40,6 +40,10 @@ async function resumableUpload(file, onProgress, signal = { cancelled: false }) 
   if (!Number.isSafeInteger(file?.size) || file.size < 1 || file.size > MAX_BYTES) throw new Error("MEDIA_SIZE_INVALID");
   if (file.digestAlgorithm !== "sha256" || typeof file.digest !== "string" || !SHA256.test(file.digest)) throw new Error("MEDIA_DIGEST_INVALID");
   const request = api.boundRequestForPurpose("age_transformation");
+  const clientRequestId = await api.idempotencyKey("wechat-upload", { native: true });
+  await checkCancelled(signal);
+  const createKey = await api.idempotencyKey("upload-create", { native: true });
+  await checkCancelled(signal);
   let created;
   try { created = await request("/v1/uploads", {
     data: {
@@ -47,9 +51,9 @@ async function resumableUpload(file, onProgress, signal = { cancelled: false }) 
       fileDigest: file.digest,
       digestAlgorithm: file.digestAlgorithm,
       contentType: "image/jpeg",
-      clientRequestId: api.idempotencyKey("wechat-upload"),
+      clientRequestId,
     },
-    headers: { "Idempotency-Key": api.idempotencyKey("upload-create") },
+    headers: { "Idempotency-Key": createKey },
   }); } catch (error) { throw uploadReconciliationError(error); }
   // Native photos fit one final S3 part. A partial offset cannot represent a
   // previously accepted non-final part under the server's five-MiB minimum.
@@ -98,7 +102,8 @@ async function resumableUpload(file, onProgress, signal = { cancelled: false }) 
   } catch (error) {
     if (completionDispatched) throw uploadReconciliationError(error, created.uploadId);
     try {
-      const cancelled = await request(`/v1/uploads/${encodeURIComponent(created.uploadId)}/cancel`, { data: {}, headers: { "Idempotency-Key": api.idempotencyKey("upload-cancel") } });
+      const cancelKey = await api.idempotencyKey("upload-cancel", { native: true });
+      const cancelled = await request(`/v1/uploads/${encodeURIComponent(created.uploadId)}/cancel`, { data: {}, headers: { "Idempotency-Key": cancelKey } });
       if (cancelled?.cancelled !== true) throw new Error("UPLOAD_ABORT_UNCONFIRMED");
     } catch {
       throw uploadReconciliationError(error, created.uploadId);
