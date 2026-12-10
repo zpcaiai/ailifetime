@@ -34,10 +34,16 @@ function platform() {
   return { fs, root: xhs.env.USER_DATA_PATH, save: xhs.saveImageToPhotosAlbum.bind(xhs) };
 }
 
+function requireOwnership(fs: ExportFileSystem, directory: string) {
+  if (fs.readFileSync(`${directory}/.owner`, 'utf8') !== OWNER) throw new Error('PHOTO_EXPORT_RECONCILIATION_REQUIRED');
+}
+
 function clean(fs: ExportFileSystem, directory: string) {
+  requireOwnership(fs, directory);
   const entries = fs.readdirSync(directory);
   if (entries.some(name => !['.owner', 'result.jpg', 'result.png'].includes(name))) throw new Error('PHOTO_EXPORT_RECONCILIATION_REQUIRED');
   const remove = (name: string) => {
+    requireOwnership(fs, directory);
     if (fs.unlinkSync(`${directory}/${name}`) === false || fs.readdirSync(directory).includes(name)) {
       throw new Error('PHOTO_EXPORT_DELETE_INCOMPLETE');
     }
@@ -45,6 +51,7 @@ function clean(fs: ExportFileSystem, directory: string) {
   for (const name of ['result.jpg', 'result.png']) {
     if (entries.includes(name)) remove(name);
   }
+  requireOwnership(fs, directory);
   const remaining = fs.readdirSync(directory);
   if (remaining.some(name => name !== '.owner')) throw new Error('PHOTO_EXPORT_RECONCILIATION_REQUIRED');
   if (remaining.includes('.owner')) remove('.owner');
@@ -131,6 +138,7 @@ async function save(request: PhotoRequest, quote: Pick<PhotoPurchase, 'purchaseI
   fs.mkdirSync(directory);
   try {
     fs.writeFileSync(`${directory}/.owner`, OWNER);
+    requireOwnership(fs, directory);
     fs.writeFileSync(filePath, bytes);
     const info = await call(fs.getFileInfo.bind(fs), { filePath, digestAlgorithm: 'sha256' as const }, 'PHOTO_RESULT_VERIFY_FAILED');
     live(isCurrent);
@@ -139,6 +147,7 @@ async function save(request: PhotoRequest, quote: Pick<PhotoPurchase, 'purchaseI
     live(isCurrent);
     if (!fresh.result || fresh.result.downloadPath !== image.downloadPath || fresh.result.sha256 !== image.sha256 ||
         fresh.result.byteLength !== image.byteLength || fresh.result.mimeType !== image.mimeType) throw new Error('PHOTO_RESULT_CHANGED');
+    requireOwnership(fs, directory);
     await call(native.save, { filePath }, 'PHOTO_ALBUM_SAVE_FAILED');
     live(isCurrent);
   } finally {
