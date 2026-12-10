@@ -54,9 +54,13 @@ Page({
       const login = await new Promise((resolve, reject) => wx.login({ timeout: 10000, success: resolve, fail: reject }));
       if (!this.loginCurrent(attempt)) return;
       if (!login.code) throw new Error("WECHAT_LOGIN_CODE_MISSING");
+      const clientRequestId = await api.idempotencyKey("wechat-login", { native: true });
+      if (!this.loginCurrent(attempt)) return;
+      const idempotencyKey = await api.idempotencyKey("wechat-session", { native: true });
+      if (!this.loginCurrent(attempt)) return;
       const result = await api.publicRequest("/v1/auth/wechat/session", {
-        data: { code: login.code, consentVersion: "wechat-privacy-v1", clientRequestId: api.idempotencyKey("wechat-login") },
-        headers: { "Idempotency-Key": api.idempotencyKey("wechat-session") },
+        data: { code: login.code, consentVersion: "wechat-privacy-v1", clientRequestId },
+        headers: { "Idempotency-Key": idempotencyKey },
       });
       if (!this.loginCurrent(attempt)) return;
       session.set(result.session);

@@ -138,7 +138,47 @@ function safeCallerHeaders(value) {
   return result;
 }
 
-function idempotencyKey(prefix) {
+function nativeIdempotencyKey(prefix) {
+  return new Promise((resolve, reject) => {
+    if (typeof wx.getRandomValues !== "function") {
+      reject(new Error("SECURE_RANDOM_UNAVAILABLE")); return;
+    }
+    let settled = false;
+    const finish = (error, suffix) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (error) reject(error);
+      else resolve(`${prefix}-${Date.now()}-${suffix}`);
+    };
+    const timer = setTimeout(() => finish(new Error("SECURE_RANDOM_TIMEOUT")), 10000);
+    try {
+      wx.getRandomValues({
+        length: 16,
+        success(result) {
+          if (settled) return;
+          let suffix;
+          try {
+            const buffer = result.randomValues;
+            const size = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, "byteLength").get.call(buffer);
+            if (size !== 16) throw new Error("INVALID_RANDOM_LENGTH");
+            const bytes = new Uint8Array(ArrayBuffer.prototype.slice.call(buffer, 0));
+            suffix = Array.from(bytes, value => value.toString(16).padStart(2, "0")).join("");
+          } catch (cause) {
+            finish(new Error("SECURE_RANDOM_INVALID", { cause })); return;
+          }
+          finish(null, suffix);
+        },
+        fail(cause) { finish(new Error("SECURE_RANDOM_FAILED", { cause })); },
+      });
+    } catch (cause) {
+      finish(new Error("SECURE_RANDOM_FAILED", { cause }));
+    }
+  });
+}
+
+function idempotencyKey(prefix, options = {}) {
+  if (options.native === true) return nativeIdempotencyKey(prefix);
   const random = new Uint8Array(16);
   wx.getRandomValues(random);
   const suffix = Array.from(random, (value) => value.toString(16).padStart(2, "0")).join("");
