@@ -185,7 +185,7 @@ test("resumable upload overrides a product-operation session for create, chunks,
   const wxRuntime = {
     getExtConfigSync: () => ({ apiBaseUrl: "https://api.product.cn", apiAllowedOrigins: ["https://api.product.cn"] }),
     getAccountInfoSync: () => ({ miniProgram: { envVersion: "release", appId: "wx0123456789abcdef" } }),
-    getRandomValues: (value) => { value.fill(7); },
+    getRandomValues: (input) => { input.success({ randomValues: new Uint8Array(input.length).fill(7).buffer }); },
     getFileSystemManager: () => ({
       readFile: (input) => input.success({ data: Uint8Array.from({ length: input.length }, (_, index) => index + 1).buffer }),
     }),
@@ -878,6 +878,8 @@ function loadMiniCommonJs(relative, globals) {
     ArrayBuffer,
     Uint8Array,
     Uint32Array,
+    setTimeout,
+    clearTimeout,
     Promise,
     Object,
     Set,

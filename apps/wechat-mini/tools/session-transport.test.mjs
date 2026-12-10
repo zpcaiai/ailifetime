@@ -7,9 +7,9 @@ export function transport(native = {}) {
   const calls = [], session = { requireSession() { if (!current) throw new Error('AUTHENTICATION_REQUIRED'); return current; }, clear() { cleared++; current = null; } };
   const wx = { getExtConfigSync: () => ({ apiBaseUrl: native.base || 'http://127.0.0.1' }),
     getAccountInfoSync: () => ({ miniProgram: { envVersion: 'develop' } }),
-    request: input => { calls.push(input); native.request?.(input); }, getRandomValues: bytes => bytes.fill(1), ...native };
+    request: input => { calls.push(input); native.request?.(input); }, getRandomValues: input => input.success({ randomValues: new Uint8Array(input.length).fill(1).buffer }), ...native };
   const module = { exports: {} };
-  runInNewContext(readFileSync(new URL('../miniprogram/services/api.js', import.meta.url), 'utf8'), { module, require: () => session, wx, Error, URL });
+  runInNewContext(readFileSync(new URL('../miniprogram/services/api.js', import.meta.url), 'utf8'), { module, require: () => session, wx, Error, URL, setTimeout, clearTimeout });
   return { api: module.exports, session, wx, calls, switch() { current = { ...current, accessToken: 'synthetic-other-token-00001', actorId: 'other' }; },
     get current() { return current; }, get cleared() { return cleared; } };
 }
