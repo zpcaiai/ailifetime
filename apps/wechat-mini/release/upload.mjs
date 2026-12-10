@@ -9,13 +9,24 @@ const RELEASE_ROOT = dirname(fileURLToPath(import.meta.url));
 const PROJECT_ROOT = resolve(RELEASE_ROOT, "..");
 
 export function validateReleaseEnvironment(environment = process.env, options = {}) {
-  const projectRoot = realpathSync(options.projectRoot ?? PROJECT_ROOT);
+  let projectRoot;
+  try {
+    projectRoot = realpathSync(options.projectRoot ?? PROJECT_ROOT);
+    if (!lstatSync(projectRoot).isDirectory()) throw new Error("RELEASE_PROJECT_ROOT_UNSAFE");
+  } catch {
+    throw new Error("RELEASE_PROJECT_ROOT_UNSAFE");
+  }
   const appid = environment.LTM_WECHAT_APP_ID;
   if (typeof appid !== "string" || !/^wx[0-9a-f]{16}$/.test(appid) || appid === "wx0000000000000000") throw new Error("PRODUCTION_APP_ID_REQUIRED");
   const keyInput = environment.LTM_WECHAT_PRIVATE_KEY_PATH;
   if (typeof keyInput !== "string" || keyInput !== keyInput.trim() || !isAbsolute(keyInput)) throw new Error("PRIVATE_KEY_ABSOLUTE_PATH_REQUIRED");
-  const stat = lstatSync(keyInput);
-  const privateKeyPath = realpathSync(keyInput);
+  let stat, privateKeyPath;
+  try {
+    stat = lstatSync(keyInput);
+    privateKeyPath = realpathSync(keyInput);
+  } catch {
+    throw new Error("PRIVATE_KEY_FILE_UNSAFE");
+  }
   const keyRelativePath = relative(projectRoot, privateKeyPath);
   const outsideProject = keyRelativePath === ".." || keyRelativePath.startsWith(`..${sep}`);
   if (!stat.isFile() || stat.isSymbolicLink() || stat.size < 128 || stat.size > 32_768 || (stat.mode & 0o077) !== 0 || !outsideProject) {
