@@ -3,6 +3,7 @@ const upload = require("../../services/upload");
 const privacy = require("../../services/privacy");
 const CLEANUP_MESSAGE = "临时照片尚未清理完成，请重试；完成清理前不能继续选择或上传。";
 const UPLOAD_PENDING_MESSAGE = "上传状态尚未确认，请先核对作品或联系客服，暂勿重复上传。";
+const PRIVACY_RESELECT_MESSAGE = "隐私授权已确认，请确认照片使用授权后再次选择照片。";
 // These references cover this script runtime only, not crash recovery.
 const ownedCopies = new Set();
 const pendingCleanup = new Set();
@@ -41,14 +42,27 @@ Page({
   fileOwner: null,
   completedUpload: null,
   cancellation: null,
+  selection: null,
   onShow() {
     this.active = true;
+    if (this.data.error === PRIVACY_RESELECT_MESSAGE) this.setData({error: ""});
     if (this.file && !this.context(this.fileOwner)) this.finish(this.epoch, this.fileOwner, {});
     if (!session.get()) wx.navigateTo({ url: "/pages/auth/index" });
+    this.showPrivacyResult();
   },
-  onHide() { this.active = false; this.epoch++; this.cancel(); this.clearLocal(); this.setData({ accepted: false, busy: false, choosing: false }); },
-  onUnload() { this.onHide(); },
-  consentChanged(event) { const accepted = event.detail.value.includes("accepted"); if (!accepted) { this.epoch++; this.cancel(); this.clearLocal(); this.setData({busy: false, choosing: false}); } this.setData({ accepted }); },
+  onHide() { if (this.selection?.awaitingPrivacy) this.selection.interrupted = true; this.active = false; this.epoch++; this.cancel(); this.clearLocal(); this.setData({ accepted: false, busy: false, choosing: false }); },
+  onUnload() { this.onHide(); this.selection = null; },
+  consentChanged(event) { const accepted = event.detail.value.includes("accepted"); if (!accepted) { this.selection = null; this.epoch++; this.cancel(); this.clearLocal(); this.setData({busy: false, choosing: false}); } this.setData({ accepted }); },
+  showPrivacyResult() {
+    const run = this.selection;
+    if (!this.active || !run?.privacyAuthorized || !run.interrupted) return;
+    if (!this.context(run.owner) || privacy.isAuthorized?.() !== true || pendingCleanup.size > 0 || this.file) {
+      this.selection = null; return;
+    }
+    if (this.data.busy || this.data.choosing || run.epoch === this.epoch) return;
+    this.selection = null;
+    this.setData({error: PRIVACY_RESELECT_MESSAGE});
+  },
   async choose() {
     if (this.data.busy || this.data.choosing || !this.active) return;
     if (!this.data.accepted) { this.setData({error: "请先确认照片使用授权。"}); return; }
@@ -57,10 +71,14 @@ Page({
     if (!this.cleanupReady()) return;
     const owner = { actorId: current.actorId, tenantId: current.tenantId, accessToken: current.accessToken, isCurrent: session.captureContinuity() };
     const epoch = ++this.epoch; let sanitizedPath = "";
+    const run = { owner, epoch, awaitingPrivacy: true, privacyAuthorized: false, interrupted: false };
+    this.selection = run;
     this.setData({choosing: true, error: ""});
     try {
       await privacy.requireAuthorization();
-      if (!this.current(epoch, owner)) return;
+      run.awaitingPrivacy = false;
+      run.privacyAuthorized = true;
+      if (!this.current(epoch, owner)) { if (this.selection === run) this.showPrivacyResult(); return; }
       const result = await new Promise((resolve, reject) => wx.chooseMedia({ count: 1, mediaType: ["image"], sourceType: ["album", "camera"], sizeType: ["original"], success: resolve, fail: reject }));
       const original = result.tempFiles && result.tempFiles[0] && result.tempFiles[0].tempFilePath;
       if (!original) throw new Error("MEDIA_SELECTION_EMPTY");
@@ -89,6 +107,7 @@ Page({
         this.setData({error: CLEANUP_MESSAGE});
       }
       this.finish(epoch, owner, {choosing: false});
+      if (this.selection === run && (!run.privacyAuthorized || !run.interrupted || epoch === this.epoch || !this.context(owner))) this.selection = null;
     }
   },
   async upload() {
