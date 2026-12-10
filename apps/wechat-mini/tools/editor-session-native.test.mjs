@@ -9,14 +9,14 @@ import { runInNewContext } from 'node:vm';
 // Actual session, HTTP transport, policy, editor and photo-purchase modules.
 // Platform dialogs and backend DTOs are synthetic; no acquiring/payment or
 // official SDK/device acceptance is established by this owned HTTP fixture.
-async function fixture(t) {
+async function fixture(t, options = {}) {
   const app = { globalData: {} }, calls = [], redirects = [], dialogs = [], cache = new Map();
   const purchaseId = 'photo-' + '8'.repeat(64);
   const quote = { schemaVersion: 'ltm.photo-purchase.v1', purchaseId, sku: 'selected-age', currency: 'CNY',
     amountMinor: 590, priceVersion: 'photo-retail-cny.v3', scopeSha256: 'a'.repeat(64), expectedCount: 1,
     title: '合成照片报价', state: 'awaiting_payment', paymentState: 'pending', readyCount: 0,
     items: [{ itemId: 'age-62', targetAge: 62, status: 'awaiting_payment' }] };
-  let page, gate;
+  let page, gate; const entropy = [], released = new Set();
   const server = createServer(async (req, res) => {
     const chunks = []; for await (const c of req) chunks.push(c);
     const body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString()) : undefined;
@@ -35,7 +35,10 @@ async function fixture(t) {
   const wx = {
     getExtConfigSync: () => ({ apiBaseUrl: 'http://127.0.0.1:' + server.address().port }),
     getAccountInfoSync: () => ({ miniProgram: { envVersion: 'develop' } }),
-    getRandomValues: array => webcrypto.getRandomValues(array), removeStorageSync() {}, navigateTo() {},
+    getRandomValues(input) {
+      entropy.push(input);
+      if (!options.deferEntropy) queueMicrotask(() => input.success({ randomValues: webcrypto.getRandomValues(new Uint8Array(input.length)).buffer }));
+    }, removeStorageSync() {}, navigateTo() {},
     redirectTo: input => redirects.push(input.url),
     showModal(input) {
       dialogs.push(input);
@@ -80,7 +83,17 @@ async function fixture(t) {
     gate = { stage, enter, ready, wait, seen: false, confirm: false,
       release(confirm = false) { gate.confirm = confirm; release(); } }; return gate;
   }
-  return { page, session, calls, redirects, dialogs, reinstall, hold, quote };
+  return { page, session, calls, redirects, dialogs, reinstall, hold, quote, app, entropy,
+    releaseEntropy() {
+      for (const input of entropy) if (!released.has(input)) {
+        assert.equal(input.length, 16); assert.equal(typeof input.success, 'function'); released.add(input);
+        input.success({ randomValues: webcrypto.getRandomValues(new Uint8Array(16)).buffer });
+      }
+    },
+    failEntropy(index) {
+      assert.equal(typeof entropy[index]?.fail, 'function'); released.add(entropy[index]); entropy[index].fail({ errMsg: 'synthetic-private-entropy-detail' });
+    },
+  };
 }
 function cleared(f) {
   assert.equal(f.page.data.assetId, ''); assert.equal(f.page.data.participantId, '');
@@ -132,4 +145,68 @@ test('editor owner fallback retains the actual session and preserves the same-se
   assert.deepEqual(f.calls.map(r => r.stage), ['consent', 'intake', 'draft', 'quote']);
   assert.equal(f.dialogs.length, 1); assert.equal(f.page.data.assetId, 'synthetic-private-source');
   assert.equal(f.page.submission.purchaseId, f.quote.purchaseId); assert.equal(f.session.get().actorId, 'synthetic-consumer');
+});
+
+test('native quote entropy prepares all five keys before consent or quote and blocks duplicate taps', async t => {
+  const f = await fixture(t, { deferEntropy: true }), pending = f.page.generate();
+  assert.equal(f.entropy.length, 5); assert.equal(f.page.data.busy, true); assert.equal(f.page.submission, null);
+  assert.equal(f.calls.length, 0); await f.page.generate(); assert.equal(f.entropy.length, 5);
+  f.releaseEntropy(); await pending;
+  assert.deepEqual(f.calls.map(row => row.stage), ['consent', 'intake', 'draft', 'quote']);
+  const submission = f.page.submission;
+  for (const [field, prefix] of [['consentId', 'age-consent'], ['intakeId', 'wechat-intake'], ['draftId', 'wechat-draft'], ['jobId', 'wechat-job'], ['seed', 'seed']]) {
+    assert.match(submission[field], new RegExp('^' + prefix + '-\\d+-[0-9a-f]{32}$'));
+  }
+  assert.equal(new Set(['consentId', 'intakeId', 'draftId', 'jobId', 'seed'].map(field => submission[field].split('-').at(-1))).size, 5);
+  assert.equal(f.calls[0].key, submission.consentId); assert.equal(f.calls[0].body.input.id, submission.consentId);
+  assert.equal(f.calls[1].key, submission.intakeId); assert.equal(f.calls[2].key, submission.draftId);
+  assert.equal(f.calls[3].key, submission.jobId); assert.equal(f.calls[3].body.generation.seed, submission.seed);
+  assert.equal(submission.purchaseId, f.quote.purchaseId); assert.equal(f.quote.amountMinor, 590);
+  assert.equal(f.page.data.busy, false); assert.equal(f.dialogs.length, 1);
+  await f.page.generate(); assert.equal(f.entropy.length, 5); assert.equal(f.page.submission, submission);
+  assert.equal(f.calls.filter(row => row.stage === 'quote').length, 1);
+});
+
+for (const transition of ['hide', 'consent', 'session']) test(`native quote entropy fences ${transition} before publishing submission or consent`, async t => {
+  const f = await fixture(t, { deferEntropy: true }), pending = f.page.generate();
+  assert.equal(f.entropy.length, 5);
+  if (transition === 'hide') f.page.onHide();
+  else if (transition === 'consent') f.page.consentChanged({ detail: { value: [] } });
+  else f.reinstall(false);
+  f.releaseEntropy(); await pending;
+  assert.equal(f.calls.length, 0); assert.equal(f.page.submission, null); assert.equal(f.page.data.busy, false);
+  assert.equal(f.redirects.length + f.dialogs.length, 0); assert.equal(f.session.get().actorId, 'synthetic-consumer');
+});
+
+test('native quote entropy failure leaves no partial submission and explicit retry obtains one quote', async t => {
+  const f = await fixture(t, { deferEntropy: true }), pending = f.page.generate();
+  assert.equal(f.entropy.length, 5); f.failEntropy(0); f.releaseEntropy(); await pending;
+  assert.equal(f.page.submission, null); assert.equal(f.calls.length, 0); assert.equal(f.page.data.busy, false);
+  assert.equal(f.page.data.error, '无法安全准备创作请求，请稍后重试。');
+  assert.equal(f.page.data.error.includes('synthetic-private-entropy-detail'), false);
+  const retry = f.page.generate(); assert.equal(f.entropy.length, 10); f.releaseEntropy(); await retry;
+  assert.equal(f.calls.filter(row => row.stage === 'quote').length, 1); assert.equal(f.page.submission.purchaseId, f.quote.purchaseId);
+});
+
+test('native quote entropy does not start before required capabilities authorize the attempt', async t => {
+  const f = await fixture(t, { deferEntropy: true }); f.app.globalData.policy = null; await f.page.generate();
+  assert.equal(f.entropy.length, 0); assert.equal(f.calls.length, 0); assert.equal(f.page.submission, null);
+  assert.equal(f.page.data.busy, false);
+});
+
+test('native quote entropy redirects a completed matching intent but prepares a new intent after template change', async t => {
+  const f = await fixture(t, { deferEntropy: true }), first = f.page.generate();
+  assert.equal(f.entropy.length, 5); f.releaseEntropy(); await first;
+  const old = f.page.submission; old.commandId = 'synthetic-completed-command';
+  await f.page.generate();
+  assert.equal(f.entropy.length, 5); assert.equal(f.redirects.length, 1);
+  assert.equal(f.redirects[0], '/pages/job/index?commandId=synthetic-completed-command');
+  f.redirects.length = 0; f.page.setData({ templateId: 'timeline-alternate-v1' });
+  const changed = f.page.generate(); assert.equal(f.entropy.length, 10);
+  f.releaseEntropy(); await changed;
+  assert.equal(f.redirects.length, 0); assert.notEqual(f.page.submission, old);
+  assert.notEqual(f.page.submission.fingerprint, old.fingerprint); assert.notEqual(f.page.submission.jobId, old.jobId);
+  assert.equal(f.calls.filter(row => row.stage === 'quote').length, 2);
+  assert.equal(f.calls.filter(row => row.stage === 'quote').at(-1).body.generation.templateId, 'timeline-alternate-v1');
+  assert.equal(f.page.submission.commandId, ''); assert.equal(f.page.data.busy, false);
 });

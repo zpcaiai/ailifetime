@@ -84,11 +84,7 @@ Page({
     if (this.submission && this.submission.fingerprint !== fingerprint && this.submission.effectUncertain) {
       this.setData({ error: "GENERATION_RECONCILIATION_REQUIRED" }); return;
     }
-    if (!this.submission || this.submission.fingerprint !== fingerprint) {
-      this.submission = { fingerprint, consentId: api.idempotencyKey("age-consent"), intakeId: api.idempotencyKey("wechat-intake"),
-        draftId: api.idempotencyKey("wechat-draft"), jobId: api.idempotencyKey("wechat-job"), seed: api.idempotencyKey("seed"), effectUncertain: false, commandId: "" };
-    }
-    const submission = this.submission;
+    let submission = this.submission;
     const initial = session.get();
     if (!initial) { this.clearOwner(); return; }
     const owner = this.assetOwner || initial;
@@ -96,7 +92,7 @@ Page({
     const epoch = ++this.epoch, run = {};
     const isCurrent = () => this.active && epoch === this.epoch && this.ownerCurrent(owner) && this.data.consentAccepted;
     const check = () => { if (!isCurrent()) throw new Error("GENERATION_OPERATION_CANCELLED"); };
-    if (submission.commandId) { wx.redirectTo({ url: `/pages/job/index?commandId=${encodeURIComponent(submission.commandId)}` }); return; }
+    if (submission?.fingerprint === fingerprint && submission.commandId) { wx.redirectTo({ url: `/pages/job/index?commandId=${encodeURIComponent(submission.commandId)}` }); return; }
     this.generationRun = run;
     this.setData({ busy: true, error: "" });
     try {
@@ -105,6 +101,13 @@ Page({
       const grantorCapacity = participantId === activeSession.actorId ? "self" : "guardian";
       if (grantorCapacity === "guardian" && !activeSession.roles.includes("guardian")) {
         throw new Error("DURABLE_GUARDIAN_AUTHORITY_REQUIRED");
+      }
+      if (!submission || submission.fingerprint !== fingerprint) {
+        const [consentId, intakeId, draftId, jobId, seed] = await Promise.all(
+          ["age-consent", "wechat-intake", "wechat-draft", "wechat-job", "seed"].map(prefix => api.idempotencyKey(prefix, { native: true })));
+        check();
+        submission = { fingerprint, consentId, intakeId, draftId, jobId, seed, effectUncertain: false, commandId: "" };
+        this.submission = submission;
       }
       const { consentId, intakeId, draftId, jobId } = submission;
       await api.requestForPurpose("/v1/commands", "age_transformation", {
@@ -151,7 +154,9 @@ Page({
       wx.redirectTo({ url: `/pages/job/index?commandId=${encodeURIComponent(commandId)}` });
     } catch (error) {
       if (error.message === "PAYMENT_USER_CANCELLED") submission.effectUncertain = false;
-      if (isCurrent()) this.setData({ error: /^(PHOTO_|PAYMENT_|EXTERNAL_ADAPTER_UNAVAILABLE|DEPENDENCY_UNAVAILABLE)/.test(error.message || "") ? purchases.errorText(error) : error instanceof Error ? error.message : "GENERATION_SUBMIT_FAILED" });
+      if (isCurrent()) this.setData({ error: /^SECURE_RANDOM_(UNAVAILABLE|FAILED|INVALID|TIMEOUT)$/.test(error.message || "")
+        ? "无法安全准备创作请求，请稍后重试。"
+        : /^(PHOTO_|PAYMENT_|EXTERNAL_ADAPTER_UNAVAILABLE|DEPENDENCY_UNAVAILABLE)/.test(error.message || "") ? purchases.errorText(error) : error instanceof Error ? error.message : "GENERATION_SUBMIT_FAILED" });
     } finally {
       if (this.generationRun === run) {
         this.generationRun = null;
