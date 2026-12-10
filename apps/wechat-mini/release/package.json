@@ -6,7 +6,7 @@
   "scripts": {
     "preview": "node upload.mjs preview",
     "upload": "node upload.mjs upload",
-    "test": "node --test upload.test.mjs source-fence.test.mjs provider-uncertainty.test.mjs provider-initialization.test.mjs signing-key.test.mjs environment-privacy.test.mjs git-errors.test.mjs"
+    "test": "node --test upload.test.mjs source-fence.test.mjs provider-uncertainty.test.mjs provider-initialization.test.mjs signing-key.test.mjs environment-privacy.test.mjs git-errors.test.mjs git-visibility.test.mjs"
   },
   "dependencies": {
     "miniprogram-ci": "2.1.31"

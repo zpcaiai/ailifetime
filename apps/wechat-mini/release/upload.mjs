@@ -47,7 +47,8 @@ export async function runRelease(mode, environment = process.env, dependencies =
   const privateKeyIdentity = readSigningKeyIdentity(config.privateKeyPath);
   const git = dependencies.git ?? ((args) => execFileSync("git", ["-C", config.projectRoot, ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim());
   const commit = readReleaseGit(git, ["rev-parse", "HEAD"]);
-  if (!/^[0-9a-f]{40}$/.test(commit) || readReleaseGit(git, ["status", "--porcelain"]) !== "") throw new Error("RELEASE_CHECKOUT_NOT_CLEAN");
+  if (!/^[0-9a-f]{40}$/.test(commit) || readReleaseGit(git, ["status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none"]) !== "") throw new Error("RELEASE_CHECKOUT_NOT_CLEAN");
+  assertReleaseIndexVisibility(git);
   const { apiOrigin, sha256: apiConfigurationSha256 } = readVerifiedApiConfiguration(config.projectRoot, config.appid);
   const apiReadiness = mode === "preview" ? await probeApiReadiness(apiOrigin, dependencies.fetch) : undefined;
   assertReleaseSource(config, git, commit, apiConfigurationSha256, privateKeyIdentity);
@@ -97,13 +98,21 @@ function readReleaseGit(git, args) {
   }
 }
 
+function assertReleaseIndexVisibility(git) {
+  const entries = readReleaseGit(git, ["ls-files", "-v", "-z"]);
+  if (typeof entries !== "string" || entries.split("\0").some(entry => entry !== "" && entry[0] !== "H")) {
+    throw new Error("RELEASE_CHECKOUT_INDEX_UNSAFE");
+  }
+}
+
 function assertReleaseSource(config, git, commit, apiConfigurationSha256, privateKeyIdentity) {
   if (readVerifiedApiConfiguration(config.projectRoot, config.appid).sha256 !== apiConfigurationSha256) {
     throw new Error("RELEASE_API_CONFIGURATION_CHANGED");
   }
-  if (readReleaseGit(git, ["rev-parse", "HEAD"]) !== commit || readReleaseGit(git, ["status", "--porcelain"]) !== "") {
+  if (readReleaseGit(git, ["rev-parse", "HEAD"]) !== commit || readReleaseGit(git, ["status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none"]) !== "") {
     throw new Error("RELEASE_CHECKOUT_CHANGED");
   }
+  assertReleaseIndexVisibility(git);
   try {
     if (readSigningKeyIdentity(config.privateKeyPath) !== privateKeyIdentity) {
       throw new Error("RELEASE_PRIVATE_KEY_CHANGED");
