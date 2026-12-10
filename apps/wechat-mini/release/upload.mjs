@@ -7,6 +7,7 @@ import { probeApiReadiness, readVerifiedApiConfiguration } from "../tools/config
 
 const RELEASE_ROOT = dirname(fileURLToPath(import.meta.url));
 const PROJECT_ROOT = resolve(RELEASE_ROOT, "..");
+const RELEASE_IGNORED_DIRECTORIES = ["node_modules", "dist", "release", "tools"];
 
 export function validateReleaseEnvironment(environment = process.env, options = {}) {
   let projectRoot;
@@ -49,6 +50,7 @@ export async function runRelease(mode, environment = process.env, dependencies =
   const commit = readReleaseGit(git, ["rev-parse", "HEAD"]);
   if (!/^[0-9a-f]{40}$/.test(commit) || readReleaseGit(git, ["status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none"]) !== "") throw new Error("RELEASE_CHECKOUT_NOT_CLEAN");
   assertReleaseIndexVisibility(git);
+  assertNoIgnoredReleaseArtifacts(git);
   const { apiOrigin, sha256: apiConfigurationSha256 } = readVerifiedApiConfiguration(config.projectRoot, config.appid);
   const apiReadiness = mode === "preview" ? await probeApiReadiness(apiOrigin, dependencies.fetch) : undefined;
   assertReleaseSource(config, git, commit, apiConfigurationSha256, privateKeyIdentity);
@@ -61,7 +63,7 @@ export async function runRelease(mode, environment = process.env, dependencies =
   assertReleaseSource(config, git, commit, apiConfigurationSha256, privateKeyIdentity);
   let project;
   try {
-    project = new ci.Project({ appid: config.appid, type: "miniProgram", projectPath: config.projectRoot, privateKeyPath: config.privateKeyPath, ignores: ["node_modules/**/*", "dist/**/*", "release/**/*", "tools/**/*"] });
+    project = new ci.Project({ appid: config.appid, type: "miniProgram", projectPath: config.projectRoot, privateKeyPath: config.privateKeyPath, ignores: RELEASE_IGNORED_DIRECTORIES.map(directory => `${directory}/**/*`) });
   } catch {
     throw new Error("RELEASE_PROVIDER_INITIALIZATION_FAILED");
   }
@@ -105,6 +107,12 @@ function assertReleaseIndexVisibility(git) {
   }
 }
 
+function assertNoIgnoredReleaseArtifacts(git) {
+  const ignored = readReleaseGit(git, ["ls-files", "--others", "--ignored", "--exclude-standard", "-z", "--", ".",
+    ...RELEASE_IGNORED_DIRECTORIES.map(directory => `:!${directory}/**`)]);
+  if (ignored !== "") throw new Error("RELEASE_IGNORED_ARTIFACT_UNSAFE");
+}
+
 function assertReleaseSource(config, git, commit, apiConfigurationSha256, privateKeyIdentity) {
   if (readVerifiedApiConfiguration(config.projectRoot, config.appid).sha256 !== apiConfigurationSha256) {
     throw new Error("RELEASE_API_CONFIGURATION_CHANGED");
@@ -113,6 +121,7 @@ function assertReleaseSource(config, git, commit, apiConfigurationSha256, privat
     throw new Error("RELEASE_CHECKOUT_CHANGED");
   }
   assertReleaseIndexVisibility(git);
+  assertNoIgnoredReleaseArtifacts(git);
   try {
     if (readSigningKeyIdentity(config.privateKeyPath) !== privateKeyIdentity) {
       throw new Error("RELEASE_PRIVATE_KEY_CHANGED");
