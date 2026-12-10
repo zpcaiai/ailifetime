@@ -1,4 +1,5 @@
-import { lstatSync, realpathSync } from "node:fs";
+import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, realpathSync } from "node:fs";
+import { createHash } from "node:crypto";
 import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { execFileSync } from "node:child_process";
@@ -32,26 +33,27 @@ export function validateReleaseEnvironment(environment = process.env, options = 
 export async function runRelease(mode, environment = process.env, dependencies = {}) {
   if (mode !== "preview" && mode !== "upload") throw new Error("RELEASE_MODE_INVALID");
   const config = validateReleaseEnvironment(environment, dependencies);
+  const privateKeyIdentity = readSigningKeyIdentity(config.privateKeyPath);
   const git = dependencies.git ?? ((args) => execFileSync("git", ["-C", config.projectRoot, ...args], { encoding: "utf8" }).trim());
   const commit = git(["rev-parse", "HEAD"]);
   if (!/^[0-9a-f]{40}$/.test(commit) || git(["status", "--porcelain"]) !== "") throw new Error("RELEASE_CHECKOUT_NOT_CLEAN");
   const { apiOrigin, sha256: apiConfigurationSha256 } = readVerifiedApiConfiguration(config.projectRoot, config.appid);
   const apiReadiness = mode === "preview" ? await probeApiReadiness(apiOrigin, dependencies.fetch) : undefined;
-  assertReleaseSource(config, git, commit, apiConfigurationSha256);
+  assertReleaseSource(config, git, commit, apiConfigurationSha256, privateKeyIdentity);
   let ci;
   try {
     ci = dependencies.ci ?? (await import("miniprogram-ci")).default;
   } catch {
     throw new Error("RELEASE_PROVIDER_INITIALIZATION_FAILED");
   }
-  assertReleaseSource(config, git, commit, apiConfigurationSha256);
+  assertReleaseSource(config, git, commit, apiConfigurationSha256, privateKeyIdentity);
   let project;
   try {
     project = new ci.Project({ appid: config.appid, type: "miniProgram", projectPath: config.projectRoot, privateKeyPath: config.privateKeyPath, ignores: ["node_modules/**/*", "dist/**/*", "release/**/*", "tools/**/*"] });
   } catch {
     throw new Error("RELEASE_PROVIDER_INITIALIZATION_FAILED");
   }
-  assertReleaseSource(config, git, commit, apiConfigurationSha256);
+  assertReleaseSource(config, git, commit, apiConfigurationSha256, privateKeyIdentity);
   try {
     if (mode === "preview") {
       await ci.preview({ project, desc: config.description, setting: secureSetting(), qrcodeFormat: "terminal", pagePath: "pages/home/index", searchQuery: "releaseCandidate=1" });
@@ -62,7 +64,7 @@ export async function runRelease(mode, environment = process.env, dependencies =
     throw releaseReconciliationError(mode, config, commit, apiConfigurationSha256, "failed");
   }
   try {
-    assertReleaseSource(config, git, commit, apiConfigurationSha256);
+    assertReleaseSource(config, git, commit, apiConfigurationSha256, privateKeyIdentity);
   } catch {
     throw releaseReconciliationError(mode, config, commit, apiConfigurationSha256, "returned");
   }
@@ -76,12 +78,52 @@ function releaseReconciliationError(mode, config, commit, apiConfigurationSha256
   return error;
 }
 
-function assertReleaseSource(config, git, commit, apiConfigurationSha256) {
+function assertReleaseSource(config, git, commit, apiConfigurationSha256, privateKeyIdentity) {
   if (readVerifiedApiConfiguration(config.projectRoot, config.appid).sha256 !== apiConfigurationSha256) {
     throw new Error("RELEASE_API_CONFIGURATION_CHANGED");
   }
   if (git(["rev-parse", "HEAD"]) !== commit || git(["status", "--porcelain"]) !== "") {
     throw new Error("RELEASE_CHECKOUT_CHANGED");
+  }
+  try {
+    if (readSigningKeyIdentity(config.privateKeyPath) !== privateKeyIdentity) {
+      throw new Error("RELEASE_PRIVATE_KEY_CHANGED");
+    }
+  } catch {
+    throw new Error("RELEASE_PRIVATE_KEY_CHANGED");
+  }
+}
+
+function readSigningKeyIdentity(path) {
+  try {
+    if (!Number.isInteger(constants.O_NOFOLLOW) || !Number.isInteger(constants.O_NONBLOCK)) {
+      throw new Error("PRIVATE_KEY_FILE_UNSAFE");
+    }
+    const descriptor = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    try {
+      const before = fstatSync(descriptor, { bigint: true });
+      if (!before.isFile() || before.size < 128n || before.size > 32_768n || (before.mode & 0o077n) !== 0n) {
+        throw new Error("PRIVATE_KEY_FILE_UNSAFE");
+      }
+      const bytes = Buffer.alloc(32_769);
+      let length = 0;
+      while (length < bytes.length) {
+        const count = readSync(descriptor, bytes, length, bytes.length - length, length);
+        if (count === 0) break;
+        length += count;
+      }
+      const after = fstatSync(descriptor, { bigint: true });
+      const current = lstatSync(path, { bigint: true });
+      const identity = stat => [stat.dev, stat.ino, stat.mode, stat.size, stat.mtimeNs, stat.ctimeNs].join(":");
+      if (current.isSymbolicLink() || identity(before) !== identity(after) || identity(after) !== identity(current) || BigInt(length) !== after.size) {
+        throw new Error("PRIVATE_KEY_FILE_UNSAFE");
+      }
+      return `${identity(after)}:${createHash("sha256").update(bytes.subarray(0, length)).digest("hex")}`;
+    } finally {
+      closeSync(descriptor);
+    }
+  } catch {
+    throw new Error("PRIVATE_KEY_FILE_UNSAFE");
   }
 }
 
