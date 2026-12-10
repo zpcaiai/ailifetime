@@ -1,0 +1,106 @@
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { execFileSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
+import { once } from 'node:events';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { test } from 'node:test';
+import { preflightXhsExperience } from './validate-launch-readiness.mjs';
+
+function fixture(t) {
+  const root = mkdtempSync(join(tmpdir(), 'xhs-artifact-fence-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const dir = join(root, 'dist/build/mp-xhs');
+  for (const path of ['services', 'pages/studio']) mkdirSync(join(dir, path), { recursive: true });
+  const appId = '0123456789abcdef01234567', apiOrigin = 'https://api.product.cn', identityOrigin = 'https://identity.product.cn';
+  const api = `const apiOrigin=${JSON.stringify(apiOrigin)}; const identityOrigin=${JSON.stringify(identityOrigin)};`;
+  writeFileSync(join(dir, 'services/api.js'), api);
+  writeFileSync(join(dir, 'project.config.json'), JSON.stringify({ appid: appId, setting: { urlCheck: true, minified: true } }));
+  writeFileSync(join(dir, 'release-build.json'), JSON.stringify({ version: 1, platform: 'mp-xhs', appId, apiOrigin, identityOrigin,
+    apiSha256: createHash('sha256').update(api).digest('hex') }));
+  writeFileSync(join(dir, 'app.json'), JSON.stringify({ pages: ['pages/studio/index'] }));
+  writeFileSync(join(dir, 'pages/studio/index.js'), 'const stage = "before";');
+  writeFileSync(join(dir, 'pages/studio/index.css'), '.stage { color: red; }');
+  return { root, dir, options: { xhsRoot: root, xhsAppId: appId, productionApiOrigin: apiOrigin, xhsIdentityOrigin: identityOrigin } };
+}
+
+async function readiness(t, mutate) {
+  let calls = 0;
+  const server = createServer((req, res) => {
+    assert.equal(req.url, '/health/ready'); calls++; mutate();
+    res.writeHead(200, { 'Content-Type': 'application/json' }); res.end('{"ready":true}');
+  });
+  server.listen(0, '127.0.0.1'); await once(server, 'listening');
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  return { calls: () => calls, fetcher: (url, options) => {
+    assert.equal(url.origin, 'https://api.product.cn');
+    return fetch(`http://127.0.0.1:${server.address().port}${url.pathname}`, options);
+  } };
+}
+
+test('stable XHS experience binds the complete artifact without claiming certification', async t => {
+  const f = fixture(t), live = await readiness(t, () => {});
+  const first = await preflightXhsExperience(f.options, live.fetcher);
+  const second = await preflightXhsExperience(f.options, live.fetcher);
+  assert.equal(first.status, 'EXPERIENCE_API_READY'); assert.equal(first.platformRelease, 'NOT_CERTIFIED');
+  assert.match(first.artifactSha256, /^[a-f0-9]{64}$/); assert.equal(first.artifactSha256, second.artifactSha256);
+  assert.equal(first.apiSha256, second.apiSha256); assert.equal(live.calls(), 2);
+});
+
+for (const kind of ['page-bytes', 'style-bytes', 'added-file', 'deleted-file', 'renamed-file']) {
+  test(`XHS readiness rejects ${kind} drift outside the unchanged API module`, async t => {
+    const f = fixture(t), api = readFileSync(join(f.dir, 'services/api.js'));
+    const live = await readiness(t, () => {
+      const page = join(f.dir, 'pages/studio/index.js');
+      if (kind === 'page-bytes') writeFileSync(page, 'const stage = "after!";');
+      if (kind === 'style-bytes') writeFileSync(join(f.dir, 'pages/studio/index.css'), '.stage { color: blue; }');
+      if (kind === 'added-file') writeFileSync(join(f.dir, 'new-entry.js'), 'const extra = 1;');
+      if (kind === 'deleted-file') rmSync(page);
+      if (kind === 'renamed-file') renameSync(page, join(dirname(page), 'other.js'));
+    });
+    await assert.rejects(preflightXhsExperience(f.options, live.fetcher), { code: 'EXPERIENCE_ARTIFACT_CHANGED' });
+    assert.deepEqual(readFileSync(join(f.dir, 'services/api.js')), api); assert.equal(live.calls(), 1);
+  });
+}
+
+for (const kind of ['file-alias', 'directory-alias', 'fifo', 'oversized', 'entry-limit', 'depth-limit', 'root-alias']) {
+  test(`XHS experience rejects ${kind} before a network request`, async t => {
+    const f = fixture(t);
+    if (kind === 'file-alias') {
+      writeFileSync(join(f.root, 'outside.js'), 'synthetic foreign bytes'); symlinkSync(join(f.root, 'outside.js'), join(f.dir, 'alias.js'));
+    }
+    if (kind === 'directory-alias') {
+      mkdirSync(join(f.root, 'outside')); symlinkSync(join(f.root, 'outside'), join(f.dir, 'alias'));
+    }
+    if (kind === 'fifo') execFileSync('mkfifo', [join(f.dir, 'stream')]);
+    if (kind === 'oversized') writeFileSync(join(f.dir, 'oversized.bin'), Buffer.alloc(2 * 1024 * 1024 + 1));
+    if (kind === 'entry-limit') for (let i = 0; i < 4097; i++) writeFileSync(join(f.dir, `empty-${i}`), '');
+    if (kind === 'depth-limit') mkdirSync(join(f.dir, ...Array.from({ length: 34 }, () => 'nested')), { recursive: true });
+    if (kind === 'root-alias') {
+      const outside = join(f.root, 'outside'); renameSync(f.dir, outside); symlinkSync(outside, f.dir);
+    }
+    await assert.rejects(preflightXhsExperience(f.options, () => assert.fail('unsafe artifact reached the network')),
+      { code: 'EXPERIENCE_ARTIFACT_UNSAFE' });
+  });
+}
+
+test('XHS readiness rejects a late non-API alias without reading its target', async t => {
+  const f = fixture(t), foreign = join(f.root, 'outside.js'); writeFileSync(foreign, 'synthetic private external bytes');
+  const live = await readiness(t, () => symlinkSync(foreign, join(f.dir, 'late-alias.js')));
+  await assert.rejects(preflightXhsExperience(f.options, live.fetcher), { code: 'EXPERIENCE_ARTIFACT_UNSAFE' });
+  assert.equal(live.calls(), 1); assert.equal(readFileSync(foreign, 'utf8'), 'synthetic private external bytes');
+});
+
+test('XHS experience rejects a filename that cannot roundtrip as UTF-8', async t => {
+  const f = fixture(t);
+  writeFileSync(join(f.dir, 'bad-\ufffd.js'), 'valid replacement-character filename');
+  const invalid = Buffer.concat([Buffer.from(f.dir + '/bad-'), Buffer.from([0xff]), Buffer.from('.js')]);
+  writeFileSync(invalid, 'synthetic unrepresentable filename');
+  let calls = 0;
+  const fetcher = async () => { calls++; return new Response('{"ready":true}', { headers: { 'Content-Type': 'application/json' } }); };
+  await assert.rejects(preflightXhsExperience(f.options, fetcher), { code: 'EXPERIENCE_ARTIFACT_UNSAFE' });
+  assert.equal(calls, 0);
+  assert.equal(readFileSync(invalid, 'utf8'), 'synthetic unrepresentable filename');
+});
