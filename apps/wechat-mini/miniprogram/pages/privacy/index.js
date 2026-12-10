@@ -52,9 +52,11 @@ Page({
     const epoch = this.epoch, run = {}; this.consentRun = run;
     const current = () => this.active && this.epoch === epoch && this.consentRun === run && this.ownerCurrent(owner) &&
       this.data.assetId === assetId && this.data.participantId === participantId && this.data.inviteKind === kind;
-    this.consentId = this.consentId || api.idempotencyKey("pair-consent");
     this.setData({ busy: true, error: "" });
     try {
+      const consentId = this.consentId || await api.idempotencyKey("pair-consent", { native: true });
+      if (!current()) return;
+      this.consentId = consentId;
       await api.requestForPurpose("/v1/commands", "age_transformation", { data: { command: "consent.grant", input: {
         id: this.consentId, participantId: active.actorId, grantorCapacity: "self", purpose: "age_transformation",
         scope: { resource: `media.asset:${assetId}`, actions: wardrobe ? ["wardrobe"] : ["ingest", "transform"] }, policyVersion: consentPolicy.version,
