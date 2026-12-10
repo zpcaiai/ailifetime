@@ -11,6 +11,7 @@ Page({
   },
   onLoad(options = {}) {
     this.epoch++; this.consentRun = null; this.setData({busy: false, agreed: false});
+    this._privacyRequestId = null;
     if (options.assetId !== undefined || options.participantId !== undefined) {
       const valid = value => typeof value === "string" && /^[A-Za-z0-9._:-]{1,128}$/.test(value);
       const kindValid = options.action === undefined || options.action === "age" || options.action === "wardrobe";
@@ -19,11 +20,21 @@ Page({
       return;
     }
     const request = getApp().globalData.privacyRequest;
+    this._privacyRequestId = Number.isSafeInteger(request?.requestId) ? request.requestId : null;
     this.setData({ referrer: request && request.referrer ? request.referrer : "选择照片" });
   },
-  async agree() {
+  async agree(event) {
     if (!this.active) return;
-    if (!this.data.invitation) { privacy.decide(true); wx.navigateBack({ delta: 1 }); return; }
+    if (!this.data.invitation) {
+      if (event?.type !== "agreeprivacyauthorization" || event.currentTarget?.id !== "privacy-agree" ||
+          !Number.isSafeInteger(this._privacyRequestId)) {
+        this.setData({error: "请点击隐私授权按钮确认。"}); return;
+      }
+      try { privacy.decide(true, event.currentTarget.id, this._privacyRequestId); }
+      catch { this.setData({error: "授权请求已变化，请返回后重试。"}); return; }
+      this._privacyRequestId = null;
+      wx.navigateBack({ delta: 1 }); return;
+    }
     if (this._consentOwner && !this.ownerCurrent(this._consentOwner)) this.setData({agreed: false});
     if (this.data.busy || this.data.agreed || !this.data.inviteValid) return;
     const session = require("../../services/session");
@@ -53,8 +64,17 @@ Page({
     finally { if (this.consentRun === run) { this.consentRun = null; this.setData({busy: false}); } }
   },
   disagree() {
-    if (!this.data.invitation) { privacy.decide(false); wx.navigateBack({ delta: 1 }); return; }
+    if (!this.active) return;
+    if (!this.data.invitation) {
+      if (this.ownsPrivacyRequest()) privacy.decide(false, undefined, this._privacyRequestId);
+      this._privacyRequestId = null;
+      wx.navigateBack({ delta: 1 }); return;
+    }
     wx.navigateBack({ delta: 1, fail() { wx.switchTab({ url: "/pages/home/index" }); } });
   },
-  onUnload() { this.onHide(); if (!this.data.invitation && getApp().globalData.privacyRequest) privacy.decide(false); },
+  ownsPrivacyRequest() {
+    const request = getApp().globalData.privacyRequest;
+    return Number.isSafeInteger(this._privacyRequestId) && request?.requestId === this._privacyRequestId;
+  },
+  onUnload() { this.onHide(); if (!this.data.invitation && this.ownsPrivacyRequest()) privacy.decide(false, undefined, this._privacyRequestId); },
 });
