@@ -105,3 +105,27 @@ for (const mode of ['preview', 'upload']) {
     });
   }
 }
+
+for (const mode of ['preview', 'upload']) {
+  test(`symlink release CLI ${mode} runs configuration guards before SDK initialization`, t => {
+    const f = fixture(t);
+    writeFileSync(join(f.root, 'package.json'), '{"type":"module"}');
+    mkdirSync(join(f.root, 'release')); mkdirSync(join(f.root, 'tools'));
+    copyFileSync(new URL('../release/upload.mjs', import.meta.url), join(f.root, 'release/upload.mjs'));
+    copyFileSync(new URL('./configure-api.mjs', import.meta.url), join(f.root, 'tools/configure-api.mjs'));
+    const alias = join(f.base, 'release-alias.mjs'); symlinkSync(join(f.root, 'release/upload.mjs'), alias);
+    fault(f, 'missing-project-file');
+    const git = args => execFileSync('git', ['-C', f.root, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 10_000 });
+    git(['init', '--quiet']); git(['add', '.']);
+    git(['-c', 'user.name=Synthetic CLI Alias Test', '-c', 'user.email=synthetic@example.invalid', 'commit', '--quiet', '-m', 'synthetic CLI alias fault']);
+    const key = join(f.base, 'private.key'); writeFileSync(key, 'synthetic-alias-boundary-key-'.repeat(12), { mode: 0o600 });
+    const child = spawnSync(process.execPath, [alias, mode], {
+      encoding: 'utf8', timeout: 10_000,
+      env: { ...process.env, LTM_WECHAT_APP_ID: APP_ID, LTM_WECHAT_PRIVATE_KEY_PATH: key,
+        LTM_WECHAT_VERSION: '2.0.0', LTM_WECHAT_RELEASE_DESCRIPTION: 'synthetic CLI alias boundary' },
+    });
+    assert.equal(child.signal, null); assert.equal(child.status, 1); assert.equal(child.stdout, '');
+    assert.equal(child.stderr.trim(), 'RELEASE_API_CONFIGURATION_UNAVAILABLE');
+    assert.equal(child.stderr.includes(f.base), false);
+  });
+}

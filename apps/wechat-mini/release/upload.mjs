@@ -166,7 +166,7 @@ function readSigningKeyIdentity(path) {
 
 function secureSetting() { return { es6: true, es7: true, minify: true, codeProtect: true, autoPrefixWXSS: true, minifyWXML: true, minifyWXSS: true, minifyJS: true }; }
 
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (process.argv[1] && realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url))) {
   const mode = process.argv[2];
   runRelease(mode).then((result) => process.stdout.write(`${JSON.stringify(result)}\n`)).catch((error) => {
     if (error?.code === "RELEASE_CONTEXT_REQUIRES_RECONCILIATION" && error.requiresReconciliation === true) {
