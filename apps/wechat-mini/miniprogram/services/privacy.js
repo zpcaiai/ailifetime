@@ -41,8 +41,6 @@ function install() {
 
 function requireAuthorization() {
   if (typeof wx.requirePrivacyAuthorize !== "function") return Promise.reject(new Error("PRIVACY_API_UNAVAILABLE"));
-  if (activeAuthorization) activeAuthorization.cancel("PRIVACY_AUTHORIZATION_CANCELLED");
-  authorized = false;
   return new Promise((resolve, reject) => {
     let settled = false;
     const settle = error => {
@@ -61,7 +59,11 @@ function requireAuthorization() {
       }
     };
     const attempt = { requestId: null, cancel: code => settle(new Error(code)) };
+    const previous = activeAuthorization;
     activeAuthorization = attempt;
+    authorized = false;
+    if (previous) previous.cancel("PRIVACY_AUTHORIZATION_CANCELLED");
+    if (activeAuthorization !== attempt) { attempt.cancel("PRIVACY_AUTHORIZATION_CANCELLED"); return; }
     try {
       wx.requirePrivacyAuthorize({
         success: () => {

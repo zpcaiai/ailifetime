@@ -174,3 +174,22 @@ test('normal native agreement remains successful and does not emit disagreement'
     assert.equal(r.state.value, 'allowed'); assert.equal(f.privacy.isAuthorized(), true);
     assert.equal(f.application.globalData.privacyRequest, null); assert.equal(f.decisions.filter(d => d.event === 'disagree').length, 0);
 });
+test('a newer attempt started by cancellation cannot be overwritten by the outer caller', async t => {
+    const f = await fixture(t), a = f.authorize(), fail = f.requests[0].fail; let newest, once = false;
+    f.requests[0].fail = () => { fail(); if (!once) { once = true; newest = f.authorize(); } };
+    const outer = f.authorize(); await flushFailure(); assert.ok(newest);
+    assert.equal(outer.state.value, 'PRIVACY_AUTHORIZATION_CANCELLED'); assert.equal(newest.state.value, 'pending');
+    assert.equal(f.requests.length, 2); await f.nativeAgree(f.page()); await Promise.all([a.promise, outer.promise, newest.promise]);
+    assert.equal(newest.state.value, 'allowed'); assert.equal(f.privacy.isAuthorized(), true);
+});
+test('a newer cached authorization accepted during cancellation keeps its accepted flag', async t => {
+    const f = await fixture(t), a = f.authorize(), fail = f.requests[0].fail; let newest, once = false;
+    f.requests[0].fail = () => { fail(); if (!once) {
+        once = true; f.wx.requirePrivacyAuthorize = input => { f.requests.push(input); input.success(); }; newest = f.authorize();
+    } };
+    const outer = f.authorize(); await flushFailure(); assert.ok(newest);
+    assert.equal(outer.state.value, 'PRIVACY_AUTHORIZATION_CANCELLED'); assert.equal(newest.state.value, 'allowed');
+    assert.equal(f.requests.length, 2); assert.equal(f.privacy.isAuthorized(), true);
+    f.requests[0].fail(); f.requests[0].success(); await Promise.all([a.promise, outer.promise, newest.promise]);
+    assert.equal(f.privacy.isAuthorized(), true); assert.equal(f.application.globalData.privacyRequest, null);
+});
