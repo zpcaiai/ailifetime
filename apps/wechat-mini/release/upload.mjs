@@ -45,9 +45,9 @@ export async function runRelease(mode, environment = process.env, dependencies =
   if (mode !== "preview" && mode !== "upload") throw new Error("RELEASE_MODE_INVALID");
   const config = validateReleaseEnvironment(environment, dependencies);
   const privateKeyIdentity = readSigningKeyIdentity(config.privateKeyPath);
-  const git = dependencies.git ?? ((args) => execFileSync("git", ["-C", config.projectRoot, ...args], { encoding: "utf8" }).trim());
-  const commit = git(["rev-parse", "HEAD"]);
-  if (!/^[0-9a-f]{40}$/.test(commit) || git(["status", "--porcelain"]) !== "") throw new Error("RELEASE_CHECKOUT_NOT_CLEAN");
+  const git = dependencies.git ?? ((args) => execFileSync("git", ["-C", config.projectRoot, ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim());
+  const commit = readReleaseGit(git, ["rev-parse", "HEAD"]);
+  if (!/^[0-9a-f]{40}$/.test(commit) || readReleaseGit(git, ["status", "--porcelain"]) !== "") throw new Error("RELEASE_CHECKOUT_NOT_CLEAN");
   const { apiOrigin, sha256: apiConfigurationSha256 } = readVerifiedApiConfiguration(config.projectRoot, config.appid);
   const apiReadiness = mode === "preview" ? await probeApiReadiness(apiOrigin, dependencies.fetch) : undefined;
   assertReleaseSource(config, git, commit, apiConfigurationSha256, privateKeyIdentity);
@@ -89,11 +89,19 @@ function releaseReconciliationError(mode, config, commit, apiConfigurationSha256
   return error;
 }
 
+function readReleaseGit(git, args) {
+  try {
+    return git(args);
+  } catch {
+    throw new Error("RELEASE_CHECKOUT_UNAVAILABLE");
+  }
+}
+
 function assertReleaseSource(config, git, commit, apiConfigurationSha256, privateKeyIdentity) {
   if (readVerifiedApiConfiguration(config.projectRoot, config.appid).sha256 !== apiConfigurationSha256) {
     throw new Error("RELEASE_API_CONFIGURATION_CHANGED");
   }
-  if (git(["rev-parse", "HEAD"]) !== commit || git(["status", "--porcelain"]) !== "") {
+  if (readReleaseGit(git, ["rev-parse", "HEAD"]) !== commit || readReleaseGit(git, ["status", "--porcelain"]) !== "") {
     throw new Error("RELEASE_CHECKOUT_CHANGED");
   }
   try {
