@@ -4,9 +4,12 @@ import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   chmodSync,
+  closeSync,
   existsSync,
+  fstatSync,
   lstatSync,
   mkdirSync,
+  openSync,
   readFileSync,
   readdirSync,
   renameSync,
@@ -245,12 +248,27 @@ function writeArtifacts(outputDirectory, inventory, commands, dependencyPlan, ri
 
 function atomicWrite(path, value) {
   const temporary = join(dirname(path), `.${basename(path)}.${process.pid}.tmp`);
+  const descriptor = openSync(temporary, "wx", 0o600);
+  let ownedIdentity;
   try {
-    writeFileSync(temporary, value, { encoding: "utf8", mode: 0o600, flag: "wx" });
+    ownedIdentity = fstatSync(descriptor);
+    writeFileSync(descriptor, value, { encoding: "utf8" });
+    const current = lstatSync(temporary, { throwIfNoEntry: false });
+    if (!current?.isFile() || current.dev !== ownedIdentity.dev || current.ino !== ownedIdentity.ino) {
+      throw new Error("BASELINE_TEMPORARY_REPLACED");
+    }
     renameSync(temporary, path);
+    ownedIdentity = undefined;
     chmodSync(path, 0o600);
   } finally {
-    if (existsSync(temporary)) rmSync(temporary);
+    try {
+      if (ownedIdentity) {
+        const current = lstatSync(temporary, { throwIfNoEntry: false });
+        if (current?.isFile() && current.dev === ownedIdentity.dev && current.ino === ownedIdentity.ino) rmSync(temporary);
+      }
+    } finally {
+      closeSync(descriptor);
+    }
   }
 }
 
