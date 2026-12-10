@@ -167,7 +167,9 @@ async function run(operation: (isCurrent: () => boolean) => Promise<void>, failu
   try { await operation(isCurrent); }
   catch (error) {
     if (isCurrent()) {
-      if (error instanceof Error && ['MINI_PROGRAM_SESSION_CHANGED', 'MINI_PROGRAM_LOGIN_REQUIRED', 'API_HTTP_401', 'API_HTTP_403'].includes(error.message)) {
+      if (error instanceof Error && 'requiresReconciliation' in error && error.requiresReconciliation === true) {
+        message.value = '上传状态尚未确认，请先核对作品或联系客服，暂勿重复上传。';
+      } else if (error instanceof Error && ['MINI_PROGRAM_SESSION_CHANGED', 'MINI_PROGRAM_LOGIN_REQUIRED', 'API_HTTP_401', 'API_HTTP_403'].includes(error.message)) {
         purchaseId = null;
         purchaseQuote = undefined;
         purchaseRequest = null;

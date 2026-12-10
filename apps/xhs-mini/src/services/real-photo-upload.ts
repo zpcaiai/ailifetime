@@ -38,6 +38,15 @@ function live(isCurrent: () => boolean) {
   if (!isCurrent()) throw new Error('PHOTO_UPLOAD_CANCELLED');
 }
 
+function uploadReconciliationError(error: unknown, uploadId?: string) {
+  const result: Error & { requiresReconciliation: true; uploadId?: string } = Object.assign(
+    new Error(error instanceof Error ? error.message : 'PHOTO_UPLOAD_FAILED'),
+    { requiresReconciliation: true as const },
+  );
+  if (typeof uploadId === 'string' && id.test(uploadId)) result.uploadId = uploadId;
+  return result;
+}
+
 let uploading = false;
 // A failed deletion remains pending within this runtime. Never start another
 // private copy until its predecessor is removed. This is not crash recovery.
@@ -117,14 +126,19 @@ async function uploadCopy(request: PhotoRequest, operationKey: string,
   if (view[0] !== 0xff || view[1] !== 0xd8 || view[2] !== 0xff) throw new Error('PHOTO_JPEG_RESOLUTION_INVALID');
   live(isCurrent);
 
-  const created = await request('/v1/uploads', {
+  let created: { uploadId?: string; nextOffset?: number; chunkBytes?: number } | null;
+  try { created = await request('/v1/uploads', {
     headers: { 'Idempotency-Key': operationKey },
     body: { fileSize: file.size, fileDigest: digest, digestAlgorithm: 'sha256', contentType: 'image/jpeg',
       clientRequestId: operationKey },
-  }) as { uploadId?: string; nextOffset?: number; chunkBytes?: number } | null;
-  if (typeof created?.uploadId !== 'string' || !id.test(created.uploadId)) throw new Error('PHOTO_UPLOAD_SESSION_INVALID');
+  }) as typeof created; }
+  catch (error) { throw uploadReconciliationError(error); }
+  if (typeof created?.uploadId !== 'string' || !id.test(created.uploadId)) {
+    throw uploadReconciliationError(new Error('PHOTO_UPLOAD_SESSION_INVALID'));
+  }
   const uploadId = created.uploadId;
   const path = `/v1/uploads/${encodeURIComponent(uploadId)}`;
+  let completionDispatched = false;
   try {
     live(isCurrent);
     if ((created.nextOffset !== 0 && created.nextOffset !== file.size) ||
@@ -140,6 +154,7 @@ async function uploadCopy(request: PhotoRequest, operationKey: string,
       if (appended?.nextOffset !== file.size) throw new Error('PHOTO_UPLOAD_OFFSET_INVALID');
     }
     live(isCurrent);
+    completionDispatched = true;
     const result = await request(`${path}/complete`, {
       headers: { 'Idempotency-Key': `${operationKey}-complete` },
       body: { fileDigest: digest, digestAlgorithm: 'sha256' },
@@ -151,9 +166,15 @@ async function uploadCopy(request: PhotoRequest, operationKey: string,
     live(isCurrent);
     return { assetId: result.assetId };
   } catch (error) {
-    await request(`${path}/cancel`, {
-      headers: { 'Idempotency-Key': `${operationKey}-cancel` }, body: {},
-    }).catch(() => undefined);
+    // Completion may have made media available even when its reply is lost.
+    // The cancellation endpoint only aborts active uploads.
+    if (completionDispatched) throw uploadReconciliationError(error, uploadId);
+    try {
+      const cancelled = await request(`${path}/cancel`, {
+        headers: { 'Idempotency-Key': `${operationKey}-cancel` }, body: {},
+      }) as { cancelled?: boolean } | null;
+      if (cancelled?.cancelled !== true) throw new Error('PHOTO_UPLOAD_ABORT_UNCONFIRMED');
+    } catch { throw uploadReconciliationError(error, uploadId); }
     throw error;
   }
 }

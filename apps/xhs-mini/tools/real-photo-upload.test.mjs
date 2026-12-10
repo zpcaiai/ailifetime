@@ -660,3 +660,134 @@ test('XHS order recovery and fulfillment retain the quoted amount and order', as
   fulfilledAmount = 590;
   assert.equal((await journey.fulfillXhsPhotoPurchase(request, purchaseId, snapshot)).amountMinor, 590);
 });
+
+// Real owned HTTP/file operations with native boundary adapters. These cases
+// qualify the shipped TS/Vue code; they do not claim official-device acceptance.
+async function uploadOutcomeFixture(t) {
+  const directory = mkdtempSync(join(tmpdir(), 'xhs-upload-outcome-'));
+  const original = join(directory, 'synthetic.jpg');
+  const jpeg = createRequire(new URL('../../../services/client-integration-broker/package.json', import.meta.url))('jpeg-js');
+  const bytes = jpeg.encode({ data: Buffer.alloc(512 * 512 * 4, 127), width: 512, height: 512 }, 80).data;
+  writeFileSync(original, bytes);
+  const native = platform(original), rows = [], hooks = {}, props = { active: true };
+  const state = { create: 'ok', chunk: 'ok', complete: 'ok', cancel: 'ok', hidden: '', current: true, changedSession: false };
+  const server = createServer(async (req, res) => {
+    const parts = []; for await (const part of req) parts.push(part);
+    const body = Buffer.concat(parts); rows.push({ path: req.url, body, key: req.headers['idempotency-key'] });
+    if (req.url.endsWith('/cancel') && state.cancel === 'network') { req.socket.destroy(); return; }
+    const stage = req.url === '/v1/uploads' ? 'create' : req.url.split('/').at(-1) === 'chunks' ? 'chunk' : req.url.split('/').at(-1);
+    res.setHeader('content-type', 'application/json');
+    if (state[stage] === 'reject') { res.statusCode = 503; res.end(JSON.stringify({ error: stage })); return; }
+    const data = stage === 'create' ? state.create === 'null' ? null : {
+      uploadId: state.create === 'id' ? '../foreign' : 'owned-upload',
+      nextOffset: state.create === 'offset' ? 1 : 0, chunkBytes: 5242880,
+    } : stage === 'chunk' ? { nextOffset: bytes.length }
+      : stage === 'complete' ? { uploadId: state.complete === 'id' ? 'other-upload' : 'owned-upload',
+        assetId: 'synthetic-asset', state: state.complete === 'invalid' ? 'scanning' : 'available' }
+      : state.cancel === 'null' ? null : state.cancel === 'empty' ? {} : { cancelled: state.cancel !== 'false', requestId: 'synthetic-request' };
+    res.end(JSON.stringify(data));
+  });
+  server.listen(0, '127.0.0.1'); await once(server, 'listening');
+  t.after(async () => { server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); rmSync(directory, { recursive: true, force: true }); });
+  const request = async (path, options = {}) => {
+    if (state.changedSession) throw new Error('MINI_PROGRAM_SESSION_CHANGED');
+    const res = await fetch(`http://127.0.0.1:${server.address().port}${path}`, {
+      method: 'POST', headers: { 'content-type': 'application/json', ...options.headers },
+      body: options.body instanceof ArrayBuffer ? options.body : JSON.stringify(options.body),
+    });
+    const result = await res.json();
+    const stage = path === '/v1/uploads' ? 'create' : path.endsWith('/chunks') ? 'chunk' : path.endsWith('/complete') ? 'complete' : 'cancel';
+    if (state.hidden === stage) state.current = false;
+    if (!res.ok) throw new Error(`HTTP_${stage}_${res.status}`);
+    if (stage === 'chunk' && state.chunk === 'session') { state.changedSession = true; throw new Error('MINI_PROGRAM_SESSION_CHANGED'); }
+    return result;
+  };
+  const upload = {};
+  runInNewContext(program, { exports: upload, xhs: native, Error, ArrayBuffer, Uint8Array });
+  const generation = loadGeneration();
+  const ports = {
+    vue: { defineComponent: c => c, ref: value => ({ value }), watch: (_, handler) => { hooks.watch = handler; },
+      onMounted: handler => { hooks.mount = handler; }, onBeforeUnmount: handler => { hooks.unmount = handler; } },
+    '../services/api': { photoRequestForCurrentSession: () => request, createIdempotencyKey: prefix => prefix + '-outcome' },
+    '../services/real-photo-upload': upload,
+    '../services/real-photo-generation': { ...generation, verifiedPhotoActor: async () => 'synthetic-consumer' },
+    '../services/real-photo-export': { reconcileXhsPhotoExports() {} },
+    '../utils/xhs-platform': {},
+  };
+  const compiler = require('vue/compiler-sfc');
+  const descriptor = compiler.parse(readFileSync(new URL('../src/components/LivePhotoStudio.vue', import.meta.url), 'utf8')).descriptor;
+  const compiled = ts.transpileModule(compiler.compileScript(descriptor, { id: 'xhs-upload-outcome' }).content,
+    { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText;
+  const component = {};
+  runInNewContext(compiled, { exports: component, Error, require(path) { assert.ok(ports[path], path); return ports[path]; } });
+  const ui = component.default.setup(props, { expose() {} }); hooks.mount();
+  return { state, rows, ui, props, hooks, bytes, original,
+    run: () => upload.chooseAndUploadXhsPhoto(request, 'owned-operation', () => state.current),
+    assertLocalCleanup() { assert.deepEqual(readdirSync(directory), ['synthetic.jpg']); assert.deepEqual(readFileSync(original), bytes); },
+  };
+}
+
+function assertUnknownUpload(error, message, uploadId) {
+  assert.equal(error.message, message); assert.equal(error.requiresReconciliation, true);
+  assert.equal(error.uploadId, uploadId); return true;
+}
+
+for (const cancel of ['reject', 'network', 'null', 'empty', 'false']) {
+  test(`XHS unknown abort ${cancel} retains primary failure and validated upload binding`, async t => {
+    const f = await uploadOutcomeFixture(t); f.state.chunk = 'reject'; f.state.cancel = cancel;
+    await assert.rejects(f.run(), e => assertUnknownUpload(e, 'HTTP_chunk_503', 'owned-upload'));
+    assert.deepEqual(f.rows.map(r => r.path), ['/v1/uploads', '/v1/uploads/owned-upload/chunks', '/v1/uploads/owned-upload/cancel']);
+    assert.equal(f.rows.at(-1).key, 'owned-operation-cancel'); f.assertLocalCleanup();
+  });
+}
+for (const complete of ['reject', 'invalid', 'id', 'hidden']) {
+  test(`XHS completion ${complete} is pending without aborting possibly available media`, async t => {
+    const f = await uploadOutcomeFixture(t);
+    if (complete === 'hidden') f.state.hidden = 'complete'; else f.state.complete = complete;
+    const message = complete === 'reject' ? 'HTTP_complete_503' : complete === 'hidden' ? 'PHOTO_UPLOAD_CANCELLED' : 'PHOTO_UPLOAD_RESULT_INVALID';
+    await assert.rejects(f.run(), e => assertUnknownUpload(e, message, 'owned-upload'));
+    assert.deepEqual(f.rows.map(r => r.path), ['/v1/uploads', '/v1/uploads/owned-upload/chunks', '/v1/uploads/owned-upload/complete']);
+    f.assertLocalCleanup();
+  });
+}
+for (const create of ['reject', 'id', 'null']) {
+  test(`XHS creation ${create} remains unknown without using an untrusted upload ID`, async t => {
+    const f = await uploadOutcomeFixture(t); f.state.create = create;
+    await assert.rejects(f.run(), e => assertUnknownUpload(e, create === 'reject' ? 'HTTP_create_503' : 'PHOTO_UPLOAD_SESSION_INVALID', undefined));
+    assert.deepEqual(f.rows.map(r => r.path), ['/v1/uploads']); f.assertLocalCleanup();
+  });
+}
+for (const scenario of ['chunk', 'grant', 'hidden']) {
+  test(`XHS confirmed abort after ${scenario} retains a recoverable original error`, async t => {
+    const f = await uploadOutcomeFixture(t);
+    if (scenario === 'chunk') f.state.chunk = 'reject';
+    if (scenario === 'grant') f.state.create = 'offset';
+    if (scenario === 'hidden') f.state.hidden = 'create';
+    const message = scenario === 'chunk' ? 'HTTP_chunk_503' : scenario === 'grant' ? 'PHOTO_UPLOAD_SESSION_INVALID' : 'PHOTO_UPLOAD_CANCELLED';
+    await assert.rejects(f.run(), e => { assert.equal(e.message, message); assert.notEqual(e.requiresReconciliation, true); return true; });
+    assert.equal(f.rows.filter(r => r.path.endsWith('/cancel')).length, 1);
+    assert.equal(f.rows.filter(r => r.path.endsWith('/complete')).length, 0); f.assertLocalCleanup();
+  });
+}
+test('XHS session change cannot switch identity to clean an original upload', async t => {
+  const f = await uploadOutcomeFixture(t); f.state.chunk = 'session';
+  await assert.rejects(f.run(), e => assertUnknownUpload(e, 'MINI_PROGRAM_SESSION_CHANGED', 'owned-upload'));
+  assert.equal(f.rows.length, 2); f.assertLocalCleanup();
+});
+for (const scenario of ['create', 'cancel', 'complete', 'session']) {
+  test(`XHS studio shows pending guidance for unknown ${scenario} outcome`, async t => {
+    const f = await uploadOutcomeFixture(t);
+    if (scenario === 'create') f.state.create = 'reject';
+    if (scenario === 'cancel') { f.state.chunk = 'reject'; f.state.cancel = 'reject'; }
+    if (scenario === 'complete') f.state.complete = 'reject';
+    if (scenario === 'session') f.state.chunk = 'session';
+    f.ui.acceptConsent({ detail: { value: ['self'] } }); await f.ui.uploadPhoto();
+    assert.equal(f.ui.message.value, '上传状态尚未确认，请先核对作品或联系客服，暂勿重复上传。');
+    assert.equal(f.ui.asset.value, null); assert.equal(f.ui.busy.value, false); f.assertLocalCleanup();
+  });
+}
+test('XHS studio keeps ordinary confirmed-abort failure guidance', async t => {
+  const f = await uploadOutcomeFixture(t); f.state.chunk = 'reject';
+  f.ui.acceptConsent({ detail: { value: ['self'] } }); await f.ui.uploadPhoto();
+  assert.ok(f.ui.message.value.startsWith('暂时无法上传。')); f.assertLocalCleanup();
+});
