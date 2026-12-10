@@ -11,6 +11,7 @@ function install() {
     pendingResolver = resolve;
     pendingRequestId = ++requestSequence;
     const requestId = pendingRequestId, attempt = activeAuthorization;
+    if (attempt) attempt.requestId = requestId;
     const ownsRequest = () => pendingResolver === resolve && pendingRequestId === requestId;
     authorized = false;
     const application = getApp();
@@ -48,9 +49,18 @@ function requireAuthorization() {
       if (settled) return;
       settled = true;
       if (activeAuthorization === attempt) { activeAuthorization = null; authorized = error === undefined; }
+      const resolver = error !== undefined && pendingRequestId === attempt.requestId ? pendingResolver : null;
+      if (resolver) {
+        pendingResolver = null; pendingRequestId = null;
+        getApp().globalData.privacyRequest = null;
+      }
       if (error === undefined) resolve(); else reject(error);
+      if (resolver) {
+        try { resolver({ event: "disagree" }); }
+        catch (cause) { error.cause = { authorization: error.cause, resolver: cause }; }
+      }
     };
-    const attempt = { cancel: code => settle(new Error(code)) };
+    const attempt = { requestId: null, cancel: code => settle(new Error(code)) };
     activeAuthorization = attempt;
     try {
       wx.requirePrivacyAuthorize({
