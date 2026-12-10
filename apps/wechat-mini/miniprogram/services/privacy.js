@@ -1,39 +1,72 @@
 let pendingResolver = null;
 let authorized = false;
+let activeAuthorization = null;
+let pendingRequestId = null;
+let requestSequence = 0;
 
 function install() {
   if (typeof wx.onNeedPrivacyAuthorization !== "function") throw new Error("PRIVACY_API_UNAVAILABLE");
   wx.onNeedPrivacyAuthorization((resolve, eventInfo) => {
-    if (pendingResolver) pendingResolver({ event: "disagree" });
+    const previous = pendingResolver;
     pendingResolver = resolve;
+    pendingRequestId = ++requestSequence;
     authorized = false;
-    resolve({ event: "exposureAuthorization" });
     const application = getApp();
-    application.globalData.privacyRequest = { referrer: eventInfo && typeof eventInfo.referrer === "string" ? eventInfo.referrer : "private-api" };
+    application.globalData.privacyRequest = { requestId: pendingRequestId, referrer: eventInfo && typeof eventInfo.referrer === "string" ? eventInfo.referrer : "private-api" };
+    if (previous) previous({ event: "disagree" });
+    if (pendingResolver !== resolve) return;
+    resolve({ event: "exposureAuthorization" });
+    if (pendingResolver !== resolve) return;
     wx.navigateTo({ url: "/pages/privacy/index" });
   });
 }
 
 function requireAuthorization() {
   if (typeof wx.requirePrivacyAuthorize !== "function") return Promise.reject(new Error("PRIVACY_API_UNAVAILABLE"));
-  return new Promise((resolve, reject) => wx.requirePrivacyAuthorize({
-    success: () => { authorized = true; resolve(); },
-    fail: () => { authorized = false; reject(new Error("PRIVACY_AUTHORIZATION_DENIED")); },
-  }));
+  if (activeAuthorization) activeAuthorization.cancel("PRIVACY_AUTHORIZATION_CANCELLED");
+  authorized = false;
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const settle = error => {
+      if (settled) return;
+      settled = true;
+      if (activeAuthorization === attempt) { activeAuthorization = null; authorized = error === undefined; }
+      if (error === undefined) resolve(); else reject(error);
+    };
+    const attempt = { cancel: code => settle(new Error(code)) };
+    activeAuthorization = attempt;
+    try {
+      wx.requirePrivacyAuthorize({
+        success: () => {
+          if (activeAuthorization !== attempt) { attempt.cancel("PRIVACY_AUTHORIZATION_CANCELLED"); return; }
+          settle();
+        },
+        fail: () => settle(new Error("PRIVACY_AUTHORIZATION_DENIED")),
+      });
+    } catch (cause) { settle(new Error("PRIVACY_AUTHORIZATION_FAILED", { cause })); }
+  });
 }
 
-function decide(agree) {
-  if (typeof agree !== "boolean" || pendingResolver === null) throw new Error("PRIVACY_DECISION_NOT_PENDING");
+function decide(agree, buttonId, requestId) {
+  if (typeof agree !== "boolean" || pendingResolver === null ||
+      (requestId !== undefined && requestId !== pendingRequestId)) throw new Error("PRIVACY_DECISION_NOT_PENDING");
+  if (agree && buttonId !== undefined && (typeof buttonId !== "string" || !/^[A-Za-z][A-Za-z0-9_-]{0,127}$/.test(buttonId))) {
+    throw new Error("PRIVACY_BUTTON_ID_INVALID");
+  }
   const resolver = pendingResolver;
   pendingResolver = null;
+  pendingRequestId = null;
   authorized = agree;
   getApp().globalData.privacyRequest = null;
-  resolver({ event: agree ? "agree" : "disagree" });
+  if (!agree && activeAuthorization) activeAuthorization.cancel("PRIVACY_AUTHORIZATION_DENIED");
+  resolver(agree && buttonId !== undefined ? { event: "agree", buttonId } : { event: agree ? "agree" : "disagree" });
 }
 function clear() {
-  if (pendingResolver) pendingResolver({ event: "disagree" });
-  pendingResolver = null; authorized = false;
+  const resolver = pendingResolver, attempt = activeAuthorization;
+  pendingResolver = null; pendingRequestId = null; activeAuthorization = null; authorized = false;
   try { getApp().globalData.privacyRequest = null; } catch {}
+  if (attempt) attempt.cancel("PRIVACY_AUTHORIZATION_CANCELLED");
+  if (resolver) resolver({ event: "disagree" });
 }
 function isAuthorized() { return authorized; }
 
