@@ -169,6 +169,8 @@ async function run(operation: (isCurrent: () => boolean) => Promise<void>, failu
     if (isCurrent()) {
       if (error instanceof Error && 'requiresReconciliation' in error && error.requiresReconciliation === true) {
         message.value = '上传状态尚未确认，请先核对作品或联系客服，暂勿重复上传。';
+      } else if (error instanceof Error && 'cleanupRequired' in error && error.cleanupRequired === true) {
+        message.value = '本地照片清理未完成，请稍后重试；暂勿重新选择照片。';
       } else if (error instanceof Error && ['MINI_PROGRAM_SESSION_CHANGED', 'MINI_PROGRAM_LOGIN_REQUIRED', 'API_HTTP_401', 'API_HTTP_403'].includes(error.message)) {
         purchaseId = null;
         purchaseQuote = undefined;

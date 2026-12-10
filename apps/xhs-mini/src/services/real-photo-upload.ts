@@ -50,13 +50,22 @@ function uploadReconciliationError(error: unknown, uploadId?: string) {
 let uploading = false;
 // A failed deletion remains pending within this runtime. Never start another
 // private copy until its predecessor is removed. This is not crash recovery.
-let pendingCleanup: { fs: FileSystem; filePath: string } | undefined;
+type PendingUploadCopy = { fs: FileSystem; filePath: string;
+  outcomeError?: ReturnType<typeof uploadReconciliationError> };
+let pendingCleanup: PendingUploadCopy | undefined;
 function cleanUploadCopy() {
   if (!pendingCleanup) return;
   const owned = pendingCleanup;
   try {
     if (owned.fs.unlinkSync(owned.filePath) === false) throw new Error('PHOTO_UNLINK_REJECTED');
-  } catch (cause) { throw new Error('PHOTO_UPLOAD_CLEANUP_FAILED', { cause }); }
+  } catch (cause) {
+    const cleanup = Object.assign(new Error('PHOTO_UPLOAD_CLEANUP_FAILED', { cause }), { cleanupRequired: true });
+    if (owned.outcomeError) {
+      throw Object.assign(uploadReconciliationError(owned.outcomeError, owned.outcomeError.uploadId),
+        { cleanupRequired: true, cause: cleanup });
+    }
+    throw cleanup;
+  }
   pendingCleanup = undefined;
 }
 
@@ -96,8 +105,21 @@ async function chooseAndUpload(request: PhotoRequest, operationKey: string,
     compressedHeight: Math.max(1, Math.round(original.height * scale)) });
   const filePath = compressed?.tempFilePath;
   if (typeof filePath !== 'string' || !filePath || filePath === selected) throw new Error('PHOTO_SOURCE_INVALID');
-  pendingCleanup = { fs, filePath };
-  try { return await uploadCopy(request, operationKey, isCurrent, fs, filePath, xhs.getImageInfo.bind(xhs)); }
+  const owned: PendingUploadCopy = { fs, filePath };
+  pendingCleanup = owned;
+  try {
+    const result = await uploadCopy(request, operationKey, isCurrent, fs, filePath, xhs.getImageInfo.bind(xhs));
+    // A completed remote upload must not turn into a generic retry prompt if
+    // removal of its local private copy fails. Retain this until cleanup.
+    owned.outcomeError = uploadReconciliationError(new Error('PHOTO_UPLOAD_CLEANUP_FAILED'));
+    return result;
+  } catch (error) {
+    if (error instanceof Error && 'requiresReconciliation' in error && error.requiresReconciliation === true) {
+      owned.outcomeError = uploadReconciliationError(error,
+        'uploadId' in error && typeof error.uploadId === 'string' ? error.uploadId : undefined);
+    }
+    throw error;
+  }
   finally { cleanUploadCopy(); }
 }
 

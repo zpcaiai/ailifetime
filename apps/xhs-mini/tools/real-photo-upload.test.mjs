@@ -791,3 +791,83 @@ test('XHS studio keeps ordinary confirmed-abort failure guidance', async t => {
   f.ui.acceptConsent({ detail: { value: ['self'] } }); await f.ui.uploadPhoto();
   assert.ok(f.ui.message.value.startsWith('暂时无法上传。')); f.assertLocalCleanup();
 });
+
+import { chmodSync as cleanupChmod } from 'node:fs';
+import { dirname as cleanupDirectory } from 'node:path';
+
+// Deny unlink on the real owned directory at the HTTP response boundary.
+// Restoring this permission is mandatory even when a RED assertion fails.
+function denyLocalCleanup(f, stage, value) {
+  const directory = cleanupDirectory(f.original);
+  Object.defineProperty(f.state, stage, { configurable: true,
+    get() { cleanupChmod(directory, 0o555); return value; } });
+  return () => {
+    cleanupChmod(directory, 0o755);
+    Object.defineProperty(f.state, stage, { configurable: true, writable: true, value: 'ok' });
+  };
+}
+function assertPendingCopy(f) {
+  assert.deepEqual(readdirSync(cleanupDirectory(f.original)).sort(), ['synthetic.jpg', 'synthetic.jpg.compressed.jpg']);
+  assert.deepEqual(readFileSync(f.original), f.bytes);
+}
+for (const [scenario, stage, value, message, uploadId] of [
+  ['create', 'create', 'reject', 'HTTP_create_503', undefined],
+  ['abort', 'cancel', 'reject', 'HTTP_chunk_503', 'owned-upload'],
+  ['complete', 'complete', 'reject', 'HTTP_complete_503', 'owned-upload'],
+  ['invalid-complete', 'complete', 'invalid', 'PHOTO_UPLOAD_RESULT_INVALID', 'owned-upload'],
+  ['session', 'chunk', 'session', 'MINI_PROGRAM_SESSION_CHANGED', 'owned-upload'],
+]) {
+  test(`XHS remote ${scenario} uncertainty survives actual unlink denial and another cleanup refusal`, async t => {
+    const f = await uploadOutcomeFixture(t); if (scenario === 'abort') f.state.chunk = 'reject';
+    const recover = denyLocalCleanup(f, stage, value);
+    try {
+      const pending = e => {
+        assertUnknownUpload(e, message, uploadId); assert.equal(e.cleanupRequired, true);
+        assert.equal(e.cause.message, 'PHOTO_UPLOAD_CLEANUP_FAILED');
+        assert.ok(['EACCES', 'EPERM'].includes(e.cause.cause.code)); return true;
+      };
+      await assert.rejects(f.run(), pending); assertPendingCopy(f);
+      const before = f.rows.length;
+      await assert.rejects(f.run(), pending); assert.equal(f.rows.length, before); assertPendingCopy(f);
+    } finally { recover(); }
+  });
+}
+test('XHS available upload with denied local unlink is pending until the owned copy is cleaned', async t => {
+  const f = await uploadOutcomeFixture(t), recover = denyLocalCleanup(f, 'complete', 'ok');
+  try {
+    await assert.rejects(f.run(), e => {
+      assertUnknownUpload(e, 'PHOTO_UPLOAD_CLEANUP_FAILED', undefined); assert.equal(e.cleanupRequired, true); return true;
+    });
+    assertPendingCopy(f); assert.equal(f.rows.filter(r => r.path.endsWith('/complete')).length, 1);
+    const before = f.rows.length;
+    await assert.rejects(f.run(), e => { assert.equal(e.requiresReconciliation, true); assert.equal(e.cleanupRequired, true); return true; });
+    assert.equal(f.rows.length, before);
+  } finally { recover(); }
+  assert.equal((await f.run()).assetId, 'synthetic-asset'); f.assertLocalCleanup();
+});
+test('XHS confirmed remote abort plus denied unlink stays a local cleanup error', async t => {
+  const f = await uploadOutcomeFixture(t); f.state.chunk = 'reject';
+  const recover = denyLocalCleanup(f, 'cancel', 'ok');
+  try {
+    await assert.rejects(f.run(), e => {
+      assert.equal(e.message, 'PHOTO_UPLOAD_CLEANUP_FAILED'); assert.equal(e.cleanupRequired, true);
+      assert.notEqual(e.requiresReconciliation, true); return true;
+    });
+    assertPendingCopy(f); assert.equal(f.rows.filter(r => r.path.endsWith('/cancel')).length, 1);
+  } finally { recover(); }
+});
+for (const mode of ['unknown', 'available', 'confirmed-abort']) {
+  test(`XHS studio retains ${mode} cleanup guidance across a blocked second click`, async t => {
+    const f = await uploadOutcomeFixture(t);
+    if (mode === 'confirmed-abort') f.state.chunk = 'reject';
+    const recover = denyLocalCleanup(f, mode === 'unknown' ? 'create' : mode === 'available' ? 'complete' : 'cancel', mode === 'unknown' ? 'reject' : 'ok');
+    const expected = mode === 'confirmed-abort' ? '本地照片清理未完成，请稍后重试；暂勿重新选择照片。'
+      : '上传状态尚未确认，请先核对作品或联系客服，暂勿重复上传。';
+    try {
+      f.ui.acceptConsent({ detail: { value: ['self'] } }); await f.ui.uploadPhoto();
+      assert.equal(f.ui.message.value, expected); assert.equal(f.ui.asset.value, null); assert.equal(f.ui.busy.value, false);
+      assertPendingCopy(f); const before = f.rows.length;
+      await f.ui.uploadPhoto(); assert.equal(f.ui.message.value, expected); assert.equal(f.rows.length, before); assertPendingCopy(f);
+    } finally { recover(); }
+  });
+}
