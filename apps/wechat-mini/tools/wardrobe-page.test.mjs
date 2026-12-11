@@ -17,12 +17,12 @@ function seriesResult(age=37,seriesId='daily',statuses=[]) {
  return{purchaseId:'photo-suite',sku:'wardrobe-series',catalogVersion:'lifetime-wardrobe.v3',sourceRootCommandId:'root',seriesId,seriesTitle:styles[0]?.seriesLabel,expectedCount:styles.length,amountMinor:990,currency:'CNY',readyCount:items.filter(item=>item.status==='ready').length,paymentState:'paid',items};
 }
 function page(request,mediaOverrides={},version,platform={}){
- let n=0,p;const timers=new Map(),removed=[],saves=[],calls=[],scrolls=[],redirects=[],defaultActor={actorId:'user'};
+ let n=0,p,privacyAuthorized=false;const timers=new Map(),removed=[],saves=[],calls=[],scrolls=[],redirects=[],defaultActor={actorId:'user'};
  const media={download:async node=>'private-'+node.asset.sha256,remove:async path=>removed.push(path),save:async node=>saves.push(node),...mediaOverrides};
  const env={Page:value=>{p=value;},require:name=>{
   if(name.endsWith('/api'))return{idempotencyKey:prefix=>prefix+'-'+(++n),requestForPurpose:async(path,purpose,options)=>{calls.push({path,purpose,options});return request(path.split('?')[0],options,purpose);}};
   if(name.endsWith('/session')){const actor=platform.actor??(()=>defaultActor);return{get:actor,requireSession:actor};}
-  if(name.endsWith('/privacy'))return{requireAuthorization:platform.authorize};
+  if(name.endsWith('/privacy'))return{async requireAuthorization(){privacyAuthorized=false;await platform.authorize?.();privacyAuthorized=true;},isAuthorized:()=>privacyAuthorized};
   if(name.endsWith('/sha256'))return hashModule.exports;
   if(name.endsWith('/wardrobe-page'))return loadModule('services/wardrobe-page.js');
   if(name==='./reference')return loadModule('pages/wardrobe/reference.js');
@@ -107,7 +107,7 @@ test('custom reference is restored only for its owner, replaced and deleted on d
   const source = join(folder, 'selected.png');
   copyFileSync(invite, source);
   let tenantId = 'tenant-a', mode = 'select', authorizationDenied = false, renameDenied = false;
-  let pickerCalls = 0;
+  let pickerCalls = 0, installedActor;
   let notifyPickerOpened;
   const pickerOpened = new Promise(resolve => { notifyPickerOpened = resolve; });
   const filesystem = {accessSync, copyFileSync, unlinkSync, renameSync(from, to) {
@@ -115,7 +115,7 @@ test('custom reference is restored only for its owner, replaced and deleted on d
     renameSync(from, to);
   }};
   const platform = {
-    actor: () => ({actorId: 'user', tenantId}),
+    actor: () => { if (installedActor?.tenantId !== tenantId) installedActor = {actorId: 'user', tenantId}; return installedActor; },
     authorize: async () => { if (authorizationDenied) throw new Error('PRIVACY_AUTHORIZATION_DENIED'); },
     wx: {
       env: {USER_DATA_PATH: folder}, getFileSystemManager: () => filesystem,
