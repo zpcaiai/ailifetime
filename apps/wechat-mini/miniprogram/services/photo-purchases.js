@@ -56,10 +56,20 @@ function validate(value, expected) {
   return value;
 }
 async function call(path, data, key) {
-  const response = await api.requestForPurpose(path, "age_transformation", data === undefined ? { method: "GET" } : { data, headers: { "Idempotency-Key": key || api.idempotencyKey("photo-order") } });
+  const initial = session.requireSession(), owner = { actorId: initial.actorId, tenantId: initial.tenantId, accessToken: initial.accessToken };
+  const current = () => {
+    const now = session.get();
+    if (!now || now !== initial || now.actorId !== owner.actorId || now.tenantId !== owner.tenantId || now.accessToken !== owner.accessToken) throw new Error("PHOTO_ACCOUNT_CHANGED");
+  };
+  const requestKey = data === undefined ? undefined : key || await api.idempotencyKey("photo-order", { native: true });
+  current();
+  const response = await api.requestForPurpose(path, "age_transformation", data === undefined ? { method: "GET" } : { data, headers: { "Idempotency-Key": requestKey } });
+  current();
   return response && response.data;
 }
 async function create(input, key) {
+  if (!input || typeof input !== "object" || Array.isArray(input)) throw new Error("PHOTO_PURCHASE_INVALID");
+  input = JSON.parse(JSON.stringify(input));
   if (input.sku === "selected-age" && (!Array.isArray(input.generation?.targetAges) || input.generation.targetAges.length !== 1 || !Number.isInteger(input.generation.targetAges[0]) || input.generation.targetAges[0] < 0 || input.generation.targetAges[0] > 100)) throw new Error("PHOTO_PURCHASE_INVALID");
   const value=validate(await call("/v1/photo-purchases", input, key));
   if (input.sku === "selected-age" && value.items[0].targetAge !== input.generation.targetAges[0]) throw new Error("PHOTO_PURCHASE_SCOPE_CHANGED");
