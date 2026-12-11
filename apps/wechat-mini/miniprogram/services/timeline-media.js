@@ -64,17 +64,26 @@ async function clearAll() {
 function call(fn, input) { return new Promise((resolve, reject) => fn({ ...input, success: resolve, fail: reject })); }
 function assertCurrent(snapshot, generation) {
   const current = session.requireSession();
-  if (generation !== epoch || current.accessToken !== snapshot.accessToken || current.actorId !== snapshot.actorId || current.tenantId !== snapshot.tenantId) {
+  if (generation !== epoch || current !== snapshot || current.accessToken !== snapshot.accessToken || current.actorId !== snapshot.actorId || current.tenantId !== snapshot.tenantId) {
     throw new Error("MEDIA_REQUEST_CANCELLED");
   }
 }
 async function download(node) {
+  node = node && { ...node, asset: node.asset && { ...node.asset } };
+  const activeSession = session.requireSession();
+  let generation = epoch;
   if (clearing) await clearing;
+  assertCurrent(activeSession, generation);
   recoverMarkedFiles();
-  if (cleanupBlocked && !(await clearAll())) throw new Error("TIMELINE_PRIVATE_CLEANUP_FAILED");
+  if (cleanupBlocked) {
+    const cleanup = clearAll();
+    generation = epoch;
+    const cleaned = await cleanup;
+    assertCurrent(activeSession, generation);
+    if (!cleaned) throw new Error("TIMELINE_PRIVATE_CLEANUP_FAILED");
+  }
   if (!node || node.status !== "ready" || !node.asset || !/^\/v1\/timelines\/[A-Za-z0-9][A-Za-z0-9._:-]{0,127}\/nodes\/\d{1,3}\/image$/.test(node.downloadPath) ||
       !/^[a-f0-9]{64}$/.test(node.asset.sha256) || !Number.isSafeInteger(node.asset.byteLength) || node.asset.byteLength < 1 || node.asset.byteLength > 25 * 1024 * 1024) throw new Error("TIMELINE_IMAGE_UNAVAILABLE");
-  const generation = epoch, activeSession = session.requireSession();
   let random;
   try {
     const result = await call(wx.getRandomValues, { length: 16 });
@@ -145,6 +154,8 @@ async function save(node, signal = {cancelled: false}) {
     assertCurrent(activeSession, generation);
     if (signal.cancelled) throw new Error("MEDIA_REQUEST_CANCELLED");
     await call(wx.saveImageToPhotosAlbum, { filePath: path });
+    assertCurrent(activeSession, generation);
+    if (signal.cancelled) throw new Error("MEDIA_REQUEST_CANCELLED");
   } catch (error) {
     if (/auth|permission|denied/i.test(String(error && error.errMsg))) throw new Error("ALBUM_PERMISSION_REQUIRED");
     throw error instanceof Error ? error : new Error("ALBUM_SAVE_FAILED");

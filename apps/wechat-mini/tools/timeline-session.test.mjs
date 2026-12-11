@@ -7,6 +7,7 @@ import * as fs from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { runInNewContext } from 'node:vm';
+import { nativeJourney } from './native-journey-harness.mjs';
 const bytes = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aX1sAAAAASUVORK5CYII=', 'base64');
 function load(name, ports) { const module = { exports: {} }; runInNewContext(fs.readFileSync(new URL('../miniprogram/services/' + name + '.js', import.meta.url), 'utf8'),
   { module, Error, ArrayBuffer, Uint8Array, ...ports }); return module.exports; }
@@ -53,8 +54,9 @@ test('private cleanup refuses unrelated paths and blocks new writes after a real
     getRandomValues: input => input.success({ randomValues: randomFillSync(new Uint8Array(16)).buffer }),
     downloadFile(input) { downloads++; fs.writeFileSync(input.filePath, bytes); input.success({ statusCode: 200, filePath: input.filePath }); },
     getImageInfo: input => input.success({ width: 1, height: 1 }) };
+  const installed = { accessToken: 'synthetic-token' };
   const media = load('timeline-media', { wx, require: name => ({ './api': { configuration: () => ({ baseUrl: 'http://127.0.0.1' }) },
-    './session': { requireSession: () => ({ accessToken: 'synthetic-token' }) }, './sha256': load('sha256', {}), './privacy': {} }[name]) });
+    './session': { requireSession: () => installed }, './sha256': load('sha256', {}), './privacy': {} }[name]) });
   const node = { status: 'ready', downloadPath: '/v1/timelines/root/nodes/0/image', asset: {
     sha256: createHash('sha256').update(bytes).digest('hex'), byteLength: bytes.length, width: 1, height: 1 } };
   try {
@@ -72,12 +74,13 @@ test('a cold media module recovers only marked private files and rejects unreada
     const foreign = ['album.png', 'ltm-timeline-unrelated.png'];
     for (const name of [...owned, ...foreign]) fs.writeFileSync(join(directory, name), bytes);
     let nativeStarts = 0;
+    const installed = { accessToken: 'synthetic-owner-token' };
     const filesystem = { readdirSync(path) { if (mode === 'scan-failure') throw new Error('permission denied');
         return mode === 'oversized' ? Array(10001).fill('foreign') : fs.readdirSync(path); },
       unlink(input) { if (mode === 'deny') { input.fail(); return; } try { fs.unlinkSync(input.filePath); input.success(); } catch { input.fail(); } } };
     const media = load('timeline-media', { wx: { env: { USER_DATA_PATH: directory }, getFileSystemManager: () => filesystem,
       getRandomValues(input) { nativeStarts++; input.fail({}); } }, require: name => ({ './api': {},
-      './session': { requireSession: () => ({ accessToken: 'synthetic-owner-token' }) }, './sha256': load('sha256', {}), './privacy': {} }[name]) });
+      './session': { requireSession: () => installed }, './sha256': load('sha256', {}), './privacy': {} }[name]) });
     const node = { status: 'ready', downloadPath: '/v1/timelines/root/nodes/0/image', asset: {
       sha256: createHash('sha256').update(bytes).digest('hex'), byteLength: bytes.length, width: 1, height: 1 } };
     try {
@@ -93,9 +96,10 @@ test('new private downloads wait for the physical cold cleanup already in progre
   const directory = fs.mkdtempSync(join(tmpdir(), 'timeline-cold-race-'));
   const orphan = join(directory, 'ltm-timeline-1700000000000-' + 'c'.repeat(32)); fs.writeFileSync(orphan, bytes);
   let release, nativeStarts = 0;
+  const installed = { accessToken: 'synthetic-token' };
   const filesystem = { readdirSync: path => fs.readdirSync(path), unlink(input) { release = () => { fs.unlinkSync(input.filePath); input.success(); }; } };
   const media = load('timeline-media', { wx: { env: { USER_DATA_PATH: directory }, getFileSystemManager: () => filesystem,
-    getRandomValues(input) { nativeStarts++; input.fail({}); } }, require: name => ({ './session': { requireSession: () => ({ accessToken: 'synthetic-token' }) }, './sha256': load('sha256', {}) }[name]) });
+    getRandomValues(input) { nativeStarts++; input.fail({}); } }, require: name => ({ './session': { requireSession: () => installed }, './sha256': load('sha256', {}) }[name]) });
   try {
     const cleaning = media.clearAll();
     const downloading = media.download({ status: 'ready', downloadPath: '/v1/timelines/root/nodes/0/image', asset: {
@@ -104,4 +108,140 @@ test('new private downloads wait for the physical cold cleanup already in progre
     await new Promise(resolve => setTimeout(resolve, 0)); assert.equal(nativeStarts, 0); assert.ok(fs.existsSync(orphan));
     release(); assert.equal(await cleaning, true); await rejected; assert.equal(nativeStarts, 1); assert.equal(fs.existsSync(orphan), false);
   } finally { fs.rmSync(directory, { recursive: true, force: true }); }
+});
+
+// The actual session/API/media modules run with real HTTP, SHA-256 and temporary
+// image files. Native callbacks and the backend DTO are synthetic ports only.
+async function continuityFixture(t, held) {
+  let enter, release, released = false;
+  const entered = new Promise(resolve => { enter = resolve; });
+  const pause = (stage, action) => {
+    if (stage !== held || released) { action(); return; }
+    assert.equal(release, undefined, 'one owned callback per hold');
+    release = action; enter();
+  };
+  const node = { status: 'ready', commandId: 'root', targetAge: 0, downloadPath: '/v1/timelines/root/nodes/0/image', asset: {
+    id: 'synthetic-image', mimeType: 'image/png', sha256: createHash('sha256').update(bytes).digest('hex'), byteLength: bytes.length, width: 1, height: 1 } };
+  const f = await nativeJourney(t, row => {
+    assert.equal(row.path, '/v1/timelines/root'); assert.equal(row.method, 'GET');
+    return { body: { data: { commandId: 'root', mediaAvailable: true, reconciliationState: 'clear', expectedCount: 1, nodes: [node] } } };
+  });
+  const downloads = [], album = join(f.directory, 'synthetic-album'); fs.mkdirSync(album);
+  const server = createServer((req, res) => {
+    downloads.push({ path: req.url, token: req.headers.authorization, purpose: req.headers['x-purpose'] });
+    res.writeHead(200, { 'Content-Type': 'image/png' }); res.end(bytes);
+  });
+  server.listen(0, '127.0.0.1'); await once(server, 'listening');
+  t.after(async () => { server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); });
+  const imageOrigin = 'http://127.0.0.1:' + server.address().port;
+  Object.assign(f.filesystem, {
+    stat(input) { const stats = fs.statSync(input.path); pause('stat', () => input.success({ stats })); },
+    readFile(input) {
+      const part = fs.readFileSync(input.filePath).subarray(input.position, input.position + input.length);
+      pause('read', () => input.success({ data: Uint8Array.from(part).buffer }));
+    },
+    unlink(input) { pause('cleanup', () => fs.unlink(input.filePath, error => error ? input.fail(error) : input.success({}))); },
+  });
+  Object.assign(f.wx, {
+    getRandomValues(input) { pause('entropy', () => input.success({ randomValues: randomFillSync(new Uint8Array(input.length)).buffer })); },
+    downloadFile(input) {
+      fetch(imageOrigin + new URL(input.url).pathname, { headers: input.header }).then(async response => {
+        fs.writeFileSync(input.filePath, Buffer.from(await response.arrayBuffer()));
+        pause('download', () => input.success({ statusCode: response.status, filePath: input.filePath }));
+      }).catch(input.fail);
+    },
+    getImageInfo(input) {
+      const png = fs.readFileSync(input.src); assert.deepEqual(png.subarray(0, 8), bytes.subarray(0, 8));
+      pause('info', () => input.success({ width: png.readUInt32BE(16), height: png.readUInt32BE(20) }));
+    },
+    requirePrivacyAuthorize(input) { pause('privacy', () => input.success({})); },
+    saveImageToPhotosAlbum(input) { fs.copyFileSync(input.filePath, join(album, 'saved.png')); pause('album', () => input.success({})); },
+    openSetting(input) { pause('settings', () => input.success({ authSetting: { 'scope.writePhotosAlbum': true } })); },
+  });
+  const media = f.load('services/timeline-media.js');
+  return { ...f, media, node, downloads, album, entered, release() { assert.equal(typeof release, 'function'); released = true; release(); },
+    ownedFiles: () => fs.readdirSync(f.directory).filter(name => name.startsWith('ltm-timeline-')) };
+}
+
+for (const stage of ['entropy', 'download', 'stat', 'read', 'info', 'privacy', 'album', 'settings']) {
+  test(`private media cancels the old installed session at ${stage} even when replacement claims match`, async t => {
+    const f = await continuityFixture(t, stage), old = f.session.requireSession();
+    const operation = stage === 'settings' ? f.media.openAlbumSettings()
+      : ['privacy', 'album'].includes(stage) ? f.media.save(f.node) : f.media.download(f.node);
+    const rejected = assert.rejects(operation, /MEDIA_REQUEST_CANCELLED/);
+    await f.entered;
+    const installed = f.reinstall(true); assert.notEqual(installed, old); assert.deepEqual(installed, old);
+    f.release(); await rejected;
+    assert.equal(f.session.requireSession(), installed); assert.deepEqual(f.ownedFiles(), []);
+    assert.equal(f.downloads.length, ['entropy', 'privacy', 'settings'].includes(stage) ? 0 : 1);
+    assert.equal(f.calls.length, stage === 'album' ? 1 : 0);
+    assert.equal(fs.existsSync(join(f.album, 'saved.png')), stage === 'album');
+    // Album I/O was already dispatched before that callback. Cancellation
+    // reports the stale result; it cannot claim to roll back an OS write.
+    if (stage === 'album') assert.deepEqual(fs.readFileSync(join(f.album, 'saved.png')), bytes);
+  });
+}
+
+test('a download queued behind cold cleanup retains its requesting installed session', async t => {
+  const f = await continuityFixture(t, 'cleanup');
+  const orphan = join(f.directory, 'ltm-timeline-1700000000000-' + 'd'.repeat(32)); fs.writeFileSync(orphan, bytes);
+  const cleaning = f.media.clearAll(); await f.entered;
+  const operation = f.media.download(f.node), rejected = assert.rejects(operation, /MEDIA_REQUEST_CANCELLED/);
+  const installed = f.reinstall(true); f.release(); assert.equal(await cleaning, true); await rejected;
+  assert.equal(f.session.requireSession(), installed); assert.equal(f.downloads.length, 0); assert.deepEqual(f.ownedFiles(), []);
+});
+
+for (const stage of ['entropy', 'cleanup']) {
+  test(`private download snapshots the path and nested descriptor before ${stage} waiting`, async t => {
+    const f = await continuityFixture(t, stage); let cleaning;
+    if (stage === 'cleanup') {
+      fs.writeFileSync(join(f.directory, 'ltm-timeline-1700000000000-' + 'e'.repeat(32)), bytes);
+      cleaning = f.media.clearAll(); await f.entered;
+    }
+    const selected = { ...f.node, asset: { ...f.node.asset } }, operation = f.media.download(selected);
+    if (stage === 'entropy') await f.entered;
+    selected.status = 'missing'; selected.downloadPath = '/v1/timelines/replaced/nodes/9/image';
+    selected.asset.sha256 = '0'.repeat(64); selected.asset.byteLength = 1; selected.asset.width = 9;
+    f.release(); if (cleaning) assert.equal(await cleaning, true);
+    const path = await operation;
+    assert.deepEqual(fs.readFileSync(path), bytes);
+    assert.deepEqual(f.downloads.map(row => row.path), [f.node.downloadPath]);
+    assert.equal(f.downloads[0].purpose, 'age_transformation');
+    assert.equal(f.downloads[0].token, 'Bearer ' + f.session.requireSession().accessToken);
+    assert.equal(await f.media.remove(path), true); assert.deepEqual(f.ownedFiles(), []);
+  });
+}
+
+test('a private download performs owned cold cleanup before writing its selected image', async t => {
+  const f = await continuityFixture(t, 'unused');
+  const orphan = join(f.directory, 'ltm-timeline-1700000000000-' + 'f'.repeat(32)); fs.writeFileSync(orphan, bytes);
+  const path = await f.media.download(f.node);
+  assert.equal(fs.existsSync(orphan), false); assert.deepEqual(fs.readFileSync(path), bytes);
+  assert.equal(f.downloads.length, 1); assert.equal(await f.media.remove(path), true); assert.deepEqual(f.ownedFiles(), []);
+});
+
+test('internally initiated cleanup cannot rebind a download to a replacement session', async t => {
+  const f = await continuityFixture(t, 'cleanup');
+  fs.writeFileSync(join(f.directory, 'ltm-timeline-1700000000000-' + 'a'.repeat(32)), bytes);
+  const operation = f.media.download(f.node), rejected = assert.rejects(operation, /MEDIA_REQUEST_CANCELLED/);
+  await f.entered; const installed = f.reinstall(true); f.release(); await rejected;
+  assert.equal(f.session.requireSession(), installed); assert.equal(f.downloads.length, 0); assert.deepEqual(f.ownedFiles(), []);
+});
+
+test('unconfirmed native cleanup retains the real orphan and blocks all new HTTP writes', async t => {
+  const f = await continuityFixture(t, 'unused');
+  const orphan = join(f.directory, 'ltm-timeline-1700000000000-' + 'b'.repeat(32)); fs.writeFileSync(orphan, bytes);
+  const originalUnlink = f.filesystem.unlink;
+  f.filesystem.unlink = input => fs.unlink(input.filePath + '/missing', error => { assert.ok(error); input.fail(error); });
+  await assert.rejects(f.media.download(f.node), /TIMELINE_PRIVATE_CLEANUP_FAILED/);
+  assert.equal(f.downloads.length, 0); assert.deepEqual(fs.readFileSync(orphan), bytes);
+  f.filesystem.unlink = originalUnlink; assert.equal(await f.media.clearAll(), true); assert.deepEqual(f.ownedFiles(), []);
+});
+
+test('album cancellation after OS dispatch rejects completion and clears only the private original', async t => {
+  const f = await continuityFixture(t, 'album'), signal = { cancelled: false };
+  const operation = f.media.save(f.node, signal), rejected = assert.rejects(operation, /MEDIA_REQUEST_CANCELLED/);
+  await f.entered; signal.cancelled = true; f.release(); await rejected;
+  assert.deepEqual(fs.readFileSync(join(f.album, 'saved.png')), bytes); assert.deepEqual(f.ownedFiles(), []);
+  assert.equal(f.calls.length, 1); assert.equal(f.downloads.length, 1);
 });
