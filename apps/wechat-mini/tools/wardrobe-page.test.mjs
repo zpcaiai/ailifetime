@@ -17,11 +17,11 @@ function seriesResult(age=37,seriesId='daily',statuses=[]) {
  return{purchaseId:'photo-suite',sku:'wardrobe-series',catalogVersion:'lifetime-wardrobe.v3',sourceRootCommandId:'root',seriesId,seriesTitle:styles[0]?.seriesLabel,expectedCount:styles.length,amountMinor:990,currency:'CNY',readyCount:items.filter(item=>item.status==='ready').length,paymentState:'paid',items};
 }
 function page(request,mediaOverrides={},version,platform={}){
- let n=0,p;const timers=new Map(),removed=[],saves=[],calls=[],scrolls=[],redirects=[];
+ let n=0,p;const timers=new Map(),removed=[],saves=[],calls=[],scrolls=[],redirects=[],defaultActor={actorId:'user'};
  const media={download:async node=>'private-'+node.asset.sha256,remove:async path=>removed.push(path),save:async node=>saves.push(node),...mediaOverrides};
  const env={Page:value=>{p=value;},require:name=>{
   if(name.endsWith('/api'))return{idempotencyKey:prefix=>prefix+'-'+(++n),requestForPurpose:async(path,purpose,options)=>{calls.push({path,purpose,options});return request(path.split('?')[0],options,purpose);}};
-  if(name.endsWith('/session')){const actor=platform.actor??(()=>({actorId:'user'}));return{get:actor,requireSession:actor};}
+  if(name.endsWith('/session')){const actor=platform.actor??(()=>defaultActor);return{get:actor,requireSession:actor};}
   if(name.endsWith('/privacy'))return{requireAuthorization:platform.authorize};
   if(name.endsWith('/sha256'))return hashModule.exports;
   if(name.endsWith('/wardrobe-page'))return loadModule('services/wardrobe-page.js');
@@ -316,7 +316,7 @@ test('uncertain wardrobe request reuses exact body/key, changed choices cannot s
 });
 test('hidden wardrobe page ignores late context and never starts a job after consent returns late',async()=>{
  let resolveContext;const f=page(()=>new Promise(r=>resolveContext=r));const opening=f.p.onLoad({rootId:'root',age:'37'});f.p.onHide();resolveContext({data:context()});await opening;assert.equal(f.p.data.context,null);
- let resolveGrant;const g=page(async(path,options)=>{if(options.method==='GET')return{data:context()};if(path==='/v1/commands')return new Promise(r=>resolveGrant=r);throw Error('must not submit');});await g.p.onLoad({rootId:'root',age:'37'});g.p.data.accepted=true;const submission=g.p.submit();g.p.onHide();resolveGrant({data:{}});await submission;assert.equal(g.calls.some(c=>c.path.endsWith('/wardrobe')&&c.options.method!=='GET'),false);
+ let resolveGrant,enteredGrant;const grantReady=new Promise(r=>enteredGrant=r);const g=page(async(path,options)=>{if(options.method==='GET')return{data:context()};if(path==='/v1/commands')return new Promise(r=>{resolveGrant=r;enteredGrant();});throw Error('must not submit');});await g.p.onLoad({rootId:'root',age:'37'});g.p.data.accepted=true;const submission=g.p.submit();await grantReady;g.p.onHide();resolveGrant({data:{}});await submission;assert.equal(g.calls.some(c=>c.path.endsWith('/wardrobe')&&c.options.method!=='GET'),false);
 });
 test('wardrobe rejects other-job results and invalid paths before showing private output',async()=>{
  const f=page(async(path)=>({data:path.endsWith('/wardrobe')?context():{...result(),wardrobeSource:{sourceRootCommandId:'other',targetAge:37}}}));await f.p.onLoad({rootId:'root',age:'37',commandId:'outfit'});assert.equal(f.p.data.resultPath,'');assert.match(f.p.data.error,/校验/);
@@ -336,8 +336,8 @@ test('native privacy refusal clears both wardrobe and original private preview m
  await f.p.onLoad({rootId:'root',age:'37',commandId:'outfit'});const paths=[f.p.data.sourcePath,f.p.data.resultPath];assert.ok(paths.every(Boolean));await f.p.save();assert.equal(f.p.data.context,null);assert.equal(f.p.data.result,null);assert.equal(f.p.data.sourcePath,'');assert.equal(f.p.data.resultPath,'');assert.ok(paths.every(path=>f.removed.includes(path)));
 });
 test('a successful wardrobe purchase receipt arriving after hide is restored without resubmitting on foreground',async()=>{
- let release;const f=page(async(path,options)=>{if(options.method==='GET')return{data:path.endsWith('/wardrobe')?context():seriesResult()};if(path==='/v1/commands')return{data:{}};return new Promise(r=>release=r);});
- await f.p.onLoad({rootId:'root',age:'37'});f.p.data.accepted=true;const submitting=f.p.submit();for(let i=0;i<4&&!release;i++)await Promise.resolve();assert.ok(release);f.p.onHide();release({data:{purchaseId:'photo-suite'}});await submitting;assert.equal(f.p.data.purchaseId,'');f.p.onShow();for(let i=0;i<60&&!f.p.data.seriesPurchase;i++)await Promise.resolve();assert.equal(f.p.data.purchaseId,'photo-suite');assert.equal(f.p.data.seriesItems.length,9);assert.equal(f.calls.filter(c=>c.path==='/v1/photo-purchases').length,1);
+ let release,enteredPurchase;const purchaseReady=new Promise(r=>enteredPurchase=r);const f=page(async(path,options)=>{if(options.method==='GET')return{data:path.endsWith('/wardrobe')?context():seriesResult()};if(path==='/v1/commands')return{data:{}};return new Promise(r=>{release=r;enteredPurchase();});});
+ await f.p.onLoad({rootId:'root',age:'37'});f.p.data.accepted=true;const submitting=f.p.submit();await purchaseReady;assert.ok(release);f.p.onHide();release({data:{purchaseId:'photo-suite'}});await submitting;assert.equal(f.p.data.purchaseId,'');f.p.onShow();for(let i=0;i<60&&!f.p.data.seriesPurchase;i++)await Promise.resolve();assert.equal(f.p.data.purchaseId,'photo-suite');assert.equal(f.p.data.seriesItems.length,9);assert.equal(f.calls.filter(c=>c.path==='/v1/photo-purchases').length,1);
 });
 test('eight series expose all 31 looks; unavailable age/count choices cannot replace a selection',async()=>{
  for(const couple of[false,true])for(const age of[0,17,18,49,50,100]){

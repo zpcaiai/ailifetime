@@ -321,41 +321,57 @@ module.exports = (defaultCatalog = ROYAL_CATALOG, reference) => ({
     const selection = oppositeSelf === undefined ? {} : {oppositeSelf,styleIds:[...this.data.selectedStyleIds]};
     const fingerprint = JSON.stringify([this.data.rootId,this.data.targetAge,this.data.context.sourceNode.asset.sha256,this.data.selectedSeriesId,selection]);
     if (this.intent?.uncertain && this.intent.fingerprint !== fingerprint) { this.setData({ error: "上次换装结果尚待核对，请恢复原选择重试，避免重复提交。" }); return; }
-    if (!this.intent || this.intent.fingerprint !== fingerprint) this.intent = { fingerprint, key: api.idempotencyKey("wardrobe-series"), consentKey: api.idempotencyKey("wardrobe-consent"), oppositeConsentKey: oppositeSelf ? api.idempotencyKey("opposite-self-consent") : "", uncertain: false, purchaseId: this.data.purchaseId };
-    const intent = this.intent;
+    const actor = session.get(), context = this.data.context, people = this.data.people, sourcePath = this.data.sourcePath;
+    const owner = JSON.stringify([actor?.tenantId, actor?.actorId]), sourceSha = context.sourceNode.asset.sha256;
+    const inputState = () => JSON.stringify([this.data.rootId,this.data.targetAge,this.data.selectedSeriesId,this.data.creationMode,this.data.sourceGender,this.data.targetGender,this.data.hairstyleId,this.data.selectedStyleIds]);
+    const expectedInput = inputState();
+    let intent = this.intent;
     const epoch = ++this.epoch; this.stop(); this.setData({ busy: true, error: "", message: "" });
-    const wasUncertain = intent.uncertain;
+    const current = () => this.active && epoch === this.epoch && session.get() === actor && this.data.accepted &&
+      this.data.context === context && context.sourceNode.asset.sha256 === sourceSha && this.data.people === people && this.data.sourcePath === sourcePath && inputState() === expectedInput;
+    const wasUncertain = Boolean(intent?.uncertain);
     try {
-      const actor = session.requireSession();
+      session.requireSession();
       const self = this.data.people.find(p => p.participantId === actor.actorId);
       if (!self) throw new Error("WARDROBE_SELF_REQUIRED");
+      if (intent?.uncertain && intent.owner !== owner) throw new Error("WARDROBE_PREVIOUS_OWNER_UNRESOLVED");
+      if (!intent || intent.fingerprint !== fingerprint || intent.owner !== owner) {
+        const [key, consentKey, oppositeConsentKey] = await Promise.all([
+          api.idempotencyKey("wardrobe-series", { native: true }), api.idempotencyKey("wardrobe-consent", { native: true }),
+          oppositeSelf ? api.idempotencyKey("opposite-self-consent", { native: true }) : Promise.resolve(""),
+        ]);
+        if (!current()) return;
+        intent = { owner, fingerprint, key, consentKey, oppositeConsentKey, uncertain: false, purchaseId: this.data.purchaseId };
+        this.intent = intent;
+      }
+      if (!current()) return;
       if (!self.authorized) await api.requestForPurpose("/v1/commands", "age_transformation", { data: { command: "consent.grant", input: {
         id: intent.consentKey, participantId: actor.actorId, grantorCapacity: "self", purpose: "age_transformation", scope: { resource: `media.asset:${this.data.context.sourceAssetId}`, actions: ["wardrobe"] }, policyVersion: consentPolicy.version,
       } }, headers: { "Idempotency-Key": intent.consentKey } });
-      if (epoch !== this.epoch || !this.active) return;
+      if (!current()) return;
       if (oppositeSelf && !this.data.context.oppositeSelf.authorized) await api.requestForPurpose("/v1/commands", "age_transformation", {data:{command:"consent.grant",input:{
         id:intent.oppositeConsentKey,participantId:actor.actorId,grantorCapacity:"self",purpose:"age_transformation",scope:{resource:`media.asset:${this.data.context.sourceAssetId}`,actions:["opposite_self"]},policyVersion:require("../policies/opposite-self").version,
       }},headers:{"Idempotency-Key":intent.oppositeConsentKey}});
-      if (epoch !== this.epoch || !this.active) return;
+      if (!current()) return;
       intent.uncertain = true;
       const version = this.data.context.catalogVersion;
       const purchase = intent.purchaseId ? await purchases.get(intent.purchaseId) : await purchases.create({sku: "wardrobe-series",sourceRootCommandId: this.data.rootId,targetAge: this.data.targetAge,seriesId: this.data.selectedSeriesId,
         ...(isNewCatalog(version) ? {catalogVersion: version} : {}),...selection},intent.key);
       intent.purchaseId = purchase.purchaseId;
       this.purchaseCatalog = isNewCatalog(version) ? version : LEGACY_CATALOG;
-      if (epoch !== this.epoch || !this.active) return;
+      if (!current()) return;
       const purchasedAppearance = purchase.oppositeSelf === undefined ? null : require("../policies/opposite-self").parse(purchase.oppositeSelf);
       if (JSON.stringify(purchasedAppearance) !== JSON.stringify(oppositeSelf ?? null) || (oppositeSelf && JSON.stringify(purchase.selectedStyleIds) !== JSON.stringify(selection.styleIds))) throw new Error("PHOTO_PURCHASE_SCOPE_CHANGED");
       this.setData({purchaseId: purchase.purchaseId,commandId: ""});
-      await purchases.execute(purchase,{isCurrent: () => this.active && epoch === this.epoch});
+      await purchases.execute(purchase,{isCurrent: current});
       intent.uncertain = false;
-      if (epoch !== this.epoch || !this.active) return;
+      if (!current()) return;
       this.setData({ busy: false, message: oppositeSelf ? "异性版自己订单已确认，将按所选发型与服装生成；原片会保留。" : "整套换装订单已确认，各款照片会分别显示；原片会保留。" });
       await this.refresh();
     } catch (error) {
-      if (codeOf(error) === "PAYMENT_USER_CANCELLED") intent.uncertain = false;
-      if (!wasUncertain && /^(CONSENT_REQUIRED|VALIDATION_FAILED|AUTH_FORBIDDEN|WARDROBE_SELF_REQUIRED)$/.test(codeOf(error))) intent.uncertain = false;
-      if (epoch === this.epoch && this.active) await this.showError(error);
+      if (intent && codeOf(error) === "PAYMENT_USER_CANCELLED") intent.uncertain = false;
+      if (intent && !wasUncertain && /^(CONSENT_REQUIRED|VALIDATION_FAILED|AUTH_FORBIDDEN|WARDROBE_SELF_REQUIRED)$/.test(codeOf(error))) intent.uncertain = false;
+      if (current()) await this.showError(error);
     } finally { if (epoch === this.epoch && this.active) this.setData({ busy: false }); }
   },
   async saveSeries(event) {
@@ -398,32 +414,40 @@ module.exports = (defaultCatalog = ROYAL_CATALOG, reference) => ({
     catch (error) { if (this.active && epoch === this.epoch) await this.showError(error); }
   },
   async retry() {
-    if (this.data.busy || !this.data.result?.canRetry) return;
-    const epoch = this.epoch; this.setData({ busy: true, error: "" });
+    if (!this.active || this.data.busy || !this.data.result?.canRetry) return;
+    const epoch = this.epoch, actor = session.get(), result = this.data.result, commandId = this.data.commandId, targetAge = this.data.targetAge, attempt = result.attempts + 1;
+    const current = () => this.active && epoch === this.epoch && session.get() === actor && this.data.commandId === commandId && this.data.result === result && this.data.targetAge === targetAge && result.attempts + 1 === attempt;
+    this.setData({ busy: true, error: "" });
     try {
-      await api.requestForPurpose(`/v1/timelines/${encodeURIComponent(this.data.commandId)}/retry`, "age_transformation", { data: { targetAge: this.data.targetAge, attempt: this.data.result.attempts + 1 }, headers: { "Idempotency-Key": api.idempotencyKey("wardrobe-retry") } });
-      if (epoch !== this.epoch || !this.active) return;
+      const key = await api.idempotencyKey("wardrobe-retry", { native: true });
+      if (!current()) return;
+      await api.requestForPurpose(`/v1/timelines/${encodeURIComponent(commandId)}/retry`, "age_transformation", { data: { targetAge, attempt }, headers: { "Idempotency-Key": key } });
+      if (!current()) return;
       this.setData({ busy: false }); await this.refresh();
-    } catch (error) { if (epoch === this.epoch && this.active) await this.showError(error); }
+    } catch (error) { if (current()) await this.showError(error); }
     finally { if (epoch === this.epoch && this.active) this.setData({ busy: false }); }
   },
   async revoke() {
-    if (this.data.busy || !this.data.context) return;
-    const epoch = this.epoch, assetId = this.data.context.sourceAssetId, actor = session.requireSession();
+    if (!this.active || this.data.busy || !this.data.context) return;
+    const context = this.data.context, mode = this.data.creationMode, epoch = this.epoch, assetId = context.sourceAssetId, actor = session.get();
+    const current = () => this.active && epoch === this.epoch && session.get() === actor && this.data.context === context && context.sourceAssetId === assetId && this.data.creationMode === mode;
     this.setData({ busy: true, error: "" }); this.stop();
     try {
+      session.requireSession();
       const response = await api.requestForPurpose("/v1/queries", "age_transformation", { data: { query: "consent.list", input: { participantId: actor.actorId } } });
       if (!response || !Array.isArray(response.data)) throw new Error("WARDROBE_CONSENT_LIST_INVALID");
-      if (epoch !== this.epoch || !this.active) return;
-      const action = this.data.creationMode === "opposite" ? "opposite_self" : "wardrobe";
+      if (!current()) return;
+      const action = mode === "opposite" ? "opposite_self" : "wardrobe";
       const grants = response.data.filter(c => c.participantId === actor.actorId && c.purpose === "age_transformation" && c.status === "active" && c.scope?.resource === `media.asset:${assetId}` && Array.isArray(c.scope.actions) && c.scope.actions.includes(action));
       for (const grant of grants) {
-        if (epoch !== this.epoch || !this.active) return;
-        await api.requestForPurpose("/v1/commands", "age_transformation", { data: { command: "consent.withdraw", input: { consentId: grant.id, expectedVersion: grant.version, reason: "用户撤回本原照的换装授权" } }, headers: { "Idempotency-Key": api.idempotencyKey("wardrobe-withdraw") } });
+        if (!current()) return;
+        const key = await api.idempotencyKey("wardrobe-withdraw", { native: true });
+        if (!current()) return;
+        await api.requestForPurpose("/v1/commands", "age_transformation", { data: { command: "consent.withdraw", input: { consentId: grant.id, expectedVersion: grant.version, reason: "用户撤回本原照的换装授权" } }, headers: { "Idempotency-Key": key } });
       }
-      if (epoch !== this.epoch || !this.active) return;
+      if (!current()) return;
       await this.clearViews(); this.intent = null; this.setData({ commandId: "", purchaseId: "", message: action === "opposite_self" ? "已撤回异性形象授权；原年龄照片和普通换装授权未改动。" : "已撤回本人的换装授权；原年龄照片授权未改动。" });
-    } catch (error) { if (epoch === this.epoch && this.active) await this.showError(error); }
+    } catch (error) { if (current()) await this.showError(error); }
     finally { if (epoch === this.epoch && this.active) this.setData({ busy: false }); }
   },
   async showError(error) {
