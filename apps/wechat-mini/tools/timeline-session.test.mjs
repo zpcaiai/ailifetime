@@ -245,3 +245,31 @@ test('album cancellation after OS dispatch rejects completion and clears only th
   assert.deepEqual(fs.readFileSync(join(f.album, 'saved.png')), bytes); assert.deepEqual(f.ownedFiles(), []);
   assert.equal(f.calls.length, 1); assert.equal(f.downloads.length, 1);
 });
+
+test('the first authorized album save recovers cold private files and reads back the actual saved PNG', async t => {
+  const f = await continuityFixture(t, 'unused');
+  const orphan = join(f.directory, 'ltm-timeline-1700000000000-' + 'c'.repeat(32)); fs.writeFileSync(orphan, bytes);
+  const installed = f.session.requireSession();
+  await f.media.save(f.node);
+  assert.equal(f.session.requireSession(), installed); assert.equal(fs.existsSync(orphan), false);
+  assert.deepEqual(fs.readFileSync(join(f.album, 'saved.png')), bytes); assert.deepEqual(f.ownedFiles(), []);
+  assert.equal(f.downloads.length, 1); assert.equal(f.calls.length, 1);
+});
+
+test('cold album recovery refuses a replacement owner without starting download or album I/O', async t => {
+  const f = await continuityFixture(t, 'cleanup');
+  fs.writeFileSync(join(f.directory, 'ltm-timeline-1700000000000-' + 'd'.repeat(32)), bytes);
+  const operation = f.media.save(f.node), rejected = assert.rejects(operation, /MEDIA_REQUEST_CANCELLED/);
+  await f.entered; const installed = f.reinstall(true); f.release(); await rejected;
+  assert.equal(f.session.requireSession(), installed); assert.equal(f.downloads.length, 0); assert.equal(f.calls.length, 0);
+  assert.equal(fs.existsSync(join(f.album, 'saved.png')), false); assert.deepEqual(f.ownedFiles(), []);
+});
+
+test('privacy denial precedes cold save recovery and any native download or album action', async t => {
+  const f = await continuityFixture(t, 'unused');
+  const orphan = join(f.directory, 'ltm-timeline-1700000000000-' + 'e'.repeat(32)); fs.writeFileSync(orphan, bytes);
+  f.wx.requirePrivacyAuthorize = input => input.fail({ errMsg: 'synthetic explicit privacy denial' });
+  await assert.rejects(f.media.save(f.node), /PRIVACY_AUTHORIZATION_DENIED/);
+  assert.deepEqual(fs.readFileSync(orphan), bytes); assert.equal(f.downloads.length, 0); assert.equal(f.calls.length, 0);
+  assert.equal(fs.existsSync(join(f.album, 'saved.png')), false); assert.equal(await f.media.clearAll(), true);
+});

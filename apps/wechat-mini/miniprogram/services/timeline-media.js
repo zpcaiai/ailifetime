@@ -68,9 +68,7 @@ function assertCurrent(snapshot, generation) {
     throw new Error("MEDIA_REQUEST_CANCELLED");
   }
 }
-async function download(node) {
-  node = node && { ...node, asset: node.asset && { ...node.asset } };
-  const activeSession = session.requireSession();
+async function preparePrivateDirectory(activeSession) {
   let generation = epoch;
   if (clearing) await clearing;
   assertCurrent(activeSession, generation);
@@ -82,6 +80,13 @@ async function download(node) {
     assertCurrent(activeSession, generation);
     if (!cleaned) throw new Error("TIMELINE_PRIVATE_CLEANUP_FAILED");
   }
+  return generation;
+}
+async function download(node) {
+  node = node && { ...node, asset: node.asset && { ...node.asset } };
+  const activeSession = session.requireSession();
+  const generation = await preparePrivateDirectory(activeSession);
+  assertCurrent(activeSession, generation);
   if (!node || node.status !== "ready" || !node.asset || !/^\/v1\/timelines\/[A-Za-z0-9][A-Za-z0-9._:-]{0,127}\/nodes\/\d{1,3}\/image$/.test(node.downloadPath) ||
       !/^[a-f0-9]{64}$/.test(node.asset.sha256) || !Number.isSafeInteger(node.asset.byteLength) || node.asset.byteLength < 1 || node.asset.byteLength > 25 * 1024 * 1024) throw new Error("TIMELINE_IMAGE_UNAVAILABLE");
   let random;
@@ -141,11 +146,15 @@ async function download(node) {
 }
 async function save(node, signal = {cancelled: false}) {
   const selected = node && { ...node, asset: node.asset && { ...node.asset } };
-  const generation = epoch, activeSession = session.requireSession();
+  const activeSession = session.requireSession();
+  let generation = epoch;
   if (signal.cancelled) throw new Error("MEDIA_REQUEST_CANCELLED");
   await privacy.requireAuthorization();
   assertCurrent(activeSession, generation);
   if (generation !== epoch || signal.cancelled) throw new Error("MEDIA_REQUEST_CANCELLED");
+  generation = await preparePrivateDirectory(activeSession);
+  assertCurrent(activeSession, generation);
+  if (signal.cancelled) throw new Error("MEDIA_REQUEST_CANCELLED");
   const path = await download(selected); // Reauthorize on the server for every save, never reuse a cached preview.
   try {
     assertCurrent(activeSession, generation);
