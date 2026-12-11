@@ -59,7 +59,7 @@ async function fixture(t, profile) {
       saveImageToPhotosAlbum(input) { assert.deepEqual(fs.readFileSync(input.filePath), bytes); saved.push(input.filePath); input.success({}); } });
   const app = { globalData: {} }, cache = new Map();
   const wx = { getExtConfigSync: () => ({ apiBaseUrl: origin }), getAccountInfoSync: () => ({ miniProgram: { envVersion: 'develop' } }),
-    getRandomValues: value => webcrypto.getRandomValues(value), removeStorageSync() {},
+    getRandomValues(input) { if (ArrayBuffer.isView(input)) return webcrypto.getRandomValues(input); input.success({ randomValues: webcrypto.getRandomValues(new Uint8Array(input.length)).buffer }); }, removeStorageSync() {},
     showModal(input) { native.push('modal'); input.success({ confirm: true }); },
     requestPayment(input) { native.push('payment'); input.success({}); },
     request(input) { fetch(input.url, { method: input.method, headers: input.header,
@@ -76,11 +76,15 @@ async function fixture(t, profile) {
   load('services/session.js').set({ accessToken: 'synthetic-state-session-token', expiresAt: new Date(Date.now() + 3600000).toISOString(),
     actorId: 'synthetic-consumer', tenantId: 'synthetic-tenant', roles: ['consumer'], purpose: 'age_transformation' });
   const purchases = load('services/photo-purchases.js');
-  return { order, rows, saved, native, directory, foreign,
+  return { order, rows, saved, native, directory, foreign, api: load('services/api.js'),
     read: () => profile === 'xhs' ? generation.refreshXhsPhotoPurchase(request, purchaseId) : purchases.get(purchaseId),
     continue: () => profile === 'xhs' ? exporter.saveXhsPhotoResult(request, order, 'state-guard', () => true)
       : purchases.execute(order, { attempts: 1, intervalMs: 0, isCurrent: () => true }) };
 }
+test('order fixture native options entropy supports the ready-state path without dispatch', async t => {
+  const f = await fixture(t, 'wechat-album'), result = await f.api.idempotencyKey('ready-port', { native: true }).then(key => ({ key }), error => ({ error: error.message }));
+  assert.equal(result.error, undefined); assert.match(result.key, /^ready-port-\d+-[a-f0-9]{32}$/); assert.equal(f.rows.length, 0);
+});
 async function outcome(pending) { try { return { value: await pending }; } catch (error) { return { error: error.message }; } }
 
 for (const profile of ['xhs', 'wechat', 'wechat-album']) {
