@@ -36,6 +36,7 @@ async function sanitize(path, isCurrent = () => true) {
 }
 
 async function resumableUpload(file, onProgress, signal = { cancelled: false }) {
+  file = file && { ...file };
   if (signal.cancelled) throw new Error("UPLOAD_CANCELLED");
   if (!Number.isSafeInteger(file?.size) || file.size < 1 || file.size > MAX_BYTES) throw new Error("MEDIA_SIZE_INVALID");
   if (file.digestAlgorithm !== "sha256" || typeof file.digest !== "string" || !SHA256.test(file.digest)) throw new Error("MEDIA_DIGEST_INVALID");
