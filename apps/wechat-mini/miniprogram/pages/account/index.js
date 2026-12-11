@@ -35,7 +35,9 @@ Page({
     const check = () => { if (!current()) throw new Error("SESSION_OPERATION_CANCELLED"); };
     try {
       snapshot = session.requireSession();
-      const result = await api.request("/v1/auth/session/refresh", { data: {}, headers: { "Idempotency-Key": api.idempotencyKey("refresh") } });
+      const key = await api.idempotencyKey("refresh", { native: true });
+      check();
+      const result = await api.request("/v1/auth/session/refresh", { data: {}, headers: { "Idempotency-Key": key } });
       check();
       if (!result?.session || result.session.actorId !== snapshot.actorId || result.session.tenantId !== snapshot.tenantId) throw new Error("SESSION_REFRESH_SCOPE_CHANGED");
       session.set(result.session); snapshot = session.requireSession(); installed = true;
@@ -56,22 +58,27 @@ Page({
     } finally { if (this._authRun === run) this._authRun = null; }
   },
   async logout() {
+    if (this._logoutRun) return;
+    const run = {}; this._logoutRun = run;
     const snapshot = session.get();
     const wasVisible = this._visible;
     this.clearPrivacy(); this._privacyIntent = null;
     const logoutEpoch = this._privacyEpoch;
     try {
-      await api.request("/v1/auth/session/logout", { data: {}, headers: { "Idempotency-Key": api.idempotencyKey("logout") } });
+      if (!snapshot) { getApp().globalData.policy = null; this.project(); return; }
+      const key = await api.idempotencyKey("logout", { native: true });
+      if (this._logoutRun !== run || this._privacyEpoch !== logoutEpoch || session.get() !== snapshot) return;
+      await api.request("/v1/auth/session/logout", { data: {}, headers: { "Idempotency-Key": key } });
       const now = session.get();
-      if (!snapshot || now !== snapshot) return;
+      if (this._logoutRun !== run || this._privacyEpoch !== logoutEpoch || now !== snapshot) return;
       session.clear(); getApp().globalData.policy = null; this.project();
     } catch (error) {
       const now = session.get();
-      if (snapshot && now && now !== snapshot) return;
+      if (this._logoutRun !== run || this._privacyEpoch !== logoutEpoch || now !== snapshot) return;
       if (this._privacyEpoch === logoutEpoch) this._visible = wasVisible;
       if (session.get()) this.setData({ error: error instanceof Error ? error.message : "SESSION_LOGOUT_FAILED" });
       else { getApp().globalData.policy = null; this.project(); }
-    }
+    } finally { if (this._logoutRun === run) this._logoutRun = null; }
   },
   withdrawPrivacy() { return this.submitPrivacy('withdraw'); },
   deletePrivacy() { return this.submitPrivacy('delete'); },
@@ -94,7 +101,11 @@ Page({
           : '提交将撤回你当前的同意并停止后续照片处理。请在工单中查看传播和复核状态，是否继续？',
         success: value => resolve(value.confirm === true), fail: reject }));
       if (!confirmed || !this.privacyCurrent(snapshot, epoch)) return;
-      if (!this._privacyIntent) this._privacyIntent = { action, key: api.idempotencyKey('rights') };
+      if (!this._privacyIntent) {
+        const key = await api.idempotencyKey('rights', { native: true });
+        if (!this.privacyCurrent(snapshot, epoch)) return;
+        this._privacyIntent = { action, key };
+      }
       const result = await rights.submit({ participantId: snapshot.actorId, requestType: action,
         requestedProcessingPurpose: 'all', requestId: this._privacyIntent.key });
       if (!this.privacyCurrent(snapshot, epoch)) return;
@@ -132,9 +143,12 @@ Page({
       snapshot = session.requireSession();
       policy.requireCapabilities(["B80"], snapshot.roles);
       const owner = JSON.stringify([snapshot.tenantId, snapshot.actorId]);
-      if (!this._supportIntent || this._supportIntent.owner !== owner) this._supportIntent = {
-        owner, ticketId: api.idempotencyKey("support"), dueAt: new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString(),
-      };
+      if (!this._supportIntent || this._supportIntent.owner !== owner) {
+        const ticketId = await api.idempotencyKey("support", { native: true });
+        if (!current()) return;
+        policy.requireCapabilities(["B80"], snapshot.roles);
+        this._supportIntent = { owner, ticketId, dueAt: new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString() };
+      }
       const intent = this._supportIntent, {ticketId, dueAt} = intent;
       const result = await api.request("/v1/capabilities/B80", {
         data: {
