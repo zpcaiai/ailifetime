@@ -10,7 +10,7 @@ const discovery={exports:{}};
 runInNewContext(readFileSync(new URL('../miniprogram/services/wardrobe-catalog.js',import.meta.url),'utf8'),{module:discovery});
 function fixture({couple=false,age=37,failCreate=false,version='lifetime-wardrobe.v3'}={}) {
   let page,sequence=0,order=null,releaseCreate;
-  const calls=[],removed=[],timers=new Map();
+  const calls=[],removed=[],timers=new Map(),installedSession={actorId:'user',tenantId:'tenant'};
   const context={sourceAssetId:'source',sourceRootCommandId:'root',sourceCommandId:'root',targetAge:age,policyVersion:'wardrobe-edit-consent-v1',catalogVersion:version,series:wardrobeSeriesForCatalog(version),
     sourceNode:{status:'ready',targetAge:age,asset:{sha256:'a'.repeat(64)},downloadPath:'/original'},participants:(couple?['user','partner']:['user']).map((participantId,index)=>({participantId,position:couple?(index?'right':'left'):'single',authorized:false})),
     styles:wardrobeStylesForCatalog(version).map(s=>({...s,description:s.description??s.label,seriesId:s.seriesId??'legacy',seriesLabel:s.seriesLabel??'原有基础款',minAge:s.minAge??0,maxAge:s.maxAge??100,minPeople:s.minPeople??1,available:age>=(s.minAge??0)&&age<=(s.maxAge??100)&&(couple?2:1)>=(s.minPeople??1),unavailableReason:'适用范围',legacy:!s.seriesId})),
@@ -26,7 +26,7 @@ function fixture({couple=false,age=37,failCreate=false,version='lifetime-wardrob
     async create(input,key){calls.push({create:plain(input),key});if(failCreate)throw Error('NETWORK_UNCERTAIN');order=makeOrder(plain(input));if(releaseCreate)await releaseCreate();return plain(order);},
     async get(id){calls.push({get:id});return plain(order);},async execute(value){calls.push({execute:value.purchaseId});return value;}};
   const module={exports:{}};
-  runInNewContext(readFileSync(new URL('../miniprogram/services/wardrobe-page.js',import.meta.url),'utf8'),{module,require:name=>name.endsWith('/api')?api:name.endsWith('/session')?{get:()=>({actorId:'user',tenantId:'tenant'}),requireSession:()=>({actorId:'user',tenantId:'tenant'})}:name.endsWith('/timeline-media')?{download:async()=> 'private-original',remove:async p=>removed.push(p)}:name.endsWith('/photo-purchases')?purchases:name.endsWith('/wardrobe-catalog')?discovery.exports:name.endsWith('/opposite-self')?policy('opposite-self'):name.endsWith('/wardrobe')?policy('wardrobe'):undefined,
+  runInNewContext(readFileSync(new URL('../miniprogram/services/wardrobe-page.js',import.meta.url),'utf8'),{module,require:name=>name.endsWith('/api')?api:name.endsWith('/session')?{get:()=>installedSession,requireSession:()=>installedSession}:name.endsWith('/timeline-media')?{download:async()=> 'private-original',remove:async p=>removed.push(p)}:name.endsWith('/photo-purchases')?purchases:name.endsWith('/wardrobe-catalog')?discovery.exports:name.endsWith('/opposite-self')?policy('opposite-self'):name.endsWith('/wardrobe')?policy('wardrobe'):undefined,
     wx:{navigateTo(){},switchTab(){},redirectTo(){},pageScrollTo(){}},setTimeout:fn=>{const id=++sequence;timers.set(id,fn);return id;},clearTimeout:id=>timers.delete(id),console});
   page=module.exports(version);
   page.setData=(value,rendered)=>{Object.assign(page.data,value);rendered?.();};

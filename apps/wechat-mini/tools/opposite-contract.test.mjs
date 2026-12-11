@@ -10,8 +10,8 @@ const catalogModule={exports:{}};
 runInNewContext(readFileSync(new URL('../miniprogram/services/wardrobe-catalog.js',import.meta.url),'utf8'),{module:catalogModule});
 const appearance={sourceGender:'male',targetGender:'female',hairstyleId:'bob-v1'};
 const quote=()=>({schemaVersion:'ltm.photo-purchase.v1',purchaseId:'photo-'+'a'.repeat(64),sku:'wardrobe-series',title:'异性版自己',priceVersion:'photo-retail-cny.v4',amountMinor:1990,currency:'CNY',expectedCount:2,seriesId:'east',seriesTitle:'东方岁月',sourceRootCommandId:'root',scopeSha256:'b'.repeat(64),checkout:null,paymentState:'pending',state:'awaiting_payment',readyCount:0,oppositeSelf:appearance,selectedStyleIds:['east-song-v1','east-qipao-v1'],items:['east-song-v1','east-qipao-v1'].map(itemId=>({itemId,targetAge:37,status:'awaiting_payment'}))});
-function client(response){const module={exports:{}};
-  runInNewContext(readFileSync(new URL('../miniprogram/services/photo-purchases.js',import.meta.url),'utf8'),{module,require:name=>name==='./api'?{requestForPurpose:async()=>({data:response}),idempotencyKey:()=> 'key'}:name==='./session'?{}:name==='./commerce'?{}:name==='./wardrobe-catalog'?catalogModule.exports:name==='../policies/opposite-self'?policy:undefined});
+function client(response){const module={exports:{}},installedSession={actorId:'synthetic-contract-owner',tenantId:'synthetic-contract-tenant'};
+  runInNewContext(readFileSync(new URL('../miniprogram/services/photo-purchases.js',import.meta.url),'utf8'),{module,require:name=>name==='./api'?{requestForPurpose:async()=>({data:response}),idempotencyKey:()=> 'key'}:name==='./session'?{get:()=>installedSession,requireSession:()=>installedSession}:name==='./commerce'?{}:name==='./wardrobe-catalog'?catalogModule.exports:name==='../policies/opposite-self'?policy:undefined});
   return module.exports;
 }
 test('client and server agree on every hairstyle, opposite direction and independent disclosure version',()=>{
