@@ -502,8 +502,9 @@ test("WeChat payment calls wx.requestPayment but remains pending until the exact
   };
   let nativeRequest;
   const calls = [];
+  const installedSession = { actorId: "synthetic-consumer", tenantId: "synthetic-tenant", accessToken: "synthetic-payment-test-token" };
   const commerce = loadMiniCommonJs("../miniprogram/services/commerce.js", {
-    require: () => ({
+    require: name => name === "./session" ? { get: () => installedSession, requireSession: () => installedSession } : ({
       idempotencyKey: () => "wechat-pay-test-id-0001",
       requestForPurpose: async (path, purpose, options) => {
         assert.equal(purpose, "commerce");
@@ -533,8 +534,9 @@ test("WeChat payment rejects native cancellation and forged amount or terminal s
   const checkout = { checkoutId: "checkout-12345678" };
   const base = { schemaVersion: "ltm.wechat.payment-intent.v1", checkoutId: checkout.checkoutId, orderId: "order-12345678", amountMinor: 1299, currency: "CNY", expiresAt: new Date(Date.now() + 60_000).toISOString(), parameters: { timeStamp: Math.floor(Date.now() / 1000).toString(), nonceStr: "nonce-12345678", package: "prepay_id=prepay_12345678", signType: "RSA", paySign: "A".repeat(64) } };
   let nativeRequest; let nativeReadyResolve; const nativeReady = new Promise((resolve) => { nativeReadyResolve = resolve; });
+  const installedSession = { actorId: "synthetic-consumer", tenantId: "synthetic-tenant", accessToken: "synthetic-payment-test-token" };
   const commerce = loadMiniCommonJs("../miniprogram/services/commerce.js", {
-    require: () => ({ idempotencyKey: () => "wechat-pay-test-id-0001", requestForPurpose: async (path) => path === "/v1/wechat/payments" ? { data: base } : { data: { schemaVersion: "ltm.wechat.payment-projection.v1", checkoutId: base.checkoutId, orderId: base.orderId, amountMinor: 1, currency: "CNY", state: "paid", version: 2, updatedAt: new Date().toISOString(), providerTransactionReference: "provider-transaction-00001" } } }),
+    require: name => name === "./session" ? { get: () => installedSession, requireSession: () => installedSession } : ({ idempotencyKey: () => "wechat-pay-test-id-0001", requestForPurpose: async (path) => path === "/v1/wechat/payments" ? { data: base } : { data: { schemaVersion: "ltm.wechat.payment-projection.v1", checkoutId: base.checkoutId, orderId: base.orderId, amountMinor: 1, currency: "CNY", state: "paid", version: 2, updatedAt: new Date().toISOString(), providerTransactionReference: "provider-transaction-00001" } } }),
     wx: { requestPayment: (input) => { nativeRequest = input; nativeReadyResolve(); } }, setTimeout,
   });
   const payment = commerce.requestPayment(checkout); await nativeReady; nativeRequest.fail({ errMsg: "requestPayment:fail cancel" });
