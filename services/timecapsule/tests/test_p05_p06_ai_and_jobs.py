@@ -376,6 +376,74 @@ class TestP05AndP06AIAndJobs(unittest.TestCase):
         self.assertEqual(self.db.query_one("SELECT COUNT(*) FROM generation_job")[0], 1)
         self.assertEqual(self.db.query_one("SELECT COUNT(*) FROM transactional_outbox")[0], 1)
 
+    def test_parallel_workers_resume_a_single_provider_attempt(self) -> None:
+        key = "idem_parallel_worker_resume"
+        job, _ = self.jobs.create_job(
+            actor_user_id=self.user.user_id,
+            idempotency_key=key,
+            consent_id=self.consent["id"],
+            render_request=self._base_render_request(key),
+        )
+        self.router.inject_fault("seedream_cn_primary", "429")
+        with self.assertRaises(TimeCapsuleError) as limited:
+            self.jobs.process_job_step(job["id"])
+        self.assertEqual(limited.exception.code, "PROVIDER_RATE_LIMITED_429")
+        self.router.inject_fault("seedream_cn_primary", None)
+
+        both_workers = Barrier(2)
+        get_revision = self.catalog.get_template_revision
+
+        def load_shared_revision(*args, **kwargs):
+            template = get_revision(*args, **kwargs)
+            both_workers.wait(timeout=5)
+            return template
+
+        with patch.object(self.catalog, "get_template_revision", side_effect=load_shared_revision):
+            with ThreadPoolExecutor(max_workers=2) as workers:
+                results = list(workers.map(self.jobs.process_job_step, (job["id"], job["id"])))
+        self.assertEqual([result["status"] for result in results], ["READY", "READY"])
+        row = self.db.query_one("SELECT attempt_count, result_asset_id FROM generation_job WHERE id = ?", (job["id"],))
+        self.assertEqual(row["attempt_count"], 2)
+        self.assertTrue(row["result_asset_id"])
+        for table in ("work", "ai_provider_execution"):
+            self.assertEqual(self.db.query_one(f"SELECT COUNT(*) FROM {table}")[0], 1)
+
+    def test_pending_job_with_a_revoked_consent_does_not_submit_to_the_provider(self) -> None:
+        key = "idem_worker_revoked_consent"
+        job, _ = self.jobs.create_job(
+            actor_user_id=self.user.user_id,
+            idempotency_key=key,
+            consent_id=self.consent["id"],
+            render_request=self._base_render_request(key),
+        )
+        # Simulate a persisted consent update before its job cleanup has run.
+        with self.db.transaction() as conn:
+            conn.execute("UPDATE consent_record SET status = 'REVOKED' WHERE id = ?", (self.consent["id"],))
+
+        cancelled = self.jobs.process_job_step(job["id"])
+        self.assertEqual(cancelled["status"], "CANCELLED")
+        self.assertEqual(cancelled["error_code"], "CONSENT_REVOKED_ABORT")
+        self.assertIsNone(self.router.poll(f"pjk_{job['id']}"))
+
+    def test_rendering_without_a_provider_receipt_does_not_start_a_new_attempt(self) -> None:
+        key = "idem_worker_render_receipt"
+        job, _ = self.jobs.create_job(
+            actor_user_id=self.user.user_id,
+            idempotency_key=key,
+            consent_id=self.consent["id"],
+            render_request=self._base_render_request(key),
+        )
+        # A restored interrupted job may have a missing provider receipt.
+        with self.db.transaction() as conn:
+            conn.execute("UPDATE generation_job SET state = 'RENDERING' WHERE id = ?", (job["id"],))
+
+        with self.assertRaises(TimeCapsuleError) as missing:
+            self.jobs.run_outbox_scanner()
+        self.assertEqual(missing.exception.code, "RENDER_PROVIDER_RESULT_MISSING")
+        self.assertIsNone(self.router.poll(f"pjk_{job['id']}"))
+        pending = self.db.query_one("SELECT dispatched_at FROM transactional_outbox WHERE aggregate_id = ?", (job["id"],))
+        self.assertIsNone(pending["dispatched_at"])
+
 
 if __name__ == "__main__":
     unittest.main()
