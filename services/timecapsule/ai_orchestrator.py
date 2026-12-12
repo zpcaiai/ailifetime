@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 import json
 from pathlib import Path
-from sqlite3 import Connection, Row
+from sqlite3 import Connection, IntegrityError, Row
 from typing import Any
 import uuid
 
@@ -756,7 +756,7 @@ class GenerationJobService:
 
     def run_outbox_scanner(self, *, now: datetime | None = None) -> dict[str, Any]:
         """
-        A04: Processes pending generation events, leaving retryable jobs for the next scan.
+        A04: Processes pending generation events and reports unresolved errors after scanning independent jobs.
         """
         now_str = utc_now_iso(now)
         pending = self.db.query_all(
@@ -765,12 +765,14 @@ class GenerationJobService:
         )
         dispatched_ids: list[str] = []
         processed_jobs: list[str] = []
+        unresolved: list[Exception] = []
 
         for ev in pending:
             ev_id = str(ev["event_id"])
             agg_id = str(ev["aggregate_id"])
             job_row = self.db.query_one("SELECT state FROM generation_job WHERE id = ?", (agg_id,))
-            if job_row and job_row["state"] in ("QUEUED", "RUNNING", "RENDERING"):
+            state = job_row["state"] if job_row is not None else None
+            if state in ("QUEUED", "RUNNING", "RENDERING"):
                 try:
                     self.process_job_step(agg_id, now=now)
                 except TimeCapsuleError as exc:
@@ -780,8 +782,18 @@ class GenerationJobService:
                     if outcome and outcome["state"] == "RUNNING" and exc.details.get("retryable"):
                         continue
                     if not (outcome and outcome["state"] == "FAILED" and outcome["error_code"] == exc.code):
-                        raise
+                        unresolved.append(exc)
+                        continue
+                except IntegrityError as exc:
+                    unresolved.append(exc)
+                    continue
                 processed_jobs.append(agg_id)
+            elif state not in _TERMINAL_JOB_STATES:
+                unresolved.append(TimeCapsuleError(
+                    "OUTBOX_JOB_UNRECONCILED", "Outbox event requires a reconciled generation job", 409,
+                    {"job_id": agg_id, "state": state},
+                ))
+                continue
             with self.db.transaction() as conn:
                 cursor = conn.execute(
                     "UPDATE transactional_outbox SET dispatched_at = ? WHERE event_id = ? AND dispatched_at IS NULL",
@@ -790,6 +802,10 @@ class GenerationJobService:
             if cursor.rowcount == 1:
                 dispatched_ids.append(ev_id)
 
+        if len(unresolved) == 1:
+            raise unresolved[0]
+        if unresolved:
+            raise ExceptionGroup("Unresolved generation outbox events", unresolved)
         return {
             "dispatched_count": len(dispatched_ids),
             "dispatched_event_ids": dispatched_ids,

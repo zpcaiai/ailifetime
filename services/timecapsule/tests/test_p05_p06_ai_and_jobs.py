@@ -447,11 +447,19 @@ class TestP05AndP06AIAndJobs(unittest.TestCase):
 
     def test_rendering_without_a_provider_receipt_does_not_start_a_new_attempt(self) -> None:
         key = "idem_worker_render_receipt"
+        queued_at = datetime(2026, 1, 1, tzinfo=timezone.utc)
         job, _ = self.jobs.create_job(
             actor_user_id=self.user.user_id,
             idempotency_key=key,
             consent_id=self.consent["id"],
             render_request=self._base_render_request(key),
+            now=queued_at,
+        )
+        following_key = "idem_after_missing_receipt"
+        following, _ = self.jobs.create_job(
+            actor_user_id=self.user.user_id, idempotency_key=following_key,
+            consent_id=self.consent["id"], render_request=self._base_render_request(following_key),
+            now=queued_at + timedelta(seconds=1),
         )
         # A restored interrupted job may have a missing provider receipt.
         with self.db.transaction() as conn:
@@ -463,6 +471,40 @@ class TestP05AndP06AIAndJobs(unittest.TestCase):
         self.assertIsNone(self.router.poll(f"pjk_{job['id']}"))
         pending = self.db.query_one("SELECT dispatched_at FROM transactional_outbox WHERE aggregate_id = ?", (job["id"],))
         self.assertIsNone(pending["dispatched_at"])
+        following_state = self.jobs.get_job(actor_user_id=self.user.user_id, job_id=following["id"])
+        self.assertEqual(following_state["status"], "READY")
+        dispatched = self.db.query_one(
+            "SELECT dispatched_at FROM transactional_outbox WHERE aggregate_id = ?", (following["id"],),
+        )
+        self.assertIsNotNone(dispatched["dispatched_at"])
+
+    def test_outbox_reports_all_independent_failures_and_keeps_events_pending(self) -> None:
+        queued_at = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        restored, write_failure, healthy = [
+            self.jobs.create_job(
+                actor_user_id=self.user.user_id, idempotency_key=key, consent_id=self.consent["id"],
+                render_request=self._base_render_request(key), now=queued_at + timedelta(seconds=index),
+            )[0]
+            for index, key in enumerate(("idem_outbox_old_state", "idem_outbox_sql_failure", "idem_outbox_healthy"))
+        ]
+        with self.db.transaction() as conn:
+            conn.execute("UPDATE generation_job SET state = 'MODERATION' WHERE id = ?", (restored["id"],))
+            conn.execute("""
+                CREATE TRIGGER fail_one_outbox_job BEFORE INSERT ON work
+                WHEN NEW.job_id = (SELECT id FROM generation_job WHERE idempotency_key = 'idem_outbox_sql_failure')
+                BEGIN SELECT RAISE(ABORT, 'fixture outbox publication failed'); END
+            """)
+
+        with self.assertRaises(ExceptionGroup) as failures:
+            self.jobs.run_outbox_scanner()
+        unresolved, failed_write = failures.exception.exceptions
+        self.assertIsInstance(unresolved, TimeCapsuleError)
+        self.assertEqual(unresolved.code, "OUTBOX_JOB_UNRECONCILED")
+        self.assertEqual(unresolved.details["job_id"], restored["id"])
+        self.assertIsInstance(failed_write, sqlite3.IntegrityError)
+        self.assertEqual(self.jobs.get_job(actor_user_id=self.user.user_id, job_id=healthy["id"])["status"], "READY")
+        pending = self.db.query_all("SELECT aggregate_id FROM transactional_outbox WHERE dispatched_at IS NULL")
+        self.assertCountEqual([row["aggregate_id"] for row in pending], [restored["id"], write_failure["id"]])
 
     def test_provider_schema_failure_rolls_back_partially_created_tables(self) -> None:
         with closing(TimeCapsuleDatabase(":memory:")) as db:
