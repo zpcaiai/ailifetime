@@ -1,15 +1,9 @@
 import { readFileSync, statSync } from "node:fs";
 import { createServer } from "node:https";
-import {
-  AwsS3MultipartObjectStore,
-  HttpsEnterpriseIdentityProvider,
-  OfficialWechatCodeExchange,
-  RedisBrokerStore,
-} from "./adapters.js";
+import type { RedisBrokerStore } from "./adapters.js";
 import { ClientIntegrationBroker } from "./broker.js";
 import { loadBrokerConfiguration } from "./config.js";
 import { DigestBearerAuthenticator, RotatingSecretFile } from "./contracts.js";
-import { FailClosedMediaSafetyScanner, HttpsMediaSafetyScanner, JpegJsNormalizer } from "./media-security.js";
 import {
   MediaDownloadAuthorizer,
   loadSignedMediaLifecycleRegistry,
@@ -27,6 +21,41 @@ async function run(): Promise<void> {
   const serverPrivateKey = safeTlsFile(configuration.tlsPrivateKeyFile, 1_048_576);
   const appSecret = new RotatingSecretFile(configuration.wechatAppSecretFile, 16, 512);
   const idpCredential = new RotatingSecretFile(configuration.identityProviderTokenFile, 20, 8_192);
+  const lifecycleRegistry = configuration.mediaLifecycleCatalogFile === undefined ||
+      configuration.mediaLifecycleTrustPublicKeyFile === undefined || configuration.mediaLifecycleExpectedKeyId === undefined ||
+      configuration.mediaLifecycleExpectedIssuer === undefined || configuration.mediaLifecycleExpectedEnvironment === undefined
+    ? undefined
+    : loadSignedMediaLifecycleRegistry({
+        catalogFile: configuration.mediaLifecycleCatalogFile,
+        trustPublicKeyFile: configuration.mediaLifecycleTrustPublicKeyFile,
+        expectedKeyId: configuration.mediaLifecycleExpectedKeyId,
+        expectedIssuer: configuration.mediaLifecycleExpectedIssuer,
+        expectedEnvironment: configuration.mediaLifecycleExpectedEnvironment,
+        ...(configuration.mediaLifecycleTargetSecretRoot === undefined
+          ? {}
+          : { targetSecretRoot: configuration.mediaLifecycleTargetSecretRoot }),
+        timeoutMs: configuration.dependencyTimeoutMs,
+      });
+  const downloadAuthorizer = configuration.mediaDownloadPrivateKeyFile === undefined ||
+      configuration.mediaDownloadPublicKeyFile === undefined || configuration.mediaDownloadBaseUrl === undefined ||
+      configuration.mediaDownloadIssuer === undefined
+    ? undefined
+    : new MediaDownloadAuthorizer({
+        privateKeyFile: configuration.mediaDownloadPrivateKeyFile,
+        publicKeyFile: configuration.mediaDownloadPublicKeyFile,
+        baseUrl: configuration.mediaDownloadBaseUrl,
+        issuer: configuration.mediaDownloadIssuer,
+        maximumTtlSeconds: configuration.mediaDownloadMaximumTtlSeconds,
+      });
+  // Reject invalid local trust and lifecycle inputs before loading provider packages.
+  const {
+    AwsS3MultipartObjectStore,
+    HttpsEnterpriseIdentityProvider,
+    OfficialWechatCodeExchange,
+    RedisBrokerStore,
+  } = await import("./adapters.js");
+  const { FailClosedMediaSafetyScanner, HttpsMediaSafetyScanner, JpegJsNormalizer } =
+    await import("./media-security.js");
   const objects = new AwsS3MultipartObjectStore(
     configuration.s3Bucket,
     configuration.s3KmsKeyId,
@@ -56,32 +85,6 @@ async function run(): Promise<void> {
                 environment: configuration.mediaSafetyExpectedEnvironment,
               },
             }),
-      });
-  const lifecycleRegistry = configuration.mediaLifecycleCatalogFile === undefined ||
-      configuration.mediaLifecycleTrustPublicKeyFile === undefined || configuration.mediaLifecycleExpectedKeyId === undefined ||
-      configuration.mediaLifecycleExpectedIssuer === undefined || configuration.mediaLifecycleExpectedEnvironment === undefined
-    ? undefined
-    : loadSignedMediaLifecycleRegistry({
-        catalogFile: configuration.mediaLifecycleCatalogFile,
-        trustPublicKeyFile: configuration.mediaLifecycleTrustPublicKeyFile,
-        expectedKeyId: configuration.mediaLifecycleExpectedKeyId,
-        expectedIssuer: configuration.mediaLifecycleExpectedIssuer,
-        expectedEnvironment: configuration.mediaLifecycleExpectedEnvironment,
-        ...(configuration.mediaLifecycleTargetSecretRoot === undefined
-          ? {}
-          : { targetSecretRoot: configuration.mediaLifecycleTargetSecretRoot }),
-        timeoutMs: configuration.dependencyTimeoutMs,
-      });
-  const downloadAuthorizer = configuration.mediaDownloadPrivateKeyFile === undefined ||
-      configuration.mediaDownloadPublicKeyFile === undefined || configuration.mediaDownloadBaseUrl === undefined ||
-      configuration.mediaDownloadIssuer === undefined
-    ? undefined
-    : new MediaDownloadAuthorizer({
-        privateKeyFile: configuration.mediaDownloadPrivateKeyFile,
-        publicKeyFile: configuration.mediaDownloadPublicKeyFile,
-        baseUrl: configuration.mediaDownloadBaseUrl,
-        issuer: configuration.mediaDownloadIssuer,
-        maximumTtlSeconds: configuration.mediaDownloadMaximumTtlSeconds,
       });
   const redis = await RedisBrokerStore.connect(
     configuration.redisUrl,
