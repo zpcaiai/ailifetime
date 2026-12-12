@@ -8,7 +8,10 @@ Executable verification tests for Slice 2 (P02 & P03):
 """
 from __future__ import annotations
 
+from pathlib import Path
 import struct
+import subprocess
+from tempfile import TemporaryDirectory
 import unittest
 import zlib
 
@@ -113,6 +116,103 @@ class TestP02AndP03CatalogMedia(unittest.TestCase):
 
         latest = self.catalog.get_template_revision("life_0_100")
         self.assertEqual(latest["version"], "1.1.0")
+
+    def _upload_webp(self, user_id: str, source: bytes) -> tuple[dict, bytes]:
+        intent = self.vault.create_upload_intent(
+            actor_user_id=user_id, declared_media_type="image/webp",
+            declared_size_bytes=len(source), declared_sha256=sha256_hex(source),
+        )
+        receipt = self.vault.upload_and_sanitize(
+            actor_user_id=user_id, asset_id=intent["asset_id"], raw_bytes=source,
+        )
+        stored = self.vault.get_asset_for_user(
+            actor_user_id=user_id, asset_id=intent["asset_id"], include_bytes=True,
+        )
+        self.assertEqual(stored["state"], "READY")
+        self.assertEqual(stored["width_px"], 37)
+        self.assertEqual(stored["height_px"], 29)
+        self.assertEqual(stored["sha256"], sha256_hex(stored["bytes"]))
+        return receipt, stored["bytes"]
+
+    def test_upload_accepts_real_lossy_and_lossless_webp(self) -> None:
+        user = self.identity.login_or_refresh_session(wechat_code="wx_webp_upload")
+        with TemporaryDirectory(prefix="timecapsule-webp-upload-") as directory:
+            root = Path(directory)
+            png, output, decoded = root / "image.png", root / "image.webp", root / "pixels.ppm"
+            png.write_bytes(build_test_png(37, 29))
+            for chunk_type, options in ((b"VP8 ", []), (b"VP8L", ["-lossless"])):
+                with self.subTest(chunk_type=chunk_type):
+                    subprocess.run(
+                        ["cwebp", "-quiet", *options, str(png), "-o", str(output)], check=True, timeout=10,
+                    )
+                    source = output.read_bytes()
+                    self.assertEqual(source[12:16], chunk_type)
+                    receipt, stored = self._upload_webp(user.user_id, source)
+                    self.assertFalse(receipt["exif_segments_removed"])
+                    self.assertEqual(stored, source)
+                    output.write_bytes(stored)
+                    subprocess.run(
+                        ["dwebp", "-quiet", str(output), "-ppm", "-o", str(decoded)], check=True, timeout=10,
+                    )
+                    magic, dimensions, maximum, pixels = decoded.read_bytes().split(b"\n", 3)
+                    self.assertEqual((magic, dimensions, maximum), (b"P6", b"37 29", b"255"))
+                    self.assertEqual(len(pixels), 37 * 29 * 3)
+
+    def test_extended_webp_metadata_is_removed_and_image_still_decodes(self) -> None:
+        user = self.identity.login_or_refresh_session(wechat_code="wx_webp_extended")
+        with TemporaryDirectory(prefix="timecapsule-webp-metadata-") as directory:
+            root = Path(directory)
+            png, webp, extended = root / "image.png", root / "image.webp", root / "extended.webp"
+            png.write_bytes(build_test_png(37, 29))
+            subprocess.run(
+                ["cwebp", "-quiet", "-lossless", str(png), "-o", str(webp)], check=True, timeout=10,
+            )
+            xmp = root / "metadata.xmp"
+            xmp.write_text('<x:xmpmeta xmlns:x="adobe:ns:meta/">TimeCapsule fixture title</x:xmpmeta>')
+            subprocess.run(
+                ["webpmux", "-set", "xmp", str(xmp), str(webp), "-o", str(extended)],
+                check=True, capture_output=True, timeout=10,
+            )
+            exif = root / "fixture.exif"
+            exif.write_bytes(b"Exif\x00\x00II*\x00\x08\x00\x00\x00\x00\x00\x00\x00\x00\x00")
+            tagged = root / "tagged.webp"
+            subprocess.run(
+                ["webpmux", "-set", "exif", str(exif), str(extended), "-o", str(tagged)],
+                check=True, capture_output=True, timeout=10,
+            )
+            raw = tagged.read_bytes()
+            self.assertEqual(raw[12:16], b"VP8X")
+            receipt, stored = self._upload_webp(user.user_id, raw)
+            self.assertTrue(receipt["exif_segments_removed"])
+            self.assertNotIn(b"TimeCapsule fixture title", stored)
+            self.assertNotIn(exif.read_bytes(), stored)
+            self.assertEqual(stored[20] & 0x0C, 0)
+            original_ppm, stored_ppm = root / "original.ppm", root / "stored.ppm"
+            extended.write_bytes(stored)
+            for source, output in ((webp, original_ppm), (extended, stored_ppm)):
+                subprocess.run(
+                    ["dwebp", "-quiet", str(source), "-ppm", "-o", str(output)], check=True, timeout=10,
+                )
+            self.assertEqual(original_ppm.read_bytes(), stored_ppm.read_bytes())
+
+    def test_animated_webp_preserves_frames_and_canvas(self) -> None:
+        user = self.identity.login_or_refresh_session(wechat_code="wx_webp_animation")
+        with TemporaryDirectory(prefix="timecapsule-webp-animation-") as directory:
+            root = Path(directory)
+            png, frame, animation = root / "image.png", root / "frame.webp", root / "animation.webp"
+            png.write_bytes(build_test_png(37, 29))
+            subprocess.run(
+                ["cwebp", "-quiet", "-lossless", str(png), "-o", str(frame)], check=True, timeout=10,
+            )
+            subprocess.run(
+                ["webpmux", "-frame", str(frame), "+100", "-frame", str(frame), "+200", "-o", str(animation)],
+                check=True, capture_output=True, timeout=10,
+            )
+            source = animation.read_bytes()
+            self.assertEqual(source[12:16], b"VP8X")
+            receipt, stored = self._upload_webp(user.user_id, source)
+            self.assertFalse(receipt["exif_segments_removed"])
+            self.assertEqual(stored, source)
 
     def test_p03_exif_stripping_a14_polyglot_rejection_and_a05_orphan_scanner(self) -> None:
         alice = self.identity.login_or_refresh_session(wechat_code="wx_alice_media")
