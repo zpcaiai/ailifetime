@@ -117,7 +117,7 @@ test("every production runtime uses exact pinned inputs, no tooling and a nonroo
     ["services/api/Dockerfile", patched],
     ["services/workers/Dockerfile", patched],
     ["services/integration-gateway/Dockerfile", patched],
-    ["services/client-integration-broker/Dockerfile", legacy],
+    ["services/client-integration-broker/Dockerfile", patched],
     ["services/migrator/Dockerfile", legacy],
   ]);
   assert.deepEqual([...approvedInputs.keys()], PRODUCTION_DOCKERFILES);
