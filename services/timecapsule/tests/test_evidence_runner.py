@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from services.timecapsule.db_and_identity import SPEC_ROOT, SpecContractValidator
 from services.timecapsule.e4_e5_verification_harnesses import (
@@ -38,6 +40,18 @@ class TestIndependentEvidenceRunner(unittest.TestCase):
         self.assertEqual(native["total_bytes"], sum(native["packages"].values()))
         self.assertTrue(all(0 < size <= 2_000_000 for size in native["packages"].values()))
         self.assertEqual(e5["overall_e5_status"], "BLOCKED")
+        self.assertEqual(e5.get("physical_device_verification"), "NOT_RUN")
+
+    def test_e5_records_an_attachment_as_unverified_device_evidence(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            attachment = Path(tmp) / "lab-observation.txt"
+            attachment.write_text("Device observation awaiting independent review.", encoding="utf-8")
+            with patch.dict(os.environ, {"TIMECAPSULE_E5_DEVICE_RECEIPT_PATH": str(attachment)}):
+                report = run_e5_bundle_wcag_and_device_gate()
+
+        self.assertTrue(report["physical_device_receipt_present"])
+        self.assertEqual(report["physical_device_verification"], "NOT_RUN")
+        self.assertEqual(report["overall_e5_status"], "BLOCKED")
 
     def test_e5_rejects_oversized_native_subpackage(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

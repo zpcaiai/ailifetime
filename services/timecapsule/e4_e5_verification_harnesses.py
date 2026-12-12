@@ -18,8 +18,8 @@ receipts are absent:
      leaked private keys).
   2. WCAG 2.1 relative luminance contrast ratio verification (`>= 4.5:1` AA) across
      all 5 visual styles (`minimal`, `scrapbook`, `luxury`, `retro`, `futuristic`).
-  3. Gray-release canary SLO & rollback drill evaluator + physical device receipt
-     validator (`TIMECAPSULE_E5_DEVICE_RECEIPT_PATH`).
+  3. Physical device receipt observation (`TIMECAPSULE_E5_DEVICE_RECEIPT_PATH`).
+     Independent device verification is external to this local harness.
 """
 
 from __future__ import annotations
@@ -576,15 +576,22 @@ def run_e5_bundle_wcag_and_device_gate() -> dict[str, Any]:
     has_device_receipt = bool(receipt_path_env and Path(receipt_path_env).is_file())
 
     local_passed = bool(wcag["wcag_aa_passed"] and bundles["all_bundles_valid"])
+    blockers = []
+    if not bundles["all_bundles_valid"]:
+        blockers.append("Local Mini-Program package validation failed. See bundle_report.")
+    if not wcag["wcag_aa_passed"]:
+        blockers.append("Local WCAG 2.1 AA contrast checks failed. See wcag_report.")
+    blockers.append(
+        "The attached device receipt is awaiting independent iOS/Android verification."
+        if has_device_receipt
+        else "Independent iOS/Android WeChat device verification is required. No receipt is attached."
+    )
     return {
         "local_bundle_and_wcag_verified": local_passed,
         "wcag_report": wcag,
         "bundle_report": bundles,
         "physical_device_receipt_present": has_device_receipt,
-        "overall_e5_status": "PASS" if (local_passed and has_device_receipt) else "BLOCKED",
-        "blocker_reason": (
-            None
-            if has_device_receipt
-            else "Compiled WeChat/XHS Mini-Program bundle (<2MB budget) and WCAG 2.1 AA contrast ratios (15.91:1..17.46:1) PASSED; physical iOS/Android WeChat client device receipt (TIMECAPSULE_E5_DEVICE_RECEIPT_PATH) not attached."
-        ),
+        "physical_device_verification": "NOT_RUN",
+        "overall_e5_status": "BLOCKED",
+        "blocker_reason": " ".join(blockers),
     }
