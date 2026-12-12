@@ -142,7 +142,8 @@ function scanDockerfile(root, file, findings) {
     findings.push(finding("container", "LTM-CONTAINER-002", "high", path, runtime.line, "runtime image does not declare a non-root user"));
   }
   for (const stage of stages) {
-    if (!/@sha256:[a-f0-9]{64}(?:\s|$)/i.test(stage.from)) {
+    const image = /^FROM\s+(?:--platform=\S+\s+)?(\S+)/i.exec(stage.from)?.[1];
+    if (image !== "scratch" && !/@sha256:[a-f0-9]{64}$/i.test(image ?? "")) {
       findings.push(finding("container", "LTM-CONTAINER-003", "medium", path, stage.line, "base image tag is versioned but not digest-pinned"));
     }
   }
