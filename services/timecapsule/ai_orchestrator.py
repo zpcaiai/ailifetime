@@ -374,6 +374,23 @@ class GenerationJobService:
         state_machines = json.loads((spec_root / "contracts" / "state-machines.json").read_text(encoding="utf-8"))
         self._job_graph: dict[str, list[str]] = state_machines["job"]
 
+    def _find_idempotent_job(
+        self, user_id: str, idempotency_key: str, request_sha256: str
+    ) -> dict[str, Any] | None:
+        existing = self.db.query_one(
+            "SELECT * FROM generation_job WHERE user_id = ? AND idempotency_key = ?",
+            (user_id, idempotency_key),
+        )
+        if existing is None:
+            return None
+        if str(existing["request_sha256"]) != request_sha256:
+            raise TimeCapsuleError(
+                "IDEMPOTENCY_KEY_CONFLICT",
+                "Idempotency-Key reused with different job request payload",
+                409,
+            )
+        return self._row_to_job_schema(existing)
+
     def create_job(
         self,
         *,
@@ -409,18 +426,9 @@ class GenerationJobService:
         request_sha256 = sha256_hex(canonical_payload)
 
         # Check idempotency key first (A02)
-        existing = self.db.query_one(
-            "SELECT * FROM generation_job WHERE user_id = ? AND idempotency_key = ?",
-            (actor_user_id, clean_idem),
-        )
+        existing = self._find_idempotent_job(actor_user_id, clean_idem, request_sha256)
         if existing is not None:
-            if str(existing["request_sha256"]) != request_sha256:
-                raise TimeCapsuleError(
-                    "IDEMPOTENCY_KEY_CONFLICT",
-                    "Idempotency-Key reused with different job request payload",
-                    409,
-                )
-            return self._row_to_job_schema(existing), True
+            return existing, True
 
         # Verify consent (AGENTS.md invariant: no portrait generation without active consent)
         self.identity.require_active_consent(
@@ -439,17 +447,20 @@ class GenerationJobService:
 
         now = now or datetime.now(timezone.utc)
         quote = self.provider_router.quote_cost(template["ai_mode"])
-        self.provider_router.check_quota_and_budget(
-            user_id=actor_user_id,
-            required_cost_fen=int(quote["quoted_cost_fen"]),
-            now=now,
-        )
-
         now_str = utc_now_iso(now)
         job_id = str(uuid.uuid4())
 
         # Create job in CREATED -> transition to VALIDATED -> QUEUED atomically with transactional_outbox
         with self.db.transaction() as conn:
+            # Another request may have committed while this one validated its inputs.
+            existing = self._find_idempotent_job(actor_user_id, clean_idem, request_sha256)
+            if existing is not None:
+                return existing, True
+            self.provider_router.check_quota_and_budget(
+                user_id=actor_user_id,
+                required_cost_fen=int(quote["quoted_cost_fen"]),
+                now=now,
+            )
             conn.execute(
                 """
                 INSERT INTO generation_job (

@@ -14,7 +14,10 @@ from __future__ import annotations
 import json
 import sqlite3
 import unittest
+from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
+from threading import Barrier
+from unittest.mock import patch
 
 from services.timecapsule.ai_orchestrator import AIProviderRouter, GenerationJobService
 from services.timecapsule.catalog_service import CatalogService
@@ -332,6 +335,46 @@ class TestP05AndP06AIAndJobs(unittest.TestCase):
         with self.assertRaises(TimeCapsuleError) as budget:
             queue("idem_daily_budget_block", midnight)
         self.assertEqual(budget.exception.code, "GLOBAL_BUDGET_CAP_EXCEEDED")
+
+    def _queue_in_parallel(self, keys: tuple[str, str]) -> list[Future[tuple[dict, bool]]]:
+        arrived = Barrier(2)
+        validate = self.catalog.validate_render_request
+
+        def validate_together(payload: dict) -> dict:
+            result = validate(payload)
+            arrived.wait(timeout=5)
+            return result
+
+        def queue(key: str) -> tuple[dict, bool]:
+            return self.jobs.create_job(
+                actor_user_id=self.user.user_id,
+                idempotency_key=key,
+                consent_id=self.consent["id"],
+                render_request=self._base_render_request(key),
+            )
+
+        with patch.object(self.catalog, "validate_render_request", side_effect=validate_together):
+            with ThreadPoolExecutor(max_workers=2) as workers:
+                return [workers.submit(queue, key) for key in keys]
+
+    def test_parallel_requests_share_one_job_and_one_quota_slot(self) -> None:
+        self.router.daily_user_job_limit = 1
+        key = "idem_parallel_generation"
+        results = [submission.result() for submission in self._queue_in_parallel((key, key))]
+        self.assertCountEqual([deduplicated for _, deduplicated in results], [False, True])
+        self.assertEqual(results[0][0]["id"], results[1][0]["id"])
+        self.assertEqual(self.db.query_one("SELECT COUNT(*) FROM generation_job")[0], 1)
+        self.assertEqual(self.db.query_one("SELECT COUNT(*) FROM transactional_outbox")[0], 1)
+
+    def test_parallel_distinct_requests_cannot_both_take_the_final_quota_slot(self) -> None:
+        self.router.daily_user_job_limit = 1
+        submissions = self._queue_in_parallel(("idem_parallel_one", "idem_parallel_two"))
+        errors = [error for submission in submissions if (error := submission.exception()) is not None]
+        self.assertEqual(len(errors), 1)
+        self.assertIsInstance(errors[0], TimeCapsuleError)
+        self.assertEqual(errors[0].code, "USER_DAILY_QUOTA_EXCEEDED")
+        self.assertEqual(self.db.query_one("SELECT COUNT(*) FROM generation_job")[0], 1)
+        self.assertEqual(self.db.query_one("SELECT COUNT(*) FROM transactional_outbox")[0], 1)
 
 
 if __name__ == "__main__":
