@@ -237,7 +237,7 @@ class XhsControlPlaneService:
         fields: dict[str, Any],
         output_format: str = "png",
         quality_tier: str = "preview",
-        qr_url: str = "https://timecapsule.cn/s/demo",
+        qr_url: str | None = None,
     ) -> dict[str, Any]:
         """P04 & P08: Render deterministic card and attach mandatory explicit+implicit GB 45438-2025 AI synthesis labels."""
         target_fmt = output_format.lower()

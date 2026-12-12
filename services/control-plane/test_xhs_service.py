@@ -730,6 +730,23 @@ class XhsControlPlaneTests(unittest.TestCase):
         self.assertTrue(result["media_bytes"].startswith(b"\x89PNG\r\n\x1a\n"))
         self.assertTrue(result["ai_label_verification"]["verified"])
 
+    def test_xhs_card_export_only_encodes_a_supplied_qr_url(self) -> None:
+        request = {
+            "template_id": "life_0_100",
+            "style_id": "retro",
+            "fields": {"title": "时光纪念", "display_name": "小满"},
+        }
+        renderer = self.svc.timecapsule_app.renderer
+        with patch.object(renderer, "generate_qr_matrix", wraps=renderer.generate_qr_matrix) as encode:
+            without_link = self.svc.render_and_export_timecapsule_card(**request)
+            encode.assert_not_called()
+            url = "https://timecapsule.cn/s/shr_fixture"
+            with_link = self.svc.render_and_export_timecapsule_card(**request, qr_url=url)
+            encode.assert_called_once_with(url)
+        self.assertTrue(without_link["ai_label_verification"]["verified"])
+        self.assertTrue(with_link["ai_label_verification"]["verified"])
+        self.assertNotEqual(without_link["svg_sha256"], with_link["svg_sha256"])
+
     def test_xhs_card_export_rejects_unknown_format_and_invalid_encoder_output(self) -> None:
         request = {
             "template_id": "life_0_100",
