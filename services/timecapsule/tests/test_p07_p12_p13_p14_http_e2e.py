@@ -500,9 +500,31 @@ class TestP07P12P13P14HttpE2E(unittest.TestCase):
             self.assertEqual(self.app.db.query_one("SELECT COUNT(*) FROM memorial_album_job")[0], 1)
 
         # 11. Request verifiable deletion via POST /v1/privacy/deletion-requests
+        st, other = self._http("POST", "/v1/sessions", {"wechat_code": "wx_delete_preservation_fixture"})
+        self.assertEqual(st, 201)
+        other_png = build_test_png(2, 2)
+        other_asset = self.app.vault.store_derived_asset(
+            user_id=other["user_id"], media_type="image/png", payload_bytes=other_png, width_px=2, height_px=2
+        )
+        owned_blobs_query = (
+            "SELECT COUNT(*) FROM storage_object AS s JOIN media_asset AS m USING (storage_key) WHERE m.user_id = ?"
+        )
+        owner = (session["user_id"],)
+        self.assertGreaterEqual(self.app.db.query_one(owned_blobs_query, owner)[0], 3)
+
         st_del, del_receipt = self._http("POST", "/v1/privacy/deletion-requests", {}, token=token)
         self.assertEqual(st_del, 202)
         self.assertEqual(del_receipt["state"], "COMPLETED")
+        self.assertEqual(self.app.db.query_one(owned_blobs_query, owner)[0], 0)
+        other_blob = self.app.db.query_one(
+            "SELECT blob_bytes FROM storage_object WHERE storage_key = ?", (other_asset["storage_key"],)
+        )
+        self.assertEqual(other_blob["blob_bytes"], other_png)
+        event = self.app.db.query_one(
+            "SELECT event_type, dispatched_at FROM transactional_outbox WHERE aggregate_id = ?",
+            (del_receipt["deletion_id"],),
+        )
+        self.assertEqual(tuple(event), ("PRIVACY_DELETION_COMPLETED", None))
 
 
 if __name__ == "__main__":

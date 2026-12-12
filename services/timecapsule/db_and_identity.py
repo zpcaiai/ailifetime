@@ -959,7 +959,7 @@ class IdentityConsentService:
         P01: Executes privacy deletion cascade:
         1. Revokes all user consents and active share links
         2. Cancels in-flight jobs
-        3. Marks all user media assets DELETING -> DELETED
+        3. Marks user media assets DELETED and removes their local vault objects
         4. Enqueues transactional outbox event for storage/provider tombstone cleanup
         5. Produces a cryptographic deletion proof receipt
         """
@@ -990,7 +990,7 @@ class IdentityConsentService:
                 (now_str, actor_user_id),
             )
             assets = conn.execute(
-                "SELECT id, storage_key FROM media_asset WHERE user_id = ? AND state != 'DELETED'",
+                "SELECT id FROM media_asset WHERE user_id = ? AND state != 'DELETED'",
                 (actor_user_id,),
             ).fetchall()
             deleted_asset_ids = [str(a["id"]) for a in assets]
@@ -998,6 +998,12 @@ class IdentityConsentService:
                 "UPDATE media_asset SET state = 'DELETED', version = version + 1 WHERE user_id = ? AND state != 'DELETED'",
                 (actor_user_id,),
             )
+            # Identity can run without an initialized local media vault.
+            if conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'storage_object'").fetchone():
+                conn.execute(
+                    "DELETE FROM storage_object WHERE storage_key IN (SELECT storage_key FROM media_asset WHERE user_id = ?)",
+                    (actor_user_id,),
+                )
             conn.execute("DELETE FROM editor_draft WHERE user_id = ?", (actor_user_id,))
             conn.execute(
                 "UPDATE user_session SET revoked = 1, version = version + 1 WHERE user_id = ?",
