@@ -8,8 +8,13 @@ Executable verification tests for Slice 5 (P08 & P09):
 """
 from __future__ import annotations
 
+import os
 import sqlite3
+import struct
+import subprocess
 import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 from services.timecapsule.ai_orchestrator import AIProviderRouter, GenerationJobService
@@ -80,7 +85,7 @@ class TestP08AndP09ExportPayments(unittest.TestCase):
     def tearDown(self) -> None:
         self.db.close()
 
-    def _paid_export_inputs(self, key: str) -> tuple[str, str, str]:
+    def _paid_export_inputs(self, key: str, export_size: str = "3:4") -> tuple[str, str, str]:
         job, _ = self.jobs.create_job(
             actor_user_id=self.user.user_id,
             idempotency_key=key,
@@ -91,7 +96,7 @@ class TestP08AndP09ExportPayments(unittest.TestCase):
                 "style_id": "minimal",
                 "fields": {"title": "时光纪念", "display_name": "小忆"},
                 "asset_ids": [self.asset["asset_id"]],
-                "export_size": "3:4",
+                "export_size": export_size,
                 "idempotency_key": key,
             },
         )
@@ -163,6 +168,38 @@ class TestP08AndP09ExportPayments(unittest.TestCase):
             )
         self.assertEqual(missing_work.exception.code, "EXPORT_WORK_NOT_FOUND")
         self.assertEqual(self._export_state(entitlement, order_id), (1, "PAID", 0))
+
+    def test_webp_transcode_contains_decodable_pixels_and_preserves_source_dimensions(self) -> None:
+        job_id, entitlement, _ = self._paid_export_inputs("idem_export_webp_pixels", "9:16")
+        image = self.exports.request_export(
+            actor_user_id=self.user.user_id,
+            job_id=job_id,
+            entitlement_id=entitlement,
+            export_format="png",
+        )
+        source_bytes = image["exported_bytes"]
+        source_width, source_height = struct.unpack_from(">II", source_bytes, 16)
+        webp = self.exports.transcode_exported_bytes(source_bytes=source_bytes, target_format="webp")
+        self.assertTrue(self.exports.verify_export_labels(exported_bytes=webp, export_format="webp")["verified"])
+        with TemporaryDirectory(prefix="timecapsule-webp-readback-") as directory:
+            source = Path(directory) / "export.webp"
+            decoded = Path(directory) / "pixels.ppm"
+            source.write_bytes(webp)
+            decoder = subprocess.run(
+                ["dwebp", "-quiet", str(source), "-ppm", "-o", str(decoded)],
+                capture_output=True,
+                check=False,
+                timeout=10,
+            )
+            self.assertEqual(decoder.returncode, 0, decoder.stderr.decode("utf-8", errors="replace"))
+            magic, dimensions, maximum, pixels = decoded.read_bytes().split(b"\n", 3)
+            self.assertEqual((magic, dimensions, maximum), (b"P6", f"{source_width} {source_height}".encode(), b"255"))
+            self.assertEqual(len(pixels), source_width * source_height * 3)
+
+            with patch.dict(os.environ, {"PATH": directory}):
+                with self.assertRaises(TimeCapsuleError) as missing_codec:
+                    self.exports.transcode_exported_bytes(source_bytes=source_bytes, target_format="webp")
+            self.assertEqual(missing_codec.exception.code, "WEBP_CODEC_UNAVAILABLE")
 
     def test_a08_100x_duplicate_and_out_of_order_payment_callbacks_and_refund_reconciliation(self) -> None:
         # Client-supplied amount or user_id is rejected
