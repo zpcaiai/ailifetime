@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import sqlite3
 import sys
 import unittest
@@ -705,6 +706,46 @@ class XhsControlPlaneTests(unittest.TestCase):
         self.assertTrue(webp_export["ai_label_verification"]["verified"])
         self.assertTrue(webp_export["ai_label_verification"]["has_explicit_label"])
         self.assertEqual(webp_export["output_format"], "webp")
+
+    def test_xhs_card_export_reports_the_rendered_svg_digest(self) -> None:
+        renderer = self.svc.timecapsule_app.renderer
+        render = renderer.render_card
+        rendered_svg: list[bytes] = []
+
+        def observe_render(*args, **kwargs):
+            card = render(*args, **kwargs)
+            rendered_svg.append(card.svg_document.encode("utf-8"))
+            return card
+
+        with patch.object(renderer, "render_card", side_effect=observe_render):
+            result = self.svc.render_and_export_timecapsule_card(
+                template_id="life_0_100",
+                style_id="retro",
+                fields={"title": "时光纪念", "display_name": "小满"},
+                output_format="PNG",
+            )
+        self.assertEqual(len(rendered_svg), 1)
+        self.assertEqual(result["svg_sha256"], hashlib.sha256(rendered_svg[0]).hexdigest())
+        self.assertEqual(result["output_format"], "png")
+        self.assertTrue(result["media_bytes"].startswith(b"\x89PNG\r\n\x1a\n"))
+        self.assertTrue(result["ai_label_verification"]["verified"])
+
+    def test_xhs_card_export_rejects_unknown_format_and_invalid_encoder_output(self) -> None:
+        request = {
+            "template_id": "life_0_100",
+            "style_id": "retro",
+            "fields": {"title": "时光纪念", "display_name": "小满"},
+        }
+        with self.subTest(format="jpeg"):
+            with self.assertRaises(ControlPlaneError) as unsupported:
+                self.svc.render_and_export_timecapsule_card(**request, output_format="jpeg")
+            self.assertEqual(unsupported.exception.code, "UNSUPPORTED_EXPORT_FORMAT")
+
+        # The real verifier must reject an encoder that completes without output.
+        with patch.object(self.svc.timecapsule_app.exports, "transcode_exported_bytes", return_value=b""):
+            with self.assertRaises(ControlPlaneError) as empty:
+                self.svc.render_and_export_timecapsule_card(**request, output_format="webp")
+        self.assertEqual(empty.exception.code, "EXPORT_LABEL_VERIFICATION_FAILED")
 
     def test_v22_every_template_has_at_least_9_curated_shots_and_physiological_era_matrix(self) -> None:
         templates = self.svc.list_portrait_templates(channel="mp-xhs")

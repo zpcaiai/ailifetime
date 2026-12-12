@@ -240,6 +240,9 @@ class XhsControlPlaneService:
         qr_url: str = "https://timecapsule.cn/s/demo",
     ) -> dict[str, Any]:
         """P04 & P08: Render deterministic card and attach mandatory explicit+implicit GB 45438-2025 AI synthesis labels."""
+        target_fmt = output_format.lower()
+        if target_fmt not in ("png", "webp"):
+            raise ControlPlaneError("UNSUPPORTED_EXPORT_FORMAT", "Card export requires PNG or WebP", 400)
         try:
             template = self._timecapsule_app.catalog.get_template_revision(template_id)
             style = self._timecapsule_app.catalog.get_style(style_id)
@@ -269,7 +272,6 @@ class XhsControlPlaneService:
                 rendered.png_bytes,
                 implicit_label,
             )
-            target_fmt = output_format.lower()
             if target_fmt == "webp":
                 final_bytes = self._timecapsule_app.exports.transcode_exported_bytes(
                     source_bytes=labeled_png,
@@ -282,6 +284,8 @@ class XhsControlPlaneService:
                 export_format=target_fmt,
                 require_ai_label=(template["label_policy"] == "ai_required"),
             )
+            if not verification["verified"]:
+                raise ControlPlaneError("EXPORT_LABEL_VERIFICATION_FAILED", "Card export failed label verification", 500)
             return {
                 "template_id": template["id"],
                 "template_revision": template["version"],
@@ -289,7 +293,7 @@ class XhsControlPlaneService:
                 "output_format": target_fmt,
                 "width": rendered.width_px,
                 "height": rendered.height_px,
-                "svg_sha256": rendered.input_digest,
+                "svg_sha256": hashlib.sha256(rendered.svg_document.encode("utf-8")).hexdigest(),
                 "media_bytes": final_bytes,
                 "ai_label_verification": verification,
             }
