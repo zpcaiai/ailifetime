@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import json
+import shutil
 import tempfile
 import unittest
 from pathlib import Path
 
 from services.timecapsule.db_and_identity import SPEC_ROOT, SpecContractValidator
 from services.timecapsule.e4_e5_verification_harnesses import (
+    REPO_ROOT,
+    MiniProgramBundleAndCanaryVerifier,
     run_e4_pre_flight_and_crypto_suite,
     run_e5_bundle_wcag_and_device_gate,
 )
@@ -30,7 +33,27 @@ class TestIndependentEvidenceRunner(unittest.TestCase):
         self.assertTrue(e5["local_bundle_and_wcag_verified"])
         self.assertTrue(e5["wcag_report"]["wcag_aa_passed"])
         self.assertTrue(e5["bundle_report"]["all_bundles_valid"])
+        native = e5["bundle_report"]["native_wechat_mini"]
+        self.assertIn("main", native["packages"])
+        self.assertEqual(native["total_bytes"], sum(native["packages"].values()))
+        self.assertTrue(all(0 < size <= 2_000_000 for size in native["packages"].values()))
         self.assertEqual(e5["overall_e5_status"], "BLOCKED")
+
+    def test_e5_rejects_oversized_native_subpackage(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            app = root / "apps" / "wechat-mini"
+            shutil.copytree(REPO_ROOT / "apps" / "wechat-mini", app, ignore=shutil.ignore_patterns("node_modules"))
+            config = json.loads((app / "project.config.json").read_text(encoding="utf-8"))
+            program = app / config["miniprogramRoot"]
+            manifest = json.loads((program / "app.json").read_text(encoding="utf-8"))
+            subpackage = manifest["subpackages"][0]["root"]
+            with (program / subpackage / "oversize.fixture").open("wb") as fixture:
+                fixture.truncate(2_000_001)
+
+            report = MiniProgramBundleAndCanaryVerifier(repo_root=root).verify_compiled_mini_program_bundles()
+            self.assertFalse(report["all_bundles_valid"])
+            self.assertIn(f"PACKAGE_SIZE_EXCEEDED: {subpackage}", report["native_wechat_mini"]["validation_error"])
 
     def test_e0_e5_evidence_generation_and_schema_compliance(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

@@ -33,6 +33,7 @@ import math
 import os
 from pathlib import Path
 import secrets
+import subprocess
 from typing import Any
 
 from .db_and_identity import SPEC_ROOT, TimeCapsuleError, sha256_hex, utc_now_iso
@@ -434,7 +435,6 @@ class MiniProgramBundleAndCanaryVerifier:
     def verify_compiled_mini_program_bundles(self) -> dict[str, Any]:
         mp_weixin_dir = self.repo_root / "apps" / "xhs-mini" / "dist" / "build" / "mp-weixin"
         mp_xhs_dir = self.repo_root / "apps" / "xhs-mini" / "dist" / "build" / "mp-xhs"
-        native_weixin_dir = self.repo_root / "apps" / "wechat-mini" / "miniprogram"
 
         def _bundle_stats(path: Path) -> dict[str, Any]:
             if not path.is_dir():
@@ -451,7 +451,7 @@ class MiniProgramBundleAndCanaryVerifier:
 
         weixin_stats = _bundle_stats(mp_weixin_dir)
         xhs_stats = _bundle_stats(mp_xhs_dir)
-        native_stats = _bundle_stats(native_weixin_dir)
+        native_stats = self._verify_native_wechat_bundle()
 
         return {
             "mp_weixin": weixin_stats,
@@ -463,6 +463,38 @@ class MiniProgramBundleAndCanaryVerifier:
                 and (not weixin_stats["exists"] or weixin_stats["within_2mb_budget"])
             ),
         }
+
+    def _verify_native_wechat_bundle(self) -> dict[str, Any]:
+        app = self.repo_root / "apps" / "wechat-mini"
+        stats = {
+            "exists": (app / "miniprogram" / "app.json").is_file(),
+            "file_count": 0,
+            "total_bytes": 0,
+            "within_2mb_budget": False,
+            "packages": {},
+        }
+        try:
+            result = subprocess.run(
+                ["node", str((app / "tools" / "validate-miniprogram.mjs").resolve()), "--json"],
+                env={**os.environ, "LTM_WECHAT_RELEASE": "0"},
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=False,
+            )
+            if result.returncode != 0:
+                return {**stats, "validation_error": result.stderr.strip()[:512] or f"Validator exit {result.returncode}"}
+            report = json.loads(result.stdout)
+            packages = report["packages"]
+            return {
+                "exists": True,
+                "file_count": report["fileCount"],
+                "total_bytes": sum(packages.values()),
+                "within_2mb_budget": True,
+                "packages": packages,
+            }
+        except (OSError, subprocess.TimeoutExpired, ValueError, KeyError, TypeError, AttributeError) as exc:
+            return {**stats, "validation_error": f"Cannot obtain native WeChat validation: {type(exc).__name__}"}
 
 
 def run_e4_pre_flight_and_crypto_suite() -> dict[str, Any]:
