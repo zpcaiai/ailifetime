@@ -43,3 +43,18 @@ python3 skills/certifying-life-time-machine-release/scripts/verify_release.py \
 隔离资源、真实身份/上传 broker 及 staging 签署配置。业务 `/health/ready` 以正常
 HTTPS 实测 200 且 `ready:true` 后才发体验码，再进行双端真机验收。支付等收单开通。
 Git 交付仍经功能分支和 PR；真实治理检查、必需测试与 CODEOWNERS 审查齐备后才能合并。
+
+独立身份服务的 Preview 配置清单使用以下命令。输入为该身份项目当前分支适用的变量
+名称 JSON 数组，包含全局 Preview 和本分支覆盖；不要只取分支专属覆盖，也不要导出值：
+
+```sh
+node tools/seedream-launch-check.mjs --profile miniapp-staging-identity --names-json /absolute/private/identity-names.json
+```
+
+此 profile 固定核对双端 13 项：Preview 标志及隔离数据库、issuer/audience、身份
+签名和加密密钥、工作负载摘要、微信 AppID/secret/隐私版本，以及小红书
+AppID/RMP token/隐私版本。生产 DATABASE_URL 或另一平台凭据不能替代缺项。
+身份私钥只配置在独立身份服务；业务 API 使用公开 JWKS 和匹配的 issuer/audience。
+缺项退出 1，输入错误退出 2；名称齐全退出 0 仅表示清单齐全，运行、隔离、真实登录
+仍为 NOT_RUN，publishable 仍为 false。值有效性、批准引用、SQL 权限、认证 ready、
+实际平台 code 交换和真机旅程必须分别验证；本命令不读取密钥或连接平台。

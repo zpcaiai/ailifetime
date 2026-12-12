@@ -98,3 +98,64 @@ test('staging CLI runs the fixed names-only profile and hides invalid or unsuppo
   await writeFile(path,' '.repeat(256*1024+1));child=spawnSync(process.execPath,['tools/seedream-launch-check.mjs','--profile',stagingProfile,'--names-json',path],{encoding:'utf8'});assert.equal(child.status,2);
  }finally{await rm(dir,{recursive:true,force:true});}
 });
+
+const identityProfile='miniapp-staging-identity';
+const identityNames=[
+ 'LTM_VERCEL_PREVIEW_PROFILE','LTM_MINIAPP_PREVIEW_DATABASE_URL',
+ 'LTM_IDENTITY_ISSUER','LTM_IDENTITY_AUDIENCE','LTM_IDENTITY_SIGNING_JWK',
+ 'LTM_IDENTITY_ENCRYPTION_KEY','LTM_IDENTITY_WORKLOAD_TOKEN_SHA256',
+ 'LTM_WECHAT_APP_ID','LTM_WECHAT_APP_SECRET','LTM_IDENTITY_CONSENT_VERSION',
+ 'LTM_XHS_APP_ID','LTM_XHS_RMP_ACCESS_TOKEN','LTM_XHS_IDENTITY_CONSENT_VERSION',
+];
+test('identity inventory freezes all thirteen dual-platform Preview requirements without live-readiness claims',()=>{
+ const empty=inspectSeedreamLaunch({names:[],profile:identityProfile});
+ assert.equal(empty.requiredNameCount,13);assert.equal(empty.presentRequiredNameCount,0);
+ assert.deepEqual(empty.missing.flatMap(row=>row.oneOf),identityNames);
+ const report=inspectSeedreamLaunch({names:identityNames,profile:identityProfile});
+ assert.equal(report.status,'NAMES_PRESENT_RUNTIME_UNVERIFIED');assert.equal(report.mode,'names-only');
+ assert.equal(report.profile,identityProfile);assert.equal(report.deploymentRole,'identity-authority');
+ assert.equal(report.requiredNameCount,13);assert.equal(report.presentRequiredNameCount,13);
+ assert.equal(report.identityVerification,'NOT_RUN');assert.equal(report.runtimeVerification,'NOT_RUN');
+ assert.equal(report.isolationVerification,'NOT_RUN');assert.equal(report.deploymentVerification,'NOT_RUN');
+ assert.equal(report.realGeneration,'NOT_RUN');assert.equal(report.publishable,false);
+ assert.deepEqual(report.startupInventory,{missing:[],conflicts:[]});
+ assert.equal(report.remainingVerification.some(value=>value.includes('fresh native login codes')),true);
+});
+for(const field of identityNames)test('identity inventory requires '+field,()=>{
+ const report=inspectSeedreamLaunch({names:identityNames.filter(name=>name!==field),profile:identityProfile});
+ assert.equal(report.status,'BLOCKED_INCOMPLETE');assert.equal(report.requiredNameCount,13);
+ assert.equal(report.presentRequiredNameCount,12);assert.deepEqual(report.missing.map(row=>row.oneOf),[[field]]);
+ assert.deepEqual(report.startupInventory.missing,report.missing);assert.equal(report.identityVerification,'NOT_RUN');
+});
+test('identity inventory cannot substitute production DB or other-platform credentials',()=>{
+ const input=identityNames.filter(name=>!['LTM_MINIAPP_PREVIEW_DATABASE_URL','LTM_XHS_RMP_ACCESS_TOKEN'].includes(name));
+ const report=inspectSeedreamLaunch({names:[...input,'DATABASE_URL','ARK_API_KEY'],profile:identityProfile});
+ assert.deepEqual(report.missing.map(row=>row.oneOf),[['LTM_MINIAPP_PREVIEW_DATABASE_URL'],['LTM_XHS_RMP_ACCESS_TOKEN']]);
+ assert.equal(report.presentRequiredNameCount,11);assert.equal(report.publishable,false);
+});
+test('identity inventory rejects environment values and has isolated immutable reports',()=>{
+ const marker='synthetic-private-identity-marker';
+ assert.throws(()=>inspectSeedreamLaunch({profile:identityProfile,environment:{LTM_IDENTITY_SIGNING_JWK:marker}}));
+ const report=inspectSeedreamLaunch({names:[...identityNames,...identityNames,'FOREIGN_SECRET_NAME'],profile:identityProfile});
+ assert.equal(report.presentRequiredNameCount,13);assert.equal(JSON.stringify(report).includes('FOREIGN_SECRET_NAME'),false);
+ const missing=inspectSeedreamLaunch({names:[],profile:identityProfile});missing.missing[0].oneOf[0]='FOREIGN_MUTATION';
+ assert.deepEqual(inspectSeedreamLaunch({names:[],profile:identityProfile}).missing.flatMap(row=>row.oneOf),identityNames);
+ assert.throws(()=>inspectSeedreamLaunch({names:[...identityNames,marker],profile:identityProfile}));
+});
+test('identity inventory CLI returns actual names-only results and bounded non-secret failures',async()=>{
+ const dir=await mkdtemp(join(tmpdir(),'identity-inventory-')),path=join(dir,'names.json');
+ const args=['tools/seedream-launch-check.mjs','--profile',identityProfile,'--names-json',path];
+ try{
+  await writeFile(path,JSON.stringify(identityNames));let child=spawnSync(process.execPath,args,{encoding:'utf8'});
+  assert.equal(child.status,0);let report=JSON.parse(child.stdout);assert.equal(report.requiredNameCount,13);
+  assert.equal(report.identityVerification,'NOT_RUN');assert.equal(report.publishable,false);
+  await writeFile(path,JSON.stringify(identityNames.filter(name=>name!=='LTM_WECHAT_APP_SECRET')));
+  child=spawnSync(process.execPath,args,{encoding:'utf8'});assert.equal(child.status,1);
+  report=JSON.parse(child.stdout);assert.deepEqual(report.missing.map(row=>row.oneOf),[['LTM_WECHAT_APP_SECRET']]);
+  for(const body of ['{"LTM_IDENTITY_SIGNING_JWK":"synthetic-private-identity-marker"}',
+   '["synthetic-private-identity-marker"]',' '.repeat(256*1024+1)]){
+   await writeFile(path,body);child=spawnSync(process.execPath,args,{encoding:'utf8'});assert.equal(child.status,2);
+   assert.equal((child.stdout+child.stderr).includes('synthetic-private-identity-marker'),false);
+  }
+ }finally{await rm(dir,{recursive:true,force:true});}
+});

@@ -14,13 +14,18 @@ const groups = {
 /** Presence is an inventory, never proof of live credentials or service readiness.
  * No value, caller-provided name, request body or secret is returned. */
 export function inspectSeedreamLaunch({environment,names,profile='production'}={}) {
- if(!['production','miniapp-staging-api'].includes(profile))throw Error('Invalid launch inventory profile');
- const staging=profile==='miniapp-staging-api';
+ if(!['production','miniapp-staging-api','miniapp-staging-identity'].includes(profile))throw Error('Invalid launch inventory profile');
+ const identity=profile==='miniapp-staging-identity',staging=profile!=='production';
  if(staging&&environment!==undefined)throw Error('Staging inventory accepts variable names only');
  if((environment===undefined)===(names===undefined))throw Error('Provide environment or variable names');
  if(names!==undefined&&(!Array.isArray(names)||names.length>512||names.some(n=>typeof n!=='string'||!/^[A-Z][A-Z0-9_]{0,127}$/.test(n))))throw Error('Invalid variable name inventory');
  const has=name=>names!==undefined?names.includes(name):typeof environment[name]==='string'&&environment[name].trim().length>0;
- const selected=staging?{
+ const selected=identity?{
+  deployment:[['LTM_VERCEL_PREVIEW_PROFILE'],['LTM_MINIAPP_PREVIEW_DATABASE_URL']],
+  identity:[['LTM_IDENTITY_ISSUER'],['LTM_IDENTITY_AUDIENCE'],['LTM_IDENTITY_SIGNING_JWK'],['LTM_IDENTITY_ENCRYPTION_KEY'],['LTM_IDENTITY_WORKLOAD_TOKEN_SHA256']],
+  wechat:[['LTM_WECHAT_APP_ID'],['LTM_WECHAT_APP_SECRET'],['LTM_IDENTITY_CONSENT_VERSION']],
+  xhs:[['LTM_XHS_APP_ID'],['LTM_XHS_RMP_ACCESS_TOKEN'],['LTM_XHS_IDENTITY_CONSENT_VERSION']],
+ }:staging?{
   deployment:[['LTM_VERCEL_PREVIEW_PROFILE']],...groups,
   runtime:groups.runtime.map(alternatives=>alternatives[0]==='DATABASE_URL'?['LTM_MINIAPP_PREVIEW_DATABASE_URL']:alternatives),
   storage:['ENDPOINT','REGION','BUCKET','ACCESS_KEY_ID','SECRET_ACCESS_KEY'].map(suffix=>['LTM_MINIAPP_PREVIEW_PHOTO_S3_'+suffix]),
@@ -46,7 +51,18 @@ export function inspectSeedreamLaunch({environment,names,profile='production'}={
  const report={status:blocked?'BLOCKED_INCOMPLETE':names!==undefined?'NAMES_PRESENT_RUNTIME_UNVERIFIED':'STATIC_CONFIGURATION_PRESENT_RUNTIME_UNVERIFIED',mode:names!==undefined?'names-only':'environment',missing,conflicts,invalid,
   runtimeVerification:'NOT_RUN',realGeneration:'NOT_RUN',publishable:false,
   remainingVerification:['restricted SQL role and migrations','signed consent/catalog and trusted evidence','approved live brokers and owner-authorized original','private unversioned object store and deletion schedule','calibrated scorer and B15/B17 publication','Ark model access and bounded real one-image response/readback','provider controller dispatch and WeChat device/domain acceptance']};
- if(staging){
+ if(identity){
+  const requiredNameCount=Object.values(selected).reduce((count,requirements)=>count+requirements.length,0);
+  Object.assign(report,{profile,deploymentRole:'identity-authority',requiredNameCount,
+   presentRequiredNameCount:requiredNameCount-missing.length,identityVerification:'NOT_RUN',
+   isolationVerification:'NOT_RUN',deploymentVerification:'NOT_RUN',startupInventory:{missing,conflicts},
+   remainingVerification:['effective Vercel Preview staging profile and isolated database',
+    'restricted SQL role, migrations and FORCE RLS for each approved AppID',
+    'approved issuer, audience, signing/encryption key references and workload-token digest',
+    'public JWKS and authenticated broker readiness; API issuer/audience/workload binding',
+    'approved platform credentials and fresh native login codes for both WeChat and Xiaohongshu',
+    'official device consent, login, refresh and revocation journeys']});
+ }else if(staging){
   const generation=entry=>['generation','quality'].includes(entry.group);
   Object.assign(report,{profile,isolationVerification:'NOT_RUN',deploymentVerification:'NOT_RUN',
    startupInventory:{missing:missing.filter(entry=>!generation(entry)),conflicts:conflicts.filter(entry=>!generation(entry))},
@@ -69,5 +85,5 @@ if(process.argv[1]&&resolve(process.argv[1])===fileURLToPath(import.meta.url)){
    const bytes=await readFile(args[3]);if(bytes.length>256*1024)throw Error('Inventory too large');input={profile:args[1],names:JSON.parse(bytes.toString('utf8'))};
   }else throw Error('Invalid arguments');
   const report=inspectSeedreamLaunch(input);console.log(JSON.stringify(report,null,2));if(report.status==='BLOCKED_INCOMPLETE')process.exitCode=1;
- }catch{console.error('Launch inventory invalid; use no arguments, --names-json PATH, or --profile miniapp-staging-api --names-json PATH containing variable names only.');process.exitCode=2;}
+ }catch{console.error('Launch inventory invalid; use no arguments, --names-json PATH, or --profile miniapp-staging-api|miniapp-staging-identity --names-json PATH containing variable names only.');process.exitCode=2;}
 }
