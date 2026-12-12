@@ -10,7 +10,7 @@ TimeCapsule Domain Package — P05 & P06:
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 import json
 from pathlib import Path
 from typing import Any
@@ -145,11 +145,17 @@ class AIProviderRouter:
             "quoted_cost_fen": meta.unit_cost_fen,
         }
 
-    def check_quota_and_budget(self, *, user_id: str, required_cost_fen: int) -> None:
-        """A13: Enforces daily per-user quota and global spend cap before accepting/charging."""
+    def check_quota_and_budget(
+        self, *, user_id: str, required_cost_fen: int, now: datetime | None = None
+    ) -> None:
+        """A13: Groups quota and spend by the UTC day when the job was submitted."""
+        submission_day = utc_now_iso(now)[:10]
         user_jobs = self.db.query_one(
-            "SELECT COUNT(*) AS cnt FROM generation_job WHERE user_id = ? AND state != 'CANCELLED'",
-            (user_id,),
+            """
+            SELECT COUNT(*) AS cnt FROM generation_job
+            WHERE user_id = ? AND state != 'CANCELLED' AND substr(created_at, 1, 10) = ?
+            """,
+            (user_id, submission_day),
         )
         if user_jobs and int(user_jobs["cnt"]) >= self.daily_user_job_limit:
             raise TimeCapsuleError(
@@ -158,7 +164,11 @@ class AIProviderRouter:
                 429,
             )
         spend_row = self.db.query_one(
-            "SELECT COALESCE(SUM(actual_cost_fen), 0) AS total_fen FROM generation_job WHERE state NOT IN ('FAILED','CANCELLED')"
+            """
+            SELECT COALESCE(SUM(actual_cost_fen), 0) AS total_fen FROM generation_job
+            WHERE state NOT IN ('FAILED', 'CANCELLED') AND substr(created_at, 1, 10) = ?
+            """,
+            (submission_day,),
         )
         current_spend = int(spend_row["total_fen"]) if spend_row else 0
         if current_spend + required_cost_fen > self.daily_global_budget_fen:
@@ -427,10 +437,12 @@ class GenerationJobService:
         for aid in request_with_idem["asset_ids"]:
             self.vault.get_asset_for_user(actor_user_id=actor_user_id, asset_id=aid)
 
+        now = now or datetime.now(timezone.utc)
         quote = self.provider_router.quote_cost(template["ai_mode"])
         self.provider_router.check_quota_and_budget(
             user_id=actor_user_id,
             required_cost_fen=int(quote["quoted_cost_fen"]),
+            now=now,
         )
 
         now_str = utc_now_iso(now)

@@ -304,6 +304,35 @@ class TestP05AndP06AIAndJobs(unittest.TestCase):
         self.assertEqual(tuple(row), ("READY", self.router.max_attempts_per_job, 35))
         self.assertEqual(self.jobs.run_outbox_scanner()["dispatched_count"], 0)
 
+    def test_generation_quota_and_budget_reset_at_utc_midnight(self) -> None:
+        self.router.daily_user_job_limit = 1
+        self.router.daily_global_budget_fen = 35
+        first_day = datetime(2026, 1, 1, 23, 59, 59, tzinfo=timezone.utc)
+        midnight = first_day + timedelta(seconds=1)
+
+        def queue(key: str, when: datetime) -> dict:
+            job, _ = self.jobs.create_job(
+                actor_user_id=self.user.user_id,
+                idempotency_key=key,
+                consent_id=self.consent["id"],
+                render_request=self._base_render_request(key),
+                now=when,
+            )
+            return job
+
+        queue("idem_quota_first_day", first_day)
+        self.jobs.run_outbox_scanner(now=first_day)
+        with self.assertRaises(TimeCapsuleError) as quota:
+            queue("idem_daily_quota_block", first_day)
+        self.assertEqual(quota.exception.code, "USER_DAILY_QUOTA_EXCEEDED")
+        self.assertEqual(queue("idem_quota_next_day", midnight)["status"], "QUEUED")
+        self.jobs.run_outbox_scanner(now=midnight)
+
+        self.router.daily_user_job_limit = 10
+        with self.assertRaises(TimeCapsuleError) as budget:
+            queue("idem_daily_budget_block", midnight)
+        self.assertEqual(budget.exception.code, "GLOBAL_BUDGET_CAP_EXCEEDED")
+
 
 if __name__ == "__main__":
     unittest.main()
