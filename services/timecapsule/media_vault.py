@@ -7,6 +7,7 @@ User-Scoped Object ACL (A10), and Orphan Object Scanner (A05).
 from __future__ import annotations
 
 from datetime import datetime
+import re
 import struct
 from typing import Any
 import uuid
@@ -96,7 +97,7 @@ class MediaVaultService:
                 f"Upload size {declared_size_bytes} outside allowed range 1..{self.max_upload_bytes}",
                 413,
             )
-        if len(declared_sha256) != 64:
+        if not isinstance(declared_sha256, str) or re.fullmatch(r"[0-9a-fA-F]{64}", declared_sha256) is None:
             raise TimeCapsuleError("INVALID_SHA256", "Declared sha256 must be 64 hex characters", 400)
 
         now_str = utc_now_iso(now)

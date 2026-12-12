@@ -161,10 +161,18 @@ class TestP07P12P13P14HttpE2E(unittest.TestCase):
                     "POST", "/v1/uploads/intents", {**metadata, "size_bytes": invalid_size}, token=token
                 )
                 self.assertEqual((status, result.get("code")), (400, "INVALID_UPLOAD_SIZE"))
+        for invalid_digest in ("g" * 64, 10**63, None, "abcdef"):
+            with self.subTest(digest=invalid_digest):
+                status, result = self._http(
+                    "POST", "/v1/uploads/intents", {**metadata, "sha256": invalid_digest}, token=token
+                )
+                self.assertEqual((status, result.get("code")), (400, "INVALID_SHA256"))
         with self.subTest(phase="intents"):
             self.assertEqual(self.app.db.query_one("SELECT COUNT(*) FROM media_asset")[0], 0)
 
-        status, intent = self._http("POST", "/v1/uploads/intents", metadata, token=token)
+        status, intent = self._http(
+            "POST", "/v1/uploads/intents", {**metadata, "sha256": metadata["sha256"].upper()}, token=token
+        )
         self.assertEqual(status, 201)
         path = f"/v1/uploads/{intent['asset_id']}"
         for invalid_content in ("abc", None, 123, ""):
@@ -176,6 +184,7 @@ class TestP07P12P13P14HttpE2E(unittest.TestCase):
             "PUT", path, {"content_base64": base64.b64encode(raw_png).decode("ascii")}, token=token
         )
         self.assertEqual((status, uploaded["state"]), (200, "READY"))
+        self.assertEqual(uploaded["sha256"], metadata["sha256"])
 
     def test_album_rejects_non_array_or_non_text_inputs(self) -> None:
         status, session = self._http("POST", "/v1/sessions", {"wechat_code": "wx_album_input_fixture"})

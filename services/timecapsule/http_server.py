@@ -203,7 +203,7 @@ class TimeCapsuleApplication:
                     actor_user_id=session.user_id,
                     declared_media_type=str(payload.get("media_type", "")),
                     declared_size_bytes=size_bytes,
-                    declared_sha256=str(payload.get("sha256", "")),
+                    declared_sha256=payload.get("sha256"),
                     client_supplied_storage_key=payload.get("storage_key"),
                 )
                 status_code = 201
