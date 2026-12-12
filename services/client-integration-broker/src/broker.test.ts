@@ -1424,7 +1424,7 @@ test("owned buffers acquired during native file streaming clear when the operati
   const stream = createReadStream(path, { highWaterMark: 64 });
   try {
     await assert.rejects(withPrivateBuffers(owned, async () => {
-      for await (const chunk of stream) {
+      for await (const chunk of stream.iterator({ destroyOnReturn: false })) {
         assert.ok(Buffer.isBuffer(chunk));
         owned.push(Buffer.from(chunk));
         if (owned.length === 2) throw failure;
