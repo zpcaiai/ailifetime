@@ -329,7 +329,7 @@
           "const": true
         },
         "no_skipped_required_tests": {
-          "const": true
+          "type": "boolean"
         },
         "no_fake_evidence": {
           "const": true
@@ -364,6 +364,13 @@
           },
           "blockers": {
             "maxItems": 0
+          },
+          "assertions": {
+            "properties": {
+              "no_skipped_required_tests": {
+                "const": true
+              }
+            }
           }
         },
         "required": [
