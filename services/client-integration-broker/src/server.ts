@@ -16,6 +16,7 @@ import {
 } from "./contracts.js";
 import { ClientIntegrationBroker } from "./broker.js";
 import { sendPrivateMediaBytes } from "./private-media-response.js";
+import { withPrivateRequestBody } from "./private-request-body.js";
 
 const JSON_BODY_LIMIT = 64 * 1024;
 const CHUNK_BODY_LIMIT = 5 * 1024 * 1024;
@@ -245,13 +246,14 @@ export async function handleBrokerRequest(
     if (method === "PUT" && match?.[2] === "chunks") {
       requireContentType(request, "application/octet-stream");
       const range = contentRange(request);
-      const bytes = await readBody(request, CHUNK_BODY_LIMIT, options.bodyTimeoutMs);
-      if (bytes.byteLength !== range.end - range.start + 1) throw validation("chunk bytes do not match Content-Range");
-      const result = await options.broker.appendUpload(principalFromHeaders(request), {
-        uploadId: match[1] ?? "",
-        bytes,
-        ...range,
-        idempotencyKey,
+      const result = await withPrivateRequestBody(request, CHUNK_BODY_LIMIT, options.bodyTimeoutMs, async bytes => {
+        if (bytes.byteLength !== range.end - range.start + 1) throw validation("chunk bytes do not match Content-Range");
+        return options.broker.appendUpload(principalFromHeaders(request), {
+          uploadId: match[1] ?? "",
+          bytes,
+          ...range,
+          idempotencyKey,
+        });
       });
       sendJson(response, 200, result);
       return;
@@ -315,29 +317,10 @@ function contentRange(request: IncomingMessage): { readonly start: number; reado
 
 async function readJson(request: IncomingMessage, timeoutMs = 10_000): Promise<unknown> {
   requireContentType(request, "application/json");
-  const raw = await readBody(request, JSON_BODY_LIMIT, timeoutMs);
-  try { return JSON.parse(raw.toString("utf8")) as unknown; }
-  catch { throw validation("request body must be valid JSON"); }
-}
-
-async function readBody(request: IncomingMessage, maximum: number, timeoutMs = 10_000): Promise<Buffer> {
-  const lengthValue = header(request, "content-length");
-  if (lengthValue !== undefined && (!/^\d+$/.test(lengthValue) || Number(lengthValue) > maximum)) throw validation("request body is too large");
-  const chunks: Buffer[] = [];
-  let size = 0;
-  const timer = setTimeout(() => request.destroy(new Error("body timeout")), timeoutMs);
-  try {
-    for await (const chunk of request) {
-      const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Uint8Array);
-      size += bytes.byteLength;
-      if (size > maximum) throw validation("request body is too large");
-      chunks.push(bytes);
-    }
-  } catch (error) {
-    if (error instanceof BrokerError) throw error;
-    throw validation("request body could not be read");
-  } finally { clearTimeout(timer); }
-  return Buffer.concat(chunks, size);
+  return withPrivateRequestBody(request, JSON_BODY_LIMIT, timeoutMs, raw => {
+    try { return JSON.parse(raw.toString("utf8")) as unknown; }
+    catch { throw validation("request body must be valid JSON"); }
+  });
 }
 
 function requireContentType(request: IncomingMessage, expected: string): void {
