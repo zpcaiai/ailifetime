@@ -567,7 +567,6 @@ class GenerationJobService:
             with self.db.transaction() as conn:
                 self._transition_in_tx(conn, job_id=job_id, target_state="RUNNING", now_str=now_str)
 
-        # Execute AI Provider call (or recover prior execution)
         template = self.catalog.get_template_revision(
             str(row["template_id"]),
             str(row["template_revision"]),
@@ -577,44 +576,54 @@ class GenerationJobService:
         fields = json.loads(str(row["fields_json"]))
         asset_ids = json.loads(str(row["asset_ids_json"]))
 
-        try:
-            with self.db.transaction() as conn:
-                conn.execute(
-                    "UPDATE generation_job SET attempt_count = attempt_count + 1, updated_at = ?, version = version + 1 WHERE id = ?",
-                    (now_str, job_id),
+        if state == "RENDERING":
+            # MODERATION and RENDERING commit together after provider success.
+            provider_res = self.provider_router.poll(f"pjk_{job_id}")
+            if provider_res is None or provider_res["status"] != "SUCCEEDED":
+                raise TimeCapsuleError(
+                    "RENDER_PROVIDER_RESULT_MISSING",
+                    "A rendering job requires a persisted successful provider result.",
+                    409,
                 )
-            provider_res = self.provider_router.submit(
-                job_id=job_id,
-                ai_mode=template["ai_mode"],
-                user_confirmed_quote_fen=int(row["quoted_cost_fen"]),
-                input_digest=str(row["request_sha256"]),
-                now=now,
-            )
-        except TimeCapsuleError as exc:
-            refreshed = self.db.query_one("SELECT attempt_count FROM generation_job WHERE id = ?", (job_id,))
-            attempts = int(refreshed["attempt_count"]) if refreshed else 1
-            if not exc.details.get("retryable") or attempts >= self.provider_router.max_attempts_per_job:
+        else:
+            try:
                 with self.db.transaction() as conn:
-                    self._transition_in_tx(
-                        conn,
-                        job_id=job_id,
-                        target_state="FAILED",
-                        error_code=exc.code,
-                        now_str=now_str,
+                    conn.execute(
+                        "UPDATE generation_job SET attempt_count = attempt_count + 1, updated_at = ?, version = version + 1 WHERE id = ?",
+                        (now_str, job_id),
                     )
-            raise
+                provider_res = self.provider_router.submit(
+                    job_id=job_id,
+                    ai_mode=template["ai_mode"],
+                    user_confirmed_quote_fen=int(row["quoted_cost_fen"]),
+                    input_digest=str(row["request_sha256"]),
+                    now=now,
+                )
+            except TimeCapsuleError as exc:
+                refreshed = self.db.query_one("SELECT attempt_count FROM generation_job WHERE id = ?", (job_id,))
+                attempts = int(refreshed["attempt_count"]) if refreshed else 1
+                if not exc.details.get("retryable") or attempts >= self.provider_router.max_attempts_per_job:
+                    with self.db.transaction() as conn:
+                        self._transition_in_tx(
+                            conn,
+                            job_id=job_id,
+                            target_state="FAILED",
+                            error_code=exc.code,
+                            now_str=now_str,
+                        )
+                raise
 
-        # Transition RUNNING -> MODERATION -> RENDERING
-        with self.db.transaction() as conn:
-            self._transition_in_tx(
-                conn,
-                job_id=job_id,
-                target_state="MODERATION",
-                provider=str(provider_res["provider_id"]),
-                actual_cost_fen=int(provider_res["actual_cost_fen"]),
-                now_str=now_str,
-            )
-            self._transition_in_tx(conn, job_id=job_id, target_state="RENDERING", now_str=now_str)
+            # Transition RUNNING -> MODERATION -> RENDERING
+            with self.db.transaction() as conn:
+                self._transition_in_tx(
+                    conn,
+                    job_id=job_id,
+                    target_state="MODERATION",
+                    provider=str(provider_res["provider_id"]),
+                    actual_cost_fen=int(provider_res["actual_cost_fen"]),
+                    now_str=now_str,
+                )
+                self._transition_in_tx(conn, job_id=job_id, target_state="RENDERING", now_str=now_str)
 
         # A07 check again right before rendering & publishing to READY
         consent_after = self.db.query_one("SELECT status FROM consent_record WHERE id = ?", (consent_id,))
@@ -645,17 +654,20 @@ class GenerationJobService:
             export_size=str(row["export_size"]),
             quality_tier="preview",
         )
-        stored_preview = self.vault.store_derived_asset(
-            user_id=user_id,
-            media_type="image/png",
-            payload_bytes=rendered.png_bytes,
-            width_px=rendered.width_px,
-            height_px=rendered.height_px,
-            prefix="preview",
-            now=now,
-        )
-
         with self.db.transaction() as conn:
+            latest = conn.execute("SELECT * FROM generation_job WHERE id = ?", (job_id,)).fetchone()
+            if latest is not None and latest["state"] in ("READY", "FAILED", "CANCELLED", "EXPIRED"):
+                return self._row_to_job_schema(latest)
+
+            stored_preview = self.vault.store_derived_asset(
+                user_id=user_id,
+                media_type="image/png",
+                payload_bytes=rendered.png_bytes,
+                width_px=rendered.width_px,
+                height_px=rendered.height_px,
+                prefix="preview",
+                now=now,
+            )
             self._transition_in_tx(
                 conn,
                 job_id=job_id,
@@ -721,7 +733,7 @@ class GenerationJobService:
             agg_id = str(ev["aggregate_id"])
             if ev_type == "GENERATION_JOB_QUEUED":
                 job_row = self.db.query_one("SELECT state FROM generation_job WHERE id = ?", (agg_id,))
-                if job_row and job_row["state"] in ("QUEUED", "RUNNING"):
+                if job_row and job_row["state"] in ("QUEUED", "RUNNING", "RENDERING"):
                     try:
                         self.process_job_step(agg_id, now=now)
                     except TimeCapsuleError as exc:

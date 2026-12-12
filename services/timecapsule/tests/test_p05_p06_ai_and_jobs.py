@@ -11,6 +11,8 @@ Executable verification tests for Slice 4 (P05 & P06):
 """
 from __future__ import annotations
 
+import json
+import sqlite3
 import unittest
 from datetime import datetime, timedelta, timezone
 
@@ -244,6 +246,42 @@ class TestP05AndP06AIAndJobs(unittest.TestCase):
         state = self.jobs.get_job(actor_user_id=self.user.user_id, job_id=job["id"])
         self.assertEqual(state["status"], "FAILED")
         self.assertEqual(state["error_code"], "PROVIDER_RATE_LIMITED_429")
+        self.assertEqual(self.jobs.run_outbox_scanner()["dispatched_count"], 0)
+
+    def test_outbox_resumes_render_after_atomic_publication_rollback(self) -> None:
+        key = "idem_outbox_render_resume"
+        job, _ = self.jobs.create_job(
+            actor_user_id=self.user.user_id,
+            idempotency_key=key,
+            consent_id=self.consent["id"],
+            render_request=self._base_render_request(key),
+        )
+        with self.db.transaction() as conn:
+            conn.execute("""
+                CREATE TRIGGER simulate_work_write_failure BEFORE INSERT ON work
+                BEGIN
+                    SELECT RAISE(ABORT, 'work write interrupted');
+                END
+            """)
+
+        with self.assertRaisesRegex(sqlite3.IntegrityError, "work write interrupted"):
+            self.jobs.run_outbox_scanner()
+        pending = self.db.query_one("SELECT dispatched_at FROM transactional_outbox WHERE aggregate_id = ?", (job["id"],))
+        self.assertIsNone(pending["dispatched_at"])
+        before = self.db.query_one("SELECT state, attempt_count, result_asset_id FROM generation_job WHERE id = ?", (job["id"],))
+        self.assertEqual(tuple(before), ("RENDERING", 1, None))
+        self.assertEqual(self.db.query_one("SELECT COUNT(*) FROM media_asset")[0], 1)
+        self.assertEqual(self.db.query_one("SELECT COUNT(*) FROM storage_object")[0], 1)
+        with self.db.transaction() as conn:
+            conn.execute("DROP TRIGGER simulate_work_write_failure")
+
+        self.assertEqual(self.jobs.run_outbox_scanner()["processed_job_ids"], [job["id"]])
+        after = self.db.query_one("SELECT state, attempt_count, result_asset_id FROM generation_job WHERE id = ?", (job["id"],))
+        self.assertEqual(tuple(after)[:2], ("READY", 1))
+        work = self.db.query_one("SELECT manifest_json FROM work WHERE job_id = ?", (job["id"],))
+        self.assertEqual(json.loads(work["manifest_json"])["preview_asset_id"], after["result_asset_id"])
+        self.assertEqual(self.db.query_one("SELECT COUNT(*) FROM media_asset")[0], 2)
+        self.assertEqual(self.db.query_one("SELECT COUNT(*) FROM storage_object")[0], 2)
         self.assertEqual(self.jobs.run_outbox_scanner()["dispatched_count"], 0)
 
 
