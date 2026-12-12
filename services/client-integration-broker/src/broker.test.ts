@@ -1373,3 +1373,91 @@ test("HTTP wire contract enforces workload bearer digest and never authenticates
   assert.equal(truncatedDigest.status, 400);
   assert.equal((await truncatedDigest.json() as { error: { code: string } }).error.code, "VALIDATION_FAILED");
 });
+
+test("owned upload copy stays intact while the synthetic provider is pending and clears after acknowledgement", async () => {
+  const { broker, objects } = fixture();
+  const source = await validJpeg();
+  const expected = sha256(source);
+  const upload = await broker.createUpload(PRINCIPAL, { fileSize: source.length, fileDigest: expected, digestAlgorithm: "sha256", contentType: "image/jpeg", clientRequestId: "owned-upload-ack", idempotencyKey: "owned-upload-create-ack" });
+  const entered = Promise.withResolvers<Uint8Array>();
+  const release = Promise.withResolvers<void>();
+  const put = objects.putPart.bind(objects);
+  objects.putPart = async input => { entered.resolve(input.bytes); await release.promise; return put(input); };
+  const pending = broker.appendUpload(PRINCIPAL, { uploadId: upload.uploadId, bytes: source, start: 0, end: source.length - 1, total: source.length, idempotencyKey: "owned-upload-part-ack" });
+  try {
+    const owned = await entered.promise;
+    assert.notEqual(owned, source);
+    assert.equal(sha256(owned), expected);
+    assert.equal(sha256(source), expected);
+    release.resolve();
+    assert.deepEqual(await pending, { nextOffset: source.length });
+    assert.ok(owned.every(value => value === 0));
+    assert.equal(sha256(source), expected);
+    console.log(JSON.stringify({ event: "broker_owned_upload_copy", pid: process.pid, bytes: source.length, copied_buffer_wiped: true, caller_original_preserved: true, dependency_scope: "synthetic-unit-port" }));
+  } finally { release.resolve(); await pending.catch(() => undefined); }
+});
+
+test("owned upload copy clears when the synthetic provider rejects without replacing its error", async () => {
+  const { broker, objects } = fixture();
+  const source = await validJpeg();
+  const expected = sha256(source);
+  const upload = await broker.createUpload(PRINCIPAL, { fileSize: source.length, fileDigest: expected, digestAlgorithm: "sha256", contentType: "image/jpeg", clientRequestId: "owned-upload-reject", idempotencyKey: "owned-upload-create-reject" });
+  let owned: Uint8Array | undefined;
+  const failure = dependency("synthetic provider rejection");
+  objects.putPart = async input => { owned = input.bytes; await Promise.resolve(); throw failure; };
+  await assert.rejects(broker.appendUpload(PRINCIPAL, { uploadId: upload.uploadId, bytes: source, start: 0, end: source.length - 1, total: source.length, idempotencyKey: "owned-upload-part-reject" }), error => error === failure);
+  assert.ok(owned);
+  assert.ok(owned.every(value => value === 0));
+  assert.equal(sha256(source), expected);
+});
+
+test("owned buffers acquired during native file streaming clear when the operation rejects", async () => {
+  const { withPrivateBuffers } = await import("./private-request-body.js");
+  const { createReadStream } = await import("node:fs");
+  const { readFile } = await import("node:fs/promises");
+  const directory = mkdtempSync(join(tmpdir(), "ltm-owned-native-stream-"));
+  const path = join(directory, "synthetic-private.bin");
+  const original = Buffer.alloc(128, 0x5c);
+  writeFileSync(path, original);
+  const owned: Buffer[] = [];
+  const failure = new Error("synthetic consumer stream rejection");
+  const stream = createReadStream(path, { highWaterMark: 64 });
+  try {
+    await assert.rejects(withPrivateBuffers(owned, async () => {
+      for await (const chunk of stream) {
+        assert.ok(Buffer.isBuffer(chunk));
+        owned.push(Buffer.from(chunk));
+        if (owned.length === 2) throw failure;
+      }
+    }), error => error === failure);
+    assert.equal(owned.length, 2);
+    assert.ok(owned.every(bytes => bytes.every(value => value === 0)));
+    assert.equal(sha256(await readFile(path)), sha256(original));
+  } finally {
+    stream.destroy();
+    if (!stream.closed) await once(stream, "close");
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("owned buffer validation failure clears only the declared copies and preserves its error", async () => {
+  const { withPrivateBuffers } = await import("./private-request-body.js");
+  const original = Buffer.alloc(256, 0x6c);
+  const owned = Buffer.from(original);
+  const failure = new RangeError("synthetic operation validation");
+  await assert.rejects(withPrivateBuffers([owned], () => { throw failure; }), error => error === failure);
+  assert.ok(owned.every(value => value === 0));
+  assert.ok(original.every(value => value === 0x6c));
+});
+
+test("object stream rejection preserves provider-owned chunks and the original failure", async () => {
+  const { broker, objects } = fixture();
+  const original = await validJpeg();
+  const expected = sha256(original);
+  const upload = await broker.createUpload(PRINCIPAL, { fileSize: original.length, fileDigest: expected, digestAlgorithm: "sha256", contentType: "image/jpeg", clientRequestId: "owned-object-stream", idempotencyKey: "owned-object-create" });
+  await broker.appendUpload(PRINCIPAL, { uploadId: upload.uploadId, bytes: original, start: 0, end: original.length - 1, total: original.length, idempotencyKey: "owned-object-part" });
+  const failure = dependency("synthetic object stream interruption");
+  objects.read = async () => (async function* () { yield original; await Promise.resolve(); throw failure; })();
+  await assert.rejects(broker.completeUpload(PRINCIPAL, { uploadId: upload.uploadId, fileDigest: expected, digestAlgorithm: "sha256", idempotencyKey: "owned-object-complete" }), error => error === failure);
+  assert.equal(sha256(original), expected);
+});

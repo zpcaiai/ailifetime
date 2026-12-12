@@ -9,8 +9,16 @@ export async function withPrivateRequestBody<T>(
   operation: (bytes: Buffer) => T | Promise<T>,
 ): Promise<T> {
   const bytes = await readBody(request, maximum, timeoutMs);
-  try { return await operation(bytes); }
-  finally { bytes.fill(0); }
+  return withPrivateBuffers([bytes], () => operation(bytes));
+}
+
+/** Clears only the owned buffers, including entries acquired during the operation. */
+export async function withPrivateBuffers<T>(
+  ownedBuffers: readonly Buffer[],
+  operation: () => T | Promise<T>,
+): Promise<T> {
+  try { return await operation(); }
+  finally { for (const bytes of ownedBuffers) bytes.fill(0); }
 }
 
 async function readBody(request: IncomingMessage, maximum: number, timeoutMs = 10_000): Promise<Buffer> {
