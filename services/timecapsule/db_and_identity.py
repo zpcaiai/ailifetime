@@ -15,6 +15,7 @@ import json
 from pathlib import Path
 import re
 import sqlite3
+from threading import RLock
 from typing import Any, Iterator
 import uuid
 
@@ -255,6 +256,7 @@ class TimeCapsuleDatabase:
 
     def __init__(self, db_path: str | Path = ":memory:") -> None:
         self.db_path = str(db_path)
+        self._connection_lock = RLock()
         self._conn = sqlite3.connect(self.db_path, isolation_level=None, check_same_thread=False)
         try:
             self._conn.row_factory = sqlite3.Row
@@ -268,34 +270,37 @@ class TimeCapsuleDatabase:
     @contextmanager
     def transaction(self) -> Iterator[sqlite3.Connection]:
         """Executes an atomic ACID SQL transaction using BEGIN IMMEDIATE / COMMIT / ROLLBACK."""
-        if self._conn.in_transaction:
-            yield self._conn
-            return
-        self._conn.execute("BEGIN IMMEDIATE")
-        try:
-            yield self._conn
+        with self._connection_lock:
+            # Only nested calls on the same thread may join this transaction.
             if self._conn.in_transaction:
-                self._conn.execute("COMMIT")
-        except Exception:
-            if self._conn.in_transaction:
-                self._conn.execute("ROLLBACK")
-            raise
+                yield self._conn
+                return
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                yield self._conn
+                if self._conn.in_transaction:
+                    self._conn.execute("COMMIT")
+            except BaseException:
+                if self._conn.in_transaction:
+                    self._conn.execute("ROLLBACK")
+                raise
 
     def query_one(self, sql: str, params: tuple[Any, ...] = ()) -> sqlite3.Row | None:
-        cur = self._conn.execute(sql, params)
-        return cur.fetchone()
+        with self._connection_lock:
+            return self._conn.execute(sql, params).fetchone()
 
     def query_all(self, sql: str, params: tuple[Any, ...] = ()) -> list[sqlite3.Row]:
-        cur = self._conn.execute(sql, params)
-        return cur.fetchall()
+        with self._connection_lock:
+            return self._conn.execute(sql, params).fetchall()
 
     def close(self) -> None:
-        self._conn.close()
+        with self._connection_lock:
+            self._conn.close()
 
     def migrate(self) -> None:
-        with self.transaction() as conn:
-            conn.executescript(
-                """
+        schema = """
+                BEGIN IMMEDIATE;
+
                 CREATE TABLE IF NOT EXISTS app_user (
                     id TEXT PRIMARY KEY,
                     pseudonym TEXT NOT NULL UNIQUE,
@@ -540,8 +545,19 @@ class TimeCapsuleDatabase:
                     details_json TEXT NOT NULL,
                     created_at TEXT NOT NULL
                 );
-                """
-            )
+
+                COMMIT;
+        """
+        # sqlite3.executescript can commit a pending transaction before running the script.
+        with self._connection_lock:
+            if self._conn.in_transaction:
+                raise sqlite3.ProgrammingError("Cannot migrate during an active transaction")
+            try:
+                self._conn.executescript(schema)
+            except BaseException:
+                if self._conn.in_transaction:
+                    self._conn.execute("ROLLBACK")
+                raise
 
 
 @dataclass(frozen=True)

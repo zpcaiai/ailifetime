@@ -3,12 +3,12 @@ from __future__ import annotations
 import sqlite3
 import sys
 import unittest
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import ExitStack, closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from threading import Barrier
+from threading import Barrier, Event
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -24,6 +24,115 @@ from xhs_service import (
 
 
 class MediaCatalogConnectionTests(unittest.TestCase):
+    def test_parallel_portrait_drafts_keep_both_committed_versions(self) -> None:
+        first_inserted = Event()
+        finish_first = Event()
+        second_attempted = Event()
+
+        class ObservedConnection(sqlite3.Connection):
+            def execute(self, sql, parameters=()):
+                cursor = super().execute(sql, parameters)
+                if "INSERT INTO composition_drafts" in sql and parameters[0] == "first":
+                    first_inserted.set()
+                    if not finish_first.wait(5):
+                        raise TimeoutError("draft test did not release its transaction")
+                return cursor
+
+        connect = sqlite3.connect
+
+        def connect_observed(*args, **kwargs):
+            return connect(*args, **kwargs, factory=ObservedConnection)
+
+        with TemporaryDirectory() as directory:
+            path = str(Path(directory) / "portraits.sqlite")
+            with patch.object(sqlite3, "connect", side_effect=connect_observed):
+                engine = PortraitTemplateEngine(db_path=path)
+            with closing(engine), ThreadPoolExecutor(max_workers=2) as executor:
+                def save_draft(draft_id):
+                    if draft_id == "second":
+                        second_attempted.set()
+                    return engine.save_composition_draft(
+                        draft_id=draft_id,
+                        tenant_id="tenant",
+                        actor_id="actor",
+                        template_id="tpl_xhs_oriental_aesthetics_portrait",
+                        current_age_anchor=28,
+                        timeline_ages=[18, 28, 45],
+                    )
+
+                first = executor.submit(save_draft, "first")
+                try:
+                    self.assertTrue(first_inserted.wait(5))
+                    second = executor.submit(save_draft, "second")
+                    self.assertTrue(second_attempted.wait(5))
+                    wait([second], timeout=0.3)
+                finally:
+                    finish_first.set()
+                self.assertEqual(first.result(timeout=5).version, 1)
+                self.assertEqual(second.result(timeout=5).version, 1)
+
+            with closing(connect(path)) as reopened:
+                self.assertEqual(
+                    reopened.execute("SELECT draft_id, version FROM composition_drafts ORDER BY draft_id").fetchall(),
+                    [("first", 1), ("second", 1)],
+                )
+
+    def test_parallel_landmark_synthesis_keeps_both_committed_runs(self) -> None:
+        first_inserted = Event()
+        allow_first_commit = Event()
+        second_attempted = Event()
+
+        class ObservedConnection(sqlite3.Connection):
+            def execute(self, sql, parameters=()):
+                cursor = super().execute(sql, parameters)
+                if "INSERT INTO landmark_synthesis_runs" in sql and parameters[2] == "first":
+                    first_inserted.set()
+                    if not allow_first_commit.wait(5):
+                        raise TimeoutError("landmark test did not release its transaction")
+                return cursor
+
+        connect = sqlite3.connect
+
+        def connect_observed(*args, **kwargs):
+            return connect(*args, **kwargs, factory=ObservedConnection)
+
+        with TemporaryDirectory() as directory:
+            path = str(Path(directory) / "landmarks.sqlite")
+            with patch.object(sqlite3, "connect", side_effect=connect_observed):
+                engine = WorldLandmarkCompositorEngine(db_path=path)
+            with closing(engine), ThreadPoolExecutor(max_workers=2) as executor:
+                landmark_id = engine.list_landmarks()[0].landmark_id
+
+                def synthesize(project_id):
+                    if project_id == "second":
+                        second_attempted.set()
+                    return engine.synthesize_user_at_landmarks(
+                        tenant_id="tenant",
+                        project_id=project_id,
+                        actor_id="actor",
+                        source_asset_ids=["portrait_asset"],
+                        landmark_ids=[landmark_id],
+                    )
+
+                first = executor.submit(synthesize, "first")
+                try:
+                    self.assertTrue(first_inserted.wait(5))
+                    second = executor.submit(synthesize, "second")
+                    self.assertTrue(second_attempted.wait(5))
+                    wait([second], timeout=0.3)
+                finally:
+                    allow_first_commit.set()
+                first_id = first.result(timeout=5).synthesis_run_id
+                second_id = second.result(timeout=5).synthesis_run_id
+
+            with closing(connect(path)) as reopened:
+                self.assertEqual(
+                    reopened.execute(
+                        "SELECT project_id, synthesis_run_id FROM landmark_synthesis_runs ORDER BY project_id"
+                    ).fetchall(),
+                    [("first", first_id), ("second", second_id)],
+                )
+
     def test_catalog_connection_can_be_explicitly_closed(self) -> None:
         for engine_type, method in (
             (PortraitTemplateEngine, "list_templates"),
@@ -117,6 +226,51 @@ class XhsControlPlaneTests(unittest.TestCase):
         self.svc = XhsControlPlaneService()
         self.addCleanup(self.svc.close)
         self.now = datetime(2026, 11, 6, 12, 0, 0, tzinfo=timezone.utc)
+
+    def test_order_and_share_registration_serialize_on_the_shared_database_connection(self) -> None:
+        order_read = self.svc._read_payment_order
+        order_in_progress = Event()
+        finish_order = Event()
+        share_attempted = Event()
+        grant = ShareGrantRecord(
+            share_id="share_parallel",
+            artifact_ids=["art_parallel"],
+            participant_consent_refs=["consent_parallel"],
+            status="active",
+            expires_at=(self.now + timedelta(hours=1)).isoformat(),
+        )
+
+        def wait_before_order_commit(order_id):
+            record = order_read(order_id)
+            order_in_progress.set()
+            if not finish_order.wait(5):
+                raise TimeoutError("order test did not release its transaction")
+            return record
+
+        def register_grant() -> None:
+            share_attempted.set()
+            self.svc.register_share_grant(grant)
+
+        with patch.object(self.svc, "_read_payment_order", side_effect=wait_before_order_commit):
+            with ThreadPoolExecutor(max_workers=2) as executor:
+                order = executor.submit(
+                    self.svc.register_server_priced_order,
+                    order_id="order_parallel",
+                    checkout_id="checkout_parallel",
+                    amount_minor=9900,
+                )
+                try:
+                    self.assertTrue(order_in_progress.wait(5))
+                    share = executor.submit(register_grant)
+                    self.assertTrue(share_attempted.wait(5))
+                    wait([share], timeout=0.3)
+                finally:
+                    finish_order.set()
+                self.assertEqual(order.result(timeout=5).state, "pending")
+                share.result(timeout=5)
+
+        self.assertEqual(self.svc._read_payment_order("order_parallel").amount_minor, 9900)
+        self.assertEqual(self.svc.revoke_share_grant("share_parallel").artifact_ids, ["art_parallel"])
 
     def test_b70_r01_xhs_session_exchange_pseudonymizes_actor_and_isolates_review_account(self) -> None:
         session = self.svc.exchange_mini_program_session(

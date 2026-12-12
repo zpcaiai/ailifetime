@@ -7,7 +7,13 @@ Executable verification tests for Slice 1 (P00 & P01):
 """
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor, wait
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
+import sqlite3
+from tempfile import TemporaryDirectory
+from threading import Event
 import unittest
 
 from services.timecapsule.db_and_identity import (
@@ -26,6 +32,96 @@ class TestP00AndP01IdentityConsent(unittest.TestCase):
 
     def tearDown(self) -> None:
         self.db.close()
+
+    def test_parallel_write_survives_roll_back_of_the_active_transaction(self) -> None:
+        attempted = Event()
+        insert = "INSERT INTO app_user (id, pseudonym, created_at) VALUES (?, ?, '2026-11-07')"
+
+        def store_second_row() -> None:
+            attempted.set()
+            with self.db.transaction() as conn:
+                conn.execute(insert, ("second", "second"))
+
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            with self.assertRaisesRegex(RuntimeError, "cancel first write"):
+                with self.db.transaction() as conn:
+                    conn.execute(insert, ("first", "first"))
+                    second = executor.submit(store_second_row)
+                    self.assertTrue(attempted.wait(5))
+                    wait([second], timeout=0.3)
+                    raise RuntimeError("cancel first write")
+            second.result(timeout=5)
+
+        rows = self.db.query_all("SELECT id FROM app_user ORDER BY id")
+        self.assertEqual([row["id"] for row in rows], ["second"])
+
+    def test_parallel_read_excludes_a_row_that_is_rolled_back(self) -> None:
+        attempted = Event()
+
+        def read_row():
+            attempted.set()
+            return self.db.query_one("SELECT id FROM app_user WHERE id = 'discarded'")
+
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            with self.assertRaisesRegex(RuntimeError, "cancel temporary write"):
+                with self.db.transaction() as conn:
+                    conn.execute(
+                        "INSERT INTO app_user (id, pseudonym, created_at) VALUES ('discarded', 'discarded', '2026-11-07')"
+                    )
+                    read = executor.submit(read_row)
+                    self.assertTrue(attempted.wait(5))
+                    wait([read], timeout=0.3)
+                    raise RuntimeError("cancel temporary write")
+            self.assertIsNone(read.result(timeout=5))
+
+    def test_transaction_rolls_back_when_interrupted_and_preserves_nested_operations(self) -> None:
+        with self.assertRaisesRegex(KeyboardInterrupt, "cancel nested write"):
+            with self.db.transaction() as outer:
+                with self.db.transaction() as nested:
+                    self.assertIs(nested, outer)
+                    nested.execute(
+                        "INSERT INTO app_user (id, pseudonym, created_at) VALUES ('nested', 'nested', '2026-11-07')"
+                    )
+                    self.assertEqual(self.db.query_one("SELECT id FROM app_user")["id"], "nested")
+                raise KeyboardInterrupt("cancel nested write")
+
+        self.assertEqual(self.db.query_all("SELECT id FROM app_user"), [])
+
+    def test_failed_schema_initialization_keeps_the_original_database(self) -> None:
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "timecapsule.sqlite"
+            schema = "SELECT name, sql FROM sqlite_schema ORDER BY name"
+            with closing(sqlite3.connect(path)) as conn:
+                conn.execute("CREATE TABLE media_asset (old_media_id TEXT PRIMARY KEY)")
+                conn.execute("INSERT INTO media_asset VALUES ('old-media')")
+                conn.commit()
+                before = conn.execute(schema).fetchall()
+            with self.assertRaisesRegex(sqlite3.OperationalError, "no such column"):
+                TimeCapsuleDatabase(path)
+            with closing(sqlite3.connect(path)) as conn:
+                self.assertEqual(conn.execute(schema).fetchall(), before)
+                self.assertEqual(conn.execute("SELECT old_media_id FROM media_asset").fetchall(), [("old-media",)])
+                conn.execute("ALTER TABLE media_asset RENAME TO legacy_media_asset")
+            with closing(TimeCapsuleDatabase(path)) as recovered:
+                installed = recovered.query_all(schema)
+                self.assertIn("idx_media_owner", [row["name"] for row in installed])
+                recovered.migrate()
+                self.assertEqual(recovered.query_all(schema), installed)
+                self.assertEqual(
+                    recovered.query_one("SELECT old_media_id FROM legacy_media_asset")["old_media_id"],
+                    "old-media",
+                )
+
+    def test_migration_inside_a_transaction_does_not_commit_the_callers_write(self) -> None:
+        with self.assertRaisesRegex(RuntimeError, "abort after migration refusal"):
+            with self.db.transaction() as conn:
+                conn.execute(
+                    "INSERT INTO app_user (id, pseudonym, created_at) VALUES ('staged', 'staged', '2026-11-07')"
+                )
+                with self.assertRaisesRegex(sqlite3.ProgrammingError, "active transaction"):
+                    self.db.migrate()
+                raise RuntimeError("abort after migration refusal")
+        self.assertEqual(self.db.query_all("SELECT id FROM app_user"), [])
 
     def test_p00_manifest_and_schema_validation(self) -> None:
         report = self.validator.verify_package_manifest()
