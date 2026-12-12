@@ -599,9 +599,8 @@ class IdentityConsentService:
         """
         if not wechat_code or len(wechat_code.strip()) < 4:
             raise TimeCapsuleError("INVALID_WECHAT_CODE", "WeChat login code must be at least 4 characters", 400)
-        current_dt = now or datetime.now(timezone.utc)
-        now_str = utc_now_iso(current_dt)
-        expires_str = utc_now_iso(current_dt + timedelta(seconds=ttl_seconds))
+        now_str = utc_now_iso(now)
+        expires_str = utc_now_iso(parse_iso_datetime(now_str) + timedelta(seconds=ttl_seconds))
 
         pseudonym_hash = hmac.new(
             self._pepper, wechat_code.strip().encode("utf-8"), hashlib.sha256
@@ -736,7 +735,7 @@ class IdentityConsentService:
         )
         if row is None or int(row["revoked"]) == 1 or str(row["status"]) != "ACTIVE":
             raise TimeCapsuleError("UNAUTHORIZED", "Session is invalid or revoked", 401)
-        current_dt = now or datetime.now(timezone.utc)
+        current_dt = parse_iso_datetime(utc_now_iso(now))
         if parse_iso_datetime(str(row["expires_at"])) <= current_dt:
             raise TimeCapsuleError("SESSION_EXPIRED", "Session has expired; refresh required", 401)
         return AuthenticatedSession(

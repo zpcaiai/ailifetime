@@ -16,6 +16,7 @@ import sqlite3
 from tempfile import TemporaryDirectory
 from threading import Event
 import unittest
+from zoneinfo import ZoneInfo
 
 from services.timecapsule.db_and_identity import (
     IdentityConsentService,
@@ -174,6 +175,24 @@ class TestP00AndP01IdentityConsent(unittest.TestCase):
         self.assertIsNotNone(s2.restored_draft)
         self.assertEqual(s2.restored_draft["template_id"], "life_0_100")
         self.assertEqual(s2.restored_draft["fields"]["title"], "我的时光档案")
+
+    def test_session_deadline_counts_elapsed_seconds_across_dst(self) -> None:
+        session = self.identity.login_or_refresh_session(
+            wechat_code="wx_session_dst",
+            now=datetime(2026, 3, 8, 1, 30, tzinfo=ZoneInfo("America/New_York")),
+        )
+        self.assertEqual(session.expires_at, "2026-03-08T08:30:00Z")
+        authenticated = self.identity.authenticate(
+            session.token, now=datetime(2026, 3, 8, 8, tzinfo=timezone.utc),
+        )
+        self.assertEqual(authenticated.user_id, session.user_id)
+
+    def test_authentication_treats_naive_clock_as_utc(self) -> None:
+        session = self.identity.login_or_refresh_session(
+            wechat_code="wx_session_naive_utc", now=datetime(2026, 3, 8, 6, 30),
+        )
+        authenticated = self.identity.authenticate(session.token, now=datetime(2026, 3, 8, 8))
+        self.assertEqual(authenticated.user_id, session.user_id)
 
     def test_p01_minor_consent_requires_guardian_and_a07_revocation_cancels_inflight(self) -> None:
         session = self.identity.login_or_refresh_session(wechat_code="wx_code_parent_01")
