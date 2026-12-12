@@ -115,7 +115,7 @@ test("every production runtime uses exact pinned inputs, no tooling and a nonroo
   };
   const approvedInputs = new Map([
     ["services/api/Dockerfile", patched],
-    ["services/workers/Dockerfile", legacy],
+    ["services/workers/Dockerfile", patched],
     ["services/integration-gateway/Dockerfile", legacy],
     ["services/client-integration-broker/Dockerfile", legacy],
     ["services/migrator/Dockerfile", legacy],
