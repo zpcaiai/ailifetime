@@ -98,6 +98,38 @@ test("factory status fails closed when a manifest batch loses its executable map
   assert.throws(() => loadFactoryStatus(temporary), /128 executable definitions|duplicate batchId|no executable capability/u);
 });
 
+test("factory status shows the bound workflow and withholds reserved readiness from a foreign default", (testContext) => {
+  const fixture = factoryFixture();
+  testContext.after(() => removeFixture(fixture));
+  const temporary = fixture.repo;
+  const active = join(temporary, "bound-orchestration.json");
+  orchestrationOk(temporary, active, "init");
+  orchestrationOk(temporary, active, "block", "B00", "--note", "verification pending");
+  const state = JSON.parse(readFileSync(active, "utf8"));
+
+  const legacy = {
+    ...state, schema_version: "2.0", profile_id: "full-commercial", repo_root: join(fixture.sandbox, "previous-repo"),
+    batches: { ...state.batches, B00: { ...state.batches.B00, state: "ready" } },
+  };
+  writeFileSync(join(temporary, ".ai-life-time-machine/state/orchestration.json"), JSON.stringify(legacy));
+  const stale = loadFactoryStatus(temporary);
+  assert.equal(stale.factoryWorkflow.binding, "FOREIGN_REPOSITORY");
+  assert.deepEqual(stale.factoryWorkflow.ready, []);
+  assert.equal(stale.implementationSurface.executableBatches, 128);
+
+  const cli = join(root, "tools/factory-status.mjs");
+  const current = spawnSync(process.execPath, [cli, "--json", "--state", active], {
+    cwd: temporary, encoding: "utf8", timeout: 10_000,
+  });
+  assert.equal(current.status, 0, current.stderr);
+  const workflow = JSON.parse(current.stdout).factoryWorkflow;
+  assert.equal(workflow.binding, "BOUND");
+  assert.equal(workflow.counts.blocked, 1);
+  assert.deepEqual(workflow.ready, []);
+  assert.throws(() => loadFactoryStatus(temporary, { statePath: join(temporary, "missing.json") }), /state is unreadable/u);
+  assert.throws(() => loadFactoryStatus(temporary, { statePath: ".ai-life-time-machine/state/orchestration.json" }), /different repository/u);
+});
+
 test("canonical B50 orchestration provides owned leases, heartbeat, context, and explicit expiry recovery", (testContext) => {
   const fixture = factoryFixture();
   testContext.after(() => removeFixture(fixture));
