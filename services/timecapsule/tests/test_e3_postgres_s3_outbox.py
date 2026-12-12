@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import unittest
 from pathlib import Path
+from subprocess import CalledProcessError
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 from urllib.error import HTTPError
@@ -11,12 +12,37 @@ from urllib.request import urlopen
 
 from services.timecapsule.e3_postgres_s3_runtime import (
     E3MiddlewareVerificationSuite,
+    Postgres17ClusterManager,
     S3CompatibleHttpServer,
     find_postgres_bin_dir,
 )
 
 
 class TestE3PostgresS3Outbox(unittest.TestCase):
+    def test_postgres_starts_and_restarts_in_a_long_runner_directory(self) -> None:
+        with TemporaryDirectory() as directory:
+            cluster = Postgres17ClusterManager(Path(directory) / ("trusted-runner-" * 10) / "pg")
+            try:
+                try:
+                    cluster.init_and_start()
+                except CalledProcessError as error:
+                    postgres_log = cluster.log_file.read_text() if cluster.log_file.is_file() else ""
+                    self.fail(f"PostgreSQL startup exited {error.returncode}: {error.stderr}\n{postgres_log}")
+
+                initial_pid = cluster.postmaster_pid
+                self.assertGreater(initial_pid, 0)
+                with cluster.connect() as connection:
+                    connection.execute("CREATE TABLE durability_probe (value integer PRIMARY KEY)")
+                    connection.execute("INSERT INTO durability_probe VALUES (73)")
+
+                restarted_pid = cluster.restart()
+                self.assertGreater(restarted_pid, 0)
+                self.assertNotEqual(initial_pid, restarted_pid)
+                with cluster.connect() as connection:
+                    self.assertEqual(connection.execute("SELECT value FROM durability_probe"), [{"value": "73"}])
+            finally:
+                cluster.stop()
+
     def test_object_status_methods_close_missing_object_responses(self) -> None:
         errors = []
 

@@ -257,7 +257,6 @@ class Postgres17ClusterManager:
         self.bin_dir = resolved_bin
         self.base_dir = base_dir
         self.data_dir = base_dir / "pgdata"
-        self.socket_dir = base_dir / "pgsock"
         self.log_file = base_dir / "postgres.log"
         self.port = allocate_ephemeral_port()
         self.superuser = "tc_pg_admin"
@@ -266,7 +265,6 @@ class Postgres17ClusterManager:
 
     def init_and_start(self) -> None:
         self.base_dir.mkdir(parents=True, exist_ok=True)
-        self.socket_dir.mkdir(parents=True, exist_ok=True)
         env = dict(os.environ)
         env["LC_ALL"] = "C"
         env["LANG"] = "C"
@@ -290,10 +288,12 @@ class Postgres17ClusterManager:
             env=env,
         )
 
+        # All clients use loopback TCP. A socket under the runner's temporary
+        # directory can exceed the operating system's Unix socket path limit.
         conf_append = (
             f"\nlisten_addresses = '127.0.0.1'\n"
             f"port = {self.port}\n"
-            f"unix_socket_directories = '{self.socket_dir}'\n"
+            "unix_socket_directories = ''\n"
             f"fsync = on\n"
             f"synchronous_commit = on\n"
             f"max_connections = 50\n"
