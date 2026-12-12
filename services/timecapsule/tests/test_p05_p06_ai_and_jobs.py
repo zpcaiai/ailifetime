@@ -284,6 +284,26 @@ class TestP05AndP06AIAndJobs(unittest.TestCase):
         self.assertEqual(self.db.query_one("SELECT COUNT(*) FROM storage_object")[0], 2)
         self.assertEqual(self.jobs.run_outbox_scanner()["dispatched_count"], 0)
 
+    def test_outbox_reconciles_success_if_the_last_allowed_attempt_disconnects(self) -> None:
+        key = "idem_outbox_final_disconnect"
+        job, _ = self.jobs.create_job(
+            actor_user_id=self.user.user_id,
+            idempotency_key=key,
+            consent_id=self.consent["id"],
+            render_request=self._base_render_request(key),
+        )
+        self.router.inject_fault("seedream_cn_primary", "429")
+        for _ in range(self.router.max_attempts_per_job - 1):
+            self.assertEqual(self.jobs.run_outbox_scanner()["dispatched_count"], 0)
+        self.router.inject_fault("seedream_cn_primary", "disconnect_after_success")
+
+        scan = self.jobs.run_outbox_scanner()
+        self.assertEqual(scan["processed_job_ids"], [job["id"]])
+        self.assertEqual(scan["dispatched_count"], 1)
+        row = self.db.query_one("SELECT state, attempt_count, actual_cost_fen FROM generation_job WHERE id = ?", (job["id"],))
+        self.assertEqual(tuple(row), ("READY", self.router.max_attempts_per_job, 35))
+        self.assertEqual(self.jobs.run_outbox_scanner()["dispatched_count"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

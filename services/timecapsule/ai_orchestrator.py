@@ -602,7 +602,12 @@ class GenerationJobService:
             except TimeCapsuleError as exc:
                 refreshed = self.db.query_one("SELECT attempt_count FROM generation_job WHERE id = ?", (job_id,))
                 attempts = int(refreshed["attempt_count"]) if refreshed else 1
-                if not exc.details.get("retryable") or attempts >= self.provider_router.max_attempts_per_job:
+                retryable = exc.details.get("retryable")
+                if retryable and attempts < self.provider_router.max_attempts_per_job:
+                    raise
+                # Reconcile a lost final response without making another provider submission.
+                provider_res = self.provider_router.poll(f"pjk_{job_id}") if retryable else None
+                if provider_res is None or provider_res["status"] != "SUCCEEDED":
                     with self.db.transaction() as conn:
                         self._transition_in_tx(
                             conn,
@@ -611,7 +616,7 @@ class GenerationJobService:
                             error_code=exc.code,
                             now_str=now_str,
                         )
-                raise
+                    raise
 
             # Transition RUNNING -> MODERATION -> RENDERING
             with self.db.transaction() as conn:
