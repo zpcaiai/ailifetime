@@ -11,6 +11,7 @@ import urllib.request
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
+from http.client import HTTPMessage, HTTPResponse, IncompleteRead
 from typing import Any, Callable, Generic, Literal, Mapping, TypeVar
 from urllib.parse import SplitResult, urlsplit, urlunsplit
 
@@ -412,7 +413,7 @@ class LifeTimeMachineClient:
             request = urllib.request.Request(self._base_url + path, data=data, headers=headers, method=method)
             try:
                 status, response_headers_raw, raw = self._transport(request, self._timeout, self._max_response_bytes)
-            except (OSError, urllib.error.URLError) as error:
+            except (OSError, urllib.error.URLError, IncompleteRead) as error:
                 code = "REQUEST_TIMEOUT" if _is_timeout(error) else "NETWORK_ERROR"
                 if retry_safe and attempt < self._max_retries:
                     time.sleep(_retry_delay(None, attempt, self._max_retry_delay))
@@ -443,7 +444,15 @@ class LifeTimeMachineClient:
 
 
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[no-untyped-def]
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: HTTPResponse,
+        code: int,
+        msg: str,
+        headers: HTTPMessage,
+        newurl: str,
+    ) -> None:
         return None
 
 
@@ -695,11 +704,14 @@ def _validate_input(value: object) -> None:
 
 def _read_bounded(response: Any, maximum: int) -> bytes:
     content_length = response.headers.get("Content-Length")
-    if content_length is not None and content_length.isdigit() and int(content_length) > maximum:
+    declared_length = int(content_length) if content_length is not None and content_length.isdecimal() else None
+    if declared_length is not None and declared_length > maximum:
         raise _invalid_response("response body exceeds max_response_bytes")
     data = response.read(maximum + 1)
     if len(data) > maximum:
         raise _invalid_response("response body exceeds max_response_bytes")
+    if declared_length is not None and len(data) < declared_length:
+        raise IncompleteRead(data, declared_length - len(data))
     return data
 
 

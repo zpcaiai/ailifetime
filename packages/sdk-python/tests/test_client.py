@@ -405,6 +405,42 @@ class ClientTests(unittest.TestCase):
             timeout_client.query("record.list")
         self.assertEqual(caught.exception.code, "REQUEST_TIMEOUT")
 
+    def test_truncated_http_body_never_counts_as_a_successful_response(self) -> None:
+        attempts: list[str] = []
+
+        class InterruptedResponseHandler(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                attempts.append(self.path)
+                interrupted = len(attempts) == 1
+                payload = b'{"ready":false}' if interrupted else b'{"ready":true}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload) + (4 if interrupted else 0)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def log_message(self, format: str, *args: object) -> None:
+                return
+
+        with ThreadingHTTPServer(("127.0.0.1", 0), InterruptedResponseHandler) as server:
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                url = f"http://127.0.0.1:{server.server_port}"
+                client = LifeTimeMachineClient(url, self.session, max_retries=0)
+                with self.assertRaises(TransportError) as caught:
+                    client.health()
+                self.assertEqual(caught.exception.code, "NETWORK_ERROR")
+                self.assertEqual(attempts, ["/health/ready"])
+
+                attempts.clear()
+                client = LifeTimeMachineClient(url, self.session, max_retries=1, max_retry_delay=0)
+                self.assertEqual(client.health(), {"ready": True})
+                self.assertEqual(attempts, ["/health/ready", "/health/ready"])
+            finally:
+                server.shutdown()
+                thread.join(timeout=5)
+
     def test_non_idempotent_dispatch_never_reaches_transport_without_key(self) -> None:
         attempts = 0
 
