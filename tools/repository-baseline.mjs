@@ -19,7 +19,7 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs";
-import { basename, dirname, extname, join, relative, resolve, sep } from "node:path";
+import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { scanSourceSecrets } from "./secret-scan.mjs";
 
@@ -80,9 +80,8 @@ function buildInventory(root, files, packageManifest) {
     if (language !== undefined) languageCounts[language] = (languageCounts[language] ?? 0) + 1;
   }
   const topLevel = readdirSync(root, { withFileTypes: true });
-  const workspacePackages = ["apps", "services", "packages"].flatMap((folder) =>
-    listChildDirectories(join(root, folder)).map((name) => `${folder}/${name}`),
-  );
+  const hasWorkspace = files.includes("pnpm-workspace.yaml");
+  const workspacePackages = hasWorkspace ? listWorkspacePackages(root) : [];
   const entrypoints = files.filter((path) => /(?:^|\/)(?:src\/main\.(?:ts|js|mjs)|Dockerfile)$/.test(path)).sort();
   const migrations = files.filter((path) => /^infra\/postgres\/migrations\/[^/]+\.(?:sql|json)$/.test(path)).sort();
   const deployment = files.filter((path) => /^(?:compose\.yaml|infra\/kubernetes\/|\.github\/workflows\/)/.test(path)).sort();
@@ -91,7 +90,7 @@ function buildInventory(root, files, packageManifest) {
   return {
     schemaVersion: "ltm.repository-inventory.v1",
     repository: {
-      kind: existsSync(join(root, "pnpm-workspace.yaml")) ? "monorepo" : "single_repo",
+      kind: hasWorkspace ? "monorepo" : "single_repo",
       git,
       packageManager: typeof packageManifest.packageManager === "string" ? packageManifest.packageManager : "unknown",
       nodeEngine: objectValue(packageManifest.engines ?? {}, "package engines").node ?? "unknown",
@@ -113,6 +112,32 @@ function buildInventory(root, files, packageManifest) {
     skillCount: listChildDirectories(join(root, "skills")).filter((name) => existsSync(join(root, "skills", name, "SKILL.md"))).length,
     sourceFileCount: files.length,
   };
+}
+
+function listWorkspacePackages(root) {
+  const result = spawnSync("pnpm", ["list", "--recursive", "--depth=-1", "--json"], {
+    cwd: root,
+    encoding: "utf8",
+    env: { ...process.env, COREPACK_ENABLE_NETWORK: "0", npm_config_offline: "true" },
+    timeout: 60_000,
+    maxBuffer: 1_024 * 1_024,
+  });
+  if (result.error !== undefined) throw new Error("Could not enumerate the PNPM workspace", { cause: result.error });
+  if (result.status !== 0) throw new Error(`PNPM workspace inventory failed (exit ${result.status})`);
+  const records = JSON.parse(result.stdout);
+  if (!Array.isArray(records)) throw new Error("PNPM workspace inventory must be an array");
+  const members = new Set();
+  for (const record of records) {
+    if (typeof record?.path !== "string" || !isAbsolute(record.path)) {
+      throw new Error("PNPM workspace inventory has an invalid package path");
+    }
+    const path = relative(root, realpathSync(record.path));
+    if (path === ".." || path.startsWith(`..${sep}`) || isAbsolute(path)) {
+      throw new Error("PNPM workspace inventory includes a package outside the repository");
+    }
+    if (path) members.add(path.split(sep).join("/"));
+  }
+  return [...members].sort();
 }
 
 function evaluateCommands(root, scripts, requestedCommands) {

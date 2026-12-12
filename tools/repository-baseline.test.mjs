@@ -9,6 +9,28 @@ import './repository-baseline-bundle.test.mjs';
 
 const root = new URL("..", import.meta.url).pathname;
 
+test("B00 inventories PNPM members and preserves other source directories", (context) => {
+  const fixture = mkdtempSync(join(tmpdir(), "ltm-baseline-workspace-"));
+  context.after(() => rmSync(fixture, { recursive: true, force: true }));
+  const manifests = ".ai-life-time-machine/skill-package/manifests";
+  for (const directory of [manifests, "apps/member", "apps/excluded", "apps/documents", "services/python"]) {
+    mkdirSync(join(fixture, directory), { recursive: true });
+  }
+  copyFileSync(join(root, manifests, "batches.json"), join(fixture, manifests, "batches.json"));
+  writeFileSync(join(fixture, "package.json"), '{"name":"fixture-root","private":true,"scripts":{}}\n');
+  writeFileSync(join(fixture, "pnpm-workspace.yaml"), 'packages:\n  - apps/*\n  - "!apps/excluded"\n');
+  writeFileSync(join(fixture, "apps/member/package.json"), '{"name":"fixture-member","version":"1.0.0"}\n');
+  writeFileSync(join(fixture, "apps/excluded/package.json"), '{"name":"fixture-excluded","version":"1.0.0"}\n');
+  writeFileSync(join(fixture, "apps/documents/README.md"), "# Docs\n");
+  writeFileSync(join(fixture, "services/python/worker.py"), 'print("fixture")\n');
+
+  const { report } = collectRepositoryBaseline({ root: fixture });
+  assert.equal(report.inventory.repository.kind, "monorepo");
+  assert.deepEqual(report.inventory.workspacePackages, ["apps/member"]);
+  assert.ok(report.inventory.buildManifests.includes("apps/excluded/package.json"));
+  assert.ok(report.inventory.languages.some((language) => language.name === "Python" && language.fileCount === 1));
+});
+
 test("B00 recognizes unannotated findings after an annotated fixture match", (context) => {
   const fixture = mkdtempSync(join(tmpdir(), "ltm-baseline-secret-"));
   context.after(() => rmSync(fixture, { recursive: true, force: true }));
