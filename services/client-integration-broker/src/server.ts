@@ -15,6 +15,7 @@ import {
   type Principal,
 } from "./contracts.js";
 import { ClientIntegrationBroker } from "./broker.js";
+import { sendPrivateMediaBytes } from "./private-media-response.js";
 
 const JSON_BODY_LIMIT = 64 * 1024;
 const CHUNK_BODY_LIMIT = 5 * 1024 * 1024;
@@ -64,8 +65,7 @@ export async function handleBrokerRequest(
       response.setHeader("digest", `sha-256=:${Buffer.from(media.canonicalSha256, "hex").toString("base64")}:`);
       response.setHeader("x-ltm-media-reference", media.mediaReference);
       response.setHeader("x-ltm-authorization-expires-at", media.expiresAt);
-      response.end(media.bytes);
-      media.bytes.fill(0);
+      sendPrivateMediaBytes(response, media.bytes);
       return;
     }
     if (method === "GET" && path === "/v1/media/lifecycle/authority") {
