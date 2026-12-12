@@ -214,6 +214,43 @@ class TestP02AndP03CatalogMedia(unittest.TestCase):
             self.assertFalse(receipt["exif_segments_removed"])
             self.assertEqual(stored, source)
 
+    def test_upload_rejects_a_stale_declared_length_even_when_the_digest_matches(self) -> None:
+        user = self.identity.login_or_refresh_session(wechat_code="wx_stale_photo_length")
+        raw = build_test_png(37, 29)
+        intent = self.vault.create_upload_intent(
+            actor_user_id=user.user_id, declared_media_type="image/png",
+            declared_size_bytes=len(raw) + 1, declared_sha256=sha256_hex(raw),
+        )
+        with self.assertRaises(TimeCapsuleError) as rejected:
+            self.vault.upload_and_sanitize(
+                actor_user_id=user.user_id, asset_id=intent["asset_id"], raw_bytes=raw,
+            )
+        self.assertEqual(rejected.exception.code, "UPLOAD_SIZE_MISMATCH")
+        self.assertEqual(rejected.exception.status_code, 400)
+        row = self.db.query_one("SELECT state FROM media_asset WHERE id = ?", (intent["asset_id"],))
+        self.assertEqual(row["state"], "QUARANTINED")
+        self.assertIsNone(self.db.query_one(
+            "SELECT storage_key FROM storage_object WHERE storage_key = ?", (intent["storage_key"],),
+        ))
+
+    def test_incomplete_local_photo_is_quarantined_after_image_inspection(self) -> None:
+        user = self.identity.login_or_refresh_session(wechat_code="wx_partial_photo")
+        raw = build_test_png(37, 29)[:-1]
+        intent = self.vault.create_upload_intent(
+            actor_user_id=user.user_id, declared_media_type="image/png",
+            declared_size_bytes=len(raw), declared_sha256=sha256_hex(raw),
+        )
+        with self.assertRaises(TimeCapsuleError) as rejected:
+            self.vault.upload_and_sanitize(
+                actor_user_id=user.user_id, asset_id=intent["asset_id"], raw_bytes=raw,
+            )
+        self.assertEqual(rejected.exception.code, "CORRUPT_IMAGE")
+        row = self.db.query_one("SELECT state FROM media_asset WHERE id = ?", (intent["asset_id"],))
+        self.assertEqual(row["state"], "QUARANTINED")
+        self.assertIsNone(self.db.query_one(
+            "SELECT storage_key FROM storage_object WHERE storage_key = ?", (intent["storage_key"],),
+        ))
+
     def test_p03_exif_stripping_a14_polyglot_rejection_and_a05_orphan_scanner(self) -> None:
         alice = self.identity.login_or_refresh_session(wechat_code="wx_alice_media")
         bob = self.identity.login_or_refresh_session(wechat_code="wx_bob_media")

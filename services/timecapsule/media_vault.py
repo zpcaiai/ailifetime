@@ -1,7 +1,7 @@
 """
 TimeCapsule Domain Package — P03:
 Media Vault, Presigned Private Upload Intents, Magic-Byte MIME Sniffing,
-Binary EXIF/GPS Metadata Stripper (PNG & JPEG), Pixel/Size Guards (A14),
+Binary EXIF/GPS Metadata Stripper, Pixel/Size Guards (A14),
 User-Scoped Object ACL (A10), and Orphan Object Scanner (A05).
 """
 from __future__ import annotations
@@ -159,13 +159,20 @@ class MediaVaultService:
         if actual_raw_sha256 != str(row["sha256"]):
             self._quarantine_asset(asset_id, int(row["version"]))
             raise TimeCapsuleError("UPLOAD_SHA256_MISMATCH", "Uploaded payload SHA-256 does not match intent", 400)
+        if len(raw_bytes) != int(row["byte_size"]):
+            self._quarantine_asset(asset_id, int(row["version"]))
+            raise TimeCapsuleError("UPLOAD_SIZE_MISMATCH", "Uploaded byte count does not match intent", 400)
 
         for bad_marker in POLYGLOT_PATTERNS:
             if bad_marker in raw_bytes.lower():
                 self._quarantine_asset(asset_id, int(row["version"]))
                 raise TimeCapsuleError("MALICIOUS_POLYGLOT_DETECTED", "Disguised script or executable payload rejected", 400)
 
-        sniffed_mime, width, height, sanitized_bytes, exif_removed = self._inspect_and_strip_exif(raw_bytes)
+        try:
+            sniffed_mime, width, height, sanitized_bytes, exif_removed = self._inspect_and_strip_exif(raw_bytes)
+        except TimeCapsuleError:
+            self._quarantine_asset(asset_id, int(row["version"]))
+            raise
         if sniffed_mime != str(row["media_type"]):
             self._quarantine_asset(asset_id, int(row["version"]))
             raise TimeCapsuleError(
