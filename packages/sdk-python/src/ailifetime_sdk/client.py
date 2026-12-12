@@ -397,7 +397,9 @@ class LifeTimeMachineClient:
         retry_safe: bool,
         accepted_statuses: set[int] | None = None,
     ) -> dict[str, Any]:
-        data = None if payload is None else json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        data = None if payload is None else json.dumps(
+            payload, separators=(",", ":"), ensure_ascii=False, allow_nan=False
+        ).encode("utf-8")
         headers = {
             "Accept": "application/json",
             "Authorization": f"Bearer {self._session.access_token}",
@@ -715,10 +717,19 @@ def _read_bounded(response: Any, maximum: int) -> bytes:
     return data
 
 
+def _parse_finite_json_float(literal: str) -> float:
+    value = float(literal)
+    if not math.isfinite(value):
+        raise ValueError("response must contain finite JSON numbers")
+    return value
+
+
 def _parse_json_object(raw: bytes) -> dict[str, Any]:
     try:
-        body = json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        body = json.loads(
+            raw.decode("utf-8"), parse_float=_parse_finite_json_float, parse_constant=_parse_finite_json_float
+        )
+    except ValueError as error:
         raise _invalid_response("server returned malformed JSON") from error
     if not isinstance(body, dict):
         raise _invalid_response("server returned a non-object response")
