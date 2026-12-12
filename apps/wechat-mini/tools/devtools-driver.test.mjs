@@ -46,10 +46,15 @@ test("dispatched navigation and matching logical path cannot pass without a rend
 });
 
 test("native tap acknowledgment cannot pass until its event changes observable state", async () => {
-  let taps = 0, observations = 0;
-  const element = { tap: async () => { taps++; } };
-  assert.equal(await tapAndWait("cancel", element, async () => ++observations > 2, { timeoutMs: 100, intervalMs: 1 }), true);
-  assert.equal(taps, 1);
+  const calls = [];
+  let observations = 0;
+  const element = { tap: async () => { calls.push("tap"); } };
+  const observe = async () => {
+    calls.push("observe");
+    return ++observations === 3;
+  };
+  assert.equal(await tapAndWait("cancel", element, observe, { intervalMs: 1 }), true);
+  assert.deepEqual(calls, ["tap", "observe", "observe", "observe"]);
   await assert.rejects(tapAndWait("denied", element, async () => false, { timeoutMs: 15, intervalMs: 1 }), /denied.*timed out/);
 });
 
