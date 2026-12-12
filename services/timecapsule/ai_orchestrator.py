@@ -371,7 +371,6 @@ class GenerationJobService:
         idempotency_key: str,
         consent_id: str,
         render_request: dict[str, Any],
-        simulate_outbox_delivery_failure: bool = False,
         now: datetime | None = None,
     ) -> tuple[dict[str, Any], bool]:
         """
@@ -470,18 +469,16 @@ class GenerationJobService:
             self._transition_in_tx(conn, job_id=job_id, target_state="QUEUED", now_str=now_str)
 
             outbox_event_id = str(uuid.uuid4())
-            dispatched_at = None if simulate_outbox_delivery_failure else now_str
             conn.execute(
                 """
                 INSERT INTO transactional_outbox (event_id, event_type, aggregate_id, payload, created_at, dispatched_at)
-                VALUES (?, 'GENERATION_JOB_QUEUED', ?, ?, ?, ?)
+                VALUES (?, 'GENERATION_JOB_QUEUED', ?, ?, ?, NULL)
                 """,
                 (
                     outbox_event_id,
                     job_id,
                     json.dumps({"job_id": job_id, "user_id": actor_user_id}, sort_keys=True),
                     now_str,
-                    dispatched_at,
                 ),
             )
 
@@ -709,12 +706,11 @@ class GenerationJobService:
 
     def run_outbox_scanner(self, *, now: datetime | None = None) -> dict[str, Any]:
         """
-        A04: Scans pending `transactional_outbox` events where `dispatched_at IS NULL`,
-        processes queued jobs idempotently, and marks each event dispatched exactly once.
+        A04: Processes pending generation events, leaving retryable jobs for the next scan.
         """
         now_str = utc_now_iso(now)
         pending = self.db.query_all(
-            "SELECT event_id, event_type, aggregate_id, payload FROM transactional_outbox WHERE dispatched_at IS NULL ORDER BY created_at ASC"
+            "SELECT event_id, event_type, aggregate_id FROM transactional_outbox WHERE dispatched_at IS NULL ORDER BY created_at ASC"
         )
         dispatched_ids: list[str] = []
         processed_jobs: list[str] = []
@@ -725,15 +721,25 @@ class GenerationJobService:
             agg_id = str(ev["aggregate_id"])
             if ev_type == "GENERATION_JOB_QUEUED":
                 job_row = self.db.query_one("SELECT state FROM generation_job WHERE id = ?", (agg_id,))
-                if job_row and str(job_row["state"]) == "QUEUED":
-                    self.process_job_step(agg_id, now=now)
+                if job_row and job_row["state"] in ("QUEUED", "RUNNING"):
+                    try:
+                        self.process_job_step(agg_id, now=now)
+                    except TimeCapsuleError as exc:
+                        outcome = self.db.query_one(
+                            "SELECT state, error_code FROM generation_job WHERE id = ?", (agg_id,)
+                        )
+                        if outcome and outcome["state"] == "RUNNING" and exc.details.get("retryable"):
+                            continue
+                        if not (outcome and outcome["state"] == "FAILED" and outcome["error_code"] == exc.code):
+                            raise
                     processed_jobs.append(agg_id)
             with self.db.transaction() as conn:
-                conn.execute(
+                cursor = conn.execute(
                     "UPDATE transactional_outbox SET dispatched_at = ? WHERE event_id = ? AND dispatched_at IS NULL",
                     (now_str, ev_id),
                 )
-            dispatched_ids.append(ev_id)
+            if cursor.rowcount == 1:
+                dispatched_ids.append(ev_id)
 
         return {
             "dispatched_count": len(dispatched_ids),

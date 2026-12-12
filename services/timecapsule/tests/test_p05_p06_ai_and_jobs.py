@@ -12,6 +12,7 @@ Executable verification tests for Slice 4 (P05 & P06):
 from __future__ import annotations
 
 import unittest
+from datetime import datetime, timedelta, timezone
 
 from services.timecapsule.ai_orchestrator import AIProviderRouter, GenerationJobService
 from services.timecapsule.catalog_service import CatalogService
@@ -156,13 +157,12 @@ class TestP05AndP06AIAndJobs(unittest.TestCase):
         self.assertEqual(recovered["status"], "READY")
 
     def test_a04_outbox_scanner_and_a07_consent_revocation_and_a13_budget_cap(self) -> None:
-        # A04: Simulate DB commit succeeding while immediate outbox dispatch failed
+        # A04: Committing a new job leaves its outbox event pending for the worker
         job_outbox, _ = self.jobs.create_job(
             actor_user_id=self.user.user_id,
             idempotency_key="idem_outbox_01",
             consent_id=self.consent["id"],
             render_request=self._base_render_request("idem_outbox_01"),
-            simulate_outbox_delivery_failure=True,
         )
         self.assertEqual(job_outbox["status"], "QUEUED")
         scan_report = self.jobs.run_outbox_scanner()
@@ -191,12 +191,60 @@ class TestP05AndP06AIAndJobs(unittest.TestCase):
             idempotency_key="idem_a07_revoke",
             consent_id=self.consent["id"],
             render_request=self._base_render_request("idem_a07_revoke"),
-            simulate_outbox_delivery_failure=True,
         )
         self.identity.revoke_consent(actor_user_id=self.user.user_id, consent_id=self.consent["id"])
         after_revoke = self.jobs.process_job_step(job_a07["id"])
         self.assertEqual(after_revoke["status"], "CANCELLED")
         self.assertEqual(after_revoke["error_code"], "CONSENT_REVOKED_ABORT")
+
+    def test_outbox_recovers_disconnect_without_blocking_the_next_job(self) -> None:
+        queued_at = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        recovering, following = [
+            self.jobs.create_job(
+                actor_user_id=self.user.user_id,
+                idempotency_key=key,
+                consent_id=self.consent["id"],
+                render_request=self._base_render_request(key),
+                now=queued_at + timedelta(seconds=index),
+            )[0]
+            for index, key in enumerate(("idem_outbox_disconnect", "idem_outbox_following"))
+        ]
+        self.router.inject_fault("seedream_cn_primary", "disconnect_after_success")
+
+        first_scan = self.jobs.run_outbox_scanner()
+        self.assertEqual(first_scan["processed_job_ids"], [following["id"]])
+        self.assertEqual(self.jobs.get_job(actor_user_id=self.user.user_id, job_id=following["id"])["status"], "READY")
+        pending = self.db.query_one("SELECT dispatched_at FROM transactional_outbox WHERE aggregate_id = ?", (recovering["id"],))
+        self.assertIsNone(pending["dispatched_at"])
+        execution_key = f"pjk_{recovering['id']}"
+        execution = self.router.poll(execution_key)
+        self.assertEqual(execution["status"], "SUCCEEDED")
+
+        second_scan = self.jobs.run_outbox_scanner()
+        self.assertEqual(second_scan["processed_job_ids"], [recovering["id"]])
+        self.assertEqual(self.jobs.get_job(actor_user_id=self.user.user_id, job_id=recovering["id"])["status"], "READY")
+        self.assertEqual(self.router.poll(execution_key), execution)
+        self.assertEqual(self.jobs.run_outbox_scanner()["dispatched_count"], 0)
+
+    def test_outbox_dispatches_failed_job_after_retry_budget_is_exhausted(self) -> None:
+        key = "idem_outbox_rate_limit"
+        job, _ = self.jobs.create_job(
+            actor_user_id=self.user.user_id,
+            idempotency_key=key,
+            consent_id=self.consent["id"],
+            render_request=self._base_render_request(key),
+        )
+        self.router.inject_fault("seedream_cn_primary", "429")
+
+        for _ in range(self.router.max_attempts_per_job - 1):
+            self.assertEqual(self.jobs.run_outbox_scanner()["dispatched_count"], 0)
+        final_scan = self.jobs.run_outbox_scanner()
+        self.assertEqual(final_scan["processed_job_ids"], [job["id"]])
+        self.assertEqual(final_scan["dispatched_count"], 1)
+        state = self.jobs.get_job(actor_user_id=self.user.user_id, job_id=job["id"])
+        self.assertEqual(state["status"], "FAILED")
+        self.assertEqual(state["error_code"], "PROVIDER_RATE_LIMITED_429")
+        self.assertEqual(self.jobs.run_outbox_scanner()["dispatched_count"], 0)
 
 
 if __name__ == "__main__":
