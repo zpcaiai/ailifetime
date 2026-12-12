@@ -363,9 +363,8 @@ class PlatformSurfaceAdapter:
 
 class MemorialAlbumVideoService:
     """
-    P14: Memorial Bundle / Multi-Frame Album & Subtitle Video Asynchronous Composition Pipeline.
-    Verifies multi-frame identity consistency, binds WebVTT subtitles, enforces bundle payment
-    entitlement, and embeds mandatory AI synthesis watermarks across all frames.
+    P14: Prepares a memorial multi-frame album manifest with WebVTT subtitles and
+    AI watermark text. The manifest tracks rendering and identity assessment separately.
     """
 
     def __init__(
@@ -390,7 +389,7 @@ class MemorialAlbumVideoService:
         now: datetime | None = None,
     ) -> dict[str, Any]:
         """
-        P14: Composes a memorial multi-frame album & captioned video asynchronously.
+        P14: Persists the album manifest for later rendering.
         Requires a valid `memorial_bundle_all` entitlement and 2..12 user-owned works.
         """
         if len(work_ids) < 2 or len(work_ids) > 12:
@@ -413,6 +412,7 @@ class MemorialAlbumVideoService:
                 required_feature_prefix="memorial_bundle",
             )
 
+            watermark = "AI生成合成视频 · 艺术示意"
             frames_manifest: list[dict[str, Any]] = []
             for idx, (wid, sub) in enumerate(zip(work_ids, subtitles)):
                 work = self.timeline.get_work(actor_user_id=actor_user_id, work_id=wid)
@@ -428,8 +428,8 @@ class MemorialAlbumVideoService:
                         "subtitle": sub.strip(),
                         "start_time_sec": start_sec,
                         "end_time_sec": end_sec,
-                        "identity_consistency_score": 0.94,
-                        "ai_watermark": "AI生成合成视频 · 艺术示意",
+                        "identity_consistency_score": None,
+                        "ai_watermark": watermark,
                     }
                 )
 
@@ -450,10 +450,12 @@ class MemorialAlbumVideoService:
                 "entitlement_id": entitlement_id,
                 "frame_count": len(frames_manifest),
                 "duration_sec": len(frames_manifest) * 3,
-                "min_identity_consistency_score": min(f["identity_consistency_score"] for f in frames_manifest),
+                "min_identity_consistency_score": None,
+                "identity_consistency_status": "NOT_RUN",
+                "video_render_status": "NOT_RUN",
                 "frames": frames_manifest,
                 "webvtt": webvtt,
-                "ai_synthesis_label": "GB-45438-2025-draft-video-aigc-labeled",
+                "ai_synthesis_label": watermark,
             }
             manifest_sha256 = sha256_hex(json.dumps(manifest_payload, ensure_ascii=False, sort_keys=True))
 

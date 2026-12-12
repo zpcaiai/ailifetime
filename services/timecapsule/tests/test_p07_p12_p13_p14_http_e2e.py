@@ -315,6 +315,18 @@ class TestP07P12P13P14HttpE2E(unittest.TestCase):
         self.assertEqual(album["state"], "READY")
         self.assertEqual(album["frame_count"], 2)
         self.assertIn("WEBVTT", album["webvtt"])
+        self.assertIsNone(album["min_identity_consistency_score"])
+        self.assertEqual(album["identity_consistency_status"], "NOT_RUN")
+        self.assertEqual(album["video_render_status"], "NOT_RUN")
+        self.assertEqual(album["ai_synthesis_label"], "AI生成合成视频 · 艺术示意")
+        stored_album = self.app.db.query_one(
+            "SELECT subtitle_tracks_json, manifest_sha256 FROM memorial_album_job WHERE id = ?", (album["album_id"],)
+        )
+        self.assertEqual(json.loads(stored_album["subtitle_tracks_json"]), album["frames"])
+        self.assertTrue(all(frame["identity_consistency_score"] is None for frame in album["frames"]))
+        manifest = {key: value for key, value in album.items() if key not in {"state", "manifest_sha256", "created_at"}}
+        expected_digest = sha256_hex(json.dumps(manifest, ensure_ascii=False, sort_keys=True))
+        self.assertEqual(stored_album["manifest_sha256"], expected_digest)
         self.assertEqual(self.app.db.query_one(uses_query, (entitlement_id,))[0], initial_uses - 2)
         self.assertEqual(self.app.db.query_one(state_query, (order["id"],))[0], "FULFILLED")
         self.assertEqual(self.app.db.query_one("SELECT COUNT(*) FROM memorial_album_job")[0], 1)
