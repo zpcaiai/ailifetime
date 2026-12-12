@@ -449,7 +449,10 @@ export class HttpsEnterpriseIdentityProvider implements EnterpriseIdentityPort {
 
   async revokeSession(input: Parameters<EnterpriseIdentityPort["revokeSession"]>[0]): Promise<void> {
     const response = await this.#request("/v1/wechat/sessions/revoke", {}, input.idempotencyKey, input.requestId, input.accessToken);
-    if (response.status !== 204) throw dependency("enterprise IdP returned an invalid revoke response", false);
+    if (response.status !== 204) {
+      await this.#discardResponse(response);
+      throw dependency("enterprise IdP returned an invalid revoke response", false);
+    }
   }
 
   async readiness(): Promise<boolean> {
@@ -459,7 +462,10 @@ export class HttpsEnterpriseIdentityProvider implements EnterpriseIdentityPort {
         method: "GET", redirect: "error", signal: AbortSignal.timeout(this.timeoutMs),
         headers: { accept: "application/json", authorization: `Bearer ${this.credential.read()}` },
       });
-      if (!response.ok) return false;
+      if (!response.ok) {
+        await this.#discardResponse(response);
+        return false;
+      }
       const value = object(await boundedResponseJson(response), "IdP readiness response");
       return value.ready === true;
     } catch { return false; }
@@ -467,12 +473,20 @@ export class HttpsEnterpriseIdentityProvider implements EnterpriseIdentityPort {
 
   async #session(path: string, body: object, key: string, requestId: string, subjectToken?: string): Promise<SessionProjection> {
     const response = await this.#request(path, body, key, requestId, subjectToken);
-    if (!response.ok) throw dependency("enterprise IdP rejected the session request", response.status >= 500);
+    if (!response.ok) {
+      await this.#discardResponse(response);
+      throw dependency("enterprise IdP rejected the session request", response.status >= 500);
+    }
     const value = object(await boundedResponseJson(response), "IdP session response");
     exactKeys(value, ["session"], "IdP session response");
     const session = object(value.session, "IdP session");
     exactKeys(session, ["accessToken", "expiresAt", "tenantId", "actorId", "roles", "purpose"], "IdP session");
     return validateSession(session as unknown as SessionProjection);
+  }
+
+  async #discardResponse(response: Response): Promise<void> {
+    try { await response.body?.cancel(); }
+    catch { throw dependency("enterprise IdP response body could not be released"); }
   }
 
   #request(path: string, body: object, key: string, requestId: string, subjectToken?: string): Promise<Response> {
