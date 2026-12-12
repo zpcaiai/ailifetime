@@ -9,6 +9,7 @@ TimeCapsule Domain Package — P07, P12, P13 & P14:
 from __future__ import annotations
 
 from datetime import datetime
+from html import escape
 import json
 import re
 from typing import Any
@@ -392,18 +393,26 @@ class MemorialAlbumVideoService:
         P14: Persists the album manifest for later rendering.
         Requires a valid `memorial_bundle_all` entitlement and 2..12 user-owned works.
         """
+        if not isinstance(work_ids, list):
+            raise TimeCapsuleError("INVALID_ALBUM_WORK_IDS", "Album work IDs must be an array of strings", 400)
         if len(work_ids) < 2 or len(work_ids) > 12:
             raise TimeCapsuleError(
                 "INVALID_ALBUM_FRAME_COUNT",
                 f"Memorial album video requires 2..12 works, got {len(work_ids)}",
                 400,
             )
+        if any(not isinstance(work_id, str) or not work_id.strip() for work_id in work_ids):
+            raise TimeCapsuleError("INVALID_ALBUM_WORK_IDS", "Album work IDs must be nonempty strings", 400)
+        if not isinstance(subtitles, list):
+            raise TimeCapsuleError("INVALID_ALBUM_SUBTITLES", "Album subtitles must be an array of strings", 400)
         if len(subtitles) != len(work_ids):
             raise TimeCapsuleError(
                 "SUBTITLE_COUNT_MISMATCH",
                 "Each frame work_id must have a corresponding subtitle line",
                 400,
             )
+        if any(not isinstance(subtitle, str) for subtitle in subtitles):
+            raise TimeCapsuleError("INVALID_ALBUM_SUBTITLES", "Album subtitles must be strings", 400)
 
         with self.db.transaction() as conn:
             self.payments.require_active_entitlement(
@@ -438,7 +447,7 @@ class MemorialAlbumVideoService:
                 s0 = fr["start_time_sec"]
                 s1 = fr["end_time_sec"]
                 webvtt_lines.append(f"00:00:{s0:02d}.000 --> 00:00:{s1:02d}.000")
-                webvtt_lines.append(fr["subtitle"])
+                webvtt_lines.extend(escape(line, quote=False) for line in fr["subtitle"].splitlines() if line.strip())
                 webvtt_lines.append("")
             webvtt = "\n".join(webvtt_lines)
 

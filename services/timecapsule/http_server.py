@@ -328,8 +328,8 @@ class TimeCapsuleApplication:
                 res = self.albums.create_and_compose_album_video(
                     actor_user_id=session.user_id,
                     entitlement_id=str(payload["entitlement_id"]),
-                    work_ids=list(payload["work_ids"]),
-                    subtitles=list(payload["subtitles"]),
+                    work_ids=payload["work_ids"],
+                    subtitles=payload["subtitles"],
                 )
                 status_code = 202
                 return status_code, res

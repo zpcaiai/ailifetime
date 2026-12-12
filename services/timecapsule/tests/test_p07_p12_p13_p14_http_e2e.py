@@ -145,6 +145,21 @@ class TestP07P12P13P14HttpE2E(unittest.TestCase):
         )
         self.assertEqual((status, uploaded["state"]), (200, "READY"))
 
+    def test_album_rejects_non_array_or_non_text_inputs(self) -> None:
+        status, session = self._http("POST", "/v1/sessions", {"wechat_code": "wx_album_input_fixture"})
+        self.assertEqual(status, 201)
+        body = {"entitlement_id": "unissued", "work_ids": ["first", "second"], "subtitles": ["甲", "乙"]}
+        for patch_body, code in (
+            ({"work_ids": "ab"}, "INVALID_ALBUM_WORK_IDS"),
+            ({"work_ids": ["first", None]}, "INVALID_ALBUM_WORK_IDS"),
+            ({"subtitles": "甲乙"}, "INVALID_ALBUM_SUBTITLES"),
+            ({"subtitles": ["甲", None]}, "INVALID_ALBUM_SUBTITLES"),
+        ):
+            with self.subTest(body=patch_body):
+                status, error = self._http("POST", "/v1/albums", {**body, **patch_body}, token=session["token"])
+                self.assertEqual((status, error["code"]), (400, code))
+        self.assertEqual(self.app.db.query_one("SELECT COUNT(*) FROM memorial_album_job")[0], 0)
+
     def test_full_http_openapi_e2e_miniapp_h5_album_and_slo(self) -> None:
         # 1. Login session via POST /v1/sessions
         st, session = self._http("POST", "/v1/sessions", {"wechat_code": "wx_e2e_user_001"})
@@ -261,7 +276,7 @@ class TestP07P12P13P14HttpE2E(unittest.TestCase):
         album_input = {
             "entitlement_id": entitlement_id,
             "work_ids": work_ids,
-            "subtitles": ["第一幕：青春岁月", "第二幕：未来期许"],
+            "subtitles": ["第一幕：青春 & 梦想\r\n\r\n再会 <明天>", "第二幕：未来期许"],
         }
         uses_query = "SELECT remaining_uses FROM entitlement_grant WHERE id = ?"
         state_query = "SELECT state FROM customer_order WHERE id = ?"
@@ -315,6 +330,12 @@ class TestP07P12P13P14HttpE2E(unittest.TestCase):
         self.assertEqual(album["state"], "READY")
         self.assertEqual(album["frame_count"], 2)
         self.assertIn("WEBVTT", album["webvtt"])
+        cues = album["webvtt"].rstrip().split("\n\n")
+        self.assertEqual(cues, [
+            "WEBVTT",
+            "00:00:00.000 --> 00:00:03.000\n第一幕：青春 &amp; 梦想\n再会 &lt;明天&gt;",
+            "00:00:03.000 --> 00:00:06.000\n第二幕：未来期许",
+        ])
         self.assertIsNone(album["min_identity_consistency_score"])
         self.assertEqual(album["identity_consistency_status"], "NOT_RUN")
         self.assertEqual(album["video_render_status"], "NOT_RUN")
