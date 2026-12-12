@@ -67,8 +67,8 @@ export function loadBrokerConfiguration(environment: NodeJS.ProcessEnv): BrokerC
   let parsedRedis: URL;
   try { parsedRedis = new URL(redisUrl); } catch { throw configuration("LTM_BROKER_REDIS_URL is invalid"); }
   if (deployed && parsedRedis.protocol !== "rediss:") throw configuration(`${appEnvironment} Redis must use TLS`);
-  if (appEnvironment === "staging" && (!parsedRedis.hostname || !parsedRedis.password)) {
-    throw configuration("staging Redis requires an authenticated endpoint");
+  if (deployed && (!parsedRedis.hostname || !parsedRedis.password)) {
+    throw configuration(`${appEnvironment} Redis requires an authenticated endpoint`);
   }
   const identityProviderUrl = required(environment.LTM_ENTERPRISE_IDP_URL, "LTM_ENTERPRISE_IDP_URL", 2_048);
   try {
