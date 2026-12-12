@@ -3,6 +3,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync } from "node:
 import { join } from "node:path";
 import test from "node:test";
 import { collectRepositoryBaseline } from "./repository-baseline.mjs";
+import './repository-baseline-bundle.test.mjs';
 
 const root = new URL("..", import.meta.url).pathname;
 
