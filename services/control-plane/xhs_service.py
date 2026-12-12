@@ -56,7 +56,7 @@ from world_landmark_engine import (
     WorldLandmarkCompositorEngine,
     WorldLandmarkPhotoSpec,
 )
-from services.timecapsule.db_and_identity import TimeCapsuleError
+from services.timecapsule.db_and_identity import TimeCapsuleError, parse_iso_datetime, utc_now_iso
 from services.timecapsule.http_server import TimeCapsuleApplication
 
 
@@ -617,7 +617,7 @@ class XhsControlPlaneService:
         actor_pseudonym = f"act_{platform.replace('-', '_')}_{pseudonym_digest}"
         session_id = f"mps_{hashlib.sha256((idempotency_key + actor_pseudonym).encode('utf-8')).hexdigest()[:16]}"
         access_token = f"st_{hashlib.sha256((session_id + current_time.isoformat()).encode('utf-8')).hexdigest()[:32]}"
-        expires_at = (current_time + timedelta(hours=2)).isoformat()
+        expires_at = (parse_iso_datetime(utc_now_iso(current_time)) + timedelta(hours=2)).isoformat()
 
         return MiniProgramSessionRecord(
             session_id=session_id,
@@ -896,8 +896,11 @@ class XhsControlPlaneService:
                 403,
             )
 
-        current_time = now or datetime.now(timezone.utc)
-        if datetime.fromisoformat(grant.expires_at) <= current_time:
+        try:
+            expires_at = parse_iso_datetime(grant.expires_at)
+        except ValueError as exc:
+            raise ControlPlaneError("INVALID_SHARE_EXPIRY", "Share grant expiration is invalid", 409) from exc
+        if expires_at <= parse_iso_datetime(utc_now_iso(now)):
             raise ControlPlaneError("SHARE_EXPIRED", "Share grant has expired", 409)
 
         clean_title = title.strip()

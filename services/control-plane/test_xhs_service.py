@@ -11,6 +11,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Barrier, Event
 from unittest.mock import patch
+from zoneinfo import ZoneInfo
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -299,6 +300,17 @@ class XhsControlPlaneTests(unittest.TestCase):
             self.svc.assert_tenant_access(review_session, "tenant_cn_b2c")
         self.assertEqual(ctx.exception.code, "REVIEW_ACCOUNT_TENANT_FORBIDDEN")
 
+    def test_mini_program_session_expiry_counts_elapsed_time(self) -> None:
+        session = self.svc.exchange_mini_program_session(
+            platform="mp-xhs",
+            js_code="xhs_clock_test",
+            idempotency_key="idem_xhs_clock_0001",
+            now=datetime(2026, 3, 8, 1, 30, tzinfo=ZoneInfo("America/New_York")),
+        )
+        self.assertEqual(
+            datetime.fromisoformat(session.expires_at), datetime(2026, 3, 8, 8, 30, tzinfo=timezone.utc),
+        )
+
     def test_b71_r01_r02_xhs_payment_webhook_signature_dedup_and_amount_guard(self) -> None:
         self.svc.register_server_priced_order(
             order_id="ord_xhs_1001",
@@ -463,6 +475,36 @@ class XhsControlPlaneTests(unittest.TestCase):
                 now=self.now,
             )
         self.assertEqual(rev_ctx.exception.code, "SHARE_NOT_ACTIVE")
+
+    def test_note_mount_normalizes_share_deadline_and_clock(self) -> None:
+        for expiry, now in (
+            ("2026-11-06T14:00:00", self.now),
+            ("2026-11-06T22:00:00+08:00", self.now.replace(tzinfo=None)),
+        ):
+            with self.subTest(expiry=expiry):
+                self.svc.register_share_grant(ShareGrantRecord(
+                    share_id="share_note_clock", artifact_ids=["art_clock"], participant_consent_refs=["con_01"],
+                    status="active", expires_at=expiry,
+                ))
+                card = self.svc.create_xhs_note_mount(
+                    share_id="share_note_clock", title="家庭纪念", topic_tags=[],
+                    participant_consent_refs=["con_01"], idempotency_key="idem_clock_000001", now=now,
+                )
+                self.assertEqual(card.expires_at, expiry)
+                self.assertEqual(card.ai_watermark_badge, AI_WATERMARK_BADGE)
+
+    def test_note_mount_reports_invalid_persisted_deadline(self) -> None:
+        self.svc.register_share_grant(ShareGrantRecord(
+            share_id="share_invalid_deadline", artifact_ids=["art_clock"], participant_consent_refs=["con_01"],
+            status="active", expires_at="invalid",
+        ))
+        with self.assertRaises(ControlPlaneError) as invalid:
+            self.svc.create_xhs_note_mount(
+                share_id="share_invalid_deadline", title="家庭纪念", topic_tags=[],
+                participant_consent_refs=["con_01"], idempotency_key="idem_clock_000002", now=self.now,
+            )
+        self.assertEqual(invalid.exception.code, "INVALID_SHARE_EXPIRY")
+        self.assertEqual(invalid.exception.status_code, 409)
 
     def test_b08_builtin_portrait_templates_catalog_and_draft_optimistic_locking(self) -> None:
         templates = self.svc.list_portrait_templates(channel="mp-xhs")
