@@ -356,6 +356,44 @@ class TestP05AndP06AIAndJobs(unittest.TestCase):
             queue("idem_daily_budget_block", midnight)
         self.assertEqual(budget.exception.code, "GLOBAL_BUDGET_CAP_EXCEEDED")
 
+    def test_cancelled_job_keeps_cost_from_disconnected_provider_receipt(self) -> None:
+        now = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        self.router.daily_global_budget_fen = 35
+        key = "idem_budget_disconnect_cancel"
+        job, _ = self.jobs.create_job(
+            actor_user_id=self.user.user_id, idempotency_key=key, consent_id=self.consent["id"],
+            render_request=self._base_render_request(key), now=now,
+        )
+        self.router.inject_fault("seedream_cn_primary", "disconnect_after_success")
+        with self.assertRaises(TimeCapsuleError) as failure:
+            self.jobs.process_job_step(job["id"], now=now)
+        self.assertEqual(failure.exception.code, "PROVIDER_NETWORK_DISCONNECT")
+        self.jobs.request_cancel(actor_user_id=self.user.user_id, job_id=job["id"], now=now)
+        job_row = self.db.query_one("SELECT state, actual_cost_fen FROM generation_job WHERE id = ?", (job["id"],))
+        self.assertEqual(tuple(job_row), ("CANCELLED", 0))
+        self.assertEqual(self.router.poll(f"pjk_{job['id']}")["actual_cost_fen"], 35)
+
+        blocked_key = "idem_budget_after_cancelling"
+        with self.assertRaises(TimeCapsuleError) as budget:
+            self.jobs.create_job(
+                actor_user_id=self.user.user_id, idempotency_key=blocked_key, consent_id=self.consent["id"],
+                render_request=self._base_render_request(blocked_key), now=now,
+            )
+        self.assertEqual(budget.exception.code, "GLOBAL_BUDGET_CAP_EXCEEDED")
+        self.assertEqual(self.db.query_one("SELECT COUNT(*) FROM generation_job")[0], 1)
+
+        self.router.daily_global_budget_fen = 70
+        ready, _ = self.jobs.create_job(
+            actor_user_id=self.user.user_id, idempotency_key=blocked_key, consent_id=self.consent["id"],
+            render_request=self._base_render_request(blocked_key), now=now,
+        )
+        finished = self.jobs.process_job_step(ready["id"], now=now)
+        self.assertEqual(finished["status"], "READY")
+        self.router.check_quota_and_budget(user_id=self.user.user_id, required_cost_fen=0, now=now)
+        with self.assertRaises(TimeCapsuleError) as full:
+            self.router.check_quota_and_budget(user_id=self.user.user_id, required_cost_fen=1, now=now)
+        self.assertEqual(full.exception.code, "GLOBAL_BUDGET_CAP_EXCEEDED")
+
     def _queue_in_parallel(self, keys: tuple[str, str]) -> list[Future[tuple[dict, bool]]]:
         arrived = Barrier(2)
         validate = self.catalog.validate_render_request

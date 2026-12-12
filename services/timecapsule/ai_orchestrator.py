@@ -173,8 +173,11 @@ class AIProviderRouter:
             )
         spend_row = self.db.query_one(
             """
-            SELECT COALESCE(SUM(actual_cost_fen), 0) AS total_fen FROM generation_job
-            WHERE state NOT IN ('FAILED', 'CANCELLED') AND substr(created_at, 1, 10) = ?
+            SELECT COALESCE(SUM(MAX(job.actual_cost_fen, COALESCE(execution.actual_cost_fen, 0))), 0) AS total_fen
+            FROM generation_job AS job
+            LEFT JOIN ai_provider_execution AS execution
+              ON execution.provider_job_key = 'pjk_' || job.id AND execution.job_id = job.id
+            WHERE substr(job.created_at, 1, 10) = ?
             """,
             (submission_day,),
         )
