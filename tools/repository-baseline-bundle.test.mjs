@@ -47,3 +47,48 @@ test('bundle refuses generated payload above its fixed 16 MiB limit', t => {
   writeFileSync(join(dir, 'package.json'), JSON.stringify({ name: 'synthetic-size-boundary', scripts: {} }));
   assert.throws(() => collectRepositoryBaseline({ root: dir, outputDirectory: join(dir, 'output'), emitBundle: true }), /BASELINE_BUNDLE_TOO_LARGE/);
 });
+
+function runBaselineScript(t, script) {
+  const project = temporary(t);
+  const manifests = '.ai-life-time-machine/skill-package/manifests';
+  mkdirSync(join(project, manifests), { recursive: true });
+  writeFileSync(join(project, manifests, 'batches.json'), readFileSync(join(root, manifests, 'batches.json')));
+  writeFileSync(join(project, 'package.json'), JSON.stringify({
+    name: 'baseline-source-fixture',
+    packageManager: 'pnpm@10.12.4',
+    scripts: { verify: 'node verify.mjs' },
+  }));
+  writeFileSync(join(project, 'source.txt'), 'original baseline');
+  writeFileSync(join(project, 'verify.mjs'), script);
+  const output = join(project, 'report-output');
+  const result = spawnSync(process.execPath, [join(root, 'tools/repository-baseline.mjs'), '--output', output, '--run', 'verify'], {
+    cwd: project, env: { ...process.env, npm_config_offline: 'true' }, encoding: 'utf8', timeout: 90000,
+  });
+  assert.ifError(result.error);
+  return { result, report: JSON.parse(readFileSync(join(output, 'baseline-report.json'), 'utf8')) };
+}
+
+test('baseline fails when a successful check changes inventoried source bytes', t => {
+  const { result, report } = runBaselineScript(t, `
+    import { writeFileSync } from 'node:fs';
+    writeFileSync('source.txt', 'updated during verification');
+  `);
+  assert.equal(report.commands.find(command => command.name === 'verify').exitCode, 0);
+  assert.equal(result.status, 1, result.stdout);
+  assert.equal(report.status, 'FAILED');
+  assert.equal(report.sourceCheck.status, 'CHANGED');
+  assert.notEqual(report.sourceCheck.beforeSha256, report.sourceCheck.afterSha256);
+});
+
+test('baseline ignores its output and does not inherit the enclosing Git checkout', t => {
+  const { result, report } = runBaselineScript(t, `
+    import { mkdirSync, writeFileSync } from 'node:fs';
+    mkdirSync('report-output');
+    writeFileSync('report-output/command-note.txt', 'generated during verification');
+  `);
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(report.status, 'OBSERVED');
+  assert.equal(report.inventory.repository.git.present, false);
+  assert.equal(report.sourceCheck.status, 'UNCHANGED');
+  assert.equal(report.sourceCheck.beforeSha256, report.sourceCheck.afterSha256);
+});

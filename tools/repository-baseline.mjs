@@ -10,8 +10,10 @@ import {
   lstatSync,
   mkdirSync,
   openSync,
+  readSync,
   readFileSync,
   readdirSync,
+  realpathSync,
   renameSync,
   rmSync,
   writeFileSync,
@@ -38,17 +40,23 @@ const SECRET_PATTERNS = [
 ];
 
 export function collectRepositoryBaseline(options = {}) {
-  const root = resolve(options.root ?? process.cwd());
+  const root = realpathSync(options.root ?? process.cwd());
   const outputDirectory = safeOutputDirectory(root, options.outputDirectory ?? ".artifacts/repository-baseline");
   const requestedCommands = normalizeRequestedCommands(options.commands ?? []);
   const packageManifest = readJson(join(root, "package.json"), "package manifest");
   const scripts = objectValue(packageManifest.scripts, "package scripts");
   const startedAt = new Date().toISOString();
-  const files = walk(root);
+  const files = walk(root, outputDirectory);
   const inventory = buildInventory(root, files, packageManifest);
-  const commandResults = evaluateCommands(root, scripts, requestedCommands);
   const dependencyPlan = buildDependencyPlan(root, files);
-  const risks = buildRiskRegister(root, files, commandResults);
+  const secretFindings = scanSecretPatterns(root, files);
+  const executesScript = requestedCommands.some(name => typeof scripts[name] === "string" && scripts[name].trim() !== "");
+  const beforeSha256 = executesScript ? sourceDigest(root, files, inventory.repository.git) : null;
+  const commandResults = evaluateCommands(root, scripts, requestedCommands);
+  const afterSha256 = executesScript ? sourceDigest(root, walk(root, outputDirectory), gitInventory(root)) : null;
+  const sourceCheck = { status: executesScript ? (beforeSha256 === afterSha256 ? "UNCHANGED" : "CHANGED") : "NOT_RUN",
+    beforeSha256, afterSha256 };
+  const risks = buildRiskRegister(secretFindings, commandResults);
   const inventorySha256 = digestJson(inventory);
   const completedAt = new Date().toISOString();
   const report = {
@@ -59,9 +67,10 @@ export function collectRepositoryBaseline(options = {}) {
     inventorySha256,
     inventory,
     commands: commandResults,
+    sourceCheck,
     dependencyPlanSha256: digestJson(dependencyPlan),
     riskRegisterSha256: digestJson(risks),
-    status: commandResults.some((item) => item.status === "failed") ? "FAILED" : "OBSERVED",
+    status: sourceCheck.status === "CHANGED" || commandResults.some((item) => item.status === "failed") ? "FAILED" : "OBSERVED",
   };
 
   const bundle = writeArtifacts(outputDirectory, inventory, commandResults, dependencyPlan, risks, report, options.emitBundle === true);
@@ -175,13 +184,17 @@ function buildDependencyPlan(root, files) {
   };
 }
 
-function buildRiskRegister(root, files, commandResults) {
+function scanSecretPatterns(root, files) {
   const secretFindings = [];
   for (const path of files) {
     if (!/\.(?:ts|tsx|js|mjs|java|py|sql|ya?ml|json)$/.test(path) || /(?:^|\/)(?:test|tests|fixtures)(?:\/|\.)/.test(path)) continue;
     const value = readFileSync(join(root, path), "utf8");
     for (const pattern of SECRET_PATTERNS) if (pattern.test(value)) secretFindings.push(path);
   }
+  return secretFindings;
+}
+
+function buildRiskRegister(secretFindings, commandResults) {
   const unrun = commandResults.filter((item) => item.status === "skipped" || item.status === "missing").map((item) => item.name);
   return {
     schemaVersion: "ltm.repository-risk-register.v1",
@@ -235,6 +248,7 @@ function writeArtifacts(outputDirectory, inventory, commands, dependencyPlan, ri
     `- Commit: \`${report.inventory.repository.git.head}\``,
     `- Inventory SHA-256: \`${report.inventorySha256}\``,
     `- Commands: passed=${counts.passed}, failed=${counts.failed}, skipped=${counts.skipped}, missing=${counts.missing}`,
+    `- Source check before and after commands: \`${report.sourceCheck.status}\``,
     `- Batch dependency decisions: ${dependencyPlan.batches.length}`,
     `- Secret-pattern findings: ${risks.secretScan.findings.length}`,
     "",
@@ -293,7 +307,11 @@ function safeOutputDirectory(root, value) {
 }
 
 function gitInventory(root) {
-  const run = (arguments_) => spawnSync("git", arguments_, { cwd: root, encoding: "utf8", shell: false });
+  const run = (arguments_) => spawnSync("git", ["-c", "core.fsmonitor=false", ...arguments_], { cwd: root, encoding: "utf8", shell: false });
+  const top = run(["rev-parse", "--show-toplevel"]);
+  if (top.status !== 0 || realpathSync(top.stdout.trim()) !== root) {
+    return { present: false, head: "NOT_AVAILABLE", branch: "NOT_AVAILABLE", dirty: null };
+  }
   const head = run(["rev-parse", "HEAD"]);
   if (head.status !== 0) return { present: false, head: "NOT_AVAILABLE", branch: "NOT_AVAILABLE", dirty: null };
   const branch = run(["branch", "--show-current"]);
@@ -306,12 +324,33 @@ function gitInventory(root) {
   };
 }
 
-function walk(root) {
+function sourceDigest(root, files, git) {
+  const digest = createHash("sha256");
+  digest.update(JSON.stringify(git));
+  const buffer = Buffer.alloc(64 * 1024);
+  for (const file of files.toSorted()) {
+    const contents = createHash("sha256");
+    const descriptor = openSync(join(root, file), "r");
+    try {
+      let length;
+      while ((length = readSync(descriptor, buffer, 0, buffer.length, null)) > 0) {
+        contents.update(buffer.subarray(0, length));
+      }
+    } finally {
+      closeSync(descriptor);
+    }
+    digest.update(JSON.stringify([file, contents.digest("hex")]));
+  }
+  return digest.digest("hex");
+}
+
+function walk(root, outputDirectory) {
   const result = [];
   const visit = (directory) => {
     for (const entry of readdirSync(directory, { withFileTypes: true }).sort((left, right) => left.name.localeCompare(right.name))) {
       if (entry.isSymbolicLink() || (entry.isDirectory() && IGNORED_DIRECTORIES.has(entry.name))) continue;
       const absolute = join(directory, entry.name);
+      if (absolute === outputDirectory) continue;
       if (entry.isDirectory()) visit(absolute);
       else if (entry.isFile()) result.push(relative(root, absolute).split(sep).join("/"));
     }
