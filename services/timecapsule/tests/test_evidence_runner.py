@@ -14,6 +14,7 @@ from services.timecapsule.db_and_identity import SPEC_ROOT, SpecContractValidato
 from services.timecapsule.e4_e5_verification_harnesses import (
     REPO_ROOT,
     MiniProgramBundleAndCanaryVerifier,
+    WeChatPayApiV3Crypto,
     run_e4_pre_flight_and_crypto_suite,
     run_e5_bundle_wcag_and_device_gate,
 )
@@ -29,6 +30,16 @@ class TestIndependentEvidenceRunner(unittest.TestCase):
         self.assertTrue(e4["glyph_and_dual_label_report"]["passed"])
         self.assertEqual(e4["glyph_and_dual_label_report"]["missing_codepoints"], [])
         self.assertEqual(e4["overall_e4_status"], "BLOCKED")
+
+    def test_e4_reports_internal_signature_verifier_errors(self) -> None:
+        crypto = WeChatPayApiV3Crypto()
+        message = {"timestamp": "1794030339", "nonce": "local-test", "body": "{}"}
+        signature = crypto.sign_webhook(**message)
+        self.assertTrue(crypto.verify_webhook_signature(**message, signature_b64=signature))
+        self.assertFalse(crypto.verify_webhook_signature(**message, signature_b64="a"))
+        with patch.object(crypto, "_emsa_pkcs1_v1_5_encode", side_effect=RuntimeError("verifier interrupted")):
+            with self.assertRaisesRegex(RuntimeError, "verifier interrupted"):
+                crypto.verify_webhook_signature(**message, signature_b64=signature)
 
     def test_e5_compiled_mini_program_bundle_and_wcag_contrast_ratios(self) -> None:
         e5 = run_e5_bundle_wcag_and_device_gate()

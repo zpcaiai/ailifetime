@@ -204,17 +204,17 @@ class WeChatPayApiV3Crypto:
         message = f"{timestamp}\n{nonce}\n{body}\n".encode("utf-8")
         try:
             sig_bytes = base64.b64decode(signature_b64)
-            if len(sig_bytes) != 256:
-                return False
-            s_int = int.from_bytes(sig_bytes, byteorder="big")
-            if s_int >= self._n:
-                return False
-            m_int = pow(s_int, self._e, self._n)
-            em_actual = m_int.to_bytes(256, byteorder="big")
-            em_expected = self._emsa_pkcs1_v1_5_encode(message, 256)
-            return em_actual == em_expected
-        except Exception:
+        except ValueError:
             return False
+        if len(sig_bytes) != 256:
+            return False
+        s_int = int.from_bytes(sig_bytes, byteorder="big")
+        if s_int >= self._n:
+            return False
+        m_int = pow(s_int, self._e, self._n)
+        em_actual = m_int.to_bytes(256, byteorder="big")
+        em_expected = self._emsa_pkcs1_v1_5_encode(message, 256)
+        return em_actual == em_expected
 
     def encrypt_resource_aes_gcm(
         self,
