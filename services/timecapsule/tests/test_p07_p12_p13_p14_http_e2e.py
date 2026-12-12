@@ -258,6 +258,37 @@ class TestP07P12P13P14HttpE2E(unittest.TestCase):
         self.assertEqual(st, 200)
         entitlement_id = wh_res["entitlement_id"]
         self.assertIsNotNone(entitlement_id)
+        album_input = {
+            "entitlement_id": entitlement_id,
+            "work_ids": work_ids,
+            "subtitles": ["第一幕：青春岁月", "第二幕：未来期许"],
+        }
+        uses_query = "SELECT remaining_uses FROM entitlement_grant WHERE id = ?"
+        state_query = "SELECT state FROM customer_order WHERE id = ?"
+        initial_uses = self.app.db.query_one(uses_query, (entitlement_id,))[0]
+        with self.subTest(album_failure="missing work"):
+            st, missing = self._http(
+                "POST", "/v1/albums", {**album_input, "work_ids": [work_ids[0], "missing-work"]}, token=token
+            )
+            self.assertEqual((st, missing["code"]), (404, "WORK_NOT_FOUND"))
+            self.assertEqual(self.app.db.query_one(uses_query, (entitlement_id,))[0], initial_uses)
+            self.assertEqual(self.app.db.query_one(state_query, (order["id"],))[0], "PAID")
+
+        with self.app.db.transaction() as conn:
+            conn.execute(
+                "CREATE TRIGGER fail_album_insert BEFORE INSERT ON memorial_album_job "
+                "BEGIN SELECT RAISE(ABORT, 'fixture album insert failed'); END"
+            )
+        try:
+            with self.subTest(album_failure="insert error"):
+                with self.assertRaisesRegex(sqlite3.IntegrityError, "fixture album insert failed"):
+                    self.app.albums.create_and_compose_album_video(actor_user_id=session["user_id"], **album_input)
+                self.assertEqual(self.app.db.query_one(uses_query, (entitlement_id,))[0], initial_uses)
+                self.assertEqual(self.app.db.query_one(state_query, (order["id"],))[0], "PAID")
+                self.assertEqual(self.app.db.query_one("SELECT COUNT(*) FROM memorial_album_job")[0], 0)
+        finally:
+            with self.app.db.transaction() as conn:
+                conn.execute("DROP TRIGGER fail_album_insert")
 
         # 7. Export HD card with mandatory GB-45438 AI labeling via POST /v1/exports
         st, exp = self._http(
@@ -277,17 +308,16 @@ class TestP07P12P13P14HttpE2E(unittest.TestCase):
         st, album = self._http(
             "POST",
             "/v1/albums",
-            {
-                "entitlement_id": entitlement_id,
-                "work_ids": work_ids,
-                "subtitles": ["第一幕：青春岁月", "第二幕：未来期许"],
-            },
+            album_input,
             token=token,
         )
         self.assertEqual(st, 202)
         self.assertEqual(album["state"], "READY")
         self.assertEqual(album["frame_count"], 2)
         self.assertIn("WEBVTT", album["webvtt"])
+        self.assertEqual(self.app.db.query_one(uses_query, (entitlement_id,))[0], initial_uses - 2)
+        self.assertEqual(self.app.db.query_one(state_query, (order["id"],))[0], "FULFILLED")
+        self.assertEqual(self.app.db.query_one("SELECT COUNT(*) FROM memorial_album_job")[0], 1)
 
         # 9. P07 & P13: Verify all 6 WeChat Mini-Program pages & H5 adapter behavioral equivalence
         for page in ("home", "catalog", "editor", "history", "orders", "settings"):
