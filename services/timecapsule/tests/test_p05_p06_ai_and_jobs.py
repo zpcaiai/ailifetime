@@ -15,6 +15,7 @@ import json
 import sqlite3
 import unittest
 from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from threading import Barrier
 from unittest.mock import patch
@@ -443,6 +444,26 @@ class TestP05AndP06AIAndJobs(unittest.TestCase):
         self.assertIsNone(self.router.poll(f"pjk_{job['id']}"))
         pending = self.db.query_one("SELECT dispatched_at FROM transactional_outbox WHERE aggregate_id = ?", (job["id"],))
         self.assertIsNone(pending["dispatched_at"])
+
+    def test_provider_schema_failure_rolls_back_partially_created_tables(self) -> None:
+        with closing(TimeCapsuleDatabase(":memory:")) as db:
+            with db.transaction() as conn:
+                conn.execute("CREATE TABLE ai_provider_health (provider_id TEXT PRIMARY KEY)")
+
+            with self.assertRaises(sqlite3.OperationalError):
+                AIProviderRouter(db)
+            self.assertIsNone(db.query_one("SELECT name FROM sqlite_master WHERE name = 'ai_provider_execution'"))
+
+    def test_provider_initialization_does_not_commit_outer_transaction(self) -> None:
+        with closing(TimeCapsuleDatabase(":memory:")) as db:
+            with self.assertRaisesRegex(RuntimeError, "interrupt initialization"):
+                with db.transaction() as conn:
+                    conn.execute("CREATE TABLE restart_fixture (id INTEGER PRIMARY KEY)")
+                    AIProviderRouter(db)
+                    raise RuntimeError("interrupt initialization")
+            self.assertEqual(db.query_all(
+                "SELECT name FROM sqlite_master WHERE name IN ('restart_fixture', 'ai_provider_execution', 'ai_provider_health')"
+            ), [])
 
 
 if __name__ == "__main__":

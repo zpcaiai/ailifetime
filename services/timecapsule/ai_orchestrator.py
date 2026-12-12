@@ -88,7 +88,7 @@ class AIProviderRouter:
 
     def _init_provider_tables(self) -> None:
         with self.db.transaction() as conn:
-            conn.executescript(
+            conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS ai_provider_execution (
                     provider_job_key TEXT PRIMARY KEY,
@@ -102,14 +102,17 @@ class AIProviderRouter:
                     output_seed_digest TEXT NOT NULL,
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
-                );
-
+                )
+                """
+            )
+            conn.execute(
+                """
                 CREATE TABLE IF NOT EXISTS ai_provider_health (
                     provider_id TEXT PRIMARY KEY,
                     consecutive_failures INTEGER NOT NULL DEFAULT 0,
                     circuit_open INTEGER NOT NULL DEFAULT 0,
                     injected_fault TEXT
-                );
+                )
                 """
             )
             for pid in self._providers:
