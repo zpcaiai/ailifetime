@@ -305,10 +305,10 @@ class TimeCapsuleApplication:
             if method == "POST" and path == "/v1/timeline/milestones":
                 res = self.timeline.add_timeline_milestone(
                     actor_user_id=session.user_id,
-                    work_id=str(payload["work_id"]),
-                    age_milestone=int(payload["age_milestone"]),
-                    event_date=str(payload["event_date"]),
-                    narrative=str(payload["narrative"]),
+                    work_id=payload.get("work_id"),
+                    age_milestone=payload.get("age_milestone"),
+                    event_date=payload.get("event_date"),
+                    narrative=payload.get("narrative"),
                 )
                 status_code = 201
                 return status_code, res

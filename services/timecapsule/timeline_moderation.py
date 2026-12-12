@@ -7,7 +7,7 @@ TimeCapsule Domain Package — P10 & P11:
 """
 from __future__ import annotations
 
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 import json
 import re
 from typing import Any
@@ -147,9 +147,18 @@ class TimelineArchiveService:
         narrative: str,
         now: datetime | None = None,
     ) -> dict[str, Any]:
-        """P10: Adds a 0–100 age milestone to the user's private digital life timeline."""
-        if not (0 <= age_milestone <= 120):
-            raise TimeCapsuleError("INVALID_AGE_MILESTONE", "age_milestone must be between 0 and 120", 400)
+        """P10: Adds an age milestone to the user's private digital life timeline."""
+        if not isinstance(age_milestone, int) or isinstance(age_milestone, bool) or not 0 <= age_milestone <= 120:
+            raise TimeCapsuleError("INVALID_AGE_MILESTONE", "age_milestone must be an integer from 0 through 120", 400)
+        try:
+            if not isinstance(event_date, str) or date.fromisoformat(event_date).isoformat() != event_date:
+                raise ValueError("Noncanonical calendar date")
+        except ValueError as exc:
+            raise TimeCapsuleError("INVALID_TIMELINE_EVENT_DATE", "event_date must be a valid YYYY-MM-DD date", 400) from exc
+        if not isinstance(narrative, str):
+            raise TimeCapsuleError("INVALID_TIMELINE_NARRATIVE", "narrative must be a string", 400)
+        if not isinstance(work_id, str) or not work_id.strip():
+            raise TimeCapsuleError("INVALID_TIMELINE_WORK_REFERENCE", "work_id must be a nonempty string", 400)
         self.get_work(actor_user_id=actor_user_id, work_id=work_id)
         now_str = utc_now_iso(now)
         entry_id = str(uuid.uuid4())

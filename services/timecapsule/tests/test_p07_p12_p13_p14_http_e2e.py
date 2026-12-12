@@ -272,6 +272,32 @@ class TestP07P12P13P14HttpE2E(unittest.TestCase):
         works = self.app.timeline.list_user_works(actor_user_id=session["user_id"])
         self.assertEqual(len(works), 2)
         work_ids = [w["id"] for w in works]
+        milestone_body = {
+            "work_id": work_ids[0], "age_milestone": 0, "event_date": "2028-02-29", "narrative": "闰日的家庭记忆",
+        }
+        for patch_body, code in (
+            ({"age_milestone": False}, "INVALID_AGE_MILESTONE"),
+            ({"age_milestone": 21.5}, "INVALID_AGE_MILESTONE"),
+            ({"age_milestone": "21"}, "INVALID_AGE_MILESTONE"),
+            ({"age_milestone": 121}, "INVALID_AGE_MILESTONE"),
+            ({"event_date": "2026-02-29"}, "INVALID_TIMELINE_EVENT_DATE"),
+            ({"event_date": "20280229"}, "INVALID_TIMELINE_EVENT_DATE"),
+            ({"event_date": None}, "INVALID_TIMELINE_EVENT_DATE"),
+            ({"narrative": ["家庭记忆"]}, "INVALID_TIMELINE_NARRATIVE"),
+            ({"work_id": None}, "INVALID_TIMELINE_WORK_REFERENCE"),
+        ):
+            with self.subTest(milestone=patch_body):
+                st, error = self._http(
+                    "POST", "/v1/timeline/milestones", {**milestone_body, **patch_body}, token=token
+                )
+                self.assertEqual((st, error.get("code")), (400, code))
+        with self.subTest(milestone="invalid inputs were not persisted"):
+            self.assertEqual(self.app.db.query_one("SELECT COUNT(*) FROM timeline_entry")[0], 0)
+        st, milestone = self._http("POST", "/v1/timeline/milestones", milestone_body, token=token)
+        self.assertEqual((st, milestone["age_milestone"], milestone["event_date"]), (201, 0, "2028-02-29"))
+        row = self.app.db.query_one("SELECT age_milestone, event_date, narrative FROM timeline_entry WHERE id = ?",
+                                    (milestone["id"],))
+        self.assertEqual(tuple(row), (0, "2028-02-29", "闰日的家庭记忆"))
 
         # 6. Create & pay a 'bundle' order via POST /v1/orders + POST /v1/payments/webhook
         st, order = self._http("POST", "/v1/orders", {"product_id": "bundle"}, token=token)
