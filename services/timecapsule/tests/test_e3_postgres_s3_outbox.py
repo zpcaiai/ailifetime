@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+import socket
 import unittest
 from pathlib import Path
 from subprocess import CalledProcessError
@@ -19,6 +21,38 @@ from services.timecapsule.e3_postgres_s3_runtime import (
 
 
 class TestE3PostgresS3Outbox(unittest.TestCase):
+    def test_foreground_postgres_is_reaped_when_the_subject_fails(self) -> None:
+        with TemporaryDirectory() as directory:
+            cluster = Postgres17ClusterManager(Path(directory) / ("trusted-runner-" * 10) / "pg")
+            with self.assertRaisesRegex(RuntimeError, "subject failed"):
+                with cluster.foreground():
+                    pid = cluster.postmaster_pid
+                    self.assertGreater(pid, 0)
+                    self.assertEqual(os.getpgid(pid), os.getpgrp())
+                    with cluster.connect() as connection:
+                        self.assertEqual(connection.execute("SELECT current_database() AS db"), [{"db": cluster.database}])
+                    raise RuntimeError("subject failed")
+            self.assertFalse((cluster.data_dir / "postmaster.pid").exists())
+            with self.assertRaises(ProcessLookupError):
+                os.kill(pid, 0)
+
+    def test_foreground_postgres_refuses_an_occupied_loopback_port(self) -> None:
+        with TemporaryDirectory() as directory, socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            listener.listen()
+            cluster = Postgres17ClusterManager(Path(directory))
+            cluster.port = listener.getsockname()[1]
+            with self.assertRaisesRegex(RuntimeError, "exited before readiness"):
+                with cluster.foreground():
+                    self.fail("unowned listener cannot satisfy PostgreSQL readiness")
+            self.assertFalse((cluster.data_dir / "postmaster.pid").exists())
+            listener.settimeout(2)
+            with socket.create_connection(("127.0.0.1", cluster.port), timeout=2) as client:
+                with listener.accept()[0] as connection:
+                    client.sendall(b"owned-listener")
+                    connection.settimeout(2)
+                    self.assertEqual(connection.makefile("rb").read(len(b"owned-listener")), b"owned-listener")
+
     def test_postgres_starts_and_restarts_in_a_long_runner_directory(self) -> None:
         with TemporaryDirectory() as directory:
             cluster = Postgres17ClusterManager(Path(directory) / ("trusted-runner-" * 10) / "pg")

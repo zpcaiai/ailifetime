@@ -26,6 +26,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import signal
 import socket
 import struct
 import subprocess
@@ -264,6 +265,11 @@ class Postgres17ClusterManager:
         self.postmaster_pid: int = 0
 
     def init_and_start(self) -> None:
+        self._initialize()
+        self.start()
+        self._create_database()
+
+    def _initialize(self) -> None:
         self.base_dir.mkdir(parents=True, exist_ok=True)
         env = dict(os.environ)
         env["LC_ALL"] = "C"
@@ -301,9 +307,57 @@ class Postgres17ClusterManager:
         with (self.data_dir / "postgresql.conf").open("a", encoding="utf-8") as f:
             f.write(conf_append)
 
-        self.start()
+    def _create_database(self) -> None:
         with self.connect(database="postgres") as conn:
             conn.execute(f"CREATE DATABASE {self.database}")
+
+    @contextmanager
+    def foreground(self) -> Iterator[None]:
+        """Keep the disposable postmaster in the caller's process group."""
+        self._initialize()
+        with self.log_file.open("w", encoding="utf-8") as log:
+            server = subprocess.Popen(
+                [str(self.bin_dir / "postgres"), "-D", str(self.data_dir)],
+                stdout=log,
+                stderr=subprocess.STDOUT,
+            )
+            try:
+                self._wait_for_foreground_server(server)
+                self.postmaster_pid = server.pid
+                self._create_database()
+                yield
+            finally:
+                if server.poll() is None:
+                    server.send_signal(signal.SIGINT)
+                try:
+                    server.wait(timeout=15)
+                except subprocess.TimeoutExpired:
+                    server.kill()
+                    server.wait(timeout=5)
+                    raise RuntimeError("Foreground PostgreSQL did not shut down within 15 seconds")
+                finally:
+                    self.postmaster_pid = 0
+
+    def _wait_for_foreground_server(self, server: subprocess.Popen) -> None:
+        deadline = time.monotonic() + 30
+        pid_file = self.data_dir / "postmaster.pid"
+        while time.monotonic() < deadline:
+            if server.poll() is not None:
+                raise RuntimeError(f"Foreground PostgreSQL exited before readiness: {self.log_file.read_text()[-4096:]}")
+            try:
+                identity = pid_file.read_text(encoding="utf-8").splitlines()
+            except FileNotFoundError:
+                identity = []
+            if len(identity) >= 4 and identity[0] == str(server.pid) and identity[3] == str(self.port):
+                ready = subprocess.run(
+                    [str(self.bin_dir / "pg_isready"), "-h", "127.0.0.1", "-p", str(self.port),
+                     "-U", self.superuser, "-d", "postgres", "-t", "1"],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3,
+                )
+                if ready.returncode == 0:
+                    return
+            time.sleep(0.1)
+        raise RuntimeError("Foreground PostgreSQL readiness timed out")
 
     def start(self) -> None:
         subprocess.run(
