@@ -348,14 +348,16 @@ class Postgres17ClusterManager:
                 identity = pid_file.read_text(encoding="utf-8").splitlines()
             except FileNotFoundError:
                 identity = []
-            if len(identity) >= 4 and identity[0] == str(server.pid) and identity[3] == str(self.port):
-                ready = subprocess.run(
-                    [str(self.bin_dir / "pg_isready"), "-h", "127.0.0.1", "-p", str(self.port),
-                     "-U", self.superuser, "-d", "postgres", "-t", "1"],
-                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3,
-                )
-                if ready.returncode == 0:
-                    return
+            # PostgreSQL 17 records its PID and configured port before binding.
+            # Line 8 becomes "ready" when this postmaster accepts connections.
+            if (
+                len(identity) >= 8
+                and identity[0] == str(server.pid)
+                and identity[3] == str(self.port)
+                and identity[7].strip() == "ready"
+                and server.poll() is None
+            ):
+                return
             time.sleep(0.1)
         raise RuntimeError("Foreground PostgreSQL readiness timed out")
 
