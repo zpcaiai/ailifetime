@@ -1,21 +1,36 @@
-import { lstatSync, realpathSync } from "node:fs";
-import { dirname, isAbsolute, relative, resolve } from "node:path";
+import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, realpathSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { execFileSync } from "node:child_process";
 import { probeApiReadiness, readVerifiedApiConfiguration } from "../tools/configure-api.mjs";
 
 const RELEASE_ROOT = dirname(fileURLToPath(import.meta.url));
 const PROJECT_ROOT = resolve(RELEASE_ROOT, "..");
+const RELEASE_IGNORED_DIRECTORIES = ["node_modules", "dist", "release", "tools"];
 
 export function validateReleaseEnvironment(environment = process.env, options = {}) {
-  const projectRoot = realpathSync(options.projectRoot ?? PROJECT_ROOT);
+  let projectRoot;
+  try {
+    projectRoot = realpathSync(options.projectRoot ?? PROJECT_ROOT);
+    if (!lstatSync(projectRoot).isDirectory()) throw new Error("RELEASE_PROJECT_ROOT_UNSAFE");
+  } catch {
+    throw new Error("RELEASE_PROJECT_ROOT_UNSAFE");
+  }
   const appid = environment.LTM_WECHAT_APP_ID;
   if (typeof appid !== "string" || !/^wx[0-9a-f]{16}$/.test(appid) || appid === "wx0000000000000000") throw new Error("PRODUCTION_APP_ID_REQUIRED");
   const keyInput = environment.LTM_WECHAT_PRIVATE_KEY_PATH;
   if (typeof keyInput !== "string" || keyInput !== keyInput.trim() || !isAbsolute(keyInput)) throw new Error("PRIVATE_KEY_ABSOLUTE_PATH_REQUIRED");
-  const stat = lstatSync(keyInput);
-  const privateKeyPath = realpathSync(keyInput);
-  if (!stat.isFile() || stat.isSymbolicLink() || stat.size < 128 || stat.size > 32_768 || (stat.mode & 0o077) !== 0 || !relative(projectRoot, privateKeyPath).startsWith("..")) {
+  let stat, privateKeyPath;
+  try {
+    stat = lstatSync(keyInput);
+    privateKeyPath = realpathSync(keyInput);
+  } catch {
+    throw new Error("PRIVATE_KEY_FILE_UNSAFE");
+  }
+  const keyRelativePath = relative(projectRoot, privateKeyPath);
+  const outsideProject = keyRelativePath === ".." || keyRelativePath.startsWith(`..${sep}`);
+  if (!stat.isFile() || stat.isSymbolicLink() || stat.size < 128 || stat.size > 32_768 || (stat.mode & 0o077) !== 0 || !outsideProject) {
     throw new Error("PRIVATE_KEY_FILE_UNSAFE");
   }
   const version = environment.LTM_WECHAT_VERSION;
@@ -30,29 +45,136 @@ export function validateReleaseEnvironment(environment = process.env, options = 
 export async function runRelease(mode, environment = process.env, dependencies = {}) {
   if (mode !== "preview" && mode !== "upload") throw new Error("RELEASE_MODE_INVALID");
   const config = validateReleaseEnvironment(environment, dependencies);
-  const git = dependencies.git ?? ((args) => execFileSync("git", ["-C", config.projectRoot, ...args], { encoding: "utf8" }).trim());
-  const commit = git(["rev-parse", "HEAD"]);
-  if (!/^[0-9a-f]{40}$/.test(commit) || git(["status", "--porcelain"]) !== "") throw new Error("RELEASE_CHECKOUT_NOT_CLEAN");
+  const privateKeyIdentity = readSigningKeyIdentity(config.privateKeyPath);
+  const git = dependencies.git ?? ((args) => execFileSync("git", ["-C", config.projectRoot, ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim());
+  const commit = readReleaseGit(git, ["rev-parse", "HEAD"]);
+  if (!/^[0-9a-f]{40}$/.test(commit) || readReleaseGit(git, ["status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none"]) !== "") throw new Error("RELEASE_CHECKOUT_NOT_CLEAN");
+  assertReleaseIndexVisibility(git);
+  assertNoIgnoredReleaseArtifacts(git);
   const { apiOrigin, sha256: apiConfigurationSha256 } = readVerifiedApiConfiguration(config.projectRoot, config.appid);
   const apiReadiness = mode === "preview" ? await probeApiReadiness(apiOrigin, dependencies.fetch) : undefined;
-  if (apiReadiness && readVerifiedApiConfiguration(config.projectRoot, config.appid).sha256 !== apiConfigurationSha256) {
-    throw new Error("RELEASE_API_CONFIGURATION_CHANGED");
+  assertReleaseSource(config, git, commit, apiConfigurationSha256, privateKeyIdentity);
+  let ci;
+  try {
+    ci = dependencies.ci ?? (await import("miniprogram-ci")).default;
+  } catch {
+    throw new Error("RELEASE_PROVIDER_INITIALIZATION_FAILED");
   }
-  const ci = dependencies.ci ?? (await import("miniprogram-ci")).default;
-  const project = new ci.Project({ appid: config.appid, type: "miniProgram", projectPath: config.projectRoot, privateKeyPath: config.privateKeyPath, ignores: ["node_modules/**/*", "dist/**/*", "release/**/*", "tools/**/*"] });
-  if (mode === "preview") {
-    await ci.preview({ project, desc: config.description, setting: secureSetting(), qrcodeFormat: "terminal", pagePath: "pages/home/index", searchQuery: "releaseCandidate=1" });
-  } else {
-    await ci.upload({ project, version: config.version, desc: config.description, setting: secureSetting(), robot: 1 });
+  assertReleaseSource(config, git, commit, apiConfigurationSha256, privateKeyIdentity);
+  let project;
+  try {
+    project = new ci.Project({ appid: config.appid, type: "miniProgram", projectPath: config.projectRoot, privateKeyPath: config.privateKeyPath, ignores: RELEASE_IGNORED_DIRECTORIES.map(directory => `${directory}/**/*`) });
+  } catch {
+    throw new Error("RELEASE_PROVIDER_INITIALIZATION_FAILED");
+  }
+  assertReleaseSource(config, git, commit, apiConfigurationSha256, privateKeyIdentity);
+  try {
+    if (mode === "preview") {
+      await ci.preview({ project, desc: config.description, setting: secureSetting(), qrcodeFormat: "terminal", pagePath: "pages/home/index", searchQuery: "releaseCandidate=1" });
+    } else {
+      await ci.upload({ project, version: config.version, desc: config.description, setting: secureSetting(), robot: 1 });
+    }
+  } catch {
+    throw releaseReconciliationError(mode, config, commit, apiConfigurationSha256, "failed");
+  }
+  try {
+    assertReleaseSource(config, git, commit, apiConfigurationSha256, privateKeyIdentity);
+  } catch {
+    throw releaseReconciliationError(mode, config, commit, apiConfigurationSha256, "returned");
   }
   return Object.freeze({ schemaVersion: "ltm.wechat.provider-operation.v1", mode, appid: config.appid, version: config.version, commit, apiConfigurationSha256, ...(apiReadiness ? { apiReadiness } : {}), providerOperation: `${mode}_completed`, merchantEvidence: "EVIDENCE_PENDING", deviceEvidence: "EVIDENCE_PENDING", externalCertification: "NOT_CERTIFIED" });
 }
 
+function releaseReconciliationError(mode, config, commit, apiConfigurationSha256, outcome) {
+  const error = new Error("RELEASE_CONTEXT_REQUIRES_RECONCILIATION");
+  Object.assign(error, { code: error.message, requiresReconciliation: true, mode, appid: config.appid,
+    version: config.version, commit, apiConfigurationSha256, providerOperation: `${mode}_${outcome}_unverified` });
+  return error;
+}
+
+function readReleaseGit(git, args) {
+  try {
+    return git(args);
+  } catch {
+    throw new Error("RELEASE_CHECKOUT_UNAVAILABLE");
+  }
+}
+
+function assertReleaseIndexVisibility(git) {
+  const entries = readReleaseGit(git, ["ls-files", "-v", "-z"]);
+  if (typeof entries !== "string" || entries.split("\0").some(entry => entry !== "" && entry[0] !== "H")) {
+    throw new Error("RELEASE_CHECKOUT_INDEX_UNSAFE");
+  }
+}
+
+function assertNoIgnoredReleaseArtifacts(git) {
+  const ignored = readReleaseGit(git, ["ls-files", "--others", "--ignored", "--exclude-standard", "-z", "--", ".",
+    ...RELEASE_IGNORED_DIRECTORIES.map(directory => `:!${directory}/**`)]);
+  if (ignored !== "") throw new Error("RELEASE_IGNORED_ARTIFACT_UNSAFE");
+}
+
+function assertReleaseSource(config, git, commit, apiConfigurationSha256, privateKeyIdentity) {
+  if (readVerifiedApiConfiguration(config.projectRoot, config.appid).sha256 !== apiConfigurationSha256) {
+    throw new Error("RELEASE_API_CONFIGURATION_CHANGED");
+  }
+  if (readReleaseGit(git, ["rev-parse", "HEAD"]) !== commit || readReleaseGit(git, ["status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none"]) !== "") {
+    throw new Error("RELEASE_CHECKOUT_CHANGED");
+  }
+  assertReleaseIndexVisibility(git);
+  assertNoIgnoredReleaseArtifacts(git);
+  try {
+    if (readSigningKeyIdentity(config.privateKeyPath) !== privateKeyIdentity) {
+      throw new Error("RELEASE_PRIVATE_KEY_CHANGED");
+    }
+  } catch {
+    throw new Error("RELEASE_PRIVATE_KEY_CHANGED");
+  }
+}
+
+function readSigningKeyIdentity(path) {
+  try {
+    if (!Number.isInteger(constants.O_NOFOLLOW) || !Number.isInteger(constants.O_NONBLOCK)) {
+      throw new Error("PRIVATE_KEY_FILE_UNSAFE");
+    }
+    const descriptor = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    try {
+      const before = fstatSync(descriptor, { bigint: true });
+      if (!before.isFile() || before.size < 128n || before.size > 32_768n || (before.mode & 0o077n) !== 0n) {
+        throw new Error("PRIVATE_KEY_FILE_UNSAFE");
+      }
+      const bytes = Buffer.alloc(32_769);
+      let length = 0;
+      while (length < bytes.length) {
+        const count = readSync(descriptor, bytes, length, bytes.length - length, length);
+        if (count === 0) break;
+        length += count;
+      }
+      const after = fstatSync(descriptor, { bigint: true });
+      const current = lstatSync(path, { bigint: true });
+      const identity = stat => [stat.dev, stat.ino, stat.mode, stat.size, stat.mtimeNs, stat.ctimeNs].join(":");
+      if (current.isSymbolicLink() || identity(before) !== identity(after) || identity(after) !== identity(current) || BigInt(length) !== after.size) {
+        throw new Error("PRIVATE_KEY_FILE_UNSAFE");
+      }
+      return `${identity(after)}:${createHash("sha256").update(bytes.subarray(0, length)).digest("hex")}`;
+    } finally {
+      closeSync(descriptor);
+    }
+  } catch {
+    throw new Error("PRIVATE_KEY_FILE_UNSAFE");
+  }
+}
+
 function secureSetting() { return { es6: true, es7: true, minify: true, codeProtect: true, autoPrefixWXSS: true, minifyWXML: true, minifyWXSS: true, minifyJS: true }; }
 
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (process.argv[1] && realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url))) {
   const mode = process.argv[2];
   runRelease(mode).then((result) => process.stdout.write(`${JSON.stringify(result)}\n`)).catch((error) => {
-    process.stderr.write(`${error instanceof Error ? error.message : "WECHAT_RELEASE_FAILED"}\n`); process.exitCode = 1;
+    if (error?.code === "RELEASE_CONTEXT_REQUIRES_RECONCILIATION" && error.requiresReconciliation === true) {
+      const { code, requiresReconciliation, mode, appid, version, commit, apiConfigurationSha256, providerOperation } = error;
+      process.stderr.write(`${JSON.stringify({ code, requiresReconciliation, mode, appid, version, commit, apiConfigurationSha256, providerOperation })}\n`);
+    } else {
+      process.stderr.write(`${error instanceof Error ? error.message : "WECHAT_RELEASE_FAILED"}\n`);
+    }
+    process.exitCode = 1;
   });
 }

@@ -1,4 +1,4 @@
-import assert from 'node:assert/strict';import test from 'node:test';import{once}from'node:events';import{mkdtempSync,mkdirSync,readFileSync,writeFileSync,copyFileSync,statSync,unlinkSync,rmSync}from'node:fs';import{tmpdir}from'node:os';import{join}from'node:path';import{runInNewContext}from'node:vm';import{randomFillSync}from'node:crypto';
+import assert from 'node:assert/strict';import test from 'node:test';import{once}from'node:events';import{mkdtempSync,mkdirSync,readFileSync,writeFileSync,copyFileSync,statSync,unlinkSync,rmSync,readdirSync}from'node:fs';import{tmpdir}from'node:os';import{join}from'node:path';import{runInNewContext}from'node:vm';import{randomFillSync}from'node:crypto';
 import{createApiServer,StaticTokenAuthenticator}from'../dist/index.js';import{FileTimelineArtifactStore}from'../dist/timeline-artifacts.js';import{timelineFixture,syntheticPng}from'./timeline-fixtures.mjs';
 const mini=new URL('../../../apps/wechat-mini/miniprogram/',import.meta.url);
 function load(name,context){const module={exports:{}};runInNewContext(readFileSync(new URL(name,mini),'utf8'),{module,ArrayBuffer,Uint8Array,...context});return module.exports;}
@@ -12,7 +12,7 @@ test('real SQLite signed21 + HTTP originals + mini batch controller + actual fil
   const headers={authorization:'Bearer '+token,'x-purpose':'age_transformation'};
   const api={idempotencyKey:p=>p,configuration:()=>({baseUrl:base}),requestForPurpose:async path=>{const response=await fetch(base+path,{headers});const data=await response.json();if(!response.ok)throw Error(data.error.code);return data;}};
   const session={requireSession:()=>actor,get:()=>actor,clearPrivateUrls(){},clear(){}};
-  const fs={stat:({path,success})=>success({stats:statSync(path)}),readFile({filePath,position,length,success}){const bytes=readFileSync(filePath).subarray(position,position+length);success({data:runInNewContext('Uint8Array.from(bytes).buffer',{bytes:[...bytes]})});},unlink({filePath,success,fail}){try{unlinkSync(filePath);success();}catch{fail();}}};
+  const fs={readdirSync,stat:({path,success})=>success({stats:statSync(path)}),readFile({filePath,position,length,success}){const bytes=readFileSync(filePath).subarray(position,position+length);success({data:runInNewContext('Uint8Array.from(bytes).buffer',{bytes:[...bytes]})});},unlink({filePath,success,fail}){try{unlinkSync(filePath);success();}catch{fail();}}};
   const wx={env:{USER_DATA_PATH:dir},getRandomValues(options){
    assert.equal(options.length,16);assert.equal(typeof options.success,'function');assert.equal(typeof options.fail,'function');
    const bytes=randomFillSync(new Uint8Array(options.length));randomCalls++;

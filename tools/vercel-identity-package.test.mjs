@@ -6,7 +6,8 @@ import {tmpdir} from 'node:os';
 import {fileURLToPath,pathToFileURL} from 'node:url';
 import {createServer} from 'node:http';
 import {once} from 'node:events';
-import {generateKeyPairSync,randomBytes} from 'node:crypto';
+import {generateKeyPairSync,randomBytes,createHash} from 'node:crypto';
+import {createServer as createTcpServer} from 'node:net';
 import {packageWechatIdentity} from './vercel-identity-package.mjs';
 test('actual isolated identity bundle serves real HTTP and refuses missing production credentials without private files',async t=>{
  const directory=await mkdtemp(join(tmpdir(),'identity-artifact-'));let server;
@@ -55,4 +56,57 @@ test('actual isolated identity bundle serves real HTTP and refuses missing produ
   });
   await assert.rejects(packageWechatIdentity(output),/EEXIST/);await assert.rejects(packageWechatIdentity(fileURLToPath(new URL('../new-artifact',import.meta.url))),/isolated/);
  }finally{if(server)await new Promise(r=>server.close(r));await rm(directory,{recursive:true,force:true});}
+});
+
+test('bundled identity Preview requires an isolated database and refuses production fallback before SQL', async()=>{
+ const directory=await mkdtemp(join(tmpdir(),'identity-preview-boundary-'));
+ const workload='synthetic-identity-workload-token';let productionConnections=0,previewConnections=0,server;
+ const production=createTcpServer(socket=>{productionConnections++;socket.destroy();});
+ const preview=createTcpServer(socket=>{previewConnections++;socket.destroy();});
+ production.listen(0,'127.0.0.1');preview.listen(0,'127.0.0.1');
+ await Promise.all([once(production,'listening'),once(preview,'listening')]);
+ const signingKey=generateKeyPairSync('ec',{namedCurve:'prime256v1'}).privateKey.export({format:'jwk'});
+ const configuration={VERCEL_ENV:'preview',APP_ENV:'production',
+  DATABASE_URL:`postgresql://synthetic:fixture@127.0.0.1:${production.address().port}/neondb?sslmode=verify-full`,
+  LTM_MINIAPP_PREVIEW_DATABASE_URL:`postgresql://synthetic:fixture@127.0.0.1:${preview.address().port}/staging?sslmode=verify-full`,
+  LTM_VERCEL_PREVIEW_PROFILE:'staging',LTM_XHS_APP_ID:'1234567890abcdef12345678',
+  LTM_XHS_IDENTITY_CONSENT_VERSION:'xhs-privacy-v1',LTM_XHS_RMP_ACCESS_TOKEN:'synthetic-rmp-access-token',
+  LTM_WECHAT_APP_ID:undefined,LTM_IDENTITY_ISSUER:'https://identity.preview.example.cn',
+  LTM_IDENTITY_AUDIENCE:'ailifetime-api',LTM_IDENTITY_SIGNING_JWK:JSON.stringify(signingKey),
+  LTM_IDENTITY_ENCRYPTION_KEY:randomBytes(32).toString('base64url'),
+  LTM_IDENTITY_WORKLOAD_TOKEN_SHA256:createHash('sha256').update(workload).digest('hex')};
+ const original=Object.fromEntries(Object.keys(configuration).map(name=>[name,process.env[name]]));
+ const apply=entries=>{for(const[name,value]of Object.entries(entries)){if(value===undefined)delete process.env[name];else process.env[name]=value;}};
+ try{
+  const output=join(directory,'artifact');await packageWechatIdentity(output);
+  await symlink(fileURLToPath(new URL('../services/api/node_modules',import.meta.url)),join(output,'node_modules'));
+  let handler;server=createServer((req,res)=>void handler(req,res));server.listen(0,'127.0.0.1');await once(server,'listening');
+  const base=`http://127.0.0.1:${server.address().port}`;
+  const scenarios=[
+   {name:'missing profile',profile:undefined},
+   {name:'wrong profile',profile:'production'},
+   {name:'missing preview DB',database:undefined},
+   {name:'production alias',database:configuration.DATABASE_URL.replace('/neondb','/%6eeondb')},
+   {name:'weak TLS',database:configuration.LTM_MINIAPP_PREVIEW_DATABASE_URL.replace('verify-full','require')},
+   {name:'valid preview',valid:true}];
+  for(const[index,scenario]of scenarios.entries()){
+   apply(configuration);
+   if('profile'in scenario)apply({LTM_VERCEL_PREVIEW_PROFILE:scenario.profile});
+   if('database'in scenario)apply({LTM_MINIAPP_PREVIEW_DATABASE_URL:scenario.database});
+   ({default:handler}=await import(pathToFileURL(join(output,'api/index.mjs')).href+'?scenario='+index));
+   productionConnections=0;previewConnections=0;
+   const response=await fetch(base+'/health/ready',{headers:{authorization:'Bearer '+workload}});
+   assert.equal(response.status,503);await response.arrayBuffer();
+   assert.equal(productionConnections,0,scenario.name+' must not contact production SQL');
+   assert.equal(previewConnections,scenario.valid?1:0,scenario.name+' preview connection count');
+  }
+  process.env.LTM_XHS_RMP_ACCESS_TOKEN='';productionConnections=0;previewConnections=0;
+  const rotated=await fetch(base+'/health/ready',{headers:{authorization:'Bearer '+workload}});
+  assert.equal(rotated.status,503);assert.equal((await rotated.json()).error.code,'XHS_APP_ACCESS_TOKEN_UNAVAILABLE');
+  assert.equal(productionConnections,0);assert.equal(previewConnections,0,'revoked provider credential must be reread before SQL');
+ }finally{
+  apply(original);if(server)await new Promise(resolve=>server.close(resolve));
+  await Promise.all([new Promise(resolve=>production.close(resolve)),new Promise(resolve=>preview.close(resolve))]);
+  await rm(directory,{recursive:true,force:true});
+ }
 });

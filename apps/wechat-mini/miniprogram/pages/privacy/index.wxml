@@ -6,5 +6,5 @@
   <view class="detail-row"><text class="caption">数据保护</text><text class="detail-value">移除非必要 EXIF 元数据</text></view>
   <view class="detail-row"><text class="caption">上传会话</text><text class="detail-value">最长保留 24 小时</text></view>
   <view class="note">本次照片能力 · {{referrer}}</view>
-  <button class="button" bindtap="agree">同意并继续</button><button class="button secondary" bindtap="disagree">暂不同意</button>
+  <button id="privacy-agree" class="button" open-type="agreePrivacyAuthorization" bindagreeprivacyauthorization="agree">同意并继续</button><button class="button secondary" bindtap="disagree">暂不同意</button>
 </view><view class="privacy-foot">你可以拒绝，本次操作将停止。AI 年龄影像是艺术想象，不代表真实容貌预测。</view></view>

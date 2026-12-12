@@ -7,17 +7,33 @@ import { test } from "node:test";
 import { runInNewContext } from "node:vm";
 import { MiniProgramValidationError, validateMiniProgram } from "./validate-miniprogram.mjs";
 
+function stableSessionPort(purpose) {
+  const current = Object.freeze({ accessToken: "a".repeat(20), purpose });
+  return { requireSession: () => current, clear() {} };
+}
+
 test("the checked-in mini-program has complete pages and fail-closed controls", () => {
   const result = validateMiniProgram();
   assert.equal(result.pages, 12);
   const app = JSON.parse(readFileSync(new URL("../miniprogram/app.json", import.meta.url)));
   assert.deepEqual(app.subpackages, [
     {root:"pages/wardrobe",pages:["index"]},
-    {root:"pages/wardrobe-cinema",pages:["index"]}
+    {root:"pages/wardrobe-cinema",pages:["index"]},
+    {root:"pages/commerce",pages:["index"]},
+    {root:"pages/privacy",pages:["index"]},
+    {root:"pages/service",pages:["index"]},
+    {root:"pages/auth",pages:["index"]},
+    {root:"pages/editor",pages:["index"]},
+    {root:"pages/job",pages:["index"]}
   ]);
   assert.ok(result.packages.main > 0 && result.packages.main <= 2_000_000);
   assert.ok(result.packages["pages/wardrobe"] > 0 && result.packages["pages/wardrobe"] <= 2_000_000);
   assert.ok(result.packages["pages/wardrobe-cinema"] > 0 && result.packages["pages/wardrobe-cinema"] <= 2_000_000);
+  for (const root of ['pages/commerce', 'pages/privacy', 'pages/service', 'pages/auth', 'pages/editor', 'pages/job']) {
+    assert.ok(result.packages[root] > 0 && result.packages[root] <= 2_000_000);
+    assert.ok(!app.pages.some(page => page.startsWith(root + '/')));
+    assert.ok(!app.tabBar.list.some(tab => tab.pagePath.startsWith(root + '/')));
+  }
   const cover = readFileSync(new URL("../miniprogram/assets/wardrobe-invite.png", import.meta.url));
   assert.deepEqual([...cover.subarray(0,8)], [137,80,78,71,13,10,26,10]);
   assert.equal(cover.readUInt32BE(16),500);assert.equal(cover.readUInt32BE(20),400);
@@ -76,7 +92,7 @@ test("release validation accepts an explicitly enrolled app id shape", () => {
 
 test("release API configuration accepts only an enrolled canonical public HTTPS origin", () => {
   const api = loadMiniCommonJs("../miniprogram/services/api.js", {
-    require: () => ({ requireSession: () => ({ accessToken: "a".repeat(20), purpose: "product_operation" }), clear() {} }),
+    require: () => stableSessionPort("product_operation"),
     wx: {
       getExtConfigSync: () => ({ apiBaseUrl: "https://api.product.cn", apiAllowedOrigins: ["https://api.product.cn"] }),
       getAccountInfoSync: () => ({ miniProgram: { envVersion: "release", appId: "wx0123456789abcdef" } }),
@@ -95,7 +111,7 @@ test("release API configuration accepts only an enrolled canonical public HTTPS 
 test("mini API caller cannot override bearer, purpose, or workload headers", () => {
   let requests = 0;
   const api = loadMiniCommonJs("../miniprogram/services/api.js", {
-    require: () => ({ requireSession: () => ({ accessToken: "a".repeat(20), purpose: "product_operation" }), clear() {} }),
+    require: () => stableSessionPort("product_operation"),
     wx: {
       getExtConfigSync: () => ({ apiBaseUrl: "https://api.product.cn", apiAllowedOrigins: ["https://api.product.cn"] }),
       getAccountInfoSync: () => ({ miniProgram: { envVersion: "release", appId: "wx0123456789abcdef" } }),
@@ -110,7 +126,7 @@ test("mini API caller cannot override bearer, purpose, or workload headers", () 
 
 test("mini API preserves the closed server error code", async () => {
   const api = loadMiniCommonJs("../miniprogram/services/api.js", {
-    require: () => ({ requireSession: () => ({ accessToken: "a".repeat(20), purpose: "product_operation" }), clear() {} }),
+    require: () => stableSessionPort("product_operation"),
     wx: {
       getExtConfigSync: () => ({ apiBaseUrl: "https://api.product.cn", apiAllowedOrigins: ["https://api.product.cn"] }),
       getAccountInfoSync: () => ({ miniProgram: { envVersion: "release", appId: "wx0123456789abcdef" } }),
@@ -123,7 +139,7 @@ test("mini API preserves the closed server error code", async () => {
 test("mini API exposes only the closed per-operation purpose overrides", async () => {
   let sent;
   const api = loadMiniCommonJs("../miniprogram/services/api.js", {
-    require: () => ({ requireSession: () => ({ accessToken: "a".repeat(20), purpose: "age_transformation" }), clear() {} }),
+    require: () => stableSessionPort("age_transformation"),
     wx: {
       getExtConfigSync: () => ({ apiBaseUrl: "https://api.product.cn", apiAllowedOrigins: ["https://api.product.cn"] }),
       getAccountInfoSync: () => ({ miniProgram: { envVersion: "release", appId: "wx0123456789abcdef" } }),
@@ -169,7 +185,7 @@ test("resumable upload overrides a product-operation session for create, chunks,
   const wxRuntime = {
     getExtConfigSync: () => ({ apiBaseUrl: "https://api.product.cn", apiAllowedOrigins: ["https://api.product.cn"] }),
     getAccountInfoSync: () => ({ miniProgram: { envVersion: "release", appId: "wx0123456789abcdef" } }),
-    getRandomValues: (value) => { value.fill(7); },
+    getRandomValues: (input) => { input.success({ randomValues: new Uint8Array(input.length).fill(7).buffer }); },
     getFileSystemManager: () => ({
       readFile: (input) => input.success({ data: Uint8Array.from({ length: input.length }, (_, index) => index + 1).buffer }),
     }),
@@ -178,11 +194,11 @@ test("resumable upload overrides a product-operation session for create, chunks,
       if (input.url.endsWith("/v1/uploads")) {
         uploadSequence += 1;
         if (uploadSequence === 2) cancelledUpload.cancelled = true;
-        input.success({ statusCode: 200, data: { uploadId: `upload-${uploadSequence}`, nextOffset: 0 } });
+        input.success({ statusCode: 200, data: { uploadId: `upload-${uploadSequence}`, nextOffset: 0 , chunkBytes: 5 * 1024 * 1024} });
       } else if (input.url.endsWith("/chunks")) {
         input.success({ statusCode: 200, data: { nextOffset: 4 } });
       } else if (input.url.endsWith("/complete")) {
-        input.success({ statusCode: 200, data: { assetId: "asset-1" } });
+        input.success({ statusCode: 200, data: { uploadId: `upload-${uploadSequence}`, assetId: "asset-1", state: "available" } });
       } else if (input.url.endsWith("/cancel")) {
         input.success({ statusCode: 200, data: { state: "cancelled" } });
       } else {
@@ -191,7 +207,7 @@ test("resumable upload overrides a product-operation session for create, chunks,
     },
   };
   const api = loadMiniCommonJs("../miniprogram/services/api.js", {
-    require: () => ({ requireSession: () => ({ accessToken: "a".repeat(20), purpose: "product_operation" }), clear() {} }),
+    require: () => stableSessionPort("product_operation"),
     wx: wxRuntime,
   });
   const sha256 = loadMiniCommonJs("../miniprogram/services/sha256.js", {});
@@ -452,6 +468,7 @@ test("generation job polling uses the same age-transformation purpose as the cre
   runInNewContext(readFileSync(new URL("../miniprogram/pages/job/index.js", import.meta.url), "utf8"), {
     Page: (definition) => { page = definition; },
     require: () => ({
+      requireSession: () => ({ actorId: "synthetic-job-owner", tenantId: "synthetic-tenant", accessToken: "synthetic-token" }),
       requestForPurpose: async (path, purpose, options) => {
         calls.push({ path, purpose, options });
         return { data: { commandState: "succeeded", state: "pending", reconciliationState: "clear" } };
@@ -485,8 +502,9 @@ test("WeChat payment calls wx.requestPayment but remains pending until the exact
   };
   let nativeRequest;
   const calls = [];
+  const installedSession = { actorId: "synthetic-consumer", tenantId: "synthetic-tenant", accessToken: "synthetic-payment-test-token" };
   const commerce = loadMiniCommonJs("../miniprogram/services/commerce.js", {
-    require: () => ({
+    require: name => name === "./session" ? { get: () => installedSession, requireSession: () => installedSession } : ({
       idempotencyKey: () => "wechat-pay-test-id-0001",
       requestForPurpose: async (path, purpose, options) => {
         assert.equal(purpose, "commerce");
@@ -516,8 +534,9 @@ test("WeChat payment rejects native cancellation and forged amount or terminal s
   const checkout = { checkoutId: "checkout-12345678" };
   const base = { schemaVersion: "ltm.wechat.payment-intent.v1", checkoutId: checkout.checkoutId, orderId: "order-12345678", amountMinor: 1299, currency: "CNY", expiresAt: new Date(Date.now() + 60_000).toISOString(), parameters: { timeStamp: Math.floor(Date.now() / 1000).toString(), nonceStr: "nonce-12345678", package: "prepay_id=prepay_12345678", signType: "RSA", paySign: "A".repeat(64) } };
   let nativeRequest; let nativeReadyResolve; const nativeReady = new Promise((resolve) => { nativeReadyResolve = resolve; });
+  const installedSession = { actorId: "synthetic-consumer", tenantId: "synthetic-tenant", accessToken: "synthetic-payment-test-token" };
   const commerce = loadMiniCommonJs("../miniprogram/services/commerce.js", {
-    require: () => ({ idempotencyKey: () => "wechat-pay-test-id-0001", requestForPurpose: async (path) => path === "/v1/wechat/payments" ? { data: base } : { data: { schemaVersion: "ltm.wechat.payment-projection.v1", checkoutId: base.checkoutId, orderId: base.orderId, amountMinor: 1, currency: "CNY", state: "paid", version: 2, updatedAt: new Date().toISOString(), providerTransactionReference: "provider-transaction-00001" } } }),
+    require: name => name === "./session" ? { get: () => installedSession, requireSession: () => installedSession } : ({ idempotencyKey: () => "wechat-pay-test-id-0001", requestForPurpose: async (path) => path === "/v1/wechat/payments" ? { data: base } : { data: { schemaVersion: "ltm.wechat.payment-projection.v1", checkoutId: base.checkoutId, orderId: base.orderId, amountMinor: 1, currency: "CNY", state: "paid", version: 2, updatedAt: new Date().toISOString(), providerTransactionReference: "provider-transaction-00001" } } }),
     wx: { requestPayment: (input) => { nativeRequest = input; nativeReadyResolve(); } }, setTimeout,
   });
   const payment = commerce.requestPayment(checkout); await nativeReady; nativeRequest.fail({ errMsg: "requestPayment:fail cancel" });
@@ -530,8 +549,14 @@ test("WeChat payment rejects native cancellation and forged amount or terminal s
 test("subscription messages authorize only native-accepted server-enrolled templates and customer service uses a short grant", async () => {
   const offer = { schemaVersion: "ltm.wechat.subscription-offer.v1", offerId: "offer-12345678", revision: 2, templateIds: ["template_identifier_000001", "template_identifier_000002"], expiresAt: new Date(Date.now() + 60_000).toISOString() };
   const calls = []; let subscribeRequest; let serviceRequest;
+  const application = { globalData: {} };
+  const messagingSession = loadMiniCommonJs("../miniprogram/services/session.js", {
+    getApp: () => application, wx: { removeStorageSync() {} },
+  });
+  messagingSession.set({ actorId: "synthetic-messaging-owner", tenantId: "synthetic-tenant", accessToken: "synthetic-messaging-owner-session",
+    expiresAt: new Date(Date.now() + 60_000).toISOString(), roles: ["consumer"], purpose: "age_transformation" });
   const messaging = loadMiniCommonJs("../miniprogram/services/messaging.js", {
-    require: () => ({
+    require: (name) => name === "./session" ? messagingSession : ({
       idempotencyKey: () => "messaging-test-id-000001",
       requestForPurpose: async (path, purpose, options) => {
         calls.push({ path, purpose, options });
@@ -686,7 +711,7 @@ function loadJobPage(request) {
   const timers = new Map();
   runInNewContext(readFileSync(new URL("../miniprogram/pages/job/index.js", import.meta.url), "utf8"), {
     Page: (definition) => { page = definition; },
-    require: () => ({ requestForPurpose: request }),
+    require: () => ({ requestForPurpose: request, requireSession: () => ({ actorId: "synthetic-job-owner", tenantId: "synthetic-tenant", accessToken: "synthetic-token" }) }),
     wx: { switchTab() {} },
     setTimeout: (callback) => { timers.set(++timerId, callback); return timerId; },
     clearTimeout: (id) => timers.delete(id),
@@ -855,6 +880,8 @@ function loadMiniCommonJs(relative, globals) {
     ArrayBuffer,
     Uint8Array,
     Uint32Array,
+    setTimeout,
+    clearTimeout,
     Promise,
     Object,
     Set,

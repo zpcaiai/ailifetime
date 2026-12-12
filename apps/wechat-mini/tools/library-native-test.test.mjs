@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { mkdtempSync,readFileSync,writeFileSync,unlinkSync,statSync,rmSync } from 'node:fs';
+import { mkdtempSync,readFileSync,writeFileSync,unlinkSync,statSync,rmSync,readdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { randomBytes,createHash } from 'node:crypto';
@@ -23,7 +23,7 @@ async function fixture(t,config={envVersion:'develop',nativeAlbumTestEnabled:tru
   const wx={env:{USER_DATA_PATH:directory},getRandomValues({success}){success({randomValues:Uint8Array.from(randomBytes(16)).buffer});},
     downloadFile(options){fetch(options.url,{headers:options.header}).then(async response=>{writeFileSync(options.filePath,Buffer.from(await response.arrayBuffer()));options.success({filePath:options.filePath,statusCode:response.status});}).catch(options.fail);},
     getImageInfo({src,success}){const png=readFileSync(src);success({width:png.readUInt32BE(16),height:png.readUInt32BE(20)});},
-    getFileSystemManager(){return{stat({path,success}){success({stats:statSync(path)});},readFile({filePath,position,length,success}){success({data:Uint8Array.from(readFileSync(filePath).subarray(position,position+length)).buffer});},unlink({filePath,success,fail}){try{unlinkSync(filePath);success();}catch(error){fail(error);}}};},navigateTo(){}};
+    getFileSystemManager(){return{readdirSync,stat({path,success}){success({stats:statSync(path)});},readFile({filePath,position,length,success}){success({data:Uint8Array.from(readFileSync(filePath).subarray(position,position+length)).buffer});},unlink({filePath,success,fail}){try{unlinkSync(filePath);success();}catch(error){fail(error);}}};},navigateTo(){}};
   const sha=load('../miniprogram/services/sha256.js',{});
   const media=load('../miniprogram/services/timeline-media.js',{wx,require:name=>name==='./api'?api:name==='./session'?session:name==='./sha256'?sha:{requireAuthorization:async()=>{}}});
   runInNewContext(readFileSync(new URL('../miniprogram/pages/library/index.js',import.meta.url),'utf8'),{Page:value=>page=value,

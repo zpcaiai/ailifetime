@@ -1,4 +1,5 @@
 const api = require("./api");
+const session = require("./session");
 
 const activeCheckouts = new Set();
 const intentsByOrder = new Map();
@@ -8,14 +9,25 @@ async function requestPayment(input, beforeNativePayment) {
   if (activeCheckouts.has(expected.checkoutId)) throw new Error("PAYMENT_ALREADY_IN_PROGRESS");
   activeCheckouts.add(expected.checkoutId);
   try {
+    const owner = session.requireSession(), identity = { actorId: owner.actorId, tenantId: owner.tenantId, accessToken: owner.accessToken };
+    const current = () => {
+      const now = session.get();
+      if (!now || now !== owner || now.actorId !== identity.actorId || now.tenantId !== identity.tenantId || now.accessToken !== identity.accessToken) throw new Error("PHOTO_ACCOUNT_CHANGED");
+    };
+    const key = await api.idempotencyKey("wechat-pay", { native: true });
+    current();
     const response = await api.requestForPurpose("/v1/wechat/payments", "commerce", {
       data: { checkoutId: expected.checkoutId },
-      headers: { "Idempotency-Key": api.idempotencyKey("wechat-pay") },
+      headers: { "Idempotency-Key": key },
     });
+    current();
     const intent = validatePaymentIntent(response && response.data, expected);
     if (beforeNativePayment) await beforeNativePayment(intent);
-    intentsByOrder.set(intent.orderId, intent);
+    current();
+    validatePaymentIntent(intent, expected);
+    intentsByOrder.set(intent.orderId, { intent, owner, ...identity });
     await nativePayment(intent.parameters);
+    current();
     return Object.freeze({
       state: "native_payment_accepted_pending_server_verification",
       checkoutId: intent.checkoutId,
@@ -28,8 +40,9 @@ async function requestPayment(input, beforeNativePayment) {
 
 async function projectPayment(orderIdValue) {
   const orderId = requireIdentifier(orderIdValue, "PAYMENT_ORDER_INVALID");
-  const expected = intentsByOrder.get(orderId);
-  if (!expected) throw new Error("PAYMENT_INTENT_NOT_IN_SESSION");
+  const record = intentsByOrder.get(orderId), owner = session.get();
+  if (!record || !owner || owner !== record.owner || owner.actorId !== record.actorId || owner.tenantId !== record.tenantId || owner.accessToken !== record.accessToken) throw new Error("PAYMENT_INTENT_NOT_IN_SESSION");
+  const expected = record.intent;
   const response = await api.requestForPurpose(`/v1/wechat/payments/${orderId}`, "commerce", { method: "GET" });
   return validateProjection(response && response.data, expected);
 }

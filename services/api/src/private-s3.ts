@@ -6,6 +6,14 @@ export interface PrivateS3Configuration {
   endpoint: string; region: string; bucket: string; accessKeyId: string; secretAccessKey: string;
   testLoopback?: true;
 }
+/** An empty versioning configuration and a later404 do not prove purge on
+ * branchable soft-delete storage. This fence is not approval of other providers. */
+export function assertPrivatePhotoObjectProvider(endpoint: URL): void {
+  const hostname = endpoint.hostname.endsWith(".") ? endpoint.hostname.slice(0, -1) : endpoint.hostname;
+  if (hostname === "neon.tech" || hostname.endsWith(".neon.tech")) {
+    throw new DomainError("CONFIGURATION_INVALID", "PHOTO_STORAGE_RETENTION_UNSUPPORTED");
+  }
+}
 /** Uses authenticated S3 calls only. Does not publish URLs, ACLs, or proxy provider URLs. */
 export class PrivateS3Images implements PrivateImageObjects {
   private readonly client: S3Client;
@@ -14,6 +22,7 @@ export class PrivateS3Images implements PrivateImageObjects {
     const url = new URL(config.endpoint);
     const test = config.testLoopback === true && process.env.APP_ENV === "test" && url.hostname === "127.0.0.1" && url.protocol === "http:";
     if ((!test && url.protocol !== "https:") || url.username || url.password || url.search || url.hash || url.pathname !== "/" || !/^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/.test(config.bucket) || !config.region || !config.accessKeyId || !config.secretAccessKey) throw new DomainError("CONFIGURATION_INVALID","private S3 configuration is invalid");
+    assertPrivatePhotoObjectProvider(url);
     const tos = /^tos-s3-[a-z0-9-]+\.volces\.com$/.test(url.hostname);
     // TOS S3 supports virtual hosts only. Dotted buckets trigger the SDK's
     // TLS/path-style fallback, which TOS cannot serve.

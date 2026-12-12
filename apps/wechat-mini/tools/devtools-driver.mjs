@@ -4,6 +4,14 @@ import { randomUUID } from "node:crypto";
 
 const observers = new WeakMap(), routeQueues = new WeakMap();
 
+class NativeDeadlineError extends Error {
+  constructor(operation, timeoutMs) {
+    super(`${operation} timed out after ${timeoutMs}ms`);
+    this.name = "NativeDeadlineError";
+    this.operation = operation;
+  }
+}
+
 export class NativeContextNotReadyError extends Error {
   constructor(report) {
     super(`NATIVE_CONTEXT_UNAVAILABLE at ${report.phase}: ${report.reason}; no native scenario was started`);
@@ -37,11 +45,20 @@ export async function verifyNativeContext(mini, options = {}) {
 
 export async function withDeadline(name, action, timeoutMs = 8000) {
   if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) throw new Error("INVALID_NATIVE_DEADLINE");
+  const deadline = performance.now() + timeoutMs;
+  const timeoutError = () => new NativeDeadlineError(name, timeoutMs);
+  const checkDeadline = () => { if (performance.now() >= deadline) throw timeoutError(); };
   let timer;
   try {
     return await Promise.race([
-      Promise.resolve().then(action),
-      new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(`${name} timed out after ${timeoutMs}ms`)), timeoutMs); }),
+      Promise.resolve().then(() => {
+        checkDeadline();
+        return action();
+      }).then(value => {
+        checkDeadline();
+        return value;
+      }),
+      new Promise((_, reject) => { timer = setTimeout(() => reject(timeoutError()), timeoutMs); }),
     ]);
   } finally { clearTimeout(timer); }
 }
@@ -51,7 +68,12 @@ export async function waitForState(name, observe, { timeoutMs = 8000, intervalMs
   return withDeadline(name, async () => {
     const end = performance.now() + timeoutMs;
     while (performance.now() < end) {
-      const value = await withDeadline(name, observe, Math.max(1, end - performance.now()));
+      const value = await withDeadline(name, observe, Math.max(1, end - performance.now())).catch(error => {
+        // The inner observer uses the remaining budget; report the public
+        // operation's configured deadline without replacing native failures.
+        if (error instanceof NativeDeadlineError && error.operation === name) throw new NativeDeadlineError(name, timeoutMs);
+        throw error;
+      });
       if (value) return value;
       await sleep(Math.min(intervalMs, Math.max(1, end - performance.now())));
     }
