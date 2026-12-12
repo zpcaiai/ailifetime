@@ -157,7 +157,6 @@ class ExportLabelingService:
             asset_digests=asset_digests,
             export_size=str(job_row["export_size"]),
             quality_tier=quality_tier,
-            qr_url=f"https://timecapsule.cn/s/{job_id}",
         )
 
         implicit_label = self._build_implicit_aigc_metadata(

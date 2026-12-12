@@ -169,6 +169,18 @@ class TestP08AndP09ExportPayments(unittest.TestCase):
         self.assertEqual(missing_work.exception.code, "EXPORT_WORK_NOT_FOUND")
         self.assertEqual(self._export_state(entitlement, order_id), (1, "PAID", 0))
 
+    def test_private_export_does_not_embed_a_link_without_a_share_grant(self) -> None:
+        job_id, entitlement, _ = self._paid_export_inputs("idem_export_private_no_share")
+        with patch.object(
+            self.renderer, "generate_qr_matrix", wraps=self.renderer.generate_qr_matrix
+        ) as encode:
+            result = self.exports.request_export(
+                actor_user_id=self.user.user_id, job_id=job_id, entitlement_id=entitlement
+            )
+        self.assertTrue(result["export_label_verified"])
+        encode.assert_not_called()
+        self.assertEqual(self.db.query_one("SELECT COUNT(*) FROM share_grant")[0], 0)
+
     def test_webp_transcode_contains_decodable_pixels_and_preserves_source_dimensions(self) -> None:
         job_id, entitlement, _ = self._paid_export_inputs("idem_export_webp_pixels", "9:16")
         image = self.exports.request_export(
