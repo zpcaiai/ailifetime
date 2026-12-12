@@ -26,6 +26,9 @@ function factoryFixture() {
   });
   for (const arguments_ of [
     ["init", "--initial-branch=main"],
+    ["config", "core.fsmonitor", "false"],
+    ["config", "maintenance.auto", "false"],
+    ["config", "gc.auto", "0"],
     ["config", "user.email", "factory-test@example.invalid"],
     ["config", "user.name", "Factory Test"],
     ["add", "."],
@@ -35,6 +38,10 @@ function factoryFixture() {
     assert.equal(result.status, 0, `git ${arguments_.join(" ")}: ${result.stderr}`);
   }
   return { repo, sandbox };
+}
+
+function removeFixture(fixture) {
+  rmSync(fixture.sandbox, { recursive: true, force: true, maxRetries: 3, retryDelay: 25 });
 }
 
 function addFixtureWorktree(fixture, branch, name) {
@@ -63,7 +70,7 @@ function orchestrationOk(repo, state, ...arguments_) {
 
 test("factory status keeps local workflow attestation separate from production certification", (testContext) => {
   const fixture = factoryFixture();
-  testContext.after(() => rmSync(fixture.sandbox, { recursive: true, force: true }));
+  testContext.after(() => removeFixture(fixture));
   const temporary = fixture.repo;
   const batches = JSON.parse(readFileSync(join(root, ".ai-life-time-machine/skill-package/manifests/batches.json"), "utf8"));
   const states = Object.fromEntries(batches.map((batch, index) => [batch.id, {
@@ -84,7 +91,7 @@ test("factory status keeps local workflow attestation separate from production c
 
 test("factory status fails closed when a manifest batch loses its executable mapping", (testContext) => {
   const fixture = factoryFixture();
-  testContext.after(() => rmSync(fixture.sandbox, { recursive: true, force: true }));
+  testContext.after(() => removeFixture(fixture));
   const temporary = fixture.repo;
   const target = join(temporary, "packages/capabilities/src/domains/launching-complete-commercial-product.ts");
   writeFileSync(target, readFileSync(target, "utf8").replace('defineCapability("B127"', 'defineCapability("B126"'));
@@ -93,7 +100,7 @@ test("factory status fails closed when a manifest batch loses its executable map
 
 test("canonical B50 orchestration provides owned leases, heartbeat, context, and explicit expiry recovery", (testContext) => {
   const fixture = factoryFixture();
-  testContext.after(() => rmSync(fixture.sandbox, { recursive: true, force: true }));
+  testContext.after(() => removeFixture(fixture));
   const temporary = fixture.repo;
   const state = join(temporary, "orchestration.json");
   orchestrationOk(temporary, state, "init");
@@ -134,7 +141,7 @@ test("canonical B50 orchestration provides owned leases, heartbeat, context, and
 
 test("canonical B50 orchestration rejects overlapping active path ownership", (testContext) => {
   const fixture = factoryFixture();
-  testContext.after(() => rmSync(fixture.sandbox, { recursive: true, force: true }));
+  testContext.after(() => removeFixture(fixture));
   const temporary = fixture.repo;
   const state = join(temporary, "orchestration.json");
   orchestrationOk(temporary, state, "init");
@@ -168,7 +175,7 @@ test("canonical orchestration cannot promote a local file to production certifie
 
 test("canonical completion verifier rejects prose-only traceability and empty entrypoints", (testContext) => {
   const fixture = factoryFixture();
-  testContext.after(() => rmSync(fixture.sandbox, { recursive: true, force: true }));
+  testContext.after(() => removeFixture(fixture));
   const temporary = fixture.repo;
   const report = join(temporary, "evidence/completion/B00.json");
   mkdirSync(join(temporary, "evidence/completion"), { recursive: true });
