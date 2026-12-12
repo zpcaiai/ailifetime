@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { createServer, type IncomingMessage } from "node:http";
 import test from "node:test";
+import { gzipSync } from "node:zlib";
 import {
   LifeTimeMachineApiError,
   LifeTimeMachineClient,
@@ -346,6 +347,46 @@ test("structured errors preserve the exact stable error envelope", async () => {
     assert.deepEqual(error.details, { participantId: "p-1" });
     return true;
   });
+});
+
+test("body size limits apply to decoded responses from a real gzip endpoint", async () => {
+  const ready = Buffer.from(JSON.stringify({ ready: true }));
+  const detailed = Buffer.from(JSON.stringify({ ready: true, detail: "x".repeat(160) }));
+  const encodedReady = gzipSync(ready);
+  const encodedDetailed = gzipSync(detailed);
+  assert.ok(encodedReady.length > ready.length);
+  assert.ok(encodedDetailed.length < detailed.length);
+
+  const responses = [encodedReady, encodedDetailed];
+  const server = createServer((_request, response) => {
+    const body = responses.shift();
+    assert.ok(body);
+    response.writeHead(200, {
+      "Content-Type": "application/json",
+      "Content-Encoding": "gzip",
+      "Content-Length": body.length,
+    });
+    response.end(body);
+  });
+  const baseUrl = await listen(server);
+  try {
+    const readiness = new LifeTimeMachineClient({
+      baseUrl, session, maxRetries: 0, maxResponseBytes: ready.length,
+    });
+    assert.deepEqual(await readiness.health(), { ready: true });
+
+    const detailedReadiness = new LifeTimeMachineClient({
+      baseUrl, session, maxRetries: 0, maxResponseBytes: encodedDetailed.length,
+    });
+    await assert.rejects(
+      detailedReadiness.health(),
+      (error: unknown) => error instanceof LifeTimeMachineApiError &&
+        error.code === "INVALID_RESPONSE" && error.message.includes("maxResponseBytes"),
+    );
+    assert.equal(responses.length, 0);
+  } finally {
+    await close(server);
+  }
 });
 
 test("429 Retry-After is capped and retries preserve the idempotency key", async () => {
