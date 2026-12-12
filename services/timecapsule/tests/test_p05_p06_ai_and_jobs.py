@@ -434,6 +434,51 @@ class TestP05AndP06AIAndJobs(unittest.TestCase):
         self.assertEqual(self.db.query_one("SELECT COUNT(*) FROM generation_job")[0], 1)
         self.assertEqual(self.db.query_one("SELECT COUNT(*) FROM transactional_outbox")[0], 1)
 
+    def test_parallel_jobs_reserve_budget_and_unused_cancellation_releases_it(self) -> None:
+        self.router.daily_global_budget_fen = 35
+        keys = ("idem_parallel_budget_one", "idem_parallel_budget_two")
+        submissions = self._queue_in_parallel(keys)
+        failures = [future.exception() for future in submissions if future.exception() is not None]
+        self.assertEqual(len(failures), 1)
+        self.assertIsInstance(failures[0], TimeCapsuleError)
+        self.assertEqual(failures[0].code, "GLOBAL_BUDGET_CAP_EXCEEDED")
+        accepted = next(future.result()[0] for future in submissions if future.exception() is None)
+        self.assertEqual(self.db.query_one("SELECT COUNT(*) FROM generation_job")[0], 1)
+        self.assertEqual(self.db.query_one("SELECT COUNT(*) FROM ai_provider_execution")[0], 0)
+        self.jobs.request_cancel(actor_user_id=self.user.user_id, job_id=accepted["id"])
+        blocked_key = next(key for key, future in zip(keys, submissions) if future.exception() is not None)
+        replacement, _ = self.jobs.create_job(
+            actor_user_id=self.user.user_id, idempotency_key=blocked_key, consent_id=self.consent["id"],
+            render_request=self._base_render_request(blocked_key),
+        )
+        self.assertEqual(replacement["status"], "QUEUED")
+
+    def test_fallback_cannot_exceed_remaining_global_budget(self) -> None:
+        self.router.daily_global_budget_fen = 35
+        key = "idem_fallback_over_budget"
+        job, _ = self.jobs.create_job(
+            actor_user_id=self.user.user_id, idempotency_key=key, consent_id=self.consent["id"],
+            render_request=self._base_render_request(key),
+        )
+        self.router.inject_fault("seedream_cn_primary", "503")
+        with self.assertRaises(TimeCapsuleError) as blocked:
+            self.jobs.process_job_step(job["id"])
+        self.assertEqual(blocked.exception.code, "GLOBAL_BUDGET_CAP_EXCEEDED")
+        self.assertIsNone(self.router.poll(f"pjk_{job['id']}"))
+        state = self.jobs.get_job(actor_user_id=self.user.user_id, job_id=job["id"])
+        self.assertEqual(state["status"], "FAILED")
+
+        self.router.daily_global_budget_fen = 42
+        next_key = "idem_fallback_budget_available"
+        following, _ = self.jobs.create_job(
+            actor_user_id=self.user.user_id, idempotency_key=next_key, consent_id=self.consent["id"],
+            render_request=self._base_render_request(next_key),
+        )
+        self.assertEqual(self.jobs.process_job_step(following["id"])["status"], "READY")
+        receipt = self.router.poll(f"pjk_{following['id']}")
+        self.assertEqual((receipt["provider_id"], receipt["quoted_cost_fen"], receipt["actual_cost_fen"]),
+                         ("wanxiang_cn_fallback", 35, 42))
+
     def test_parallel_workers_resume_a_single_provider_attempt(self) -> None:
         key = "idem_parallel_worker_resume"
         job, _ = self.jobs.create_job(

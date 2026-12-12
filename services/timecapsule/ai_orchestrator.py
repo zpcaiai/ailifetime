@@ -171,15 +171,26 @@ class AIProviderRouter:
                 f"User {user_id} reached daily generation quota ({self.daily_user_job_limit})",
                 429,
             )
+        self._require_available_budget(submission_day, required_cost_fen)
+
+    def _require_available_budget(
+        self, submission_day: str, required_cost_fen: int, *, replacing_job_id: str | None = None
+    ) -> None:
         spend_row = self.db.query_one(
             """
-            SELECT COALESCE(SUM(MAX(job.actual_cost_fen, COALESCE(execution.actual_cost_fen, 0))), 0) AS total_fen
+            SELECT COALESCE(SUM(MAX(
+                job.actual_cost_fen,
+                COALESCE(execution.actual_cost_fen, 0),
+                CASE WHEN job.state IN ('READY', 'FAILED', 'CANCELLED', 'EXPIRED')
+                     THEN 0 ELSE job.quoted_cost_fen END
+            )), 0) AS total_fen
             FROM generation_job AS job
             LEFT JOIN ai_provider_execution AS execution
               ON execution.provider_job_key = 'pjk_' || job.id AND execution.job_id = job.id
             WHERE substr(job.created_at, 1, 10) = ?
+              AND job.id IS NOT ?
             """,
-            (submission_day,),
+            (submission_day, replacing_job_id),
         )
         current_spend = int(spend_row["total_fen"]) if spend_row else 0
         if current_spend + required_cost_fen > self.daily_global_budget_fen:
@@ -292,6 +303,11 @@ class AIProviderRouter:
 
             seed_digest = sha256_hex(f"{pid}:{meta.model_version}:{job_id}:{input_digest}")
             with self.db.transaction() as conn:
+                job = conn.execute("SELECT created_at FROM generation_job WHERE id = ?", (job_id,)).fetchone()
+                if job is not None:
+                    self._require_available_budget(
+                        str(job["created_at"])[:10], meta.unit_cost_fen, replacing_job_id=job_id,
+                    )
                 conn.execute(
                     "UPDATE ai_provider_health SET consecutive_failures = 0, circuit_open = 0 WHERE provider_id = ?",
                     (pid,),
