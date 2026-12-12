@@ -195,10 +195,13 @@ class TimeCapsuleApplication:
                 return status_code, res
 
             if method == "POST" and path == "/v1/uploads/intents":
+                size_bytes = payload.get("size_bytes")
+                if not isinstance(size_bytes, int) or isinstance(size_bytes, bool):
+                    raise TimeCapsuleError("INVALID_UPLOAD_SIZE", "size_bytes must be an integer", 400)
                 res = self.vault.create_upload_intent(
                     actor_user_id=session.user_id,
                     declared_media_type=str(payload.get("media_type", "")),
-                    declared_size_bytes=int(payload.get("size_bytes", 0)),
+                    declared_size_bytes=size_bytes,
                     declared_sha256=str(payload.get("sha256", "")),
                     client_supplied_storage_key=payload.get("storage_key"),
                 )
@@ -207,7 +210,13 @@ class TimeCapsuleApplication:
 
             if method == "PUT" and path.startswith("/v1/uploads/"):
                 asset_id = path.split("/v1/uploads/", 1)[1]
-                raw_bytes = base64.b64decode(str(payload.get("content_base64", "")))
+                encoded = payload.get("content_base64")
+                if not isinstance(encoded, str) or not encoded:
+                    raise TimeCapsuleError("INVALID_UPLOAD_CONTENT", "content_base64 must contain Base64 data", 400)
+                try:
+                    raw_bytes = base64.b64decode(encoded, validate=True)
+                except ValueError as exc:
+                    raise TimeCapsuleError("INVALID_UPLOAD_CONTENT", "content_base64 must contain Base64 data", 400) from exc
                 res = self.vault.upload_and_sanitize(
                     actor_user_id=session.user_id,
                     asset_id=asset_id,

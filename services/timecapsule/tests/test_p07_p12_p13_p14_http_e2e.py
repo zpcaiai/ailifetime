@@ -117,6 +117,34 @@ class TestP07P12P13P14HttpE2E(unittest.TestCase):
         self.assertEqual(status, 201)
         self.assertTrue(session["token"])
 
+    def test_invalid_upload_fields_return_400_and_keep_the_intent_retryable(self) -> None:
+        status, session = self._http("POST", "/v1/sessions", {"wechat_code": "wx_upload_input_fixture"})
+        self.assertEqual(status, 201)
+        token = session["token"]
+        raw_png = build_test_png(24, 24)
+        metadata = {"media_type": "image/png", "size_bytes": len(raw_png), "sha256": sha256_hex(raw_png)}
+        for invalid_size in ("unknown", None, True, 12.5):
+            with self.subTest(size=invalid_size):
+                status, result = self._http(
+                    "POST", "/v1/uploads/intents", {**metadata, "size_bytes": invalid_size}, token=token
+                )
+                self.assertEqual((status, result.get("code")), (400, "INVALID_UPLOAD_SIZE"))
+        with self.subTest(phase="intents"):
+            self.assertEqual(self.app.db.query_one("SELECT COUNT(*) FROM media_asset")[0], 0)
+
+        status, intent = self._http("POST", "/v1/uploads/intents", metadata, token=token)
+        self.assertEqual(status, 201)
+        path = f"/v1/uploads/{intent['asset_id']}"
+        for invalid_content in ("abc", None, 123, ""):
+            with self.subTest(content=invalid_content):
+                status, result = self._http("PUT", path, {"content_base64": invalid_content}, token=token)
+                self.assertEqual((status, result.get("code")), (400, "INVALID_UPLOAD_CONTENT"))
+
+        status, uploaded = self._http(
+            "PUT", path, {"content_base64": base64.b64encode(raw_png).decode("ascii")}, token=token
+        )
+        self.assertEqual((status, uploaded["state"]), (200, "READY"))
+
     def test_full_http_openapi_e2e_miniapp_h5_album_and_slo(self) -> None:
         # 1. Login session via POST /v1/sessions
         st, session = self._http("POST", "/v1/sessions", {"wechat_code": "wx_e2e_user_001"})
