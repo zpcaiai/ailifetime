@@ -203,6 +203,25 @@ class TestP05AndP06AIAndJobs(unittest.TestCase):
         self.assertEqual(after_revoke["status"], "CANCELLED")
         self.assertEqual(after_revoke["error_code"], "CONSENT_REVOKED_ABORT")
 
+    def test_generation_scanner_leaves_privacy_events_pending(self) -> None:
+        other_user = self.identity.login_or_refresh_session(wechat_code="wx_other_outbox_owner")
+        deletion = self.identity.request_deletion(actor_user_id=other_user.user_id)
+        self.assertEqual(deletion["state"], "COMPLETED")
+        key = "idem_outbox_owner_filter"
+        job, _ = self.jobs.create_job(
+            actor_user_id=self.user.user_id, idempotency_key=key,
+            consent_id=self.consent["id"], render_request=self._base_render_request(key),
+        )
+
+        report = self.jobs.run_outbox_scanner()
+        self.assertEqual(report["processed_job_ids"], [job["id"]])
+        self.assertEqual(report["dispatched_count"], 1)
+        pending = self.db.query_all(
+            "SELECT event_type FROM transactional_outbox WHERE dispatched_at IS NULL",
+        )
+        self.assertEqual([row["event_type"] for row in pending], ["PRIVACY_DELETION_COMPLETED"])
+        self.assertEqual(self.jobs.run_outbox_scanner()["dispatched_count"], 0)
+
     def test_outbox_recovers_disconnect_without_blocking_the_next_job(self) -> None:
         queued_at = datetime(2026, 1, 1, tzinfo=timezone.utc)
         recovering, following = [

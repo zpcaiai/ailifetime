@@ -760,29 +760,28 @@ class GenerationJobService:
         """
         now_str = utc_now_iso(now)
         pending = self.db.query_all(
-            "SELECT event_id, event_type, aggregate_id FROM transactional_outbox WHERE dispatched_at IS NULL ORDER BY created_at ASC"
+            "SELECT event_id, aggregate_id FROM transactional_outbox "
+            "WHERE event_type = 'GENERATION_JOB_QUEUED' AND dispatched_at IS NULL ORDER BY created_at ASC"
         )
         dispatched_ids: list[str] = []
         processed_jobs: list[str] = []
 
         for ev in pending:
             ev_id = str(ev["event_id"])
-            ev_type = str(ev["event_type"])
             agg_id = str(ev["aggregate_id"])
-            if ev_type == "GENERATION_JOB_QUEUED":
-                job_row = self.db.query_one("SELECT state FROM generation_job WHERE id = ?", (agg_id,))
-                if job_row and job_row["state"] in ("QUEUED", "RUNNING", "RENDERING"):
-                    try:
-                        self.process_job_step(agg_id, now=now)
-                    except TimeCapsuleError as exc:
-                        outcome = self.db.query_one(
-                            "SELECT state, error_code FROM generation_job WHERE id = ?", (agg_id,)
-                        )
-                        if outcome and outcome["state"] == "RUNNING" and exc.details.get("retryable"):
-                            continue
-                        if not (outcome and outcome["state"] == "FAILED" and outcome["error_code"] == exc.code):
-                            raise
-                    processed_jobs.append(agg_id)
+            job_row = self.db.query_one("SELECT state FROM generation_job WHERE id = ?", (agg_id,))
+            if job_row and job_row["state"] in ("QUEUED", "RUNNING", "RENDERING"):
+                try:
+                    self.process_job_step(agg_id, now=now)
+                except TimeCapsuleError as exc:
+                    outcome = self.db.query_one(
+                        "SELECT state, error_code FROM generation_job WHERE id = ?", (agg_id,)
+                    )
+                    if outcome and outcome["state"] == "RUNNING" and exc.details.get("retryable"):
+                        continue
+                    if not (outcome and outcome["state"] == "FAILED" and outcome["error_code"] == exc.code):
+                        raise
+                processed_jobs.append(agg_id)
             with self.db.transaction() as conn:
                 cursor = conn.execute(
                     "UPDATE transactional_outbox SET dispatched_at = ? WHERE event_id = ? AND dispatched_at IS NULL",
