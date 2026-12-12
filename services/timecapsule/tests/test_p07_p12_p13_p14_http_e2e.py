@@ -16,7 +16,7 @@ import json
 import sqlite3
 import threading
 import unittest
-from contextlib import closing
+from contextlib import closing, contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
@@ -96,6 +96,19 @@ class TestP07P12P13P14HttpE2E(unittest.TestCase):
         except HTTPError as err:
             with err:
                 return err.code, json.loads(err.read().decode("utf-8"))
+
+    @contextmanager
+    def _fail_album_insert(self):
+        with self.app.db.transaction() as conn:
+            conn.execute(
+                "CREATE TRIGGER fail_album_insert BEFORE INSERT ON memorial_album_job "
+                "BEGIN SELECT RAISE(ABORT, 'fixture album insert failed'); END"
+            )
+        try:
+            yield
+        finally:
+            with self.app.db.transaction() as conn:
+                conn.execute("DROP TRIGGER fail_album_insert")
 
     def test_invalid_json_request_has_a_structured_error_and_server_recovers(self) -> None:
         for data in (b"{", b"[]", b"null", bytes([255])):
@@ -289,21 +302,13 @@ class TestP07P12P13P14HttpE2E(unittest.TestCase):
             self.assertEqual(self.app.db.query_one(uses_query, (entitlement_id,))[0], initial_uses)
             self.assertEqual(self.app.db.query_one(state_query, (order["id"],))[0], "PAID")
 
-        with self.app.db.transaction() as conn:
-            conn.execute(
-                "CREATE TRIGGER fail_album_insert BEFORE INSERT ON memorial_album_job "
-                "BEGIN SELECT RAISE(ABORT, 'fixture album insert failed'); END"
-            )
-        try:
+        with self._fail_album_insert():
             with self.subTest(album_failure="insert error"):
                 with self.assertRaisesRegex(sqlite3.IntegrityError, "fixture album insert failed"):
                     self.app.albums.create_and_compose_album_video(actor_user_id=session["user_id"], **album_input)
                 self.assertEqual(self.app.db.query_one(uses_query, (entitlement_id,))[0], initial_uses)
                 self.assertEqual(self.app.db.query_one(state_query, (order["id"],))[0], "PAID")
                 self.assertEqual(self.app.db.query_one("SELECT COUNT(*) FROM memorial_album_job")[0], 0)
-        finally:
-            with self.app.db.transaction() as conn:
-                conn.execute("DROP TRIGGER fail_album_insert")
 
         # 7. Export HD card with mandatory GB-45438 AI labeling via POST /v1/exports
         st, exp = self._http(
@@ -396,6 +401,16 @@ class TestP07P12P13P14HttpE2E(unittest.TestCase):
                 user_pseudonym="13812345678",  # Raw phone number must be blocked!
             )
         self.assertEqual(ctx_pii.exception.code, "TELEMETRY_PII_LEAK_BLOCKED")
+
+        with self._fail_album_insert():
+            st, failure = self._http(
+                "POST", "/v1/albums", album_input, token=token, headers={"X-Request-Id": "album-storage-fixture"}
+            )
+            self.assertEqual((st, failure["code"]), (500, "ALBUM_STORAGE_FAILED"))
+            self.assertEqual(failure["request_id"], "album-storage-fixture")
+            self.assertNotIn("fixture album insert failed", failure["message"])
+            self.assertEqual(self.app.db.query_one(uses_query, (entitlement_id,))[0], initial_uses - 2)
+            self.assertEqual(self.app.db.query_one("SELECT COUNT(*) FROM memorial_album_job")[0], 1)
 
         # 11. Request verifiable deletion via POST /v1/privacy/deletion-requests
         st_del, del_receipt = self._http("POST", "/v1/privacy/deletion-requests", {}, token=token)

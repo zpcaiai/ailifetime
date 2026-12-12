@@ -10,6 +10,7 @@ import base64
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
+import sqlite3
 import time
 from typing import Any
 from urllib.parse import parse_qs, urlparse
@@ -325,12 +326,15 @@ class TimeCapsuleApplication:
                 return status_code, res
 
             if method == "POST" and path == "/v1/albums":
-                res = self.albums.create_and_compose_album_video(
-                    actor_user_id=session.user_id,
-                    entitlement_id=str(payload["entitlement_id"]),
-                    work_ids=payload["work_ids"],
-                    subtitles=payload["subtitles"],
-                )
+                try:
+                    res = self.albums.create_and_compose_album_video(
+                        actor_user_id=session.user_id,
+                        entitlement_id=str(payload["entitlement_id"]),
+                        work_ids=payload["work_ids"],
+                        subtitles=payload["subtitles"],
+                    )
+                except sqlite3.Error as exc:
+                    raise TimeCapsuleError("ALBUM_STORAGE_FAILED", "Could not save the album manifest", 500) from exc
                 status_code = 202
                 return status_code, res
 
