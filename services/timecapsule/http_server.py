@@ -45,6 +45,13 @@ class TimeCapsuleApplication:
 
     def __init__(self, db_path: str | Path = ":memory:", spec_root: Path = SPEC_ROOT) -> None:
         self.db = TimeCapsuleDatabase(db_path)
+        try:
+            self._initialize_services(spec_root)
+        except BaseException:
+            self.db.close()
+            raise
+
+    def _initialize_services(self, spec_root: Path) -> None:
         self.validator = SpecContractValidator(spec_root)
         self.identity = IdentityConsentService(self.db, self.validator)
         self.catalog = CatalogService(self.db, self.validator, spec_root)
@@ -378,9 +385,24 @@ def create_http_server(
 
     class Handler(BaseHTTPRequestHandler):
         def _dispatch(self, method: str) -> None:
-            content_len = int(self.headers.get("Content-Length", "0"))
-            raw_body = self.rfile.read(content_len) if content_len > 0 else b""
-            parsed_body = json.loads(raw_body.decode("utf-8")) if raw_body else None
+            try:
+                content_len = int(self.headers.get("Content-Length", "0"))
+                if content_len < 0:
+                    raise ValueError("Negative content length")
+                parsed_body = None
+                if content_len > 0:
+                    raw_body = self.rfile.read(content_len)
+                    if len(raw_body) != content_len:
+                        raise ValueError("Incomplete request body")
+                    parsed_body = json.loads(raw_body.decode("utf-8"))
+                    if not isinstance(parsed_body, dict):
+                        raise ValueError("Expected a JSON object")
+            except ValueError:
+                request_id = self.headers.get("X-Request-Id") or f"req_{uuid.uuid4().hex[:12]}"
+                error = TimeCapsuleError("INVALID_REQUEST_BODY", "Request body must be a valid UTF-8 JSON object.")
+                self._write_json(error.status_code, error.to_dict(request_id=request_id))
+                return
+
             hdrs = {k: v for k, v in self.headers.items()}
             status, payload = app.handle_request(
                 method=method,
@@ -388,6 +410,9 @@ def create_http_server(
                 headers=hdrs,
                 body=parsed_body,
             )
+            self._write_json(status, payload)
+
+        def _write_json(self, status: int, payload: dict[str, Any]) -> None:
             encoded = json.dumps(payload, ensure_ascii=False).encode("utf-8")
             self.send_response(status)
             self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -395,13 +420,13 @@ def create_http_server(
             self.end_headers()
             self.wfile.write(encoded)
 
-        def do_GET(self) -> None:  # noqa: N802
+        def do_GET(self) -> None:
             self._dispatch("GET")
 
-        def do_POST(self) -> None:  # noqa: N802
+        def do_POST(self) -> None:
             self._dispatch("POST")
 
-        def do_PUT(self) -> None:  # noqa: N802
+        def do_PUT(self) -> None:
             self._dispatch("PUT")
 
         def log_message(self, fmt: str, *args: Any) -> None:

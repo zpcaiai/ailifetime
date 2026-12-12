@@ -1199,9 +1199,16 @@ class WorldLandmarkCompositorEngine:
 
     def __init__(self, db_path: str = ":memory:") -> None:
         self._conn = sqlite3.connect(db_path, isolation_level=None, check_same_thread=False)
-        self._conn.row_factory = sqlite3.Row
-        self._init_schema()
-        self._seed_50_landmarks()
+        try:
+            self._conn.row_factory = sqlite3.Row
+            self._init_schema()
+            self._seed_50_landmarks()
+        except BaseException:
+            self._conn.close()
+            raise
+
+    def close(self) -> None:
+        self._conn.close()
 
     def _init_schema(self) -> None:
         self._conn.execute("BEGIN IMMEDIATE")

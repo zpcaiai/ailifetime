@@ -22,7 +22,7 @@ import hmac
 import json
 import sqlite3
 import sys
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -35,12 +35,12 @@ for _extra_dir in (REPO_ROOT_DIR, MEDIA_WORKER_DIR):
     if str(_extra_dir) not in sys.path:
         sys.path.insert(0, str(_extra_dir))
 
-from photobook_layout_engine import (  # noqa: E402
+from photobook_layout_engine import (
     PhotobookEngineError,
     PhotobookLayoutEngine,
     PhotobookLayoutManifest,
 )
-from portrait_template_engine import (  # noqa: E402
+from portrait_template_engine import (
     CompositionDraftRecord,
     CuratedGalleryRunRecord,
     CuratedGallerySelectionRecord,
@@ -50,14 +50,14 @@ from portrait_template_engine import (  # noqa: E402
     TemplateEngineError,
     TimelineGenerationPlan,
 )
-from world_landmark_engine import (  # noqa: E402
+from world_landmark_engine import (
     LandmarkEngineError,
     LandmarkSynthesisRunRecord,
     WorldLandmarkCompositorEngine,
     WorldLandmarkPhotoSpec,
 )
-from services.timecapsule.db_and_identity import TimeCapsuleError  # noqa: E402
-from services.timecapsule.http_server import TimeCapsuleApplication  # noqa: E402
+from services.timecapsule.db_and_identity import TimeCapsuleError
+from services.timecapsule.http_server import TimeCapsuleApplication
 
 
 AI_WATERMARK_BADGE = "AI生成·艺术示意非真实预测"
@@ -136,13 +136,22 @@ class XhsControlPlaneService:
         self._actor_pepper = actor_pepper.encode("utf-8")
         self._xhs_webhook_secret = xhs_webhook_secret.encode("utf-8")
         self._payment_lock = Lock()
-        self._conn = sqlite3.connect(db_path, isolation_level=None, check_same_thread=False)
-        self._conn.row_factory = sqlite3.Row
-        self._init_schema()
-        self._template_engine = PortraitTemplateEngine(db_path=db_path)
-        self._photobook_engine = PhotobookLayoutEngine(conn=self._conn)
-        self._landmark_engine = WorldLandmarkCompositorEngine(db_path=db_path)
-        self._timecapsule_app = TimeCapsuleApplication(db_path=db_path)
+        with ExitStack() as resources:
+            self._conn = sqlite3.connect(db_path, isolation_level=None, check_same_thread=False)
+            resources.callback(self._conn.close)
+            self._conn.row_factory = sqlite3.Row
+            self._init_schema()
+            self._template_engine = PortraitTemplateEngine(db_path=db_path)
+            resources.callback(self._template_engine.close)
+            self._photobook_engine = PhotobookLayoutEngine(conn=self._conn)
+            self._landmark_engine = WorldLandmarkCompositorEngine(db_path=db_path)
+            resources.callback(self._landmark_engine.close)
+            self._timecapsule_app = TimeCapsuleApplication(db_path=db_path)
+            resources.callback(self._timecapsule_app.close)
+            self._resources = resources.pop_all()
+
+    def close(self) -> None:
+        self._resources.close()
 
     def _init_schema(self) -> None:
         self._conn.execute("BEGIN IMMEDIATE")

@@ -1,26 +1,121 @@
 from __future__ import annotations
 
+import sqlite3
 import sys
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Barrier
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from xhs_service import (  # noqa: E402
+from xhs_service import (
     AI_WATERMARK_BADGE,
     ControlPlaneError,
+    PortraitTemplateEngine,
     ShareGrantRecord,
+    WorldLandmarkCompositorEngine,
     XhsControlPlaneService,
 )
+
+
+class MediaCatalogConnectionTests(unittest.TestCase):
+    def test_catalog_connection_can_be_explicitly_closed(self) -> None:
+        for engine_type, method in (
+            (PortraitTemplateEngine, "list_templates"),
+            (WorldLandmarkCompositorEngine, "list_landmarks"),
+        ):
+            with self.subTest(engine=engine_type.__name__):
+                engine = engine_type()
+                self.addCleanup(engine._conn.close)
+                self.assertTrue(getattr(engine, method)())
+                engine.close()
+                with self.assertRaises(sqlite3.ProgrammingError):
+                    getattr(engine, method)()
+
+    def test_catalog_connection_is_closed_when_initialization_fails(self) -> None:
+        connect = sqlite3.connect
+        for engine_type, table in (
+            (PortraitTemplateEngine, "portrait_templates"),
+            (WorldLandmarkCompositorEngine, "world_landmark_templates"),
+        ):
+            with self.subTest(engine=engine_type.__name__), TemporaryDirectory() as directory:
+                db = str(Path(directory) / "incompatible.sqlite")
+                with closing(connect(db)) as schema:
+                    schema.execute(f"CREATE TABLE {table} (unrelated_column TEXT)")
+                connections = []
+
+                def observe_connection(*args, **kwargs):
+                    connection = connect(*args, **kwargs)
+                    connections.append(connection)
+                    self.addCleanup(connection.close)
+                    return connection
+
+                with patch.object(sqlite3, "connect", side_effect=observe_connection):
+                    with self.assertRaises(sqlite3.OperationalError):
+                        engine_type(db_path=db)
+                self.assertEqual(len(connections), 1)
+                with self.assertRaises(sqlite3.ProgrammingError):
+                    connections[0].execute("SELECT 1")
+
+    def test_control_plane_connection_close_releases_all_databases(self) -> None:
+        connect = sqlite3.connect
+        connections = []
+
+        def observe_connection(*args, **kwargs):
+            connection = connect(*args, **kwargs)
+            connections.append(connection)
+            self.addCleanup(connection.close)
+            return connection
+
+        with TemporaryDirectory() as directory:
+            db = str(Path(directory) / "reopen.sqlite")
+            with patch.object(sqlite3, "connect", side_effect=observe_connection):
+                service = XhsControlPlaneService(db_path=db)
+            terms = {"order_id": "order_close", "checkout_id": "checkout_close", "amount_minor": 9900}
+            service.register_server_priced_order(**terms)
+            self.assertEqual(len(connections), 4)
+            service.close()
+            service.close()
+            for connection in connections:
+                with self.assertRaises(sqlite3.ProgrammingError):
+                    connection.execute("SELECT 1")
+            with closing(connect(db)) as reopened:
+                self.assertEqual(reopened.execute("SELECT order_id, amount_minor FROM cp_orders").fetchall(), [
+                    ("order_close", 9900),
+                ])
+
+    def test_control_plane_connection_is_closed_after_partial_startup(self) -> None:
+        connect = sqlite3.connect
+        connections = []
+
+        def observe_connection(*args, **kwargs):
+            connection = connect(*args, **kwargs)
+            connections.append(connection)
+            self.addCleanup(connection.close)
+            return connection
+
+        with TemporaryDirectory() as directory:
+            db = str(Path(directory) / "incompatible-landmarks.sqlite")
+            with closing(connect(db)) as schema:
+                schema.execute("CREATE TABLE world_landmark_templates (unrelated_column TEXT)")
+            with patch.object(sqlite3, "connect", side_effect=observe_connection):
+                with self.assertRaises(sqlite3.OperationalError):
+                    XhsControlPlaneService(db_path=db)
+            self.assertEqual(len(connections), 3)
+            for connection in connections:
+                with self.assertRaises(sqlite3.ProgrammingError):
+                    connection.execute("SELECT 1")
 
 
 class XhsControlPlaneTests(unittest.TestCase):
     def setUp(self) -> None:
         self.svc = XhsControlPlaneService()
+        self.addCleanup(self.svc.close)
         self.now = datetime(2026, 11, 6, 12, 0, 0, tzinfo=timezone.utc)
 
     def test_b70_r01_xhs_session_exchange_pseudonymizes_actor_and_isolates_review_account(self) -> None:
@@ -109,10 +204,10 @@ class XhsControlPlaneTests(unittest.TestCase):
         self.assertEqual(ctx.exception.code, "AMOUNT_MISMATCH")
 
     def test_payment_retries_and_out_of_order_events_preserve_the_durable_ledger(self) -> None:
-        with TemporaryDirectory() as directory:
+        with TemporaryDirectory() as directory, ExitStack() as resources:
             db_path = str(Path(directory) / "orders.sqlite")
-            first = XhsControlPlaneService(db_path=db_path)
-            second = XhsControlPlaneService(db_path=db_path)
+            first = resources.enter_context(closing(XhsControlPlaneService(db_path=db_path)))
+            second = resources.enter_context(closing(XhsControlPlaneService(db_path=db_path)))
             terms = {"order_id": "ord_xhs_replay", "checkout_id": "chk_xhs_replay", "amount_minor": 9900}
             first.register_server_priced_order(**terms)
 

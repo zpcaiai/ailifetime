@@ -13,14 +13,52 @@ from __future__ import annotations
 
 import base64
 import json
+import sqlite3
 import threading
 import unittest
+from contextlib import closing
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
-from services.timecapsule.db_and_identity import TimeCapsuleError, sha256_hex
+from services.timecapsule.db_and_identity import TimeCapsuleDatabase, TimeCapsuleError, sha256_hex
 from services.timecapsule.http_server import TimeCapsuleApplication, create_http_server
 from services.timecapsule.tests.test_p02_p03_catalog_media import build_test_png
+
+
+class TestTimeCapsuleStartupCleanup(unittest.TestCase):
+    def test_startup_failure_closes_the_opened_sqlite_connection(self) -> None:
+        connect = sqlite3.connect
+        connections = []
+
+        def observe_connection(*args, **kwargs):
+            connection = connect(*args, **kwargs)
+            connections.append(connection)
+            self.addCleanup(connection.close)
+            return connection
+
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            db = root / "incompatible.sqlite"
+            with closing(connect(db)) as schema:
+                schema.execute("CREATE TABLE media_asset (unrelated_column TEXT)")
+            with patch.object(sqlite3, "connect", side_effect=observe_connection):
+                with self.assertRaises(sqlite3.OperationalError):
+                    TimeCapsuleDatabase(db)
+
+            schemas = root / "contracts" / "schemas"
+            schemas.mkdir(parents=True)
+            (schemas / "invalid.schema.json").write_text("{", encoding="utf-8")
+            with patch.object(sqlite3, "connect", side_effect=observe_connection):
+                with self.assertRaises(json.JSONDecodeError):
+                    TimeCapsuleApplication(db_path=root / "valid.sqlite", spec_root=root)
+
+            self.assertEqual(len(connections), 2)
+            for connection in connections:
+                with self.subTest(connection=connection), self.assertRaises(sqlite3.ProgrammingError):
+                    connection.execute("SELECT 1")
 
 
 class TestP07P12P13P14HttpE2E(unittest.TestCase):
@@ -56,7 +94,28 @@ class TestP07P12P13P14HttpE2E(unittest.TestCase):
             with urlopen(req, timeout=5) as resp:
                 return resp.status, json.loads(resp.read().decode("utf-8"))
         except HTTPError as err:
-            return err.code, json.loads(err.read().decode("utf-8"))
+            with err:
+                return err.code, json.loads(err.read().decode("utf-8"))
+
+    def test_invalid_json_request_has_a_structured_error_and_server_recovers(self) -> None:
+        for data in (b"{", b"[]", b"null", bytes([255])):
+            with self.subTest(data=data):
+                req = Request(
+                    f"{self.base_url}/v1/sessions",
+                    data=data,
+                    headers={"Content-Type": "application/json", "X-Request-Id": "invalid-json-test"},
+                    method="POST",
+                )
+                with self.assertRaises(HTTPError) as caught:
+                    urlopen(req, timeout=5)
+                with caught.exception as error:
+                    self.assertEqual(error.code, 400)
+                    self.assertEqual(error.headers.get_content_type(), "application/json")
+                    self.assertEqual(json.load(error)["code"], "INVALID_REQUEST_BODY")
+
+        status, session = self._http("POST", "/v1/sessions", {"wechat_code": "wx_after_bad_json"})
+        self.assertEqual(status, 201)
+        self.assertTrue(session["token"])
 
     def test_full_http_openapi_e2e_miniapp_h5_album_and_slo(self) -> None:
         # 1. Login session via POST /v1/sessions

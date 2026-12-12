@@ -3,14 +3,54 @@
 from __future__ import annotations
 
 import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
+from urllib.error import HTTPError
+from urllib.request import urlopen
 
 from services.timecapsule.e3_postgres_s3_runtime import (
     E3MiddlewareVerificationSuite,
+    S3CompatibleHttpServer,
     find_postgres_bin_dir,
 )
 
 
 class TestE3PostgresS3Outbox(unittest.TestCase):
+    def test_object_status_methods_close_missing_object_responses(self) -> None:
+        errors = []
+
+        def observe_http_error(request, **options):
+            try:
+                return urlopen(request, **options)
+            except HTTPError as error:
+                errors.append(error)
+                raise
+
+        with TemporaryDirectory() as directory:
+            server = S3CompatibleHttpServer(Path(directory))
+            server.start()
+            try:
+                key = "test-image.png"
+                url = server.generate_presigned_url("PUT", "test", key)
+                self.assertEqual(server.put_object(url, b"test image")["status"], 200)
+                self.assertEqual(server.head_object("test", key), 200)
+                self.assertEqual(server.delete_object("test", key), 204)
+
+                with patch(
+                    "services.timecapsule.e3_postgres_s3_runtime.urllib.request.urlopen",
+                    side_effect=observe_http_error,
+                ):
+                    self.assertEqual(server.head_object("test", key), 404)
+                    self.assertEqual(server.delete_object("test", key), 404)
+
+                self.assertEqual(len(errors), 2)
+                self.assertTrue(all(error.fp.closed for error in errors))
+            finally:
+                for error in errors:
+                    error.close()
+                server.stop()
+
     def test_e3_real_postgresql_17_force_rls_s3_and_outbox_restart_recovery(self) -> None:
         pg_bin = find_postgres_bin_dir()
         self.assertIsNotNone(pg_bin, "Expected PostgreSQL 17 initdb/pg_ctl binaries on host")

@@ -415,7 +415,7 @@ class S3CompatibleHttpServer:
                 file_path = parent.storage_root / bucket / key if key else parent.storage_root / bucket
                 return bucket, key, file_path, query
 
-            def do_PUT(self) -> None:  # noqa: N802
+            def do_PUT(self) -> None:
                 bucket, key, file_path, query = self._resolve_path()
                 if not key or not self._verify_presigned_if_present("PUT", bucket, key, query):
                     self.send_response(403)
@@ -450,7 +450,7 @@ class S3CompatibleHttpServer:
                 self.send_header("Content-Length", "0")
                 self.end_headers()
 
-            def do_HEAD(self) -> None:  # noqa: N802
+            def do_HEAD(self) -> None:
                 _, key, file_path, _ = self._resolve_path()
                 if not key or not file_path.is_file():
                     self.send_response(404)
@@ -463,7 +463,7 @@ class S3CompatibleHttpServer:
                 self.send_header("Content-Length", str(len(raw)))
                 self.end_headers()
 
-            def do_GET(self) -> None:  # noqa: N802
+            def do_GET(self) -> None:
                 bucket, key, file_path, query = self._resolve_path()
                 if not key:
                     bucket_dir = parent.storage_root / bucket
@@ -504,7 +504,7 @@ class S3CompatibleHttpServer:
                 self.end_headers()
                 self.wfile.write(raw)
 
-            def do_DELETE(self) -> None:  # noqa: N802
+            def do_DELETE(self) -> None:
                 _, key, file_path, _ = self._resolve_path()
                 if not key or not file_path.is_file():
                     self.send_response(404)
@@ -558,7 +558,8 @@ class S3CompatibleHttpServer:
             with urllib.request.urlopen(req, timeout=10) as resp:
                 return int(resp.status)
         except urllib.error.HTTPError as exc:
-            return int(exc.code)
+            with exc:
+                return int(exc.code)
 
     def delete_object(self, bucket: str, key: str) -> int:
         req = urllib.request.Request(f"{self.endpoint_url}/{bucket}/{key}", method="DELETE")
@@ -566,7 +567,8 @@ class S3CompatibleHttpServer:
             with urllib.request.urlopen(req, timeout=10) as resp:
                 return int(resp.status)
         except urllib.error.HTTPError as exc:
-            return int(exc.code)
+            with exc:
+                return int(exc.code)
 
     def list_objects(self, bucket: str) -> list[dict[str, Any]]:
         req = urllib.request.Request(f"{self.endpoint_url}/{bucket}?list-type=2", method="GET")
