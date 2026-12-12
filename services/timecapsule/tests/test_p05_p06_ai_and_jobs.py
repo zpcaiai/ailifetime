@@ -307,6 +307,37 @@ class TestP05AndP06AIAndJobs(unittest.TestCase):
         self.assertEqual(self.db.query_one("SELECT COUNT(*) FROM storage_object")[0], 2)
         self.assertEqual(self.jobs.run_outbox_scanner()["dispatched_count"], 0)
 
+    def test_outbox_keeps_render_pending_when_work_insert_writes_no_row(self) -> None:
+        key = "idem_outbox_no_work_row"
+        job, _ = self.jobs.create_job(
+            actor_user_id=self.user.user_id,
+            idempotency_key=key,
+            consent_id=self.consent["id"],
+            render_request=self._base_render_request(key),
+        )
+        with self.db.transaction() as conn:
+            conn.execute(
+                "CREATE TRIGGER simulate_no_work_row BEFORE INSERT ON work BEGIN SELECT RAISE(IGNORE); END"
+            )
+
+        with self.assertRaises(TimeCapsuleError) as caught:
+            self.jobs.run_outbox_scanner()
+        self.assertEqual(caught.exception.code, "WORK_PUBLICATION_FAILED")
+        job_query = "SELECT state, attempt_count, result_asset_id FROM generation_job WHERE id = ?"
+        self.assertEqual(tuple(self.db.query_one(job_query, (job["id"],))), ("RENDERING", 1, None))
+        self.assertEqual(self.db.query_one("SELECT COUNT(*) FROM storage_object")[0], 1)
+        pending = self.db.query_one("SELECT dispatched_at FROM transactional_outbox WHERE aggregate_id = ?", (job["id"],))
+        self.assertIsNone(pending["dispatched_at"])
+
+        with self.db.transaction() as conn:
+            conn.execute("DROP TRIGGER simulate_no_work_row")
+        self.assertEqual(self.jobs.run_outbox_scanner()["dispatched_count"], 1)
+        state, attempts, preview_id = self.db.query_one(job_query, (job["id"],))
+        self.assertEqual((state, attempts), ("READY", 1))
+        work = self.db.query_one("SELECT manifest_json FROM work WHERE job_id = ?", (job["id"],))
+        self.assertEqual(json.loads(work["manifest_json"])["preview_asset_id"], preview_id)
+        self.assertEqual(self.db.query_one("SELECT COUNT(*) FROM storage_object")[0], 2)
+
     def test_outbox_reconciles_success_if_the_last_allowed_attempt_disconnects(self) -> None:
         key = "idem_outbox_final_disconnect"
         job, _ = self.jobs.create_job(

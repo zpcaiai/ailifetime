@@ -732,13 +732,6 @@ class GenerationJobService:
                 prefix="preview",
                 now=now,
             )
-            self._transition_in_tx(
-                conn,
-                job_id=job_id,
-                target_state="READY",
-                result_asset_id=stored_preview["asset_id"],
-                now_str=now_str,
-            )
             work_manifest = {
                 "job_id": job_id,
                 "template_id": template["id"],
@@ -755,9 +748,9 @@ class GenerationJobService:
                 "ai_label_text": rendered.ai_label_text,
             }
             manifest_json = json.dumps(work_manifest, ensure_ascii=False, sort_keys=True)
-            conn.execute(
+            publication = conn.execute(
                 """
-                INSERT OR IGNORE INTO work (
+                INSERT INTO work (
                     id, user_id, job_id, template_id, template_revision, style_id,
                     manifest_json, manifest_sha256, export_asset_id, contains_minor, created_at, version
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, 1)
@@ -774,6 +767,15 @@ class GenerationJobService:
                     1 if template["category"] == "baby" else 0,
                     now_str,
                 ),
+            )
+            if publication.rowcount != 1:
+                raise TimeCapsuleError("WORK_PUBLICATION_FAILED", "The generated work could not be stored", 500)
+            self._transition_in_tx(
+                conn,
+                job_id=job_id,
+                target_state="READY",
+                result_asset_id=stored_preview["asset_id"],
+                now_str=now_str,
             )
 
         final_row = self.db.query_one("SELECT * FROM generation_job WHERE id = ?", (job_id,))
