@@ -1,11 +1,46 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { collectRepositoryBaseline } from "./repository-baseline.mjs";
 import './repository-baseline-bundle.test.mjs';
 
 const root = new URL("..", import.meta.url).pathname;
+
+test("B00 recognizes unannotated findings after an annotated fixture match", (context) => {
+  const fixture = mkdtempSync(join(tmpdir(), "ltm-baseline-secret-"));
+  context.after(() => rmSync(fixture, { recursive: true, force: true }));
+  const manifests = ".ai-life-time-machine/skill-package/manifests";
+  mkdirSync(join(fixture, manifests), { recursive: true });
+  copyFileSync(join(root, manifests, "batches.json"), join(fixture, manifests, "batches.json"));
+  writeFileSync(join(fixture, "package.json"), '{"scripts":{}}\n');
+  const marker = ["-----BEGIN", "PRIVATE KEY-----"].join(" ");
+  const annotated = `${marker} // secret-scan: allow-test-fixture\n`;
+  writeFileSync(join(fixture, "annotated.test.ts"), annotated);
+  writeFileSync(join(fixture, "later.ts"), annotated + marker + "\n");
+  writeFileSync(join(fixture, "baseline-only.ts"), ["sk", "live", "A".repeat(12)].join("-"));
+  writeFileSync(join(fixture, "canonical-only.js"), ["ghp", "A".repeat(36)].join("_"));
+
+  const result = collectRepositoryBaseline({ root: fixture });
+  const risk = JSON.parse(readFileSync(join(result.outputDirectory, "risk-register.json"), "utf8"));
+  assert.deepEqual(risk.secretScan, { status: "failed", findings: ["baseline-only.ts", "canonical-only.js", "later.ts"] });
+});
+
+test("secret scanner CLI with no Git inventory emits no passing report", (context) => {
+  const fixture = mkdtempSync(join(tmpdir(), "ltm-secret-no-git-"));
+  context.after(() => rmSync(fixture, { recursive: true, force: true }));
+  const result = spawnSync(process.execPath, [join(root, "tools/secret-scan.mjs")], {
+    cwd: fixture,
+    env: { ...process.env, GIT_DIR: join(fixture, "unavailable.git") },
+    encoding: "utf8",
+  });
+  assert.ifError(result.error);
+  assert.equal(result.status, 1);
+  assert.equal(result.stdout, "");
+  assert.match(result.stderr, /SECRET_SCAN git file inventory failed/);
+});
 
 test("B00 repository baseline emits machine-readable inventory without promoting unrun commands", () => {
   mkdirSync(join(root, ".artifacts"), { recursive: true });

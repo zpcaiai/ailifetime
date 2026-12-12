@@ -21,6 +21,7 @@ import {
 } from "node:fs";
 import { basename, dirname, extname, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
+import { scanSourceSecrets } from "./secret-scan.mjs";
 
 const DEFAULT_COMMANDS = ["build", "lint", "typecheck", "test", "test:e2e"];
 const IGNORED_DIRECTORIES = new Set([
@@ -34,12 +35,6 @@ const LANGUAGE_BY_EXTENSION = new Map([
   [".yaml", "YAML"], [".yml", "YAML"], [".json", "JSON"],
   [".md", "Markdown"], [".wxml", "WXML"], [".wxss", "WXSS"],
 ]);
-const SECRET_PATTERNS = [
-  /-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----/,
-  /\bAKIA[0-9A-Z]{16}\b/,
-  /\bsk-(?:live|prod)-[A-Za-z0-9_-]{12,}\b/,
-];
-
 export function collectRepositoryBaseline(options = {}) {
   const root = realpathSync(options.root ?? process.cwd());
   const outputDirectory = safeOutputDirectory(root, options.outputDirectory ?? ".artifacts/repository-baseline");
@@ -50,14 +45,14 @@ export function collectRepositoryBaseline(options = {}) {
   const files = walk(root, outputDirectory);
   const inventory = buildInventory(root, files, packageManifest);
   const dependencyPlan = buildDependencyPlan(root, files);
-  const secretFindings = scanSecretPatterns(root, files);
+  const { findings } = scanSourceSecrets(root, files);
   const executesScript = requestedCommands.some(name => typeof scripts[name] === "string" && scripts[name].trim() !== "");
   const beforeSha256 = executesScript ? sourceDigest(root, outputDirectory, inventory.repository.git) : null;
   const commandResults = evaluateCommands(root, scripts, requestedCommands);
   const afterSha256 = executesScript ? sourceDigest(root, outputDirectory, gitInventory(root)) : null;
   const sourceCheck = { status: executesScript ? (beforeSha256 === afterSha256 ? "UNCHANGED" : "CHANGED") : "NOT_RUN",
     scope: inventory.repository.git.present ? "TRACKED_AND_UNIGNORED" : "INVENTORIED_FILES", beforeSha256, afterSha256 };
-  const risks = buildRiskRegister(secretFindings, commandResults);
+  const risks = buildRiskRegister(findings.map(({ file }) => file), commandResults);
   const inventorySha256 = digestJson(inventory);
   const completedAt = new Date().toISOString();
   const report = {
@@ -183,16 +178,6 @@ function buildDependencyPlan(root, files) {
       };
     }),
   };
-}
-
-function scanSecretPatterns(root, files) {
-  const secretFindings = [];
-  for (const path of files) {
-    if (!/\.(?:ts|tsx|js|mjs|java|py|sql|ya?ml|json)$/.test(path) || /(?:^|\/)(?:test|tests|fixtures)(?:\/|\.)/.test(path)) continue;
-    const value = readFileSync(join(root, path), "utf8");
-    for (const pattern of SECRET_PATTERNS) if (pattern.test(value)) secretFindings.push(path);
-  }
-  return secretFindings;
 }
 
 function buildRiskRegister(secretFindings, commandResults) {
