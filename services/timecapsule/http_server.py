@@ -239,19 +239,35 @@ class TimeCapsuleApplication:
                 consent_id = payload.get("consent_id")
                 if not isinstance(consent_id, str) or not consent_id.strip():
                     raise TimeCapsuleError("INVALID_CONSENT_REFERENCE", "consent_id must be a nonempty string", 400)
-                mod = self.moderation.screen_fields(
-                    actor_user_id=session.user_id,
-                    target_type="render_request",
-                    target_id=idem_key,
-                    fields=fields,
-                )
-                moderation_meta = mod["decision"]
-                job_dict, deduplicated = self.jobs.create_job(
-                    actor_user_id=session.user_id,
-                    idempotency_key=idem_key,
-                    consent_id=consent_id,
-                    render_request=render_req,
-                )
+
+                def screen_new_job() -> None:
+                    nonlocal moderation_meta
+                    mod = self.moderation.screen_fields(
+                        actor_user_id=session.user_id,
+                        target_type="render_request",
+                        target_id=idem_key.strip(),
+                        fields=fields,
+                    )
+                    moderation_meta = mod["decision"]
+
+                refusal = None
+                with self.db.transaction():
+                    try:
+                        job_dict, deduplicated = self.jobs.create_job(
+                            actor_user_id=session.user_id,
+                            idempotency_key=idem_key,
+                            consent_id=consent_id,
+                            render_request=render_req,
+                            before_enqueue=screen_new_job,
+                        )
+                    except TimeCapsuleError as exc:
+                        if exc.code != "CONTENT_MODERATION_BLOCKED":
+                            raise
+                        # This path has only the refusal record to commit.
+                        moderation_meta = "BLOCK"
+                        refusal = exc
+                if refusal is not None:
+                    raise refusal
                 job_id_meta = job_dict["id"]
                 template_id_meta = job_dict["template_id"]
                 template_rev_meta = job_dict["template_version"]

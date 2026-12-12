@@ -16,6 +16,7 @@ import json
 import sqlite3
 import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -253,24 +254,56 @@ class TestP07P12P13P14HttpE2E(unittest.TestCase):
         work_ids: list[str] = []
         for idx, tpl_id in enumerate(("life_0_100", "future_me"), start=1):
             idem = f"idem_http_e2e_job_{idx:02d}"
-            st, job = self._http(
-                "POST",
-                "/v1/jobs",
-                {
-                    "consent_id": consent["id"],
-                    "render_request": {
-                        "template_id": tpl_id,
-                        "template_version": "1.0.0",
-                        "style_id": "retro",
-                        "fields": {"title": f"人生篇章 {idx}", "display_name": "小忆"},
-                        "asset_ids": [intent["asset_id"]],
-                        "export_size": "3:4",
-                        "idempotency_key": idem,
-                    },
+            payload = {
+                "consent_id": consent["id"],
+                "render_request": {
+                    "template_id": tpl_id,
+                    "template_version": "1.0.0",
+                    "style_id": "retro",
+                    "fields": {"title": f"人生篇章 {idx}", "display_name": "小忆"},
+                    "asset_ids": [intent["asset_id"]],
+                    "export_size": "3:4",
+                    "idempotency_key": idem,
                 },
-                token=token,
-                headers={"Idempotency-Key": idem},
-            )
+            }
+
+            def submit_job() -> tuple[int, dict]:
+                return self._http("POST", "/v1/jobs", payload, token=token, headers={"Idempotency-Key": idem})
+
+            if idx == 1:
+                with ThreadPoolExecutor(max_workers=4) as pool:
+                    results = [task.result() for task in [pool.submit(submit_job) for _ in range(4)]]
+                self.assertTrue(all(status == 202 for status, _ in results))
+                self.assertEqual(len({job["id"] for _, job in results}), 1)
+                self.assertEqual(sum(not job["deduplicated"] for _, job in results), 1)
+                st, job = results[0]
+                changed = {**payload, "render_request": {
+                    **payload["render_request"], "fields": {"title": "改过的标题", "display_name": "小忆"},
+                }}
+                conflict_status, conflict = self._http(
+                    "POST", "/v1/jobs", changed, token=token, headers={"Idempotency-Key": idem}
+                )
+                self.assertEqual((conflict_status, conflict["code"]), (409, "IDEMPOTENCY_KEY_CONFLICT"))
+                with self.subTest(moderation="duplicate and conflicting requests"):
+                    cases = self.app.db.query_all("SELECT decision FROM moderation_case WHERE target_id = ?", (idem,))
+                    self.assertEqual([case["decision"] for case in cases], ["PASS"])
+
+                blocked_key = "idem_http_e2e_job_refused"
+                blocked_payload = {**payload, "render_request": {
+                    **payload["render_request"], "fields": {"title": "术语示例 developer mode", "display_name": "小忆"},
+                }}
+                blocked_status, blocked = self._http(
+                    "POST", "/v1/jobs", blocked_payload, token=token, headers={"Idempotency-Key": blocked_key}
+                )
+                self.assertEqual((blocked_status, blocked["code"]), (422, "CONTENT_MODERATION_BLOCKED"))
+                refusal_id = blocked["details"]["moderation_case_id"]
+                refusal = self.app.db.query_one("SELECT decision FROM moderation_case WHERE id = ?", (refusal_id,))
+                self.assertEqual(refusal["decision"], "BLOCK")
+                self.assertIsNone(self.app.db.query_one(
+                    "SELECT id FROM generation_job WHERE idempotency_key = ?", (blocked_key,),
+                ))
+            else:
+                st, job = submit_job()
             self.assertEqual(st, 202)
             with patch.object(self.app.jobs, "get_job", wraps=self.app.jobs.get_job) as authorize:
                 st, processed = self._http("POST", f"/v1/jobs/{job['id']}/process", {}, token=token)

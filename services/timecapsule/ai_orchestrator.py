@@ -9,6 +9,7 @@ TimeCapsule Domain Package — P05 & P06:
 """
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import json
@@ -405,6 +406,7 @@ class GenerationJobService:
         idempotency_key: str,
         consent_id: str,
         render_request: dict[str, Any],
+        before_enqueue: Callable[[], None] | None = None,
         now: datetime | None = None,
     ) -> tuple[dict[str, Any], bool]:
         """
@@ -468,6 +470,8 @@ class GenerationJobService:
                 required_cost_fen=int(quote["quoted_cost_fen"]),
                 now=now,
             )
+            if before_enqueue is not None:
+                before_enqueue()
             conn.execute(
                 """
                 INSERT INTO generation_job (
