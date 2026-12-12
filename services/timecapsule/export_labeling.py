@@ -135,7 +135,7 @@ class ExportLabelingService:
                     "Paid HD or AI-synthesized export requires a verified server entitlement_id",
                     402,
                 )
-            self.payments.consume_entitlement_and_fulfill_order(
+            self.payments.require_active_entitlement(
                 actor_user_id=actor_user_id,
                 entitlement_id=entitlement_id,
             )
@@ -198,21 +198,35 @@ class ExportLabelingService:
                 500,
             )
 
-        stored_export = self.vault.store_derived_asset(
-            user_id=actor_user_id,
-            media_type=media_type,
-            payload_bytes=labeled_bytes,
-            width_px=rendered.width_px,
-            height_px=rendered.height_px,
-            prefix=f"export_{export_format}",
-            now=now,
-        )
-
         with self.db.transaction() as conn:
-            conn.execute(
+            current = conn.execute("SELECT state, consent_id FROM generation_job WHERE id = ?", (job_id,)).fetchone()
+            if current is None or current["state"] != "READY":
+                raise TimeCapsuleError("JOB_NOT_READY_FOR_EXPORT", f"Job {job_id} is no longer ready to export", 409)
+            self.identity.require_active_consent(
+                actor_user_id=actor_user_id,
+                consent_id=str(current["consent_id"]),
+                required_purpose="portrait_generation",
+            )
+            if requires_paid_entitlement:
+                assert entitlement_id is not None
+                self.payments.consume_entitlement_and_fulfill_order(
+                    actor_user_id=actor_user_id, entitlement_id=entitlement_id
+                )
+            stored_export = self.vault.store_derived_asset(
+                user_id=actor_user_id,
+                media_type=media_type,
+                payload_bytes=labeled_bytes,
+                width_px=rendered.width_px,
+                height_px=rendered.height_px,
+                prefix=f"export_{export_format}",
+                now=now,
+            )
+            updated = conn.execute(
                 "UPDATE work SET export_asset_id = ?, version = version + 1 WHERE job_id = ?",
                 (stored_export["asset_id"], job_id),
             )
+            if updated.rowcount != 1:
+                raise TimeCapsuleError("EXPORT_WORK_NOT_FOUND", f"Job {job_id} has no work to export", 409)
             conn.execute(
                 "INSERT INTO audit_log (id, actor_id, action, target_id, details_json, created_at) VALUES (?, ?, 'EXPORT_ARTIFACT_VERIFIED', ?, ?, ?)",
                 (

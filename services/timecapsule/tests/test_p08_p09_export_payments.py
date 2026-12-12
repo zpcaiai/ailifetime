@@ -8,7 +8,9 @@ Executable verification tests for Slice 5 (P08 & P09):
 """
 from __future__ import annotations
 
+import sqlite3
 import unittest
+from unittest.mock import patch
 
 from services.timecapsule.ai_orchestrator import AIProviderRouter, GenerationJobService
 from services.timecapsule.catalog_service import CatalogService
@@ -77,6 +79,90 @@ class TestP08AndP09ExportPayments(unittest.TestCase):
 
     def tearDown(self) -> None:
         self.db.close()
+
+    def _paid_export_inputs(self, key: str) -> tuple[str, str, str]:
+        job, _ = self.jobs.create_job(
+            actor_user_id=self.user.user_id,
+            idempotency_key=key,
+            consent_id=self.consent["id"],
+            render_request={
+                "template_id": "life_0_100",
+                "template_version": "1.0.0",
+                "style_id": "minimal",
+                "fields": {"title": "时光纪念", "display_name": "小忆"},
+                "asset_ids": [self.asset["asset_id"]],
+                "export_size": "3:4",
+                "idempotency_key": key,
+            },
+        )
+        self.jobs.process_job_step(job["id"])
+        order = self.payments.create_order(actor_user_id=self.user.user_id, product_id="single")
+        paid = self.payments.reconcile_order_with_merchant_query(
+            order_id=order["id"], merchant_reported_status="PAID", merchant_query_id=f"mch_{key}"
+        )
+        return job["id"], paid["entitlement_id"], order["id"]
+
+    def _export_state(self, entitlement: str, order_id: str) -> tuple[int, str, int]:
+        remaining = self.db.query_one("SELECT remaining_uses FROM entitlement_grant WHERE id = ?", (entitlement,))
+        order_state = self.payments.get_order(actor_user_id=self.user.user_id, order_id=order_id)["state"]
+        exports = self.db.query_one("SELECT COUNT(*) FROM storage_object WHERE storage_key LIKE '%/export_png/%'")[0]
+        return int(remaining["remaining_uses"]), order_state, exports
+
+    def test_export_write_failure_rolls_back_entitlement_and_artifact(self) -> None:
+        job_id, entitlement, order_id = self._paid_export_inputs("idem_export_retry_after_write_failure")
+        with self.db.transaction() as conn:
+            conn.execute("""
+                CREATE TRIGGER interrupt_export_write BEFORE UPDATE OF export_asset_id ON work
+                BEGIN
+                    SELECT RAISE(ABORT, 'export work write interrupted');
+                END
+            """)
+
+        def export() -> dict:
+            return self.exports.request_export(
+                actor_user_id=self.user.user_id, job_id=job_id, entitlement_id=entitlement
+            )
+
+        with self.assertRaisesRegex(sqlite3.IntegrityError, "export work write interrupted"):
+            export()
+        self.assertEqual(self._export_state(entitlement, order_id), (1, "PAID", 0))
+
+        with self.db.transaction() as conn:
+            conn.execute("DROP TRIGGER interrupt_export_write")
+        result = export()
+        work = self.db.query_one("SELECT export_asset_id FROM work WHERE job_id = ?", (job_id,))
+        self.assertEqual(work["export_asset_id"], result["export_asset_id"])
+        self.assertTrue(result["export_label_verified"])
+        self.assertEqual(self._export_state(entitlement, order_id), (0, "FULFILLED", 1))
+
+    def test_export_is_cancelled_if_owner_revokes_consent_during_render(self) -> None:
+        job_id, entitlement, order_id = self._paid_export_inputs("idem_export_revoke_during_render")
+        render = self.renderer.render_card
+
+        def render_then_revoke(*args, **kwargs):
+            image = render(*args, **kwargs)
+            self.identity.revoke_consent(actor_user_id=self.user.user_id, consent_id=self.consent["id"])
+            return image
+
+        with patch.object(self.renderer, "render_card", side_effect=render_then_revoke):
+            with self.assertRaises(TimeCapsuleError) as revoked:
+                self.exports.request_export(
+                    actor_user_id=self.user.user_id, job_id=job_id, entitlement_id=entitlement
+                )
+        self.assertEqual(revoked.exception.code, "CONSENT_REVOKED")
+        self.assertEqual(self._export_state(entitlement, order_id), (1, "PAID", 0))
+
+    def test_export_rejects_ready_job_without_persisted_work(self) -> None:
+        job_id, entitlement, order_id = self._paid_export_inputs("idem_export_without_work")
+        with self.db.transaction() as conn:
+            conn.execute("DELETE FROM work WHERE job_id = ?", (job_id,))
+
+        with self.assertRaises(TimeCapsuleError) as missing_work:
+            self.exports.request_export(
+                actor_user_id=self.user.user_id, job_id=job_id, entitlement_id=entitlement
+            )
+        self.assertEqual(missing_work.exception.code, "EXPORT_WORK_NOT_FOUND")
+        self.assertEqual(self._export_state(entitlement, order_id), (1, "PAID", 0))
 
     def test_a08_100x_duplicate_and_out_of_order_payment_callbacks_and_refund_reconciliation(self) -> None:
         # Client-supplied amount or user_id is rejected
