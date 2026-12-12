@@ -13,6 +13,7 @@ import {
   readSync,
   readFileSync,
   readdirSync,
+  readlinkSync,
   realpathSync,
   renameSync,
   rmSync,
@@ -51,11 +52,11 @@ export function collectRepositoryBaseline(options = {}) {
   const dependencyPlan = buildDependencyPlan(root, files);
   const secretFindings = scanSecretPatterns(root, files);
   const executesScript = requestedCommands.some(name => typeof scripts[name] === "string" && scripts[name].trim() !== "");
-  const beforeSha256 = executesScript ? sourceDigest(root, files, inventory.repository.git) : null;
+  const beforeSha256 = executesScript ? sourceDigest(root, outputDirectory, inventory.repository.git) : null;
   const commandResults = evaluateCommands(root, scripts, requestedCommands);
-  const afterSha256 = executesScript ? sourceDigest(root, walk(root, outputDirectory), gitInventory(root)) : null;
+  const afterSha256 = executesScript ? sourceDigest(root, outputDirectory, gitInventory(root)) : null;
   const sourceCheck = { status: executesScript ? (beforeSha256 === afterSha256 ? "UNCHANGED" : "CHANGED") : "NOT_RUN",
-    beforeSha256, afterSha256 };
+    scope: inventory.repository.git.present ? "TRACKED_AND_UNIGNORED" : "INVENTORIED_FILES", beforeSha256, afterSha256 };
   const risks = buildRiskRegister(secretFindings, commandResults);
   const inventorySha256 = digestJson(inventory);
   const completedAt = new Date().toISOString();
@@ -306,16 +307,21 @@ function safeOutputDirectory(root, value) {
   return output;
 }
 
+function runGit(root, arguments_) {
+  return spawnSync("git", ["-c", "core.fsmonitor=false", ...arguments_], {
+    cwd: root, encoding: "utf8", shell: false, maxBuffer: 16 * 1024 * 1024,
+  });
+}
+
 function gitInventory(root) {
-  const run = (arguments_) => spawnSync("git", ["-c", "core.fsmonitor=false", ...arguments_], { cwd: root, encoding: "utf8", shell: false });
-  const top = run(["rev-parse", "--show-toplevel"]);
+  const top = runGit(root, ["rev-parse", "--show-toplevel"]);
   if (top.status !== 0 || realpathSync(top.stdout.trim()) !== root) {
     return { present: false, head: "NOT_AVAILABLE", branch: "NOT_AVAILABLE", dirty: null };
   }
-  const head = run(["rev-parse", "HEAD"]);
+  const head = runGit(root, ["rev-parse", "HEAD"]);
   if (head.status !== 0) return { present: false, head: "NOT_AVAILABLE", branch: "NOT_AVAILABLE", dirty: null };
-  const branch = run(["branch", "--show-current"]);
-  const status = run(["status", "--porcelain=v1", "--untracked-files=normal"]);
+  const branch = runGit(root, ["branch", "--show-current"]);
+  const status = runGit(root, ["status", "--porcelain=v1", "--untracked-files=normal"]);
   return {
     present: true,
     head: head.stdout.trim(),
@@ -324,13 +330,35 @@ function gitInventory(root) {
   };
 }
 
-function sourceDigest(root, files, git) {
+function gitSourceFiles(root, outputDirectory) {
+  const tracked = runGit(root, ["ls-files", "--cached", "-z"]);
+  const untracked = runGit(root, ["ls-files", "--others", "--exclude-standard", "-z"]);
+  if (tracked.status !== 0 || untracked.status !== 0) {
+    throw new Error("cannot enumerate Git inputs for the baseline source check");
+  }
+  const outsideOutput = (file) => {
+    const absolute = resolve(root, file);
+    return absolute !== outputDirectory && !absolute.startsWith(outputDirectory + sep);
+  };
+  return [...new Set([...tracked.stdout.split("\0"), ...untracked.stdout.split("\0").filter(outsideOutput)])]
+    .filter(Boolean);
+}
+
+function sourceDigest(root, outputDirectory, git) {
+  const files = git.present ? gitSourceFiles(root, outputDirectory) : walk(root, outputDirectory);
   const digest = createHash("sha256");
   digest.update(JSON.stringify(git));
   const buffer = Buffer.alloc(64 * 1024);
   for (const file of files.toSorted()) {
+    const absolute = join(root, file);
+    const entry = lstatSync(absolute, { throwIfNoEntry: false });
+    if (!entry?.isFile()) {
+      const identity = entry?.isSymbolicLink() ? readlinkSync(absolute) : null;
+      digest.update(JSON.stringify([file, entry?.mode ?? null, identity]));
+      continue;
+    }
     const contents = createHash("sha256");
-    const descriptor = openSync(join(root, file), "r");
+    const descriptor = openSync(absolute, "r");
     try {
       let length;
       while ((length = readSync(descriptor, buffer, 0, buffer.length, null)) > 0) {
@@ -339,7 +367,7 @@ function sourceDigest(root, files, git) {
     } finally {
       closeSync(descriptor);
     }
-    digest.update(JSON.stringify([file, contents.digest("hex")]));
+    digest.update(JSON.stringify([file, entry.mode, contents.digest("hex")]));
   }
   return digest.digest("hex");
 }

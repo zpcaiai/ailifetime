@@ -48,7 +48,7 @@ test('bundle refuses generated payload above its fixed 16 MiB limit', t => {
   assert.throws(() => collectRepositoryBaseline({ root: dir, outputDirectory: join(dir, 'output'), emitBundle: true }), /BASELINE_BUNDLE_TOO_LARGE/);
 });
 
-function runBaselineScript(t, script) {
+function runBaselineScript(t, script, git = false) {
   const project = temporary(t);
   const manifests = '.ai-life-time-machine/skill-package/manifests';
   mkdirSync(join(project, manifests), { recursive: true });
@@ -60,6 +60,16 @@ function runBaselineScript(t, script) {
   }));
   writeFileSync(join(project, 'source.txt'), 'original baseline');
   writeFileSync(join(project, 'verify.mjs'), script);
+  if (git) {
+    writeFileSync(join(project, '.gitignore'), 'generated-output.js\n');
+    for (const args of [['init'], ['add', '.'], ['commit', '-m', 'source fixture']]) {
+      const step = spawnSync('git', [
+        '-c', 'user.name=Baseline Fixture', '-c', 'user.email=baseline-fixture@example.invalid',
+        '-c', 'core.fsmonitor=false', '-c', 'maintenance.auto=false', '-c', 'gc.auto=0', ...args,
+      ], { cwd: project, encoding: 'utf8', timeout: 10000 });
+      assert.equal(step.status, 0, step.stderr);
+    }
+  }
   const output = join(project, 'report-output');
   const result = spawnSync(process.execPath, [join(root, 'tools/repository-baseline.mjs'), '--output', output, '--run', 'verify'], {
     cwd: project, env: { ...process.env, npm_config_offline: 'true' }, encoding: 'utf8', timeout: 90000,
@@ -72,12 +82,30 @@ test('baseline fails when a successful check changes inventoried source bytes', 
   const { result, report } = runBaselineScript(t, `
     import { writeFileSync } from 'node:fs';
     writeFileSync('source.txt', 'updated during verification');
-  `);
+  `, true);
   assert.equal(report.commands.find(command => command.name === 'verify').exitCode, 0);
   assert.equal(result.status, 1, result.stdout);
   assert.equal(report.status, 'FAILED');
   assert.equal(report.sourceCheck.status, 'CHANGED');
   assert.notEqual(report.sourceCheck.beforeSha256, report.sourceCheck.afterSha256);
+});
+
+test('baseline does not treat Git-ignored generated files as source changes', t => {
+  const { result, report } = runBaselineScript(t, `
+    import { writeFileSync } from 'node:fs';
+    writeFileSync('generated-output.js', 'export const generated = true;');
+  `, true);
+  assert.equal(result.status, 0, result.stdout);
+  assert.equal(report.sourceCheck.status, 'UNCHANGED');
+});
+
+test('baseline rejects new unignored source files in a Git checkout', t => {
+  const { result, report } = runBaselineScript(t, `
+    import { writeFileSync } from 'node:fs';
+    writeFileSync('new-source.txt', 'not a declared generated output');
+  `, true);
+  assert.equal(result.status, 1, result.stdout);
+  assert.equal(report.sourceCheck.status, 'CHANGED');
 });
 
 test('baseline ignores its output and does not inherit the enclosing Git checkout', t => {
