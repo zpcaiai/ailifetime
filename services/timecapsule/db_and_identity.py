@@ -18,6 +18,7 @@ import sqlite3
 from threading import RLock
 from typing import Any, Iterator
 import uuid
+from weakref import finalize
 
 
 SPEC_ROOT = Path(__file__).resolve().parents[2] / "spec" / "timecapsule"
@@ -266,6 +267,7 @@ class TimeCapsuleDatabase:
         except BaseException:
             self._conn.close()
             raise
+        self._close_connection = finalize(self, self._conn.close)
 
     @contextmanager
     def transaction(self) -> Iterator[sqlite3.Connection]:
@@ -295,7 +297,7 @@ class TimeCapsuleDatabase:
 
     def close(self) -> None:
         with self._connection_lock:
-            self._conn.close()
+            self._close_connection()
 
     def migrate(self) -> None:
         schema = """

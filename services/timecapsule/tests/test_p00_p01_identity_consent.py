@@ -10,6 +10,7 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
+import gc
 from pathlib import Path
 import sqlite3
 from tempfile import TemporaryDirectory
@@ -32,6 +33,16 @@ class TestP00AndP01IdentityConsent(unittest.TestCase):
 
     def tearDown(self) -> None:
         self.db.close()
+
+    def test_released_database_owner_closes_its_connection(self) -> None:
+        ephemeral = TimeCapsuleDatabase(":memory:")
+        with ephemeral.transaction() as connection:
+            self.assertEqual(connection.execute("SELECT 1").fetchone()[0], 1)
+        self.addCleanup(connection.close)
+        del ephemeral
+        gc.collect()
+        with self.assertRaises(sqlite3.ProgrammingError):
+            connection.execute("SELECT 1")
 
     def test_parallel_write_survives_roll_back_of_the_active_transaction(self) -> None:
         attempted = Event()
