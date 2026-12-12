@@ -547,10 +547,13 @@ class GenerationJobService:
                 resource_id=job_id,
             )
             current = str(row["state"])
+            if current == "CANCELLED":
+                return self._row_to_job_schema(row)
             if current in ("CREATED", "VALIDATED"):
                 self._transition_in_tx(conn, job_id=job_id, target_state="CANCELLED", now_str=now_str)
-            elif current in ("QUEUED", "RUNNING", "MODERATION", "RENDERING"):
-                self._transition_in_tx(conn, job_id=job_id, target_state="CANCEL_REQUESTED", now_str=now_str)
+            elif current in ("QUEUED", "RUNNING", "MODERATION", "RENDERING", "CANCEL_REQUESTED"):
+                if current != "CANCEL_REQUESTED":
+                    self._transition_in_tx(conn, job_id=job_id, target_state="CANCEL_REQUESTED", now_str=now_str)
                 self.provider_router.cancel(f"pjk_{job_id}", now=now)
                 self._transition_in_tx(conn, job_id=job_id, target_state="CANCELLED", now_str=now_str)
             else:
@@ -650,6 +653,8 @@ class GenerationJobService:
             return self._row_to_job_schema(row)
 
         user_id = str(row["user_id"])
+        if row["state"] == "CANCEL_REQUESTED":
+            return self.request_cancel(actor_user_id=user_id, job_id=job_id, now=now)
         template = self.catalog.get_template_revision(
             str(row["template_id"]), str(row["template_revision"]), allow_retired=True
         )
@@ -665,6 +670,8 @@ class GenerationJobService:
                 raise TimeCapsuleError("JOB_NOT_FOUND", f"Job {job_id} not found", 404)
             if current["state"] in _TERMINAL_JOB_STATES:
                 return self._row_to_job_schema(current)
+            if current["state"] == "CANCEL_REQUESTED":
+                return self.request_cancel(actor_user_id=user_id, job_id=job_id, now=now)
             cancelled = self._cancel_if_consent_revoked_in_tx(conn, current, now_str)
             if cancelled is not None:
                 return self._row_to_job_schema(cancelled)
@@ -772,7 +779,7 @@ class GenerationJobService:
             agg_id = str(ev["aggregate_id"])
             job_row = self.db.query_one("SELECT state FROM generation_job WHERE id = ?", (agg_id,))
             state = job_row["state"] if job_row is not None else None
-            if state in ("QUEUED", "RUNNING", "RENDERING"):
+            if state in ("QUEUED", "RUNNING", "RENDERING", "CANCEL_REQUESTED"):
                 try:
                     self.process_job_step(agg_id, now=now)
                 except TimeCapsuleError as exc:

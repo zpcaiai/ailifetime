@@ -428,6 +428,46 @@ class TestP05AndP06AIAndJobs(unittest.TestCase):
         for table in ("work", "ai_provider_execution"):
             self.assertEqual(self.db.query_one(f"SELECT COUNT(*) FROM {table}")[0], 1)
 
+    def test_repeated_cancel_returns_original_cancelled_job(self) -> None:
+        key = "idem_repeat_cancel"
+        job, _ = self.jobs.create_job(
+            actor_user_id=self.user.user_id, idempotency_key=key, consent_id=self.consent["id"],
+            render_request=self._base_render_request(key),
+        )
+        cancelled = self.jobs.request_cancel(actor_user_id=self.user.user_id, job_id=job["id"])
+        before = self.db.query_one("SELECT version, updated_at FROM generation_job WHERE id = ?", (job["id"],))
+        replay = self.jobs.request_cancel(actor_user_id=self.user.user_id, job_id=job["id"])
+        after = self.db.query_one("SELECT version, updated_at FROM generation_job WHERE id = ?", (job["id"],))
+        self.assertEqual(cancelled["status"], "CANCELLED")
+        self.assertEqual(replay, cancelled)
+        self.assertEqual(tuple(after), tuple(before))
+        self.assertIsNone(self.router.poll(f"pjk_{job['id']}"))
+        self.assertEqual(self.jobs.run_outbox_scanner()["dispatched_count"], 1)
+
+    def test_outbox_finishes_a_saved_cancellation_without_resubmitting(self) -> None:
+        key = "idem_saved_cancel"
+        job, _ = self.jobs.create_job(
+            actor_user_id=self.user.user_id, idempotency_key=key, consent_id=self.consent["id"],
+            render_request=self._base_render_request(key),
+        )
+        self.router.inject_fault("seedream_cn_primary", "disconnect_after_success")
+        with self.assertRaises(TimeCapsuleError) as disconnected:
+            self.jobs.process_job_step(job["id"])
+        self.assertEqual(disconnected.exception.code, "PROVIDER_NETWORK_DISCONNECT")
+        provider_key = f"pjk_{job['id']}"
+        self.assertEqual(self.router.poll(provider_key)["status"], "SUCCEEDED")
+        with self.db.transaction() as conn:
+            conn.execute("UPDATE generation_job SET state = 'CANCEL_REQUESTED' WHERE id = ?", (job["id"],))
+
+        report = self.jobs.run_outbox_scanner()
+        self.assertEqual(report["processed_job_ids"], [job["id"]])
+        self.assertEqual(report["dispatched_count"], 1)
+        row = self.db.query_one("SELECT state, attempt_count FROM generation_job WHERE id = ?", (job["id"],))
+        self.assertEqual(tuple(row), ("CANCELLED", 1))
+        self.assertEqual(self.router.poll(provider_key)["status"], "CANCELLED")
+        self.assertEqual(self.db.query_one("SELECT COUNT(*) FROM work")[0], 0)
+        self.assertEqual(self.jobs.run_outbox_scanner()["dispatched_count"], 0)
+
     def test_pending_job_with_a_revoked_consent_does_not_submit_to_the_provider(self) -> None:
         key = "idem_worker_revoked_consent"
         job, _ = self.jobs.create_job(
