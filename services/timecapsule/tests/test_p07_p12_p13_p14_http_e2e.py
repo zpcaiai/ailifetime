@@ -188,7 +188,9 @@ class TestP07P12P13P14HttpE2E(unittest.TestCase):
                 headers={"Idempotency-Key": idem},
             )
             self.assertEqual(st, 202)
-            st, processed = self._http("POST", f"/v1/jobs/{job['id']}/process", {}, token=token)
+            with patch.object(self.app.jobs, "get_job", wraps=self.app.jobs.get_job) as authorize:
+                st, processed = self._http("POST", f"/v1/jobs/{job['id']}/process", {}, token=token)
+            authorize.assert_called_once_with(actor_user_id=session["user_id"], job_id=job["id"])
             self.assertEqual(st, 200)
             self.assertEqual(processed["status"], "READY")
 

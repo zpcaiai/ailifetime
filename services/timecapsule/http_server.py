@@ -249,6 +249,7 @@ class TimeCapsuleApplication:
 
             if method == "POST" and path.startswith("/v1/jobs/") and path.endswith("/process"):
                 job_id = path[len("/v1/jobs/") : -len("/process")]
+                self.jobs.get_job(actor_user_id=session.user_id, job_id=job_id)
                 job_id_meta = job_id
                 res = self.jobs.process_job_step(job_id)
                 status_code = 200
