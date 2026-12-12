@@ -231,17 +231,25 @@ class TimeCapsuleApplication:
                 if not idem_key:
                     raise TimeCapsuleError("MISSING_IDEMPOTENCY_KEY", "Header 'Idempotency-Key' is required", 400)
                 render_req = payload.get("render_request", payload)
+                if not isinstance(render_req, dict):
+                    raise TimeCapsuleError("INVALID_RENDER_REQUEST", "render_request must be an object", 400)
+                fields = render_req.get("fields", {})
+                if not isinstance(fields, dict):
+                    raise TimeCapsuleError("INVALID_RENDER_FIELDS", "render_request.fields must be an object", 400)
+                consent_id = payload.get("consent_id")
+                if not isinstance(consent_id, str) or not consent_id.strip():
+                    raise TimeCapsuleError("INVALID_CONSENT_REFERENCE", "consent_id must be a nonempty string", 400)
                 mod = self.moderation.screen_fields(
                     actor_user_id=session.user_id,
                     target_type="render_request",
                     target_id=idem_key,
-                    fields=render_req.get("fields", {}),
+                    fields=fields,
                 )
                 moderation_meta = mod["decision"]
                 job_dict, deduplicated = self.jobs.create_job(
                     actor_user_id=session.user_id,
                     idempotency_key=idem_key,
-                    consent_id=str(payload["consent_id"]),
+                    consent_id=consent_id,
                     render_request=render_req,
                 )
                 job_id_meta = job_dict["id"]

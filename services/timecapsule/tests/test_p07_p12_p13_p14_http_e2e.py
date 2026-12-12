@@ -130,6 +130,25 @@ class TestP07P12P13P14HttpE2E(unittest.TestCase):
         self.assertEqual(status, 201)
         self.assertTrue(session["token"])
 
+    def test_invalid_job_fields_return_400_before_moderation(self) -> None:
+        status, session = self._http("POST", "/v1/sessions", {"wechat_code": "wx_invalid_job_shape"})
+        self.assertEqual(status, 201)
+        for payload, expected in (
+            ({"consent_id": "unused", "render_request": None}, "INVALID_RENDER_REQUEST"),
+            ({"consent_id": "unused", "render_request": {"fields": "人物标题"}}, "INVALID_RENDER_FIELDS"),
+            ({"render_request": {"fields": {"title": "家庭合照"}}}, "INVALID_CONSENT_REFERENCE"),
+            ({"consent_id": None, "render_request": {"fields": {}}}, "INVALID_CONSENT_REFERENCE"),
+        ):
+            with self.subTest(code=expected, payload=payload):
+                status, response = self._http(
+                    "POST", "/v1/jobs", payload, token=session["token"],
+                    headers={"Idempotency-Key": "idem-job-shape", "X-Request-Id": "req-job-shape"},
+                )
+                self.assertEqual((status, response["code"]), (400, expected))
+                self.assertEqual(response["request_id"], "req-job-shape")
+        self.assertEqual(self.app.db.query_one("SELECT COUNT(*) FROM moderation_case")[0], 0)
+        self.assertEqual(self.app.db.query_one("SELECT COUNT(*) FROM generation_job")[0], 0)
+
     def test_invalid_upload_fields_return_400_and_keep_the_intent_retryable(self) -> None:
         status, session = self._http("POST", "/v1/sessions", {"wechat_code": "wx_upload_input_fixture"})
         self.assertEqual(status, 201)
