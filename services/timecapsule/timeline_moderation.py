@@ -120,6 +120,7 @@ class TimelineArchiveService:
             asset_digests=asset_digests,
             export_size=str(job_row["export_size"]),
             quality_tier="preview",
+            renderer_revision=manifest["renderer_revision"],
         )
         return {
             "work_id": work_id,

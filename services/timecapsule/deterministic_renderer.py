@@ -20,7 +20,8 @@ from services.timecapsule.db_and_identity import (
 )
 
 
-RENDERER_REVISION = "tc-renderer-1.0.0"
+LEGACY_RENDERER_REVISION = "tc-renderer-1.0.0"
+RENDERER_REVISION = "tc-renderer-1.1.0"
 
 CANVAS_DIMENSIONS: dict[str, tuple[int, int]] = {
     "3:4": (1080, 1440),
@@ -341,6 +342,7 @@ class DeterministicRenderer:
         quality_tier: str = "hd",
         layout: dict[str, Any] | None = None,
         qr_url: str | None = None,
+        renderer_revision: str = RENDERER_REVISION,
     ) -> RenderedCardArtifact:
         """
         P04: Deterministically renders the card at offscreen pixel resolution, producing both
@@ -350,6 +352,8 @@ class DeterministicRenderer:
             raise TimeCapsuleError("UNSUPPORTED_EXPORT_SIZE", f"Unsupported export size '{export_size}'", 400)
         if quality_tier not in ("preview", "hd"):
             raise TimeCapsuleError("INVALID_QUALITY_TIER", f"Invalid quality tier '{quality_tier}'", 400)
+        if renderer_revision not in (RENDERER_REVISION, LEGACY_RENDERER_REVISION):
+            raise TimeCapsuleError("UNSUPPORTED_RENDERER_REVISION", "Recorded renderer revision is unavailable", 409)
 
         resolved_layout = layout or self.build_default_layout(canvas=export_size, include_qr=qr_url is not None)
         self.validate_layout(resolved_layout)
@@ -401,7 +405,7 @@ class DeterministicRenderer:
                 "template_id": template_manifest["id"],
                 "template_revision": template_manifest["version"],
                 "style_id": style_manifest["id"],
-                "renderer_revision": RENDERER_REVISION,
+                "renderer_revision": renderer_revision,
                 "export_size": export_size,
                 "quality_tier": quality_tier,
                 "fields": fields,
@@ -429,6 +433,7 @@ class DeterministicRenderer:
         png_bytes = self._render_raster_png(
             width_px=width_px,
             height_px=height_px,
+            compact_legacy_raster=renderer_revision == LEGACY_RENDERER_REVISION,
             canvas_hex=canvas_hex,
             text_hex=text_hex,
             accent_hex=accent_hex,
@@ -440,7 +445,7 @@ class DeterministicRenderer:
                 "template_id": template_manifest["id"],
                 "template_revision": template_manifest["version"],
                 "style_id": style_manifest["id"],
-                "renderer_revision": RENDERER_REVISION,
+                "renderer_revision": renderer_revision,
                 "input_digest": input_digest,
                 "ai_label": ai_label_text or "none",
                 "quality_tier": quality_tier,
@@ -452,7 +457,7 @@ class DeterministicRenderer:
             template_id=template_manifest["id"],
             template_revision=template_manifest["version"],
             style_id=style_manifest["id"],
-            renderer_revision=RENDERER_REVISION,
+            renderer_revision=renderer_revision,
             export_size=export_size,
             quality_tier=quality_tier,
             width_px=width_px,
@@ -537,6 +542,7 @@ class DeterministicRenderer:
         *,
         width_px: int,
         height_px: int,
+        compact_legacy_raster: bool,
         canvas_hex: str,
         text_hex: str,
         accent_hex: str,
@@ -546,13 +552,13 @@ class DeterministicRenderer:
         ai_label_text: str | None,
         provenance_meta: dict[str, Any],
     ) -> bytes:
-        """
-        Renders a deterministic compact raster PNG (scaled 1/8th physical buffer with exact
-        header dimensions in metadata + valid PNG IHDR/iTXt/IDAT/IEND chunks) so tests can
-        verify pixel regions, QR modules, and embedded provenance chunks in sub-10ms.
-        """
-        raster_w = max(64, width_px // 8)
-        raster_h = max(64, height_px // 8)
+        """Rasterize the canvas at its declared size or replay the legacy compact image."""
+        if compact_legacy_raster:
+            raster_w = max(64, width_px // 8)
+            raster_h = max(64, height_px // 8)
+        else:
+            raster_w, raster_h = width_px, height_px
+        stroke_scale = 1 if compact_legacy_raster else 8
         bg_r, bg_g, bg_b = cls._hex_to_rgb(canvas_hex)
         fg_r, fg_g, fg_b = cls._hex_to_rgb(text_hex)
         ac_r, ac_g, ac_b = cls._hex_to_rgb(accent_hex)
@@ -586,15 +592,15 @@ class DeterministicRenderer:
                 for idx, line in enumerate(tb.lines):
                     if not line:
                         continue
-                    line_y = ry + idx * 3
-                    line_w = min(rw, max(2, len(line) * 2))
-                    fill_rect(rx, line_y, line_w, 2, (fg_r, fg_g, fg_b))
+                    line_y = ry + idx * 3 * stroke_scale
+                    line_w = min(rw, max(2, len(line) * 2 * stroke_scale))
+                    fill_rect(rx, line_y, line_w, 2 * stroke_scale, (fg_r, fg_g, fg_b))
             elif kind == "qr" and qr_matrix is not None:
-                n = len(qr_matrix)
+                module = 1 if compact_legacy_raster else max(1, min(rw, rh) // len(qr_matrix))
                 for r_i, qrow in enumerate(qr_matrix):
                     for c_i, bit in enumerate(qrow):
                         if bit == 1:
-                            fill_rect(rx + c_i, ry + r_i, 1, 1, (fg_r, fg_g, fg_b))
+                            fill_rect(rx + c_i * module, ry + r_i * module, module, module, (fg_r, fg_g, fg_b))
             elif kind == "ai_label" and ai_label_text:
                 fill_rect(rx, ry, rw, rh, (200, 40, 40))
 

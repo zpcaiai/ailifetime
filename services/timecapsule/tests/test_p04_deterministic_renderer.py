@@ -8,6 +8,7 @@ Executable verification tests for Slice 3 (P04):
 """
 from __future__ import annotations
 
+import struct
 import unittest
 
 from services.timecapsule.catalog_service import CatalogService
@@ -114,6 +115,7 @@ class TestP04DeterministicRenderer(unittest.TestCase):
         )
         self.assertEqual(hd1.width_px, 1080)
         self.assertEqual(hd1.height_px, 1440)
+        self.assertEqual(struct.unpack_from(">II", hd1.png_bytes, 16), (hd1.width_px, hd1.height_px))
         self.assertEqual(hd1.input_digest, hd2.input_digest)
         self.assertEqual(hd1.media_digest, hd2.media_digest)
         self.assertIn("AI生成合成内容", hd1.svg_document)
@@ -131,7 +133,17 @@ class TestP04DeterministicRenderer(unittest.TestCase):
         )
         self.assertEqual(preview.width_px, 540)
         self.assertEqual(preview.height_px, 720)
+        self.assertEqual(struct.unpack_from(">II", preview.png_bytes, 16), (preview.width_px, preview.height_px))
         self.assertEqual(set(preview.typeset_blocks.keys()), set(hd1.typeset_blocks.keys()))
+
+        legacy = self.renderer.render_card(
+            template_manifest=tpl, style_manifest=style, fields=fields, asset_digests=["a" * 64],
+            export_size="3:4", quality_tier="hd", qr_url="https://timecapsule.cn/s/work_001",
+            renderer_revision="tc-renderer-1.0.0",
+        )
+        self.assertEqual(struct.unpack_from(">II", legacy.png_bytes, 16), (135, 180))
+        self.assertEqual(legacy.input_digest, "7c858da3f3c01c9004cfe2b9cf8c7381b956d61927b519632f3af46f3c0eaef2")
+        self.assertEqual(legacy.media_digest, "288c6e0a922324f1c2092e8675f01a5da6e021c2843418219868280ef0baf187")
 
 
 if __name__ == "__main__":
