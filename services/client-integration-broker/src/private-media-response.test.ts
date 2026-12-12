@@ -19,16 +19,17 @@ async function fixture(tls: boolean) {
   const finished = Promise.withResolvers<void>();
   const closed = Promise.withResolvers<void>();
   const errors: string[] = [];
-  let baseline = { finish: 0, close: 0 };
+  let cleanupListeners: ReturnType<ServerResponse["listeners"]> = [];
+  let finishObserved = false;
   const listener = (_request: IncomingMessage, response: ServerResponse) => {
     response.setHeader("content-type", "application/octet-stream");
     response.setHeader("content-length", bytes.length);
     response.setHeader("cache-control", "private, no-store");
-    baseline = { finish: response.listenerCount("finish"), close: response.listenerCount("close") };
-    response.once("finish", finished.resolve);
+    response.once("finish", () => { finishObserved = true; finished.resolve(); });
     response.once("close", closed.resolve);
     ready.resolve(response);
     sendPrivateMediaBytes(response, bytes);
+    cleanupListeners = response.listeners("finish").filter(callback => response.listeners("close").includes(callback));
   };
   const directory = tls ? await mkdtemp(join(tmpdir(), "ltm-private-response-tls-")) : undefined;
   let ca: Buffer | undefined;
@@ -54,7 +55,8 @@ async function fixture(tls: boolean) {
   incoming.pause();
   const response = await ready.promise;
   return {
-    bytes, expected, incoming, response, finished: finished.promise, closed: closed.promise, baseline, errors,
+    bytes, expected, incoming, response, finished: finished.promise, closed: closed.promise, cleanupListeners, errors,
+    get finishObserved() { return finishObserved; },
     async close() {
       incoming.destroy();
       request.destroy();
@@ -79,6 +81,7 @@ for (const tls of [false, true]) {
     const f = await fixture(tls);
     try {
       assert.equal(f.response.writableFinished, false, "the paused client must produce actual transport backpressure");
+      assert.equal(f.cleanupListeners.length, 1, "one writer callback owns both lifecycle registrations");
       const beforeRead = digest(f.bytes);
       assert.equal(f.incoming.headers["cache-control"], "private, no-store");
       const body = await collect(f.incoming);
@@ -89,8 +92,10 @@ for (const tls of [false, true]) {
       assert.equal(digest(body), f.expected);
       assert.equal(beforeRead, f.expected, "unfinished response still owns unmodified bytes");
       assert.ok(f.bytes.every(value => value === 0));
-      assert.ok(f.response.listenerCount("finish") <= f.baseline.finish);
-      assert.ok(f.response.listenerCount("close") <= f.baseline.close);
+      for (const callback of f.cleanupListeners) {
+        assert.equal(f.response.listeners("finish").includes(callback), false);
+        assert.equal(f.response.listeners("close").includes(callback), false);
+      }
       assert.deepEqual(f.errors, []);
       console.log(JSON.stringify({ event: "private_response_readback", pid: process.pid, tls, bytes: body.length, sha256: digest(body), wiped: true }));
     } finally { await f.close(); }
@@ -99,12 +104,16 @@ for (const tls of [false, true]) {
     const f = await fixture(tls);
     try {
       assert.equal(f.response.writableFinished, false);
+      assert.equal(f.cleanupListeners.length, 1, "one writer callback owns both lifecycle registrations");
       assert.equal(digest(f.bytes), f.expected);
       f.incoming.destroy();
       await f.closed;
       assert.ok(f.bytes.every(value => value === 0));
-      assert.ok(f.response.listenerCount("finish") <= f.baseline.finish);
-      assert.ok(f.response.listenerCount("close") <= f.baseline.close);
+      for (const callback of f.cleanupListeners) {
+        assert.equal(f.response.listeners("finish").includes(callback), false);
+        assert.equal(f.response.listeners("close").includes(callback), false);
+      }
+      console.log(JSON.stringify({ event: "private_response_abort_cleanup", pid: process.pid, tls, finish_observed: f.finishObserved, wiped: true }));
     } finally { await f.close(); }
   });
 }
@@ -113,10 +122,12 @@ test("native transport cancellation releases owned bytes and cleanup listeners",
   const bytes = Buffer.alloc(16 * 1024 * 1024, 0x6c);
   const closed = Promise.withResolvers<ServerResponse>();
   let finished = false;
+  let cleanupListeners: ReturnType<ServerResponse["listeners"]> = [];
   const server = createServer((_request, response) => {
     response.once("finish", () => { finished = true; });
     response.once("close", () => closed.resolve(response));
     sendPrivateMediaBytes(response, bytes);
+    cleanupListeners = response.listeners("finish").filter(callback => response.listeners("close").includes(callback));
     assert.equal(response.writableFinished, false);
     response.destroy();
   });
@@ -131,9 +142,13 @@ test("native transport cancellation releases owned bytes and cleanup listeners",
     const response = await closed.promise;
     console.log(JSON.stringify({ event: "private_response_native_cancellation", pid: process.pid, finish_observed: finished, writable_finished: response.writableFinished }));
     assert.equal(response.destroyed, true);
+    assert.equal(cleanupListeners.length, 1, "one writer callback owns both lifecycle registrations");
     assert.ok(bytes.every(value => value === 0));
     assert.equal(response.listenerCount("close"), 0);
-    assert.ok(response.listenerCount("finish") <= 1, "only the test observer may remain");
+    for (const callback of cleanupListeners) {
+      assert.equal(response.listeners("finish").includes(callback), false);
+      assert.equal(response.listeners("close").includes(callback), false);
+    }
   } finally {
     request.destroy();
     server.closeAllConnections();
