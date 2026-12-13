@@ -27,9 +27,91 @@ export interface ActivityState {
   readonly nextAttemptAt?: string;
   readonly intentSha256?: string;
   readonly idempotencyKey?: string;
+  readonly attemptFenceToken?: string;
+  readonly recoveredFromCrashCount?: number;
   readonly resultSha256?: string;
+  readonly compensationIntentSha256?: string;
+  readonly compensationIdempotencyKey?: string;
   readonly compensationReceiptSha256?: string;
   readonly errorCode?: string;
+}
+
+export const IRREVERSIBLE_NON_RESURRECTABLE_COMPENSATIONS = Object.freeze([
+  "noop-never-restore-revoked-consent",
+  "noop-deletion-is-irreversible",
+] as const);
+
+export interface DeterministicDecisionContext {
+  readonly workflowId: string;
+  readonly definitionId: string;
+  readonly definitionVersion: number;
+  readonly inputSha256: string;
+  readonly completedActivities: readonly Readonly<{ id: string; resultSha256: string }>[];
+}
+
+/**
+ * Deduplicating wrapper ensuring external activity and compensation side effects
+ * execute at most once per deterministic idempotencyKey, even when a worker
+ * crashes after the external call succeeds but before workflow state is saved.
+ */
+export class IdempotentActivityExecutor implements WorkflowActivityRunner {
+  readonly #activityReceipts = new Map<
+    string,
+    { readonly succeeded: boolean; readonly retryable: boolean; readonly resultSha256: string; readonly errorCode?: string }
+  >();
+  readonly #compensationReceipts = new Map<
+    string,
+    { readonly succeeded: boolean; readonly receiptSha256: string }
+  >();
+
+  constructor(readonly inner: WorkflowActivityRunner) {}
+
+  async run(
+    input: Parameters<WorkflowActivityRunner["run"]>[0],
+  ): ReturnType<WorkflowActivityRunner["run"]> {
+    const cached = this.#activityReceipts.get(input.idempotencyKey);
+    if (cached !== undefined) {
+      await input.heartbeat(cached.resultSha256);
+      return structuredClone(cached);
+    }
+    const outcome = await this.inner.run(input);
+    if (outcome.succeeded && digest(outcome.resultSha256)) {
+      this.#activityReceipts.set(input.idempotencyKey, structuredClone(outcome));
+    }
+    return outcome;
+  }
+
+  async compensate(
+    input: Parameters<WorkflowActivityRunner["compensate"]>[0],
+  ): ReturnType<WorkflowActivityRunner["compensate"]> {
+    if (
+      (IRREVERSIBLE_NON_RESURRECTABLE_COMPENSATIONS as readonly string[]).includes(
+        input.compensationId,
+      )
+    ) {
+      const nonResurrectionReceipt = {
+        succeeded: true,
+        receiptSha256: sha({
+          policy: "never-resurrect-revoked-consent-or-deleted-asset",
+          workflowId: input.workflowId,
+          activityId: input.activityId,
+          compensationId: input.compensationId,
+          sourceResultSha256: input.resultSha256,
+        }),
+      };
+      this.#compensationReceipts.set(input.idempotencyKey, nonResurrectionReceipt);
+      return nonResurrectionReceipt;
+    }
+    const cached = this.#compensationReceipts.get(input.idempotencyKey);
+    if (cached !== undefined) {
+      return structuredClone(cached);
+    }
+    const outcome = await this.inner.compensate(input);
+    if (outcome.succeeded && digest(outcome.receiptSha256)) {
+      this.#compensationReceipts.set(input.idempotencyKey, structuredClone(outcome));
+    }
+    return outcome;
+  }
 }
 
 export interface WorkflowInstance {
@@ -128,6 +210,7 @@ export class DurableWorkflowEngine {
     if (input.id.trim() === "" || input.tenantId.trim() === "" || input.traceId.trim() === "" || input.codeVersion.trim() === "" || input.idempotencyKey.length < 8) {
       throw new OrchestrationError("VALIDATION_FAILED", "workflow identity, tenant, trace, version, or idempotency key is invalid");
     }
+    assertDeterministicWorkflowPayload(input.payload);
     const inputSha256 = sha(input.payload);
     const prior = await this.repository.findByIdempotency(input.definitionId, input.idempotencyKey);
     if (prior !== undefined) {
@@ -169,14 +252,86 @@ export class DurableWorkflowEngine {
     }
     let activity = current.activities[current.currentIndex] as ActivityState;
     if (activity.nextAttemptAt !== undefined && Date.parse(activity.nextAttemptAt) > this.now().getTime()) return current;
-    if (activity.state === "pending") {
+    if (activity.state === "running") {
+      const lastHeartbeatMs = Date.parse(activity.heartbeatAt ?? activity.startedAt ?? current.updatedAt);
+      const startedMs = Date.parse(activity.startedAt ?? current.updatedAt);
+      const nowMs = this.now().getTime();
+      const leaseExpired =
+        nowMs - lastHeartbeatMs > activityDefinition.heartbeatMs ||
+        nowMs - startedMs > activityDefinition.timeoutMs;
+      if (!leaseExpired) {
+        return current;
+      }
+      if (activity.attempts >= activityDefinition.maxAttempts) {
+        const exhausted = Object.freeze({
+          ...current,
+          state: "compensating" as const,
+          compensationReason: "failed" as const,
+          activities: replace(current.activities, current.currentIndex, {
+            ...activity,
+            state: "failed",
+            resultSha256: activity.resultSha256 ?? sha("WORKER_CRASH_LEASE_EXHAUSTED"),
+            errorCode: "WORKER_CRASH_LEASE_EXHAUSTED",
+          }),
+          updatedAt: this.now().toISOString(),
+        });
+        await this.repository.save(sha(current), exhausted);
+        return exhausted;
+      }
+      const recoveredAttempt = activity.attempts + 1;
+      const recoveredAt = this.now().toISOString();
+      const stableIdempotencyKey =
+        activity.idempotencyKey ?? sha(`${current.id}:${activity.id}:${current.inputSha256}`);
+      const attemptFenceToken = sha(
+        `${current.id}:${activity.id}:attempt:${recoveredAttempt}:${recoveredAt}:${current.inputSha256}`,
+      );
+      const intentSha256 = sha({
+        workflowId: current.id,
+        activityId: activity.id,
+        attempt: recoveredAttempt,
+        inputSha256: current.inputSha256,
+        idempotencyKey: stableIdempotencyKey,
+        attemptFenceToken,
+      });
+      const recovered = Object.freeze({
+        ...current,
+        activities: replace(current.activities, current.currentIndex, {
+          ...activity,
+          state: "running",
+          attempts: recoveredAttempt,
+          startedAt: recoveredAt,
+          heartbeatAt: recoveredAt,
+          intentSha256,
+          idempotencyKey: stableIdempotencyKey,
+          attemptFenceToken,
+          recoveredFromCrashCount: (activity.recoveredFromCrashCount ?? 0) + 1,
+        }),
+        updatedAt: recoveredAt,
+      });
+      await this.repository.save(sha(current), recovered);
+      current = recovered;
+      activity = current.activities[current.currentIndex] as ActivityState;
+    } else if (activity.state === "pending") {
       const attempt = activity.attempts + 1;
       const startedAt = this.now().toISOString();
-      const idempotencyKey = sha(`${current.id}:${activity.id}:${attempt}:${current.inputSha256}`);
-      const intentSha256 = sha({ workflowId: current.id, activityId: activity.id, attempt, inputSha256: current.inputSha256, idempotencyKey });
+      // Logical side-effect idempotency key is stable across retries/crashes of the same workflow activity;
+      // attemptFenceToken fences concurrent/stale worker heartbeats and completions.
+      const idempotencyKey = sha(`${current.id}:${activity.id}:${current.inputSha256}`);
+      const attemptFenceToken = sha(`${current.id}:${activity.id}:attempt:${attempt}:${startedAt}:${current.inputSha256}`);
+      const intentSha256 = sha({ workflowId: current.id, activityId: activity.id, attempt, inputSha256: current.inputSha256, idempotencyKey, attemptFenceToken });
       const intended = Object.freeze({
         ...current,
-        activities: replace(current.activities, current.currentIndex, { id: activity.id, state: "running", attempts: attempt, startedAt, heartbeatAt: startedAt, intentSha256, idempotencyKey }),
+        activities: replace(current.activities, current.currentIndex, {
+          id: activity.id,
+          state: "running",
+          attempts: attempt,
+          startedAt,
+          heartbeatAt: startedAt,
+          intentSha256,
+          idempotencyKey,
+          attemptFenceToken,
+          ...(activity.recoveredFromCrashCount === undefined ? {} : { recoveredFromCrashCount: activity.recoveredFromCrashCount }),
+        }),
         updatedAt: startedAt,
       });
       await this.repository.save(sha(current), intended);
@@ -186,13 +341,19 @@ export class DurableWorkflowEngine {
     if (activity.state !== "running" || activity.idempotencyKey === undefined || activity.startedAt === undefined) {
       throw new OrchestrationError("CONFLICT", "workflow activity is not executable in its persisted state");
     }
+    const expectedFence = activity.attemptFenceToken;
     const controller = new AbortController();
     let resetHeartbeatWatchdog = (): void => undefined;
     const heartbeat = async (resultSha256?: string): Promise<void> => {
       if (resultSha256 !== undefined && !digest(resultSha256)) throw new OrchestrationError("VALIDATION_FAILED", "activity heartbeat result digest is invalid");
       const latest = await this.#load(id);
       const latestActivity = latest.activities[latest.currentIndex];
-      if (latestActivity?.id !== activity.id || latestActivity.state !== "running" || latestActivity.idempotencyKey !== activity.idempotencyKey) {
+      if (
+        latestActivity?.id !== activity.id ||
+        latestActivity.state !== "running" ||
+        latestActivity.idempotencyKey !== activity.idempotencyKey ||
+        latestActivity.attemptFenceToken !== expectedFence
+      ) {
         throw new OrchestrationError("CONFLICT", "activity heartbeat belongs to a stale execution intent");
       }
       const next = Object.freeze({
@@ -222,7 +383,13 @@ export class DurableWorkflowEngine {
     if (!digest(result.resultSha256)) throw new OrchestrationError("DEPENDENCY_FAILED", "activity result digest is invalid");
     const latest = await this.#load(id);
     const latestActivity = latest.activities[latest.currentIndex] as ActivityState;
-    if (latestActivity.idempotencyKey !== activity.idempotencyKey || latestActivity.state !== "running") throw new OrchestrationError("CONFLICT", "activity result belongs to a stale execution intent");
+    if (
+      latestActivity.idempotencyKey !== activity.idempotencyKey ||
+      latestActivity.attemptFenceToken !== expectedFence ||
+      latestActivity.state !== "running"
+    ) {
+      throw new OrchestrationError("CONFLICT", "activity result belongs to a stale execution intent");
+    }
     const heartbeatAt = latestActivity.heartbeatAt ?? latestActivity.startedAt ?? latest.updatedAt;
     const timedOut = this.now().getTime() - Date.parse(heartbeatAt) > activityDefinition.heartbeatMs
       || this.now().getTime() - Date.parse(latestActivity.startedAt ?? latest.updatedAt) > activityDefinition.timeoutMs;
@@ -295,23 +462,74 @@ export class DurableWorkflowEngine {
       await this.repository.save(sha(current), next);
       return next;
     }
-    const activity = current.activities[index] as ActivityState;
+    let activity = current.activities[index] as ActivityState;
     const activityDefinition = definition.activities[index] as WorkflowActivityDefinition;
     if (activity.resultSha256 === undefined) throw new OrchestrationError("DEPENDENCY_FAILED", "completed activity lacks a compensation source receipt");
-    const compensationIdempotencyKey = sha(`${current.id}:${activity.id}:${activityDefinition.compensationId}:${activity.resultSha256}`);
-    const result = await this.runner.compensate({ workflowId: current.id, activityId: activity.id, compensationId: activityDefinition.compensationId, resultSha256: activity.resultSha256, idempotencyKey: compensationIdempotencyKey });
+    const sourceResultSha256 = activity.resultSha256;
+    const compensationIdempotencyKey =
+      activity.compensationIdempotencyKey ??
+      sha(`${current.id}:${activity.id}:${activityDefinition.compensationId}:${sourceResultSha256}`);
+    const compensationIntentSha256 = sha({
+      workflowId: current.id,
+      activityId: activity.id,
+      compensationId: activityDefinition.compensationId,
+      sourceResultSha256,
+      compensationIdempotencyKey,
+    });
+    if (activity.compensationIntentSha256 !== compensationIntentSha256) {
+      const intendedCompensation = Object.freeze({
+        ...current,
+        activities: replace(current.activities, index, {
+          ...activity,
+          compensationIntentSha256,
+          compensationIdempotencyKey,
+        }),
+        updatedAt: this.now().toISOString(),
+      });
+      await this.repository.save(sha(current), intendedCompensation);
+      current = intendedCompensation;
+      activity = current.activities[index] as ActivityState;
+    }
+    const isNonResurrectable = (
+      IRREVERSIBLE_NON_RESURRECTABLE_COMPENSATIONS as readonly string[]
+    ).includes(activityDefinition.compensationId);
+    const result = isNonResurrectable
+      ? {
+          succeeded: true,
+          receiptSha256: sha({
+            policy: "never-resurrect-revoked-consent-or-deleted-asset",
+            workflowId: current.id,
+            activityId: activity.id,
+            compensationId: activityDefinition.compensationId,
+            sourceResultSha256,
+          }),
+        }
+      : await this.runner.compensate({
+          workflowId: current.id,
+          activityId: activity.id,
+          compensationId: activityDefinition.compensationId,
+          resultSha256: sourceResultSha256,
+          idempotencyKey: compensationIdempotencyKey,
+        });
+    const latestForComp = await this.#load(current.id);
     if (!result.succeeded || !digest(result.receiptSha256)) {
-      const next = Object.freeze({ ...current, state: "failed" as const, updatedAt: this.now().toISOString() });
-      await this.repository.save(sha(current), next);
+      const next = Object.freeze({ ...latestForComp, state: "failed" as const, updatedAt: this.now().toISOString() });
+      await this.repository.save(sha(latestForComp), next);
       return next;
     }
     const next = Object.freeze({
-      ...current,
+      ...latestForComp,
       currentIndex: Math.max(0, index - 1),
-      activities: replace(current.activities, index, { ...activity, state: "compensated", compensationReceiptSha256: result.receiptSha256 }),
+      activities: replace(latestForComp.activities, index, {
+        ...(latestForComp.activities[index] as ActivityState),
+        state: "compensated",
+        compensationIntentSha256,
+        compensationIdempotencyKey,
+        compensationReceiptSha256: result.receiptSha256,
+      }),
       updatedAt: this.now().toISOString(),
     });
-    await this.repository.save(sha(current), next);
+    await this.repository.save(sha(latestForComp), next);
     return next;
   }
 
@@ -359,6 +577,32 @@ function sha(value: unknown): string {
 
 function digest(value: string): boolean {
   return /^[a-f0-9]{64}$/u.test(value);
+}
+
+function assertDeterministicWorkflowPayload(value: unknown, seen = new Set<object>()): void {
+  if (value === null || typeof value === "string" || typeof value === "boolean") return;
+  if (typeof value === "number") {
+    if (!Number.isFinite(value)) {
+      throw new OrchestrationError("VALIDATION_FAILED", "workflow payload numbers must be finite deterministic JSON values");
+    }
+    return;
+  }
+  if (typeof value !== "object") {
+    throw new OrchestrationError("VALIDATION_FAILED", "workflow decision payload cannot contain functions, symbols, or undefined handles");
+  }
+  if (value instanceof Date || value instanceof RegExp || value instanceof Promise) {
+    throw new OrchestrationError("VALIDATION_FAILED", "workflow decision payload must use canonical UTC strings rather than mutable runtime objects");
+  }
+  if (seen.has(value)) {
+    throw new OrchestrationError("VALIDATION_FAILED", "workflow decision payload cannot contain cyclic references");
+  }
+  seen.add(value);
+  if (Array.isArray(value)) {
+    for (const item of value) assertDeterministicWorkflowPayload(item, seen);
+  } else {
+    for (const item of Object.values(value)) assertDeterministicWorkflowPayload(item, seen);
+  }
+  seen.delete(value);
 }
 
 function stableJson(value: unknown): string {
