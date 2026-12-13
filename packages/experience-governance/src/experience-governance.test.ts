@@ -1,4 +1,10 @@
 import assert from "node:assert/strict";
+import {
+  CANONICAL_PERSONAS,
+  CANONICAL_RESEARCH_PROTOCOLS,
+  CANONICAL_SERVICE_BLUEPRINTS,
+  createCanonicalResearchRepository,
+} from "./research-catalog.js";
 import test from "node:test";
 import {
   DesignSystem,
@@ -260,6 +266,132 @@ test("B51 enforces statutory disclosure/consent/safety/deletion across all 7 pre
 
 test("B52 eight personas/journeys, risk-node mappings, safe qualitative research, and scope invalidation are traceable", () => {
   const repository = new ResearchBlueprintRepository(); const personas: PersonaKind[] = ["consumer", "family", "minor_guardian", "studio", "gift", "insurance_retirement", "support", "operations"]; for (const kind of personas) repository.addPersona({ id: `persona-${kind}`, kind, goals: ["complete task safely"], contexts: ["mobile and desktop"], accessibilityNeeds: ["plain language"], prohibitedInferences: ["health, wealth, race, religion, sexuality, insurance and credit attributes"] }); const journeys: BlueprintJourney[] = ["first_generation", "family_invite", "gift_purchase", "annual_update", "refund", "data_deletion", "partner_onboarding", "failure_recovery"]; for (const journey of journeys) repository.publishBlueprint({ journey, steps: [{ id: `${journey}-step`, actor: "customer", frontstage: "clear task", backstage: "durable workflow", systems: ["api", "worker"], risk: "high", productRequirementId: `REQ-${journey}`, eventId: `event.${journey}`, remedy: "resume or support escalation", sloMinutes: 30, owner: `${journey}-owner` }] }); repository.assertCoverage(); assert.throws(() => repository.recordStudy({ id: "study-bad", scriptSha256: sha256("script"), recruitmentCriteria: ["representative"], anonymizedRecordReferences: ["anon_research_ref_1"], sampleSize: 8, claimType: "statistical", insightIds: ["insight-1"] }), /overclaims/); repository.recordStudy({ id: "study-1", scriptSha256: sha256("script"), recruitmentCriteria: ["adult consumer with recent photo workflow"], anonymizedRecordReferences: ["anon_research_ref_1"], sampleSize: 8, claimType: "qualitative", insightIds: ["insight-1"] }); repository.trace({ insightId: "insight-1", requirementId: "REQ-first_generation", batchId: "B06", experimentId: "experiment-onboarding", assumptionVersion: 1 }); assert.equal(repository.invalidateForScopeChange(["REQ-first_generation"]), 1);
+});
+
+test("B52 canonical catalog and negative guards reject internal-employee samples, unconsented minor research, unauthorized faces, automated decisioning personas, and missing refund/failure journeys", () => {
+  assert.equal(CANONICAL_PERSONAS.length, 8);
+  assert.equal(CANONICAL_SERVICE_BLUEPRINTS.length, 8);
+  assert.equal(CANONICAL_RESEARCH_PROTOCOLS.length, 2);
+
+  const canonical = createCanonicalResearchRepository();
+  const snapshot = canonical.exportSnapshot();
+  assert.equal(snapshot.personas.length, 8);
+  assert.equal(snapshot.blueprints.length, 8);
+  assert.equal(snapshot.studies.length, 2);
+  assert.equal(snapshot.traces.length, 5);
+  assert.match(snapshot.snapshotSha256, /^[a-f0-9]{64}$/);
+
+  // Negative Case 1: Sample consists solely of internal employees
+  assert.throws(
+    () =>
+      canonical.recordStudy({
+        id: "study-internal-only-cohorts",
+        scriptSha256: sha256("script"),
+        recruitmentCriteria: ["external and internal mix claimed"],
+        participantCohorts: ["internal_employee"],
+        anonymizedRecordReferences: ["anon_research_ref_emp_1"],
+        sampleSize: 12,
+        claimType: "qualitative",
+        insightIds: ["insight-emp"],
+      }),
+    /internal employees/,
+  );
+  assert.throws(
+    () =>
+      canonical.recordStudy({
+        id: "study-internal-only-count",
+        scriptSha256: sha256("script"),
+        recruitmentCriteria: ["company dogfooding"],
+        internalEmployeeCount: 15,
+        anonymizedRecordReferences: ["anon_research_ref_emp_2"],
+        sampleSize: 15,
+        claimType: "qualitative",
+        insightIds: ["insight-emp-2"],
+      }),
+    /internal employees/,
+  );
+
+  // Negative Case 2: Minor research lacking guardian consent evidence
+  assert.throws(
+    () =>
+      canonical.recordStudy({
+        id: "study-minor-no-guardian",
+        scriptSha256: sha256("script"),
+        recruitmentCriteria: ["family with children aged 8-12"],
+        includesMinorParticipants: true,
+        anonymizedRecordReferences: ["anon_research_ref_minor_1"],
+        sampleSize: 10,
+        claimType: "qualitative",
+        insightIds: ["insight-minor"],
+      }),
+    /guardian consent/,
+  );
+
+  // Constraint 1: Unauthorized real human faces in research materials
+  assert.throws(
+    () =>
+      canonical.recordStudy({
+        id: "study-unconsented-face",
+        scriptSha256: sha256("script"),
+        recruitmentCriteria: ["external adult consumers"],
+        containsRealFaceMedia: true,
+        anonymizedRecordReferences: ["anon_research_ref_face_1"],
+        sampleSize: 10,
+        claimType: "qualitative",
+        insightIds: ["insight-face"],
+      }),
+    /unauthorized real human faces/,
+  );
+
+  // Constraint 2: Personas used for automated consequential decisioning
+  assert.throws(
+    () =>
+      canonical.addPersona({
+        id: "persona-illegal-underwriting",
+        kind: "insurance_retirement",
+        goals: ["automated underwriting and insurance pricing from age simulation"],
+        contexts: ["backoffice"],
+        accessibilityNeeds: ["standard"],
+        prohibitedInferences: ["health and insurance attributes"],
+      }),
+    /automated high-impact decisions/,
+  );
+
+  // Constraint 3: Qualitative interview overclaimed as statistical even with large sampleSize
+  assert.throws(
+    () =>
+      canonical.recordStudy({
+        id: "study-qual-overclaim",
+        scriptSha256: sha256("script"),
+        evidenceMethod: "interview",
+        recruitmentCriteria: ["external adult consumers"],
+        anonymizedRecordReferences: ["anon_research_ref_qual_overclaim"],
+        sampleSize: 150,
+        claimType: "statistical",
+        insightIds: ["insight-overclaim"],
+      }),
+    /qualitative/,
+  );
+
+  // Negative Case 3: Journey blueprints missing refund or failure_recovery fail coverage gate
+  const incompleteRepo = new ResearchBlueprintRepository();
+  for (const persona of CANONICAL_PERSONAS) incompleteRepo.addPersona(persona);
+  for (const bp of CANONICAL_SERVICE_BLUEPRINTS) {
+    if (bp.journey !== "refund" && bp.journey !== "failure_recovery") {
+      incompleteRepo.publishBlueprint(bp);
+    }
+  }
+  assert.throws(() => incompleteRepo.assertCoverage(), /blueprint coverage lacks refund/);
+
+  // Scope/batch change invalidates linked assumptions and monotonic revalidation restores current state
+  assert.equal(canonical.invalidateForBatchChange(["B03", "B12"]), 2);
+  const revalidated = canonical.revalidateTrace({
+    insightId: "insight-timeout-refund-reassurance",
+    experimentId: "exp-failover-recovery-drawer-v2",
+    nextAssumptionVersion: 2,
+  });
+  assert.equal(revalidated.state, "current");
+  assert.equal(revalidated.assumptionVersion, 2);
 });
 
 function states(): RouteContract["states"] { return { draft: { messageKey: "state.draft", recoveryAction: "continue_editing" }, processing: { messageKey: "state.processing", recoveryAction: "view_progress" }, failed: { messageKey: "state.failed", recoveryAction: "retry_or_support" }, awaiting_authorization: { messageKey: "state.awaiting_authorization", recoveryAction: "invite_participant" }, awaiting_payment: { messageKey: "state.awaiting_payment", recoveryAction: "resume_checkout" }, refunded: { messageKey: "state.refunded", recoveryAction: "view_receipt" }, deleted: { messageKey: "state.deleted", recoveryAction: "return_to_library" } }; }
