@@ -1,6 +1,7 @@
 import {
   DOMAIN_AGGREGATE_TYPES,
   DomainError,
+  resolveIdentityPrincipalKind,
   validateDataDictionary,
   validateDomainAggregateContracts,
 } from "@ltm/core";
@@ -72,8 +73,22 @@ function contracts(input: JsonObject, invocation: CapabilityInvocation): JsonObj
 
 function consentPolicyCatalogPublication(input: JsonObject, invocation: CapabilityInvocation): JsonObject {
   assertActorTenant(input, invocation);
-  if (!invocation.actor.roles.some((role) => role === "platform_admin" || role === "service_account")) {
+  const principalKind = resolveIdentityPrincipalKind(invocation.actor);
+  if (
+    principalKind === "anonymous_guest" ||
+    !invocation.actor.roles.some((role) => role === "platform_admin" || role === "service_account")
+  ) {
     throw new DomainError("AUTH_FORBIDDEN", "B03 is restricted to a platform administrator or service identity");
+  }
+  if (
+    Object.prototype.hasOwnProperty.call(input, "role") ||
+    Object.prototype.hasOwnProperty.call(input, "roles") ||
+    Object.prototype.hasOwnProperty.call(input, "partnerId")
+  ) {
+    throw new DomainError(
+      "AUTH_FORBIDDEN",
+      "Client-supplied role, tenant, or partner claims are never accepted as authorization truth",
+    );
   }
   const unsupported = Object.keys(input).filter((field) => field !== "tenantId");
   if (unsupported.length > 0) {
