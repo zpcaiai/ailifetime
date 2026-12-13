@@ -91,21 +91,70 @@ function projectProfile(input: JsonObject, invocation: CapabilityInvocation): Js
   };
 }
 
+const ALLOWED_PERSONA_TYPES = new Set([
+  "consumer",
+  "family",
+  "minor_guardian",
+  "studio",
+  "gift",
+  "insurance_retirement",
+  "support",
+  "operations",
+]);
+
 function researchBlueprint(input: JsonObject): JsonObject {
   const researchId = requiredString(input, "researchId");
   const personaTypes = stringList(input, "personaTypes", { min: 2, unique: true });
+  if (personaTypes.some((kind) => !ALLOWED_PERSONA_TYPES.has(kind))) {
+    throw new DomainError("VALIDATION_FAILED", "personaTypes contains an unregistered B52 persona kind");
+  }
   const journeys = stringList(input, "journeys", { min: 3, unique: true });
   const failureJourneys = stringList(input, "failureJourneys", { min: 2, unique: true });
   const sampleSize = requireInteger(requiredNumber(input, "sampleSize", 1), "sampleSize", 1);
   const anonymized = requireTrue(requiredBoolean(input, "anonymized"), "anonymized");
   const includesMinorResearch = requiredBoolean(input, "includesMinorResearch");
-  const guardianEvidenceHash = typeof input.guardianEvidenceHash === "string" ? input.guardianEvidenceHash : undefined;
-  if (includesMinorResearch && !guardianEvidenceHash) {
+  const guardianEvidenceHash =
+    input.guardianEvidenceHash === undefined ? undefined : requiredString(input, "guardianEvidenceHash");
+  if (includesMinorResearch && (!guardianEvidenceHash || guardianEvidenceHash.trim().length < 16)) {
     throw new DomainError("GUARDIAN_VERIFICATION_REQUIRED", "minor research requires guardian evidence");
   }
   if (!failureJourneys.includes("refund") || !failureJourneys.includes("deletion")) {
     throw new DomainError("VALIDATION_FAILED", "research must cover refund and deletion failure journeys");
   }
+  const internalEmployeesOnly =
+    input.internalEmployeesOnly === undefined ? false : requiredBoolean(input, "internalEmployeesOnly");
+  const internalEmployeeCount =
+    input.internalEmployeeCount === undefined
+      ? undefined
+      : requireInteger(requiredNumber(input, "internalEmployeeCount", 0), "internalEmployeeCount", 0);
+  if (internalEmployeesOnly || (internalEmployeeCount !== undefined && internalEmployeeCount >= sampleSize)) {
+    throw new DomainError("VALIDATION_FAILED", "research sample cannot consist solely of internal employees");
+  }
+  const containsUnauthorizedRealFaces =
+    input.containsUnauthorizedRealFaces === undefined
+      ? false
+      : requiredBoolean(input, "containsUnauthorizedRealFaces");
+  if (containsUnauthorizedRealFaces) {
+    throw new DomainError("AUTH_FORBIDDEN", "research materials cannot contain unauthorized real human faces");
+  }
+  const automatedDecisioningAllowed =
+    input.automatedDecisioningAllowed === undefined
+      ? false
+      : requiredBoolean(input, "automatedDecisioningAllowed");
+  if (automatedDecisioningAllowed) {
+    throw new DomainError(
+      "AUTH_FORBIDDEN",
+      "personas are restricted to UX and service design and cannot drive automated high-impact decisions",
+    );
+  }
+  const claimType =
+    input.claimType === undefined
+      ? undefined
+      : assertKnownState(requiredString(input, "claimType"), ["qualitative", "statistical"] as const, "claimType");
+  if (claimType === "statistical" && sampleSize < 100) {
+    throw new DomainError("VALIDATION_FAILED", "statistical claims require sampleSize >= 100; small samples are qualitative only");
+  }
+
   return {
     researchId,
     personaTypes,
@@ -114,7 +163,10 @@ function researchBlueprint(input: JsonObject): JsonObject {
     sampleSize,
     anonymized,
     includesMinorResearch,
+    automatedDecisioningAllowed: false,
     ...(guardianEvidenceHash ? { guardianEvidenceHash } : {}),
+    ...(internalEmployeeCount === undefined ? {} : { internalEmployeeCount }),
+    ...(claimType === undefined ? {} : { claimType }),
   };
 }
 
