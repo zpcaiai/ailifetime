@@ -306,10 +306,50 @@ function durableWorkflow(input: JsonObject): JsonObject {
   const activities = stringList(input, "activities", { min: 1, unique: true });
   const compensationPlan = requireNonEmptyObject(input, "compensationPlan");
   const retryLimit = requiredNumber(input, "retryLimit", 0);
-  if (!Number.isSafeInteger(retryLimit) || retryLimit > 10 || state === "completed") {
-    throw new DomainError("VALIDATION_FAILED", "new workflow intent requires a bounded retry policy and cannot start completed");
+  if (
+    !Number.isSafeInteger(retryLimit) ||
+    retryLimit > 10 ||
+    state === "completed" ||
+    state === "failed" ||
+    state === "compensating"
+  ) {
+    throw new DomainError(
+      "VALIDATION_FAILED",
+      "new workflow intent requires a bounded retry policy and must start in planned or running state",
+    );
   }
-  return { workflowId, workflowType, state, activities, compensationPlan, retryLimit };
+  const definitionVersion =
+    input.definitionVersion === undefined ? undefined : requiredNumber(input, "definitionVersion", 1);
+  if (definitionVersion !== undefined && !Number.isSafeInteger(definitionVersion)) {
+    throw new DomainError("VALIDATION_FAILED", "workflow definitionVersion must be a positive safe integer");
+  }
+  const timeoutMs = input.timeoutMs === undefined ? undefined : requiredNumber(input, "timeoutMs", 100);
+  if (timeoutMs !== undefined && (!Number.isSafeInteger(timeoutMs) || timeoutMs > 3_600_000)) {
+    throw new DomainError("VALIDATION_FAILED", "workflow timeoutMs must be a bounded safe integer");
+  }
+  const heartbeatMs = input.heartbeatMs === undefined ? undefined : requiredNumber(input, "heartbeatMs", 50);
+  if (heartbeatMs !== undefined && !Number.isSafeInteger(heartbeatMs)) {
+    throw new DomainError("VALIDATION_FAILED", "workflow heartbeatMs must be a positive safe integer");
+  }
+  if (timeoutMs !== undefined && heartbeatMs !== undefined && heartbeatMs >= timeoutMs) {
+    throw new DomainError("VALIDATION_FAILED", "workflow heartbeatMs must be strictly less than timeoutMs");
+  }
+  if (input.allowNonDeterministicClock === true) {
+    throw new DomainError("VALIDATION_FAILED", "durable workflow logic cannot use unrecorded wall-clock or random sources");
+  }
+  const idempotencyKey = input.idempotencyKey === undefined ? undefined : requiredString(input, "idempotencyKey");
+  return {
+    workflowId,
+    workflowType,
+    state,
+    activities,
+    compensationPlan,
+    retryLimit,
+    ...(definitionVersion === undefined ? {} : { definitionVersion }),
+    ...(timeoutMs === undefined ? {} : { timeoutMs }),
+    ...(heartbeatMs === undefined ? {} : { heartbeatMs }),
+    ...(idempotencyKey === undefined ? {} : { idempotencyKey }),
+  };
 }
 
 const definitions: readonly DomainCapabilityDefinition[] = [

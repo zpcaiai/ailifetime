@@ -485,7 +485,12 @@ export class OutboxInboxRuntime {
     if (dead === undefined) throw new OrchestrationError("CONFLICT", "dead letter does not exist");
     const decision = await guard.authorize(dead.envelope);
     if (!decision.allowed) throw new OrchestrationError("AUTHORIZATION_FAILED", `dead-letter replay denied by current state: ${decision.reasonCode ?? "UNKNOWN"}`);
-    const replayedEnvelope = Object.freeze({ ...dead.envelope, idempotencyKey: `${dead.envelope.idempotencyKey}:replay:${dead.replayCount + 1}` });
+    const replayIdempotencyKey = `${dead.envelope.idempotencyKey}:replay:${dead.replayCount + 1}`;
+    const replayedEnvelope = Object.freeze({
+      ...dead.envelope,
+      id: hash(`${dead.envelope.tenantId}:${replayIdempotencyKey}`),
+      idempotencyKey: replayIdempotencyKey,
+    });
     const record: OutboxRecord = Object.freeze({ envelope: replayedEnvelope, state: "pending", attempt: 0, nextAttemptAt: this.now().toISOString(), reasonCode: `MANUAL_REPLAY:${input.ticketId}:${input.actorId}` });
     await this.store.putOutbox(record);
     await this.store.putDeadLetter({ ...dead, replayCount: dead.replayCount + 1, replayedAt: this.now().toISOString() });
