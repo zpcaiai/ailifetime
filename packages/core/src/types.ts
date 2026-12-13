@@ -27,6 +27,23 @@ export type Role =
   | "auditor"
   | "service_account";
 
+export type IdentityPrincipalKind =
+  | "consumer"
+  | "anonymous_guest"
+  | "partner_employee"
+  | "platform_operations"
+  | "support_agent"
+  | "moderator"
+  | "finance_operator"
+  | "service_account";
+
+export type PrivilegedAdminOperation =
+  | "bulk_export"
+  | "customer_impersonation"
+  | "refund_approval"
+  | "data_deletion"
+  | "settlement_adjustment";
+
 export interface ActorContext {
   readonly actorId: string;
   readonly tenantId: string;
@@ -35,7 +52,13 @@ export interface ActorContext {
   readonly purpose: string;
   readonly requestId: string;
   readonly stepUp?: boolean;
+  readonly stepUpIssuedAt?: string;
+  readonly stepUpExpiresAt?: string;
   readonly guardianVerified?: boolean;
+  readonly identityKind?: IdentityPrincipalKind;
+  readonly partnerId?: string;
+  readonly sessionId?: string;
+  readonly deviceId?: string;
   /** Server-derived stable operation identity, normally bound to an idempotency key. */
   readonly operationId?: string;
 }
@@ -43,8 +66,30 @@ export interface ActorContext {
 export interface AuthorizationResource {
   readonly tenantId?: string;
   readonly ownerActorId?: string | null;
+  readonly partnerId?: string | null;
   readonly containsMinor?: boolean;
   readonly sensitive?: boolean;
+  readonly requireResourceContext?: boolean;
+}
+
+export interface PermissionDecision {
+  readonly allowed: boolean;
+  readonly actorId: string;
+  readonly tenantId: string;
+  readonly action: string;
+  readonly identityKind: IdentityPrincipalKind;
+  readonly reasonCode: string;
+}
+
+export interface PrivilegedAdminApprovalInput {
+  readonly operation: PrivilegedAdminOperation;
+  readonly proposer: ActorContext;
+  readonly approver: ActorContext;
+  readonly resourceTenantId: string;
+  readonly targetResourceId: string;
+  readonly reason: string;
+  readonly ticketId: string;
+  readonly now?: Date;
 }
 
 export interface RecordEnvelope<T extends JsonObject = JsonObject> {
