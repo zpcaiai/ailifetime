@@ -1,6 +1,10 @@
 import {
+  CONSENT_CHANNELS,
+  CONSENT_JOURNEY_KINDS,
+  CONSENT_PRODUCT_FEATURES,
   DOMAIN_AGGREGATE_TYPES,
   DomainError,
+  MINOR_PROHIBITED_PURPOSES,
   resolveIdentityPrincipalKind,
   validateDataDictionary,
   validateDomainAggregateContracts,
@@ -108,6 +112,9 @@ function consentRecord(input: JsonObject): JsonObject {
   const purpose = requiredString(input, "purpose");
   const policyVersion = requiredString(input, "policyVersion");
   const evidenceHash = input.evidenceHash === undefined ? undefined : requiredString(input, "evidenceHash");
+  if (evidenceHash !== undefined && !/^[a-f0-9]{64}$/.test(evidenceHash)) {
+    throw new DomainError("VALIDATION_FAILED", "evidenceHash must be a lowercase 64-char SHA-256 hex digest");
+  }
   const expiresAt = input.expiresAt === undefined || input.expiresAt === null
     ? undefined
     : assertISODate(requiredString(input, "expiresAt"), "expiresAt");
@@ -117,6 +124,54 @@ function consentRecord(input: JsonObject): JsonObject {
     ["self", "guardian", "authorized_agent"] as const,
     "grantorCapacity",
   );
+  if (
+    input.generalTosBundledOnly === true ||
+    input.separateFromGeneralTos === false ||
+    (typeof input.generalTermsSha256 === "string" &&
+      evidenceHash !== undefined &&
+      input.generalTermsSha256 === evidenceHash)
+  ) {
+    throw new DomainError(
+      "CONSENT_REQUIRED",
+      "Accepting general Terms of Service cannot substitute for separate portrait and sensitive biometric consent",
+    );
+  }
+  if (
+    input.precheckedBoxes === true ||
+    input.equalRejectProminence === false ||
+    input.bundledUnrelatedPurposes === true ||
+    input.confirmShamingUsed === true
+  ) {
+    throw new DomainError(
+      "VALIDATION_FAILED",
+      "Dark-pattern consent UI flags are forbidden in portrait authorization records",
+    );
+  }
+  const journeyKind =
+    input.journeyKind === undefined
+      ? undefined
+      : assertKnownState(requiredString(input, "journeyKind"), CONSENT_JOURNEY_KINDS, "journeyKind");
+  const channel =
+    input.channel === undefined
+      ? undefined
+      : assertKnownState(requiredString(input, "channel"), CONSENT_CHANNELS, "channel");
+  const productFeature =
+    input.productFeature === undefined
+      ? undefined
+      : assertKnownState(requiredString(input, "productFeature"), CONSENT_PRODUCT_FEATURES, "productFeature");
+  if (grantorCapacity === "guardian" || journeyKind === "minor_with_guardian") {
+    if ((MINOR_PROHIBITED_PURPOSES as readonly string[]).includes(purpose)) {
+      throw new DomainError("AUTH_FORBIDDEN", `Minor participant data cannot be authorized for ${purpose}`);
+    }
+    if (
+      input.publicSharingEnabled === true ||
+      input.marketingEnabled === true ||
+      productFeature === "public_sharing" ||
+      productFeature === "marketing_showcase"
+    ) {
+      throw new DomainError("AUTH_FORBIDDEN", "Minor scenarios default-close and prohibit public sharing and marketing");
+    }
+  }
   const scopeInput = requireNonEmptyObject(input, "scope");
   const scope = {
     resource: requiredString(scopeInput, "resource"),
@@ -138,6 +193,9 @@ function consentRecord(input: JsonObject): JsonObject {
     policyVersion,
     ...(evidenceHash === undefined ? {} : { evidenceHash }),
     ...(expiresAt === undefined ? {} : { expiresAt }),
+    ...(journeyKind === undefined ? {} : { journeyKind }),
+    ...(channel === undefined ? {} : { channel }),
+    ...(productFeature === undefined ? {} : { productFeature }),
     status,
     grantorCapacity,
     scope,
