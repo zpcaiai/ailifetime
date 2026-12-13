@@ -131,6 +131,14 @@ test("B02-R03 and B02-R04 event contracts enforce schema-version classification 
     version: "ltm.event.v1",
     supported: true,
   });
+  assert.deepEqual(classifyEventSchemaVersion(undefined, { schemaVersion: "v1" }), {
+    version: "v1",
+    supported: true,
+  });
+  assert.deepEqual(classifyEventSchemaVersion(undefined, { schemaVersion: "1.0.0" }), {
+    version: "1.0.0",
+    supported: true,
+  });
   assert.deepEqual(classifyEventSchemaVersion(undefined, { schemaVersion: "ltm.event.v99" }), {
     version: "ltm.event.v99",
     supported: false,

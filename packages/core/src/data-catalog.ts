@@ -532,6 +532,8 @@ export function validateDomainAggregateContracts(
 export const SUPPORTED_EVENT_SCHEMA_VERSIONS = Object.freeze([
   "ltm.event.v1",
   "ltm.external-business-event.v1",
+  "v1",
+  "1.0.0",
 ] as const);
 
 export const DEFAULT_EVENT_DEDUPLICATION_WINDOW_SECONDS = 7 * 24 * 60 * 60;
