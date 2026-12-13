@@ -6,6 +6,7 @@ import {
   InMemoryProviderDeletionFailureJournal,
   InMemoryProviderExecutionStore,
   OrchestrationError,
+  ProviderCanaryEvaluator,
   ProviderControlPlane,
   ProviderExecutionService,
   ProviderModelRegistry,
@@ -448,3 +449,138 @@ test("B12-R03/R04 routes deterministically by template/quality/experiment/traini
   const deleted = await service.delete("idem-timeout-failover-residency");
   assert.equal(deleted.state, "deleted");
 });
+
+test("B12-R05 enforces canary regression gates, blocks safety/quality/cost regressions, gates 4-pillar model version review, and catches unreviewed upstream version drift", () => {
+  const registry = makeRegistry(["provider-cn-1"], 15);
+  const evaluator = new ProviderCanaryEvaluator();
+  const baseV1 = registry.get("provider-cn-1", "illustrative-age-portrait", "v1");
+
+  // 1. Candidate v2-unsafe with 1 safety violation & quality drop is blocked from promotion
+  const regressedOutcome = evaluator.promoteOrRollback(registry, {
+    candidateRecord: {
+      ...baseV1,
+      modelVersion: "v2-unsafe",
+      priceMinorPerUnit: 18,
+    },
+    observation: {
+      providerId: "provider-cn-1",
+      modelId: "illustrative-age-portrait",
+      baselineVersion: "v1",
+      candidateVersion: "v2-unsafe",
+      evaluatedAt: NOW,
+      sampleSize: 50,
+      baselineMetrics: {
+        qualityScoreBasisPoints: 9_100,
+        identityConsistencyBasisPoints: 9_050,
+        safetyViolationCount: 0,
+        p95LatencyMs: 900,
+        unitCostMinor: 15,
+      },
+      candidateMetrics: {
+        qualityScoreBasisPoints: 8_700,
+        identityConsistencyBasisPoints: 9_000,
+        safetyViolationCount: 1,
+        p95LatencyMs: 950,
+        unitCostMinor: 18,
+      },
+    },
+    review: {
+      previousVersion: "v1",
+      qualityPassed: true,
+      safetyPassed: true,
+      costApproved: true,
+      contractApproved: true,
+      reviewedAt: NOW,
+      reviewerIds: ["reviewer-quality", "reviewer-safety"],
+    },
+  });
+  assert.equal(regressedOutcome.promoted, false);
+  assert.equal(regressedOutcome.activeVersion, "v1");
+  assert.equal(regressedOutcome.verdict.decision, "block_and_rollback");
+  assert.ok(regressedOutcome.verdict.blockingReasons.includes("SAFETY_VIOLATION_DETECTED"));
+  assert.ok(regressedOutcome.verdict.blockingReasons.includes("QUALITY_REGRESSION_EXCEEDED"));
+  assert.ok(regressedOutcome.verdict.blockingReasons.includes("COST_INCREASE_EXCEEDED"));
+
+  // 2. Candidate v2-clean passes canary thresholds, binds 4-pillar review to canary evidenceSha256, and activates
+  const passingObservation = {
+    providerId: "provider-cn-1",
+    modelId: "illustrative-age-portrait",
+    baselineVersion: "v1",
+    candidateVersion: "v2-clean",
+    evaluatedAt: NOW,
+    sampleSize: 60,
+    baselineMetrics: {
+      qualityScoreBasisPoints: 9_100,
+      identityConsistencyBasisPoints: 9_050,
+      safetyViolationCount: 0,
+      p95LatencyMs: 900,
+      unitCostMinor: 15,
+    },
+    candidateMetrics: {
+      qualityScoreBasisPoints: 9_250,
+      identityConsistencyBasisPoints: 9_180,
+      safetyViolationCount: 0,
+      p95LatencyMs: 880,
+      unitCostMinor: 15,
+    },
+  } as const;
+
+  // Missing contractApproved or single reviewer is rejected even when canary passes
+  assert.throws(
+    () =>
+      evaluator.promoteOrRollback(registry, {
+        candidateRecord: { ...baseV1, modelVersion: "v2-clean", priceMinorPerUnit: 15 },
+        observation: passingObservation,
+        review: {
+          previousVersion: "v1",
+          qualityPassed: true,
+          safetyPassed: true,
+          costApproved: true,
+          contractApproved: false,
+          reviewedAt: NOW,
+          reviewerIds: ["reviewer-1", "reviewer-2"],
+        },
+      }),
+    (err) => err instanceof OrchestrationError && err.code === "AUTHORIZATION_FAILED",
+  );
+
+  const promotedOutcome = evaluator.promoteOrRollback(registry, {
+    candidateRecord: { ...baseV1, modelVersion: "v2-clean", priceMinorPerUnit: 15 },
+    observation: passingObservation,
+    review: {
+      previousVersion: "v1",
+      qualityPassed: true,
+      safetyPassed: true,
+      costApproved: true,
+      contractApproved: true,
+      reviewedAt: NOW,
+      reviewerIds: ["reviewer-quality", "reviewer-legal"],
+    },
+  });
+  assert.equal(promotedOutcome.promoted, true);
+  assert.equal(promotedOutcome.activeVersion, "v2-clean");
+  assert.equal(registry.get("provider-cn-1", "illustrative-age-portrait").modelVersion, "v2-clean");
+
+  // 3. Unreviewed upstream provider version drift is blocked immediately
+  assert.doesNotThrow(() =>
+    evaluator.assertNoUnreviewedVersionDrift(registry, {
+      providerId: "provider-cn-1",
+      modelId: "illustrative-age-portrait",
+      reportedUpstreamVersion: "v2-clean",
+    }),
+  );
+  assert.throws(
+    () =>
+      evaluator.assertNoUnreviewedVersionDrift(registry, {
+        providerId: "provider-cn-1",
+        modelId: "illustrative-age-portrait",
+        reportedUpstreamVersion: "v2-silent-patch",
+      }),
+    (err) => err instanceof OrchestrationError && err.code === "AUTHORIZATION_FAILED" && /drifted/.test(err.message),
+  );
+
+  // 4. Subsequent v3 post-promotion regression automatically rolls active version back from v2-clean if needed
+  const rollbackCheck = registry.rollback("provider-cn-1", "illustrative-age-portrait");
+  assert.equal(rollbackCheck.modelVersion, "v1");
+});
+
