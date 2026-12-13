@@ -5,6 +5,8 @@ import { extname, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { externalBusinessEventReducerRegistry, type CapabilityRegistry } from "@ltm/capabilities";
 import {
+  CONSENT_PRODUCT_FEATURES,
+  ConsentJourneyAuthority,
   DomainError,
   assertConsumerUiAccessAllowed,
   hasPermission,
@@ -12,6 +14,7 @@ import {
   QUALITY_CONTROLS,
   listQualityRecords,
   type ActorContext,
+  type ConsentProductFeature,
   type ExternalBusinessEventReducerRegistry,
   type LifeTimeMachineRuntimePort,
   type JsonObject,
@@ -325,6 +328,38 @@ async function handleRequest(
       const context = await authenticate(options, request, requestId);
       const metadata = await options.runtime.getConsentPolicyCatalogMetadata(context);
       sendJson(response, 200, { ...metadata, requestId });
+      return;
+    }
+
+    if (method === "GET" && path === "/v1/consents/support-explanation") {
+      const context = await authenticate(options, request, requestId);
+      const allowedParams = new Set(["participantId", "assetId", "purpose", "action", "feature"]);
+      for (const key of url.searchParams.keys()) {
+        if (!allowedParams.has(key) || url.searchParams.getAll(key).length > 1) {
+          throw new DomainError("VALIDATION_FAILED", "Invalid support consent explanation query parameters");
+        }
+      }
+      const participantId = requestIdentifier(url.searchParams.get("participantId"), "participantId");
+      const assetId = requestIdentifier(url.searchParams.get("assetId"), "assetId");
+      const purpose = requestString(url.searchParams.get("purpose"), "purpose", 120);
+      const requiredAction = requestString(url.searchParams.get("action") ?? "transform", "action", 80);
+      const rawFeature = url.searchParams.get("feature");
+      let productFeature: ConsentProductFeature | undefined;
+      if (rawFeature !== null) {
+        if (!(CONSENT_PRODUCT_FEATURES as readonly string[]).includes(rawFeature)) {
+          throw new DomainError("VALIDATION_FAILED", "feature is not a canonical consent product feature");
+        }
+        productFeature = rawFeature as ConsentProductFeature;
+      }
+      const explanation = await new ConsentJourneyAuthority(options.runtime).explainConsentForSupport(context, {
+        participantId,
+        assetId,
+        purpose,
+        requiredAction,
+        ...(productFeature === undefined ? {} : { productFeature }),
+      });
+      response.setHeader("cache-control", "private, no-store");
+      sendJson(response, 200, { data: explanation, requestId });
       return;
     }
 
@@ -665,6 +700,18 @@ async function handleRequest(
         if (Object.keys(input).length !== 2 || Object.keys(input).some(key => !["targetAge", "attempt"].includes(key)) ||
             typeof input.targetAge !== "number" || typeof input.attempt !== "number") throw new DomainError("VALIDATION_FAILED", "retry requires only targetAge and attempt");
         const key = requireIdempotencyKey(request);
+        const rootRecord = await options.runtime.getRecord(actor, "generation.timeline-commands", commandId);
+        const rootParticipants = Array.isArray(rootRecord.data.participantIds)
+          ? (rootRecord.data.participantIds as string[])
+          : [...rootRecord.participantIds];
+        const sourceAssetId = typeof rootRecord.data.sourceAssetId === "string" ? rootRecord.data.sourceAssetId : "";
+        if (rootParticipants.length > 0 && sourceAssetId.length > 0) {
+          await options.runtime.assertConsent(actor, {
+            participantIds: rootParticipants,
+            purpose: "age_transformation",
+            scope: { resource: `media.asset:${sourceAssetId}`, action: "transform" },
+          });
+        }
         await photoPurchases(options).authorizeRetry(actor, commandId);
         const result = await delivery.retry(operationContext(actor, "timeline.retry", key), commandId, input.targetAge, input.attempt);
         sendJson(response, 200, { data: result, requestId }); return;

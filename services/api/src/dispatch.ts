@@ -8,9 +8,11 @@ import {
   type JsonValue as CapabilityJsonValue,
 } from "@ltm/capabilities";
 import {
+  CONSENT_JOURNEY_RECEIPTS_COLLECTION,
   DomainError,
   DurableShareGrantService,
   EXTERNAL_COMMAND_CALLBACK_ROUTES,
+  MINOR_PROHIBITED_PURPOSES,
   RIGHTS_REQUEST_COLLECTION,
   RIGHTS_REQUEST_TYPES,
   hasPermission,
@@ -45,6 +47,7 @@ const SERVER_MANAGED_MUTATION_COLLECTIONS = new Set<string>([
   "media.quality-decisions",
   "media.safety-certificates",
   RIGHTS_REQUEST_COLLECTION,
+  CONSENT_JOURNEY_RECEIPTS_COLLECTION,
 ]);
 const SHARE_COMMAND_COLLECTIONS = new Set<string>(
   EXTERNAL_COMMAND_CALLBACK_ROUTES
@@ -265,18 +268,23 @@ export async function dispatchCommand(
         idempotencyKey,
       });
     }
-    case "consent.grant":
+    case "consent.grant": {
       assertOnlyKeys(input, [
         "participantId", "grantorCapacity", "purpose", "scope", "policyVersion", "evidenceHash", "id", "expiresAt",
       ], "input");
+      const grantorCapacity = oneOf(
+        input.grantorCapacity,
+        "input.grantorCapacity",
+        ["self", "guardian", "authorized_agent"] as const,
+      ) as GrantorCapacity;
+      const purpose = string(input.purpose, "input.purpose", 120);
+      if (grantorCapacity === "guardian" && (MINOR_PROHIBITED_PURPOSES as readonly string[]).includes(purpose)) {
+        throw new DomainError("AUTH_FORBIDDEN", `Minor participant data cannot be authorized for ${purpose}`);
+      }
       return runtime.grantConsent(context, {
         participantId: string(input.participantId, "input.participantId", 128),
-        grantorCapacity: oneOf(
-          input.grantorCapacity,
-          "input.grantorCapacity",
-          ["self", "guardian", "authorized_agent"] as const,
-        ) as GrantorCapacity,
-        purpose: string(input.purpose, "input.purpose", 120),
+        grantorCapacity,
+        purpose,
         scope: consentScope(input.scope, "input.scope"),
         policyVersion: string(input.policyVersion, "input.policyVersion", 128),
         idempotencyKey,
@@ -288,6 +296,7 @@ export async function dispatchCommand(
           ? {}
           : { expiresAt: nullableString(input.expiresAt, "input.expiresAt", 64) }),
       });
+    }
     case "consent.withdraw":
       assertOnlyKeys(input, ["consentId", "expectedVersion", "reason"], "input");
       return runtime.withdrawConsent(context, {
@@ -675,6 +684,12 @@ function callerReadableCollection(value: unknown): string {
     throw new DomainError(
       "AUTH_FORBIDDEN",
       "Rights requests are exposed only through the minimized rights-request projection contract",
+    );
+  }
+  if (collection === CONSENT_JOURNEY_RECEIPTS_COLLECTION) {
+    throw new DomainError(
+      "AUTH_FORBIDDEN",
+      "Consent journey receipts are exposed only through the minimized support consent-explanation contract",
     );
   }
   if (SHARE_COMMAND_COLLECTIONS.has(collection)) {
