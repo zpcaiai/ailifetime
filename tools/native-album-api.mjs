@@ -3,10 +3,27 @@ import { mkdirSync, writeFileSync } from 'node:fs';
 import { isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
+import { crc32, deflateSync } from 'node:zlib';
 import { DomainError } from '../packages/core/dist/index.js';
 import { createApiServer, StaticTokenAuthenticator } from '../services/api/dist/index.js';
 import { FileTimelineArtifactStore } from '../services/api/dist/timeline-artifacts.js';
-import { timelineFixture, syntheticPng } from '../services/api/test/timeline-fixtures.mjs';
+import { timelineFixture } from '../services/api/test/timeline-fixtures.mjs';
+
+function syntheticPng(age, width = 512, height = 512) {
+  if (!Number.isInteger(age) || age < 0 || age > 100 || width !== 512 || height !== 512) throw Error('NATIVE_IMAGE_SCOPE_INVALID');
+  function chunk(type, data) {
+    const body = Buffer.concat([Buffer.from(type), data]);
+    const length = Buffer.alloc(4), checksum = Buffer.alloc(4);
+    length.writeUInt32BE(data.length); checksum.writeUInt32BE(crc32(body));
+    return Buffer.concat([length, body, checksum]);
+  }
+  const header = Buffer.alloc(13); header.writeUInt32BE(width); header.writeUInt32BE(height, 4); header[8] = 8; header[9] = 2;
+  const stride = width * 3 + 1, pixels = Buffer.alloc(stride * height);
+  for (let y = 0; y < height; y++) for (let x = 0; x < width; x++) {
+    const p = y * stride + 1 + x * 3; pixels[p] = age * 11 % 256; pixels[p + 1] = x % 256; pixels[p + 2] = y % 256;
+  }
+  return Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), chunk('IHDR', header), chunk('IDAT', deflateSync(pixels)), chunk('IEND', Buffer.alloc(0))]);
+}
 
 // An explicitly synthetic transport/permission test dataset. No model is called,
 // and sandbox fixture quality records are not production or image-quality proof.
@@ -15,7 +32,7 @@ export async function createNativeAlbumService({directory, syntheticTestImages, 
   if (typeof directory !== 'string' || !isAbsolute(directory)) throw Error('ABSOLUTE_OUTPUT_REQUIRED');
   if (!Number.isInteger(lifetimeSeconds) || lifetimeSeconds < 1 || lifetimeSeconds > 3600) throw Error('LIFETIME_MUST_BE_1_TO_3600_SECONDS');
   try { mkdirSync(directory, {mode:0o700}); } catch (error) { if (error.code === 'EEXIST') throw Error('OUTPUT_MUST_NOT_EXIST'); throw error; }
-  let fixture, core, server;
+  let fixture, core, server, starting, closing;
   try {
     fixture = await timelineFixture(join(directory, 'runtime.sqlite'), {verifiedConsent:true});
     const store = new FileTimelineArtifactStore(join(directory, 'images'));
@@ -67,14 +84,26 @@ export async function createNativeAlbumService({directory, syntheticTestImages, 
     });
     return {identity, directory,
       listen(port = 8189) {
+        if (closing) return Promise.reject(Error('NATIVE_ALBUM_CLOSED'));
         if (!Number.isInteger(port) || port < 0 || port > 65535) return Promise.reject(Error('PORT_INVALID'));
-        return new Promise((resolve,reject) => { const fail = error => reject(error); server.once('error',fail);
+        if (starting) return Promise.reject(Error('NATIVE_ALBUM_ALREADY_LISTENING'));
+        starting = new Promise((resolve,reject) => { const fail = error => { starting = null; reject(error); }; server.once('error',fail);
           server.listen(port, '127.0.0.1', () => {server.removeListener('error',fail);resolve(server.address());}); });
+        return starting;
       },
-      async close() {
-        server.closeIdleConnections();
-        if (server.listening) await new Promise((resolve,reject) => server.close(error => error ? reject(error) : resolve()));
-        core.closeAllConnections(); fixture.runtime.close();
+      close() {
+        if (closing) return closing;
+        closing = (async () => {
+          try {
+            if (starting) await starting;
+            const stopped = server.listening
+              ? new Promise((resolve,reject) => server.close(error => error ? reject(error) : resolve()))
+              : Promise.resolve();
+            server.closeAllConnections();
+            await stopped;
+          } finally { fixture.runtime.close(); }
+        })();
+        return closing;
       },
     };
   } catch (error) { if (server?.listening) server.close(); core?.closeAllConnections(); fixture?.runtime.close(); throw error; }
