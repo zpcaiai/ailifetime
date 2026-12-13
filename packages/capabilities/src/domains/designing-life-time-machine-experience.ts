@@ -41,8 +41,18 @@ function projectProfile(input: JsonObject, invocation: CapabilityInvocation): Js
   const northStarMetric = requiredString(input, "northStarMetric");
   const guardrails = stringList(input, "guardrails", { min: 4, unique: true });
   const dependencyClosureVerified = requireTrue(requiredBoolean(input, "dependencyClosureVerified"), "dependencyClosureVerified");
-  const vanityMetrics = ["downloads", "page_views", "impressions"];
-  if (vanityMetrics.includes(northStarMetric.toLowerCase())) {
+  const vanityMetrics = [
+    "downloads",
+    "app_downloads",
+    "installs",
+    "page_views",
+    "pageviews",
+    "pv",
+    "impressions",
+    "raw_clicks",
+    "registered_users_total",
+  ];
+  if (vanityMetrics.includes(northStarMetric.trim().toLowerCase())) {
     throw new DomainError("VALIDATION_FAILED", "northStarMetric must measure durable customer value");
   }
   for (const requiredGuardrail of ["safety", "quality", "cost", "revenue"]) {
@@ -53,6 +63,19 @@ function projectProfile(input: JsonObject, invocation: CapabilityInvocation): Js
   if (selectedBatches.some((batch) => !/^B(?:0[0-9]|[1-9][0-9]|1[01][0-9]|12[0-7])$/.test(batch))) {
     throw new DomainError("VALIDATION_FAILED", "selectedBatches contains an invalid batch id");
   }
+  const statutoryBatches = new Set(["B00", "B01", "B02", "B03", "B04", "B05", "B10", "B51"]);
+  const excludedBatches = input.excludedBatches === undefined
+    ? undefined
+    : stringList(input, "excludedBatches", { min: 0, unique: true });
+  if (excludedBatches !== undefined) {
+    if (excludedBatches.some((batch) => !/^B(?:0[0-9]|[1-9][0-9]|1[01][0-9]|12[0-7])$/.test(batch))) {
+      throw new DomainError("VALIDATION_FAILED", "excludedBatches contains an invalid batch id");
+    }
+    const illegalExclusion = excludedBatches.find((batch) => statutoryBatches.has(batch));
+    if (illegalExclusion !== undefined) {
+      throw new DomainError("VALIDATION_FAILED", `excludedBatches cannot disable statutory batch ${illegalExclusion}`);
+    }
+  }
   return {
     profileId,
     stackProfile,
@@ -61,6 +84,7 @@ function projectProfile(input: JsonObject, invocation: CapabilityInvocation): Js
     locales,
     channels,
     selectedBatches,
+    ...(excludedBatches === undefined ? {} : { excludedBatches }),
     northStarMetric,
     guardrails,
     dependencyClosureVerified,

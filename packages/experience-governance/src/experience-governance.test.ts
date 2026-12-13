@@ -5,6 +5,7 @@ import {
   ExperienceQualityGovernance,
   InformationArchitecture,
   LocalizationRuntime,
+  MANDATORY_STATUTORY_MODULES,
   PROFILE_PRESETS,
   ProductProfileCompiler,
   ResearchBlueprintRepository,
@@ -15,6 +16,7 @@ import {
   type CoreComponent,
   type PersonaKind,
   type Portal,
+  type ProfilePreset,
   type RouteContract,
 } from "./index.js";
 
@@ -24,6 +26,236 @@ test("B51 all seven presets compile dependency closure; balanced metrics, RFC ap
   assert.deepEqual(Object.keys(PROFILE_PRESETS).sort(), ["b2b2c-standard", "china-commercial", "consumer-web", "full-b2c", "full-commercial", "global-enterprise", "lean-mvp"]);
   const compiler = new ProductProfileCompiler(); const profile = compiler.compile({ id: "profile-1", version: 1, preset: "full-commercial", regions: ["CN", "EU"], languages: ["zh-CN", "en"], brands: ["ltm"], channels: ["direct", "studio"], clients: ["web", "mobile", "wechat-mini", "kiosk"], payments: ["wechat", "card"], aiProviders: ["provider-a"], deployments: ["cn", "eu"], complianceRegimes: ["PIPL", "GDPR"], commercialModels: ["b2c", "b2b2c"] }); assert.ok(profile.modules.includes("consent")); assert.ok(profile.modules.includes("multi-region"));
   for (const kind of ["north_star", "growth", "revenue", "quality", "safety", "cost"] as const) compiler.registerMetric({ id: `${kind}-metric`, kind, definition: `canonical ${kind}`, owner: `${kind}-owner`, sourceArtifactSha256: sha256(kind) }); compiler.validateMetricPortfolio(); compiler.proposeRfc({ id: "rfc-1", module: "voice", action: "enable", compatibility: "additive API v2", riskSha256: sha256("risk"), releaseGateIds: ["consent", "safety", "voice-provider"] }); compiler.approveRfc("rfc-1", "product-approver"); compiler.approveRfc("rfc-1", "security-approver"); const plan = compiler.executionPlan(profile.id, { B01: ["identity"], B14: ["media"], B63: ["mobile"], B999: ["not-selected"] }); assert.deepEqual(plan.selectedBatches, ["B01", "B14", "B63"]); assert.equal(plan.excluded.B999, "module_not_selected_by_profile"); assert.match(plan.replaySha256, /^[a-f0-9]{64}$/u);
+});
+
+test("B51 enforces statutory disclosure/consent/safety/deletion across all 7 presets, regional compliance closure, anti-vanity metrics, RFC sunset/dependency updates, and mid-flight evidence invalidation", () => {
+  const presets: ProfilePreset[] = [
+    "lean-mvp",
+    "consumer-web",
+    "full-b2c",
+    "b2b2c-standard",
+    "china-commercial",
+    "global-enterprise",
+    "full-commercial",
+  ];
+  for (const preset of presets) {
+    const compiler = new ProductProfileCompiler();
+    const compiled = compiler.compile({
+      id: `preset-${preset}`,
+      version: 1,
+      preset,
+      regions: ["CN", "EU"],
+      languages: ["zh-CN", "en"],
+      brands: ["ltm"],
+      channels: ["direct"],
+      clients: ["web"],
+      payments: ["card", "wechat"],
+      aiProviders: ["provider-a"],
+      deployments: ["cn", "eu"],
+      complianceRegimes: ["PIPL", "GDPR"],
+      commercialModels: ["b2c"],
+    });
+    for (const statutory of MANDATORY_STATUTORY_MODULES) {
+      assert.equal(compiled.modules.includes(statutory), true, `${preset} missing statutory module ${statutory}`);
+    }
+  }
+
+  const compiler = new ProductProfileCompiler();
+  assert.throws(
+    () =>
+      compiler.compile({
+        id: "illegal-disable",
+        version: 1,
+        preset: "lean-mvp",
+        regions: ["US"],
+        languages: ["en"],
+        brands: ["ltm"],
+        channels: ["direct"],
+        clients: ["web"],
+        payments: [],
+        aiProviders: ["provider-a"],
+        deployments: ["us"],
+        complianceRegimes: ["CCPA"],
+        commercialModels: ["free"],
+        disabledModules: ["consent"],
+      }),
+    /statutory capability module consent cannot be disabled/,
+  );
+  assert.throws(
+    () =>
+      compiler.compile({
+        id: "illegal-batch-exclude",
+        version: 1,
+        preset: "lean-mvp",
+        regions: ["US"],
+        languages: ["en"],
+        brands: ["ltm"],
+        channels: ["direct"],
+        clients: ["web"],
+        payments: [],
+        aiProviders: ["provider-a"],
+        deployments: ["us"],
+        complianceRegimes: ["CCPA"],
+        commercialModels: ["free"],
+        excludedBatches: ["B05"],
+      }),
+    /statutory batch B05 cannot be excluded/,
+  );
+  assert.throws(
+    () =>
+      compiler.compile({
+        id: "cn-without-pipl",
+        version: 1,
+        preset: "china-commercial",
+        regions: ["CN"],
+        languages: ["zh-CN"],
+        brands: ["ltm"],
+        channels: ["direct"],
+        clients: ["wechat-mini"],
+        payments: ["wechat"],
+        aiProviders: ["provider-a"],
+        deployments: ["cn"],
+        complianceRegimes: ["GDPR"],
+        commercialModels: ["b2c"],
+      }),
+    /PIPL/,
+  );
+  assert.throws(
+    () =>
+      compiler.compile({
+        id: "commerce-without-payment",
+        version: 1,
+        preset: "full-b2c",
+        regions: ["US"],
+        languages: ["en"],
+        brands: ["ltm"],
+        channels: ["direct"],
+        clients: ["web"],
+        payments: [],
+        aiProviders: ["provider-a"],
+        deployments: ["us"],
+        complianceRegimes: ["CCPA"],
+        commercialModels: ["b2c"],
+      }),
+    /payment rail/,
+  );
+  assert.throws(
+    () =>
+      compiler.registerMetric({
+        id: "downloads",
+        kind: "north_star",
+        definition: "Total app downloads",
+        owner: "growth-lead",
+        sourceArtifactSha256: sha256("downloads"),
+      }),
+    /vanity metric/,
+  );
+  assert.throws(
+    () =>
+      compiler.proposeRfc({
+        id: "rfc-disable-deletion",
+        module: "deletion",
+        action: "disable",
+        compatibility: "none",
+        riskSha256: sha256("risk"),
+        releaseGateIds: ["privacy-gate"],
+      }),
+    /statutory module deletion/,
+  );
+  assert.throws(
+    () =>
+      compiler.proposeRfc({
+        id: "rfc-deprecate-no-sunset",
+        module: "kiosk",
+        action: "deprecate",
+        compatibility: "legacy kiosk sunset",
+        riskSha256: sha256("risk"),
+        releaseGateIds: ["kiosk-gate"],
+      }),
+    /sunsetVersion/,
+  );
+  const rfcDeprecate = compiler.proposeRfc({
+    id: "rfc-deprecate-kiosk",
+    module: "kiosk",
+    action: "deprecate",
+    compatibility: "migrate kiosk to web studio portal",
+    sunsetVersion: "3.0.0",
+    riskSha256: sha256("risk-kiosk"),
+    releaseGateIds: ["kiosk-gate"],
+  });
+  const rfcEnable = compiler.proposeRfc({
+    id: "rfc-enable-hologram",
+    module: "hologram-frame",
+    action: "enable",
+    compatibility: "additive v2",
+    dependsOn: ["consumer", "media"],
+    riskSha256: sha256("risk-hologram"),
+    releaseGateIds: ["media-gate", "safety-gate"],
+  });
+  assert.notEqual(rfcEnable.dependencyGraphSha256, rfcDeprecate.dependencyGraphSha256);
+
+  compiler.compile({
+    id: "evolving-profile",
+    version: 1,
+    preset: "consumer-web",
+    regions: ["US"],
+    languages: ["en"],
+    brands: ["ltm"],
+    channels: ["direct"],
+    clients: ["web"],
+    payments: [],
+    aiProviders: ["provider-a"],
+    deployments: ["us"],
+    complianceRegimes: ["CCPA"],
+    commercialModels: ["free"],
+  });
+  compiler.compile({
+    id: "evolving-profile",
+    version: 2,
+    preset: "full-b2c",
+    regions: ["US"],
+    languages: ["en"],
+    brands: ["ltm"],
+    channels: ["direct"],
+    clients: ["web"],
+    payments: ["card"],
+    aiProviders: ["provider-a"],
+    deployments: ["us"],
+    complianceRegimes: ["CCPA"],
+    commercialModels: ["b2c"],
+  });
+  const impact = compiler.evaluateEvidenceInvalidation("evolving-profile", 1, 2, {
+    B01: ["identity"],
+    B31: ["commerce", "orders"],
+  });
+  assert.equal(impact.profileChanged, true);
+  assert.deepEqual(impact.retainedBatches, ["B01"]);
+  assert.deepEqual(impact.invalidatedBatches, ["B31"]);
+
+  assert.throws(
+    () =>
+      compiler.executionPlan(
+        "evolving-profile",
+        { B00: ["audit"], B01: ["identity"], B02: ["consent"], B31: ["orders"] },
+        { requiredBatches: ["B999"] },
+      ),
+    /unknown required batch: B999/,
+  );
+  const closedPlan = compiler.executionPlan(
+    "evolving-profile",
+    {
+      B00: ["baseline-only"],
+      B01: ["architecture-only"],
+      B31: ["orders"],
+    },
+    {
+      batchDependencies: {
+        B01: ["B00"],
+        B31: ["B01"],
+      },
+    },
+  );
+  assert.deepEqual(closedPlan.selectedBatches, ["B00", "B01", "B31"]);
 });
 
 test("B52 eight personas/journeys, risk-node mappings, safe qualitative research, and scope invalidation are traceable", () => {
