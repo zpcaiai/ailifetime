@@ -1,4 +1,9 @@
-import { DomainError } from "@ltm/core";
+import {
+  DOMAIN_AGGREGATE_TYPES,
+  DomainError,
+  validateDataDictionary,
+  validateDomainAggregateContracts,
+} from "@ltm/core";
 import type { JsonObject } from "../registry.js";
 import { requiredBoolean, requiredNumber, requiredString, stringList } from "../validation.js";
 import {
@@ -38,12 +43,31 @@ function contracts(input: JsonObject, invocation: CapabilityInvocation): JsonObj
   const contractVersion = requiredString(input, "contractVersion");
   const schemaVersion = requiredString(input, "schemaVersion");
   const aggregateTypes = stringList(input, "aggregateTypes", { min: 1, unique: true });
+  const allowedAggregates = new Set<string>(DOMAIN_AGGREGATE_TYPES);
+  const unknownAggregates = aggregateTypes.filter((aggregate) => !allowedAggregates.has(aggregate));
+  if (unknownAggregates.length > 0) {
+    throw new DomainError(
+      "VALIDATION_FAILED",
+      `aggregateTypes contains unregistered domain aggregates: ${unknownAggregates.join(", ")}`,
+      { details: { unknownAggregates } },
+    );
+  }
   const compatibility = assertKnownState(requiredString(input, "compatibility"), ["backward", "additive"] as const, "compatibility");
   const sensitiveFieldsClassified = requiredBoolean(input, "sensitiveFieldsClassified");
   if (!sensitiveFieldsClassified) {
     throw new DomainError("VALIDATION_FAILED", "sensitive fields must be classified before contract publication");
   }
-  return { contractVersion, schemaVersion, aggregateTypes, compatibility, sensitiveFieldsClassified };
+  const dictionaryValidation = validateDataDictionary();
+  const aggregateValidation = validateDomainAggregateContracts();
+  return {
+    contractVersion,
+    schemaVersion,
+    aggregateTypes,
+    compatibility,
+    sensitiveFieldsClassified,
+    verifiedTableCount: dictionaryValidation.tableCount,
+    verifiedAggregateCount: aggregateValidation.aggregateCount,
+  };
 }
 
 function consentPolicyCatalogPublication(input: JsonObject, invocation: CapabilityInvocation): JsonObject {
