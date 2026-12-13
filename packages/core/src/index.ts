@@ -3,6 +3,7 @@ export { canonicalJson } from "./canonical.js";
 export * from "./evidence-request-binding.js";
 export * from "./consent-scope.js";
 export * from "./consent-policy.js";
+export * from "./consent-journeys.js";
 export * from "./runtime-consent-policy-config.js";
 export * from "./evidence.js";
 export * from "./external-business-events.js";
