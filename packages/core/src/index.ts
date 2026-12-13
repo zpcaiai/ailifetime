@@ -13,7 +13,21 @@ export * from "./data-catalog.js";
 export * from "./postgres-policy-contract.js";
 export * from "./share-grants.js";
 export * from "./rights-requests.js";
-export { effectivePermissions, hasPermission } from "./policy.js";
+export {
+  ANONYMOUS_GUEST_ALLOWED_ACTIONS,
+  IDENTITY_PRINCIPAL_KINDS,
+  MAX_STEP_UP_TTL_MS,
+  PRIVILEGED_ADMIN_OPERATIONS,
+  assertConsumerUiAccessAllowed,
+  authorize,
+  effectivePermissions,
+  evaluatePermissionDecision,
+  hasPermission,
+  resolveIdentityPrincipalKind,
+  validatePrivilegedAdminApproval,
+  type PrivilegedOperationPolicy,
+} from "./policy.js";
+export * from "./identity-session.js";
 export * from "./types.js";
 export { LifeTimeMachineRuntime, verifyDatabaseBackup } from "./runtime.js";
 export { PostgresLifeTimeMachineRuntime } from "./postgres-runtime.js";

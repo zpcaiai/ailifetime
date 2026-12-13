@@ -195,3 +195,95 @@ test("download authorization is short-lived and cryptographically bound to audie
     (error: unknown) => error instanceof BrokerError && error.code === "AUTH_UNAUTHENTICATED",
   );
 });
+
+test("HTTPS media deletion cancels unread upstream response streams on status, content-type, and content-length rejections", async (context) => {
+  const directory = mkdtempSync(join(tmpdir(), "ltm-media-lifecycle-cancel-"));
+  context.after(() => rmSync(directory, { recursive: true, force: true }));
+  const catalogKeys = generateKeyPairSync("ed25519");
+  const receiptKeys = generateKeyPairSync("ed25519");
+  const trustKey = secureFile(context, directory, "catalog.pub", catalogKeys.publicKey.export({ type: "spki", format: "pem" }).toString());
+  const receiptKey = secureFile(context, directory, "receipt.pub", receiptKeys.publicKey.export({ type: "spki", format: "pem" }).toString());
+  const credentialFile = secureFile(context, directory, "remote.token", "remote-deletion-workload-token-value-123456789\n");
+  const now = new Date();
+  const unsigned = {
+    schemaVersion: "ltm.media-lifecycle-policy-catalog.v1",
+    catalogId: "production-media-policy-cancel",
+    issuer: "ltm-privacy-policy-authority",
+    environment: "production",
+    keyId: "media-policy-key-cancel",
+    issuedAt: new Date(now.getTime() - 60_000).toISOString(),
+    expiresAt: new Date(now.getTime() + 60 * 60_000).toISOString(),
+    policies: [{
+      policyId: "raw-policy-cancel",
+      classification: "raw",
+      retentionDays: 30,
+      subjectDeletionAllowed: true,
+      legalHoldMode: "allowed",
+      deletionTargetIds: ["s3-primary", "s3-derived", "remote-backup"],
+    }],
+    targets: [
+      { targetId: "s3-primary", kind: "s3-object" },
+      { targetId: "s3-derived", kind: "s3-prefix" },
+      {
+        targetId: "remote-backup",
+        kind: "https",
+        endpoint: "https://backup.example.test/v1/media/delete",
+        credentialFile,
+        receiptPublicKeyFile: receiptKey,
+      },
+    ],
+  };
+  const signature = sign(null, Buffer.from(canonical(unsigned)), catalogKeys.privateKey).toString("base64url");
+  const catalogFile = secureFile(context, directory, "catalog.json", JSON.stringify({ ...unsigned, signature }));
+
+  const cases: ReadonlyArray<{
+    readonly label: string;
+    readonly status: number;
+    readonly headers: Record<string, string>;
+    readonly retryable: boolean;
+  }> = [
+    { label: "503 error", status: 503, headers: { "content-type": "application/json" }, retryable: true },
+    { label: "400 error", status: 400, headers: { "content-type": "application/json" }, retryable: false },
+    { label: "wrong content-type", status: 200, headers: { "content-type": "text/plain" }, retryable: false },
+    { label: "oversized content-length", status: 200, headers: { "content-type": "application/json", "content-length": "9999999" }, retryable: false },
+  ];
+
+  for (const item of cases) {
+    let cancelled = 0;
+    const registry = loadSignedMediaLifecycleRegistry({
+      catalogFile,
+      trustPublicKeyFile: trustKey,
+      expectedKeyId: "media-policy-key-cancel",
+      expectedIssuer: "ltm-privacy-policy-authority",
+      expectedEnvironment: "production",
+      targetSecretRoot: directory,
+      now,
+      fetch: (async () => {
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) { controller.enqueue(new Uint8Array([0x7b, 0x7d])); },
+          cancel() { cancelled += 1; },
+        });
+        return new Response(stream, { status: item.status, headers: item.headers });
+      }) as typeof fetch,
+    });
+    const binding = registry.bindAsset({
+      objectKey: "media/v1/tenant-1/canonical.jpeg",
+      createdAt: now.toISOString(),
+      now,
+    });
+    const remote = binding.deletionTargets[2]!;
+    await assert.rejects(
+      registry.executeDeletion({} as MultipartObjectStore, {
+        deletionRequestId: "delete-request-cancel",
+        tenantId: "tenant-1",
+        mediaReference: "media-1",
+        canonicalSha256: "c".repeat(64),
+        policySha256: binding.policySha256,
+        target: remote,
+      }),
+      (error: unknown) => error instanceof BrokerError && error.code === "DEPENDENCY_UNAVAILABLE" && error.retryable === item.retryable,
+      item.label,
+    );
+    assert.equal(cancelled, 1, `expected stream cancel on ${item.label}`);
+  }
+});

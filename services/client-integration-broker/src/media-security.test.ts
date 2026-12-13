@@ -341,6 +341,72 @@ test("malformed scanner content types and open readiness payloads fail closed", 
   assert.equal(await openReadiness.readiness(), false);
 });
 
+test("scanner, participant authority, readiness, and header rejections cancel unread upstream response streams", async (context) => {
+  const tokenFile = await scannerToken(context);
+  const bytes = Buffer.from("scanner-stream-disposal-contract", "utf8");
+  const canonicalSha256 = sha256(bytes);
+  const scanEvidence = validScanEvidence(canonicalSha256);
+
+  const trackedResponse = (status: number, headers: Record<string, string>) => {
+    let cancelled = 0;
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) { controller.enqueue(new Uint8Array([0x7b, 0x7d])); },
+      cancel() { cancelled += 1; },
+    });
+    return {
+      response: new Response(stream, { status, headers }),
+      cancelled: () => cancelled,
+    };
+  };
+
+  for (const [status, headers] of [
+    [422, { "content-type": "application/json" }],
+    [503, { "content-type": "application/json" }],
+    [200, { "content-type": "text/plain" }],
+    [200, { "content-type": "application/json", "content-length": "9999999" }],
+  ] as const) {
+    const tracked = trackedResponse(status, headers);
+    const scanner = new HttpsMediaSafetyScanner({
+      baseUrl: "https://media-safety.example.com",
+      tokenFile,
+      fetch: async () => tracked.response,
+    });
+    await assert.rejects(
+      scanner.scan({ tenantId: TENANT_ID, actorId: ACTOR_ID, mediaReference: MEDIA_REFERENCE, canonicalSha256, bytes }),
+      (error: unknown) => error instanceof BrokerError,
+    );
+    assert.equal(tracked.cancelled(), 1, `scan HTTP ${status} must cancel unread response body`);
+  }
+
+  const participantTracked = trackedResponse(503, { "content-type": "application/json" });
+  const participantScanner = new HttpsMediaSafetyScanner({
+    baseUrl: "https://media-safety.example.com",
+    tokenFile,
+    fetch: async () => participantTracked.response,
+  });
+  await assert.rejects(
+    participantScanner.approveParticipants({
+      tenantId: TENANT_ID,
+      actorId: ACTOR_ID,
+      mediaReference: MEDIA_REFERENCE,
+      canonicalSha256,
+      scanEvidence,
+      participantIds: ["participant-1", "participant-2"],
+    }),
+    (error: unknown) => error instanceof BrokerError && error.code === "DEPENDENCY_UNAVAILABLE" && error.retryable === true,
+  );
+  assert.equal(participantTracked.cancelled(), 1);
+
+  const readinessTracked = trackedResponse(503, { "content-type": "application/json" });
+  const readinessScanner = new HttpsMediaSafetyScanner({
+    baseUrl: "https://media-safety.example.com",
+    tokenFile,
+    fetch: async () => readinessTracked.response,
+  });
+  assert.equal(await readinessScanner.readiness(), false);
+  assert.equal(readinessTracked.cancelled(), 1);
+});
+
 async function scannerToken(context: { after(callback: () => void | Promise<void>): void }): Promise<RotatingSecretFile> {
   const directory = await mkdtemp(join(tmpdir(), "ltm-media-scanner-"));
   context.after(() => rm(directory, { recursive: true, force: true }));

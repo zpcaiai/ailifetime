@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { cpSync,existsSync,mkdirSync,readFileSync,writeFileSync,readdirSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { dirname,isAbsolute,join,relative,resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
@@ -69,6 +70,24 @@ function compilePreviewConfiguration(path) {
     writeFileSync(path,ts.createPrinter().printFile(result.transformed[0]));
   } finally {result.dispose();}
 }
+
+function compactPreviewServices(directory) {
+  const require = createRequire(import.meta.url);
+  const { transformSync } = createRequire(require.resolve('tsx/package.json'))('esbuild');
+  for (const entry of readdirSync(directory, { withFileTypes: true })) {
+    if (!entry.isFile() || !entry.name.endsWith('.js')) continue;
+    const path = join(directory, entry.name);
+    const { code } = transformSync(readFileSync(path, 'utf8'), {
+      loader: 'js',
+      charset: 'utf8',
+      minifyWhitespace: true,
+      legalComments: 'inline',
+      sourcefile: path,
+    });
+    writeFileSync(path, code);
+  }
+}
+
 export function prepareNativeAlbumPreview({sourceRoot=DEFAULT_SOURCE,output,apiBaseUrl,allowLoopbackDevtools=false}={}) {
   if(!isAbsolute(sourceRoot)||!isAbsolute(output||''))throw Error('ABSOLUTE_SOURCE_AND_OUTPUT_REQUIRED');
   const base=typeof apiBaseUrl==='string'?apiBaseUrl.replace(/\/$/,''):'';
@@ -81,10 +100,12 @@ export function prepareNativeAlbumPreview({sourceRoot=DEFAULT_SOURCE,output,apiB
   const project=JSON.parse(projectBytes),app=JSON.parse(appBytes);
   if(project.setting?.urlCheck!==true||project.__usePrivacyCheck__!==true||!['miniprogram/','miniprogram'].includes(project.miniprogramRoot))throw Error('SOURCE_SECURITY_GATES_REQUIRED');
   if(existsSync(join(sourceRoot,'miniprogram/pages/native-album-test')))throw Error('SOURCE_TEST_ENTRY_COLLISION');
+  validateMiniProgram(sourceRoot);
   try{mkdirSync(output,{mode:0o700});}catch(error){if(error.code==='EEXIST')throw Error('OUTPUT_MUST_NOT_EXIST');throw error;}
   cpSync(join(sourceRoot,'miniprogram'),join(output,'miniprogram'),{recursive:true,filter:path=>!path.endsWith('/ext.json')});
   if(existsSync(join(output,'miniprogram/services/native-album-ext.js')))throw Error('SOURCE_CONFIG_MODULE_COLLISION');
   compilePreviewConfiguration(join(output,'miniprogram/services/api.js'));
+  compactPreviewServices(join(output,'miniprogram/services'));
   mkdirSync(join(output,'release'));
   for(const name of ['package.json','metadata.json','upload.mjs'])cpSync(join(sourceRoot,'release',name),join(output,'release',name));
   const entry=join(output,'miniprogram/pages/native-album-test');mkdirSync(entry);

@@ -1,4 +1,10 @@
-import { DomainError } from "@ltm/core";
+import {
+  DOMAIN_AGGREGATE_TYPES,
+  DomainError,
+  resolveIdentityPrincipalKind,
+  validateDataDictionary,
+  validateDomainAggregateContracts,
+} from "@ltm/core";
 import type { JsonObject } from "../registry.js";
 import { requiredBoolean, requiredNumber, requiredString, stringList } from "../validation.js";
 import {
@@ -38,18 +44,51 @@ function contracts(input: JsonObject, invocation: CapabilityInvocation): JsonObj
   const contractVersion = requiredString(input, "contractVersion");
   const schemaVersion = requiredString(input, "schemaVersion");
   const aggregateTypes = stringList(input, "aggregateTypes", { min: 1, unique: true });
+  const allowedAggregates = new Set<string>(DOMAIN_AGGREGATE_TYPES);
+  const unknownAggregates = aggregateTypes.filter((aggregate) => !allowedAggregates.has(aggregate));
+  if (unknownAggregates.length > 0) {
+    throw new DomainError(
+      "VALIDATION_FAILED",
+      `aggregateTypes contains unregistered domain aggregates: ${unknownAggregates.join(", ")}`,
+      { details: { unknownAggregates } },
+    );
+  }
   const compatibility = assertKnownState(requiredString(input, "compatibility"), ["backward", "additive"] as const, "compatibility");
   const sensitiveFieldsClassified = requiredBoolean(input, "sensitiveFieldsClassified");
   if (!sensitiveFieldsClassified) {
     throw new DomainError("VALIDATION_FAILED", "sensitive fields must be classified before contract publication");
   }
-  return { contractVersion, schemaVersion, aggregateTypes, compatibility, sensitiveFieldsClassified };
+  const dictionaryValidation = validateDataDictionary();
+  const aggregateValidation = validateDomainAggregateContracts();
+  return {
+    contractVersion,
+    schemaVersion,
+    aggregateTypes,
+    compatibility,
+    sensitiveFieldsClassified,
+    verifiedTableCount: dictionaryValidation.tableCount,
+    verifiedAggregateCount: aggregateValidation.aggregateCount,
+  };
 }
 
 function consentPolicyCatalogPublication(input: JsonObject, invocation: CapabilityInvocation): JsonObject {
   assertActorTenant(input, invocation);
-  if (!invocation.actor.roles.some((role) => role === "platform_admin" || role === "service_account")) {
+  const principalKind = resolveIdentityPrincipalKind(invocation.actor);
+  if (
+    principalKind === "anonymous_guest" ||
+    !invocation.actor.roles.some((role) => role === "platform_admin" || role === "service_account")
+  ) {
     throw new DomainError("AUTH_FORBIDDEN", "B03 is restricted to a platform administrator or service identity");
+  }
+  if (
+    Object.prototype.hasOwnProperty.call(input, "role") ||
+    Object.prototype.hasOwnProperty.call(input, "roles") ||
+    Object.prototype.hasOwnProperty.call(input, "partnerId")
+  ) {
+    throw new DomainError(
+      "AUTH_FORBIDDEN",
+      "Client-supplied role, tenant, or partner claims are never accepted as authorization truth",
+    );
   }
   const unsupported = Object.keys(input).filter((field) => field !== "tenantId");
   if (unsupported.length > 0) {
@@ -137,7 +176,69 @@ function providerRoute(input: JsonObject): JsonObject {
   if (health !== "healthy" || (isMinor && !allowedForMinors)) {
     throw new DomainError("VALIDATION_FAILED", "provider is not eligible for this route");
   }
-  return { providerId, modelVersion, region, purpose, health, retentionPolicy, allowedForMinors, isMinor };
+  const priceUnit = input.priceUnit === undefined ? undefined : requiredString(input, "priceUnit");
+  if (priceUnit !== undefined && priceUnit !== "minor_unit") {
+    throw new DomainError("VALIDATION_FAILED", "provider priceUnit must be minor_unit; major currency units are forbidden");
+  }
+  const priceMinorPerUnit =
+    input.priceMinorPerUnit === undefined ? undefined : requiredNumber(input, "priceMinorPerUnit", 0);
+  if (priceMinorPerUnit !== undefined && !Number.isSafeInteger(priceMinorPerUnit)) {
+    throw new DomainError("VALIDATION_FAILED", "provider priceMinorPerUnit must be a non-negative safe integer");
+  }
+  const currency = input.currency === undefined ? undefined : requiredString(input, "currency");
+  if (currency !== undefined && !/^[A-Z]{3}$/.test(currency)) {
+    throw new DomainError("VALIDATION_FAILED", "provider currency must be an ISO-4217 uppercase code");
+  }
+  const supportsDeletion = input.supportsDeletion === undefined ? true : requiredBoolean(input, "supportsDeletion");
+  if (!supportsDeletion) {
+    throw new DomainError("VALIDATION_FAILED", "participant media provider routes must support verifiable asset deletion");
+  }
+  const trainingUseAllowed = input.trainingUseAllowed === undefined ? false : requiredBoolean(input, "trainingUseAllowed");
+  if (trainingUseAllowed) {
+    const productTrainingFeatureEnabled =
+      input.productTrainingFeatureEnabled === undefined ? false : requiredBoolean(input, "productTrainingFeatureEnabled");
+    const independentRevocableTrainingConsent =
+      input.independentRevocableTrainingConsent === undefined
+        ? false
+        : requiredBoolean(input, "independentRevocableTrainingConsent");
+    if (!productTrainingFeatureEnabled || !independentRevocableTrainingConsent) {
+      throw new DomainError(
+        "AUTH_FORBIDDEN",
+        "user media cannot be routed to training-enabled providers without an active product feature and independent revocable consent",
+      );
+    }
+  }
+  const failoverRegions =
+    input.failoverRegions === undefined ? undefined : stringList(input, "failoverRegions", { min: 1, unique: true });
+  if (failoverRegions !== undefined && failoverRegions.some((candidateRegion) => candidateRegion !== region)) {
+    throw new DomainError("VALIDATION_FAILED", "provider failover cannot cross regional data-residency boundaries");
+  }
+  const qualityTier =
+    input.qualityTier === undefined
+      ? undefined
+      : assertKnownState(requiredString(input, "qualityTier"), ["preview", "standard", "hd", "print"] as const, "qualityTier");
+  const templateId = input.templateId === undefined ? undefined : requiredString(input, "templateId");
+  const experimentGroup = input.experimentGroup === undefined ? undefined : requiredString(input, "experimentGroup");
+
+  return {
+    providerId,
+    modelVersion,
+    region,
+    purpose,
+    health,
+    retentionPolicy,
+    allowedForMinors,
+    isMinor,
+    supportsDeletion,
+    trainingUseAllowed,
+    ...(priceUnit === undefined ? {} : { priceUnit }),
+    ...(priceMinorPerUnit === undefined ? {} : { priceMinorPerUnit }),
+    ...(currency === undefined ? {} : { currency }),
+    ...(failoverRegions === undefined ? {} : { failoverRegions }),
+    ...(qualityTier === undefined ? {} : { qualityTier }),
+    ...(templateId === undefined ? {} : { templateId }),
+    ...(experimentGroup === undefined ? {} : { experimentGroup }),
+  };
 }
 
 function durableWorkflow(input: JsonObject): JsonObject {

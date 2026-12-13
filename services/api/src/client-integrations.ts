@@ -459,21 +459,36 @@ export class BrokerClient {
     const expires = Date.parse(response.headers.get("x-ltm-authorization-expires-at") ?? "");
     if (!response.ok || response.headers.get("content-type") !== "image/jpeg" ||
         response.headers.get("x-ltm-media-reference") !== expected.id || !Number.isFinite(expires) || expires <= Date.now()) {
-      await response.body?.cancel(); unavailable("source broker binding is invalid");
+      await cancelResponseBody(response); unavailable("source broker binding is invalid");
     }
     const reader = response.body?.getReader();
     if (!reader) unavailable("source broker returned no image");
-    const chunks: Uint8Array[] = []; let size = 0;
+    const chunks: Buffer[] = []; let size = 0; let completed = false; let cancelled = false;
+    let bytes: Buffer;
     try {
-      for (;;) {
-        const next = await reader.read(); if (next.done) break;
-        size += next.value.byteLength;
-        if (size > expected.byteLength) { await reader.cancel(); unavailable("source image is too large"); }
-        chunks.push(next.value);
+      try {
+        for (;;) {
+          const next = await reader.read(); if (next.done) { completed = true; break; }
+          const chunk = Buffer.from(next.value);
+          size += chunk.byteLength;
+          if (size > expected.byteLength) {
+            chunk.fill(0);
+            await reader.cancel().catch(() => undefined);
+            cancelled = true;
+            unavailable("source image is too large");
+          }
+          chunks.push(chunk);
+        }
+      } catch (error) {
+        if (error instanceof DomainError) throw error;
+        unavailable("source image stream failed");
       }
-    } catch { unavailable("source image stream failed"); }
-    finally { reader.releaseLock(); }
-    const bytes = Buffer.concat(chunks, size);
+      bytes = Buffer.concat(chunks, size);
+    } finally {
+      if (!completed && !cancelled) await reader.cancel().catch(() => undefined);
+      for (const chunk of chunks) chunk.fill(0);
+      reader.releaseLock();
+    }
     if (size !== expected.byteLength || createHash("sha256").update(bytes).digest("hex") !== expected.sha256 ||
         bytes[0] !== 255 || bytes[1] !== 216 || bytes.at(-2) !== 255 || bytes.at(-1) !== 217 || expires <= Date.now()) {
       bytes.fill(0); unavailable("source image bytes or authorization changed");
@@ -495,29 +510,61 @@ export class BrokerClient {
         ...(body === undefined ? {} : { body }),
       });
     } catch { unavailable("client integration broker is unreachable"); }
-    if (!response.ok) unavailable("client integration broker rejected the request");
-    if (!expectsJson && response.status === 204) return undefined;
+    if (!response.ok) {
+      await cancelResponseBody(response);
+      unavailable("client integration broker rejected the request");
+    }
+    if (!expectsJson && response.status === 204) {
+      await cancelResponseBody(response);
+      return undefined;
+    }
     const contentLength = response.headers.get("content-length");
-    if (contentLength !== null && Number(contentLength) > MAX_BROKER_RESPONSE_BYTES) {
-      await response.body?.cancel();
+    if (contentLength !== null && (!/^\d+$/.test(contentLength) || Number(contentLength) > MAX_BROKER_RESPONSE_BYTES)) {
+      await cancelResponseBody(response);
       unavailable("client integration broker response is too large");
     }
-    const reader=response.body?.getReader(),chunks:Uint8Array[]=[];
-    let size=0;
-    if(reader!==undefined) {
-      try {
-        for(;;) {
-          const next=await reader.read();if(next.done)break;
-          size+=next.value.byteLength;
-          if(size>MAX_BROKER_RESPONSE_BYTES) {
-            await reader.cancel();unavailable("client integration broker response is too large");
+    const reader = response.body?.getReader();
+    const chunks: Buffer[] = [];
+    let size = 0;
+    let completed = false;
+    let cancelled = false;
+    let raw = "";
+    try {
+      if (reader !== undefined) {
+        try {
+          for (;;) {
+            const next = await reader.read();
+            if (next.done) { completed = true; break; }
+            const chunk = Buffer.from(next.value);
+            size += chunk.byteLength;
+            if (size > MAX_BROKER_RESPONSE_BYTES) {
+              chunk.fill(0);
+              await reader.cancel().catch(() => undefined);
+              cancelled = true;
+              unavailable("client integration broker response is too large");
+            }
+            chunks.push(chunk);
           }
-          chunks.push(next.value);
+        } catch (error) {
+          if (error instanceof DomainError) throw error;
+          unavailable("client integration broker response stream failed");
         }
-      }catch(error){if(error instanceof DomainError)throw error;unavailable("client integration broker response stream failed");}
-      finally{reader.releaseLock();}
+      } else {
+        completed = true;
+      }
+      const rawBytes = Buffer.concat(chunks, size);
+      try {
+        raw = rawBytes.toString("utf8");
+      } finally {
+        rawBytes.fill(0);
+      }
+    } finally {
+      if (reader !== undefined) {
+        if (!completed && !cancelled) await reader.cancel().catch(() => undefined);
+        reader.releaseLock();
+      }
+      for (const chunk of chunks) chunk.fill(0);
     }
-    const raw=Buffer.concat(chunks,size).toString("utf8");
     if (raw.length === 0 && !expectsJson) return undefined;
     if (Buffer.byteLength(raw, "utf8") > MAX_BROKER_RESPONSE_BYTES) unavailable("client integration broker response is too large");
     try { return JSON.parse(raw) as unknown; } catch { unavailable("client integration broker returned invalid JSON"); }
@@ -628,6 +675,10 @@ function sameStrings(left: readonly string[], right: readonly string[]): boolean
 function upstreamExactKeys(value: Record<string, unknown>, keys: readonly string[], label: string): void {
   const actual = Object.keys(value);
   if (actual.length !== keys.length || actual.some((key) => !keys.includes(key))) unavailable(`${label} is not a closed response`);
+}
+async function cancelResponseBody(response: Response): Promise<void> {
+  try { await response.body?.cancel(); }
+  catch { /* releasing an unread upstream response stream must not mask the primary failure */ }
 }
 function configuration(message: string): DomainError { return new DomainError("CONFIGURATION_INVALID", message); }
 function validation(message: string): never { throw new DomainError("VALIDATION_FAILED", message); }

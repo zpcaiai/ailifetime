@@ -10,6 +10,8 @@ import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
 public final class ContractTest {
@@ -23,28 +25,32 @@ public final class ContractTest {
 
     public static void main(String[] args) throws Exception {
         ContractTest test = new ContractTest();
-        test.run();
-        System.out.println("Java SDK contract tests: 12 passed");
+        System.out.println("Java SDK contract tests: " + test.run() + " passed");
     }
 
-    private void run() throws Exception {
+    private int run() throws Exception {
         HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         server.createContext("/", this::handle);
         server.start();
         URI baseUri = URI.create("http://127.0.0.1:" + server.getAddress().getPort());
         try {
-            typedSessionAndVisibleManifest(baseUri);
-            invalidIdentityProjectionFailsClosed(baseUri);
-            typedCatalogFailsClosedOnEnvelopeDrift(baseUri);
-            exactRealHttpContract(baseUri);
-            typedConsentGrantLeavesDisclosureAndLocationWithServer(baseUri);
-            typedRightsSubmissionIsSubjectBound(baseUri);
-            secureBaseUris();
-            malformedAndOversizedResponses(baseUri);
-            structuredError(baseUri);
-            boundedRetryAfter(baseUri);
-            timeoutAndIoAreTyped(baseUri);
-            missingIdempotencyNeverReachesNetwork(baseUri);
+            List<ThrowingRunnable> cases = List.of(
+                () -> typedSessionAndVisibleManifest(baseUri),
+                () -> invalidIdentityProjectionFailsClosed(baseUri),
+                () -> typedCatalogFailsClosedOnEnvelopeDrift(baseUri),
+                () -> exactRealHttpContract(baseUri),
+                () -> typedConsentGrantLeavesDisclosureAndLocationWithServer(baseUri),
+                () -> typedRightsSubmissionIsSubjectBound(baseUri),
+                this::secureBaseUris,
+                () -> malformedAndOversizedResponses(baseUri),
+                () -> structuredError(baseUri),
+                () -> boundedRetryAfter(baseUri),
+                () -> timeoutAndIoAreTyped(baseUri),
+                () -> missingIdempotencyNeverReachesNetwork(baseUri),
+                this::responseBodyDeadlineAndChunkedLimit
+            );
+            for (ThrowingRunnable test : cases) test.run();
+            return cases.size();
         } finally {
             server.stop(0);
         }
@@ -252,6 +258,56 @@ public final class ContractTest {
         assertThrows(IllegalArgumentException.class, () -> client.command("record.create", "{}", ""));
         assertThrows(IllegalArgumentException.class, () -> client.execute("B14", "{}", "x".repeat(201)));
         assertEquals(before, requests.size());
+    }
+
+    private void responseBodyDeadlineAndChunkedLimit() throws Exception {
+        CountDownLatch bodyStarted = new CountDownLatch(1);
+        CountDownLatch releaseBody = new CountDownLatch(1);
+        AtomicInteger attempts = new AtomicInteger();
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/health/ready", exchange -> {
+            try (exchange) {
+                if (attempts.incrementAndGet() == 1) {
+                    byte[] body = "{\"ready\":true}".getBytes(StandardCharsets.UTF_8);
+                    exchange.sendResponseHeaders(200, body.length);
+                    exchange.getResponseBody().write(body, 0, 1);
+                    exchange.getResponseBody().flush();
+                    bodyStarted.countDown();
+                    try {
+                        releaseBody.await(2, TimeUnit.SECONDS);
+                    } catch (InterruptedException error) {
+                        Thread.currentThread().interrupt();
+                        throw new IOException("interrupted while sending test response", error);
+                    }
+                    exchange.getResponseBody().write(body, 1, body.length - 1);
+                } else {
+                    exchange.sendResponseHeaders(200, 0);
+                    exchange.getResponseBody().write(
+                        ("{\"ready\":true,\"detail\":\"" + "x".repeat(64) + "\"}").getBytes(StandardCharsets.UTF_8)
+                    );
+                }
+            }
+        });
+        server.start();
+        URI baseUri = URI.create("http://127.0.0.1:" + server.getAddress().getPort());
+        try {
+            LifeTimeMachineClient client = new LifeTimeMachineClient(baseUri, SESSION, Duration.ofMillis(500), 0);
+            TransportException error = assertThrows(TransportException.class, client::health);
+            assertEquals("REQUEST_TIMEOUT", error.code());
+            assertEquals(0L, bodyStarted.getCount());
+            assertEquals(1, attempts.get());
+            releaseBody.countDown();
+
+            LifeTimeMachineClient limited = new LifeTimeMachineClient(
+                baseUri, SESSION, Duration.ofSeconds(2), 0, 32, Duration.ZERO
+            );
+            ApiException oversized = assertThrows(ApiException.class, limited::health);
+            assertEquals("INVALID_RESPONSE", oversized.code());
+            assertEquals(2, attempts.get());
+        } finally {
+            releaseBody.countDown();
+            server.stop(0);
+        }
     }
 
     private void handle(HttpExchange exchange) throws IOException {

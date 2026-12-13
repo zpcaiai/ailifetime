@@ -264,14 +264,22 @@ export class MediaLifecycleRegistry {
         body: JSON.stringify(request),
       });
     } catch { throw dependency(`media deletion target ${definition.targetId} is unreachable`); }
-    if (!response.ok) throw dependency(`media deletion target ${definition.targetId} rejected deletion`, response.status >= 500);
+    if (!response.ok) {
+      await cancelResponseBody(response);
+      throw dependency(`media deletion target ${definition.targetId} rejected deletion`, response.status >= 500);
+    }
     if (!/^application\/json(?:\s*;\s*charset=utf-8)?$/i.test(response.headers.get("content-type")?.trim() ?? "")) {
+      await cancelResponseBody(response);
       throw dependency("media deletion receipt content-type is invalid", false);
     }
     const bytes = await boundedResponseBytes(response, MAX_RECEIPT_BYTES);
     let value: unknown;
-    try { value = JSON.parse(Buffer.from(bytes).toString("utf8")) as unknown; }
-    catch { throw dependency("media deletion receipt is not JSON", false); }
+    try {
+      try { value = JSON.parse(Buffer.from(bytes).toString("utf8")) as unknown; }
+      catch { throw dependency("media deletion receipt is not JSON", false); }
+    } finally {
+      bytes.fill(0);
+    }
     const receipt = object(value, "media deletion receipt");
     exactKeys(receipt, [
       "schemaVersion", "receiptId", "requestNonce", "targetId", "deletionRequestId", "tenantId",
@@ -658,34 +666,45 @@ function digest(value: unknown, label: string): string {
   return value;
 }
 
+async function cancelResponseBody(response: Response): Promise<void> {
+  try { await response.body?.cancel(); }
+  catch { /* releasing an unread upstream response stream must not mask the primary failure */ }
+}
+
 async function boundedResponseBytes(response: Response, maximum: number): Promise<Uint8Array> {
   const declared = response.headers.get("content-length");
   if (declared !== null && (!/^\d+$/.test(declared) || Number(declared) < 2 || Number(declared) > maximum)) {
+    await cancelResponseBody(response);
     throw dependency("media deletion receipt size is invalid", false);
   }
   const reader = response.body?.getReader();
   if (reader === undefined) throw dependency("media deletion receipt body is unavailable", false);
-  const chunks: Uint8Array[] = [];
+  const chunks: Buffer[] = [];
   let total = 0;
   let completed = false;
+  let cancelled = false;
   try {
     while (true) {
       const next = await reader.read();
       if (next.done) { completed = true; break; }
-      total += next.value.byteLength;
+      const chunk = Buffer.from(next.value);
+      total += chunk.byteLength;
       if (total > maximum) {
+        chunk.fill(0);
         await reader.cancel("media deletion receipt exceeded its bound").catch(() => undefined);
+        cancelled = true;
         throw dependency("media deletion receipt size is invalid", false);
       }
-      chunks.push(next.value);
+      chunks.push(chunk);
     }
+    if (total < 2) throw dependency("media deletion receipt size is invalid", false);
+    const bytes = new Uint8Array(total);
+    let offset = 0;
+    for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.byteLength; }
+    return bytes;
   } finally {
-    if (!completed) await reader.cancel().catch(() => undefined);
+    if (!completed && !cancelled) await reader.cancel().catch(() => undefined);
+    for (const chunk of chunks) chunk.fill(0);
     reader.releaseLock();
   }
-  if (total < 2) throw dependency("media deletion receipt size is invalid", false);
-  const bytes = new Uint8Array(total);
-  let offset = 0;
-  for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.byteLength; }
-  return bytes;
 }

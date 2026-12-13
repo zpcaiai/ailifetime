@@ -449,7 +449,10 @@ export class HttpsEnterpriseIdentityProvider implements EnterpriseIdentityPort {
 
   async revokeSession(input: Parameters<EnterpriseIdentityPort["revokeSession"]>[0]): Promise<void> {
     const response = await this.#request("/v1/wechat/sessions/revoke", {}, input.idempotencyKey, input.requestId, input.accessToken);
-    if (response.status !== 204) throw dependency("enterprise IdP returned an invalid revoke response", false);
+    if (response.status !== 204) {
+      await this.#discardResponse(response);
+      throw dependency("enterprise IdP returned an invalid revoke response", false);
+    }
   }
 
   async readiness(): Promise<boolean> {
@@ -459,7 +462,10 @@ export class HttpsEnterpriseIdentityProvider implements EnterpriseIdentityPort {
         method: "GET", redirect: "error", signal: AbortSignal.timeout(this.timeoutMs),
         headers: { accept: "application/json", authorization: `Bearer ${this.credential.read()}` },
       });
-      if (!response.ok) return false;
+      if (!response.ok) {
+        await this.#discardResponse(response);
+        return false;
+      }
       const value = object(await boundedResponseJson(response), "IdP readiness response");
       return value.ready === true;
     } catch { return false; }
@@ -467,12 +473,20 @@ export class HttpsEnterpriseIdentityProvider implements EnterpriseIdentityPort {
 
   async #session(path: string, body: object, key: string, requestId: string, subjectToken?: string): Promise<SessionProjection> {
     const response = await this.#request(path, body, key, requestId, subjectToken);
-    if (!response.ok) throw dependency("enterprise IdP rejected the session request", response.status >= 500);
+    if (!response.ok) {
+      await this.#discardResponse(response);
+      throw dependency("enterprise IdP rejected the session request", response.status >= 500);
+    }
     const value = object(await boundedResponseJson(response), "IdP session response");
     exactKeys(value, ["session"], "IdP session response");
     const session = object(value.session, "IdP session");
     exactKeys(session, ["accessToken", "expiresAt", "tenantId", "actorId", "roles", "purpose"], "IdP session");
     return validateSession(session as unknown as SessionProjection);
+  }
+
+  async #discardResponse(response: Response): Promise<void> {
+    try { await response.body?.cancel(); }
+    catch { throw dependency("enterprise IdP response body could not be released"); }
   }
 
   #request(path: string, body: object, key: string, requestId: string, subjectToken?: string): Promise<Response> {
@@ -974,17 +988,51 @@ async function boundedFetchJson(fetchTransport: typeof fetch, url: URL, init: Re
   let response: Response;
   try { response = await fetchTransport(url, init); }
   catch { throw dependency("WeChat code exchange is unreachable"); }
-  if (!response.ok) throw dependency("WeChat code exchange failed", response.status >= 500);
+  if (!response.ok) {
+    await discardDependencyResponse(response);
+    throw dependency("WeChat code exchange failed", response.status >= 500);
+  }
   return boundedResponseJson(response);
+}
+
+async function discardDependencyResponse(response: Response): Promise<void> {
+  try { await response.body?.cancel(); }
+  catch { throw dependency("dependency response body could not be released"); }
 }
 
 async function boundedResponseJson(response: Response): Promise<unknown> {
   const length = response.headers.get("content-length");
-  if (length !== null && (!/^\d+$/.test(length) || Number(length) > MAX_JSON_RESPONSE_BYTES)) throw dependency("dependency response is too large", false);
-  const bytes = new Uint8Array(await response.arrayBuffer());
-  if (bytes.byteLength < 1 || bytes.byteLength > MAX_JSON_RESPONSE_BYTES) throw dependency("dependency response size is invalid", false);
-  try { return JSON.parse(Buffer.from(bytes).toString("utf8")) as unknown; }
-  catch { throw dependency("dependency returned invalid JSON", false); }
+  if (length !== null && (!/^\d+$/.test(length) || Number(length) > MAX_JSON_RESPONSE_BYTES)) {
+    await discardDependencyResponse(response);
+    throw dependency("dependency response is too large", false);
+  }
+  if (!response.body) throw dependency("dependency response size is invalid", false);
+  const reader = response.body.getReader();
+  const bytes = Buffer.alloc(MAX_JSON_RESPONSE_BYTES);
+  let size = 0;
+  let terminal = false;
+  try {
+    while (true) {
+      let item: ReadableStreamReadResult<Uint8Array>;
+      try { item = await reader.read(); }
+      catch {
+        terminal = true; // An errored stream has already terminated; cancel would rethrow its private cause.
+        throw dependency("dependency response could not be read");
+      }
+      if (item.done) { terminal = true; break; }
+      if (item.value.byteLength > MAX_JSON_RESPONSE_BYTES - size) throw dependency("dependency response size is invalid", false);
+      bytes.set(item.value, size);
+      size += item.value.byteLength;
+    }
+    if (size < 1) throw dependency("dependency response size is invalid", false);
+    try { return JSON.parse(bytes.toString("utf8", 0, size)) as unknown; }
+    catch { throw dependency("dependency returned invalid JSON", false); }
+  } finally {
+    bytes.fill(0);
+    try { if (!terminal) await reader.cancel(); }
+    catch { throw dependency("dependency response body could not be released"); }
+    finally { reader.releaseLock(); }
+  }
 }
 
 function objectKey(value: string): string {

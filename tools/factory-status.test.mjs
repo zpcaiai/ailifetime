@@ -9,8 +9,9 @@ import { formatFactoryStatus, loadFactoryStatus } from "./factory-status.mjs";
 
 const root = resolve(import.meta.dirname, "..");
 
-function factoryFixture() {
+function factoryFixture(testContext) {
   const sandbox = mkdtempSync(join(tmpdir(), "ltm-factory-status-"));
+  testContext.after(() => rmSync(sandbox, { recursive: true, force: true, maxRetries: 3, retryDelay: 25 }));
   const repo = join(sandbox, "repo");
   mkdirSync(join(repo, ".ai-life-time-machine/skill-package/manifests"), { recursive: true });
   mkdirSync(join(repo, ".ai-life-time-machine/state"), { recursive: true });
@@ -24,17 +25,26 @@ function factoryFixture() {
     recursive: true,
     filter: (source) => !/\.(?:js|d\.ts|map)$/u.test(source),
   });
+  return { repo, sandbox };
+}
+
+function gitFactoryFixture(testContext) {
+  const fixture = factoryFixture(testContext);
   for (const arguments_ of [
     ["init", "--initial-branch=main"],
+    ["config", "core.fsmonitor", "false"],
+    ["config", "maintenance.auto", "false"],
+    ["config", "gc.auto", "0"],
     ["config", "user.email", "factory-test@example.invalid"],
     ["config", "user.name", "Factory Test"],
     ["add", "."],
     ["commit", "-m", "fixture"],
   ]) {
-    const result = spawnSync("git", arguments_, { cwd: repo, encoding: "utf8", timeout: 10_000 });
+    const result = spawnSync("git", arguments_, { cwd: fixture.repo, encoding: "utf8", timeout: 10_000 });
+    assert.ifError(result.error);
     assert.equal(result.status, 0, `git ${arguments_.join(" ")}: ${result.stderr}`);
   }
-  return { repo, sandbox };
+  return fixture;
 }
 
 function addFixtureWorktree(fixture, branch, name) {
@@ -62,8 +72,7 @@ function orchestrationOk(repo, state, ...arguments_) {
 }
 
 test("factory status keeps local workflow attestation separate from production certification", (testContext) => {
-  const fixture = factoryFixture();
-  testContext.after(() => rmSync(fixture.sandbox, { recursive: true, force: true }));
+  const fixture = factoryFixture(testContext);
   const temporary = fixture.repo;
   const batches = JSON.parse(readFileSync(join(root, ".ai-life-time-machine/skill-package/manifests/batches.json"), "utf8"));
   const states = Object.fromEntries(batches.map((batch, index) => [batch.id, {
@@ -83,17 +92,46 @@ test("factory status keeps local workflow attestation separate from production c
 });
 
 test("factory status fails closed when a manifest batch loses its executable mapping", (testContext) => {
-  const fixture = factoryFixture();
-  testContext.after(() => rmSync(fixture.sandbox, { recursive: true, force: true }));
+  const fixture = factoryFixture(testContext);
   const temporary = fixture.repo;
   const target = join(temporary, "packages/capabilities/src/domains/launching-complete-commercial-product.ts");
   writeFileSync(target, readFileSync(target, "utf8").replace('defineCapability("B127"', 'defineCapability("B126"'));
   assert.throws(() => loadFactoryStatus(temporary), /128 executable definitions|duplicate batchId|no executable capability/u);
 });
 
+test("factory status shows the bound workflow and withholds reserved readiness from a foreign default", (testContext) => {
+  const fixture = gitFactoryFixture(testContext);
+  const temporary = fixture.repo;
+  const active = join(temporary, "bound-orchestration.json");
+  orchestrationOk(temporary, active, "init");
+  orchestrationOk(temporary, active, "block", "B00", "--note", "verification pending");
+  const state = JSON.parse(readFileSync(active, "utf8"));
+
+  const legacy = {
+    ...state, schema_version: "2.0", profile_id: "full-commercial", repo_root: join(fixture.sandbox, "previous-repo"),
+    batches: { ...state.batches, B00: { ...state.batches.B00, state: "ready" } },
+  };
+  writeFileSync(join(temporary, ".ai-life-time-machine/state/orchestration.json"), JSON.stringify(legacy));
+  const stale = loadFactoryStatus(temporary);
+  assert.equal(stale.factoryWorkflow.binding, "FOREIGN_REPOSITORY");
+  assert.deepEqual(stale.factoryWorkflow.ready, []);
+  assert.equal(stale.implementationSurface.executableBatches, 128);
+
+  const cli = join(root, "tools/factory-status.mjs");
+  const current = spawnSync(process.execPath, [cli, "--json", "--state", active], {
+    cwd: temporary, encoding: "utf8", timeout: 10_000,
+  });
+  assert.equal(current.status, 0, current.stderr);
+  const workflow = JSON.parse(current.stdout).factoryWorkflow;
+  assert.equal(workflow.binding, "BOUND");
+  assert.equal(workflow.counts.blocked, 1);
+  assert.deepEqual(workflow.ready, []);
+  assert.throws(() => loadFactoryStatus(temporary, { statePath: join(temporary, "missing.json") }), /state is unreadable/u);
+  assert.throws(() => loadFactoryStatus(temporary, { statePath: ".ai-life-time-machine/state/orchestration.json" }), /different repository/u);
+});
+
 test("canonical B50 orchestration provides owned leases, heartbeat, context, and explicit expiry recovery", (testContext) => {
-  const fixture = factoryFixture();
-  testContext.after(() => rmSync(fixture.sandbox, { recursive: true, force: true }));
+  const fixture = gitFactoryFixture(testContext);
   const temporary = fixture.repo;
   const state = join(temporary, "orchestration.json");
   orchestrationOk(temporary, state, "init");
@@ -133,8 +171,7 @@ test("canonical B50 orchestration provides owned leases, heartbeat, context, and
 });
 
 test("canonical B50 orchestration rejects overlapping active path ownership", (testContext) => {
-  const fixture = factoryFixture();
-  testContext.after(() => rmSync(fixture.sandbox, { recursive: true, force: true }));
+  const fixture = gitFactoryFixture(testContext);
   const temporary = fixture.repo;
   const state = join(temporary, "orchestration.json");
   orchestrationOk(temporary, state, "init");
@@ -167,8 +204,7 @@ test("canonical orchestration cannot promote a local file to production certifie
 });
 
 test("canonical completion verifier rejects prose-only traceability and empty entrypoints", (testContext) => {
-  const fixture = factoryFixture();
-  testContext.after(() => rmSync(fixture.sandbox, { recursive: true, force: true }));
+  const fixture = gitFactoryFixture(testContext);
   const temporary = fixture.repo;
   const report = join(temporary, "evidence/completion/B00.json");
   mkdirSync(join(temporary, "evidence/completion"), { recursive: true });

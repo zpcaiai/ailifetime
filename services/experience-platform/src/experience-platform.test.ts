@@ -60,6 +60,33 @@ test("B16 video graph falls back to safe fade, requires voice consent and enforc
   let calls=0;const service=new VideoPipelineService({render:async(_graph)=>{calls+=1;return calls===1?{artifactId:"bad",identityScore:.8,flicker:.4,opticalFlow:.4,cutShock:.4}:{artifactId:"safe",identityScore:.9,flicker:.1,opticalFlow:.1,cutShock:.1};}});const graph={id:"video-1",keyframeIds:["k1","k2"],transition:"interpolate" as const,cameraMotion:"pan" as const,durationSeconds:10,coverAssetId:"cover",endingCard:"AI generated",brandId:"brand",aiLabel:"AI-generated illustrative media",narration:{voiceId:"voice",voiceClone:true,consentId:"voice-consent"},captionTrackIds:["captions-en"],locales:["en"],outputs:["mobile_share" as const,"hd_download" as const],masterAssetId:"master-1",licenses:[{assetId:"music-1",licenseId:"license-1",regions:["CN"]}]};const result=await service.render(graph,"render-1","CN");assert.equal(result.transition,"fade");assert.equal(result.artifactId,"safe");assert.equal((await service.render(graph,"render-1","CN")).artifactId,"safe");
 });
 
+test("B16 blocks fade output with unsafe motion metrics", async (t) => {
+  const graph = {
+    id: "video-motion", keyframeIds: ["k1", "k2"], transition: "interpolate", cameraMotion: "pan",
+    durationSeconds: 10, coverAssetId: "cover", endingCard: "AI generated", brandId: "brand",
+    aiLabel: "AI-generated illustrative media", captionTrackIds: ["captions-en"], locales: ["en"],
+    outputs: ["mobile_share"], masterAssetId: "master", licenses: [],
+  } as const;
+  for (const [name, metrics] of [
+    ["optical flow", { opticalFlow: .31 }],
+    ["cut shock", { cutShock: .31 }],
+    ["unavailable motion score", { opticalFlow: NaN }],
+  ] as const) {
+    await t.test(name, async () => {
+      const transitions: string[] = [];
+      const pipeline = new VideoPipelineService({
+        async render(candidate) {
+          transitions.push(candidate.transition);
+          const quality = { artifactId: "synthetic", identityScore: .9, flicker: .1, opticalFlow: .1, cutShock: .1 };
+          return candidate.transition === "interpolate" ? { ...quality, flicker: .4 } : { ...quality, ...metrics };
+        },
+      });
+      await assert.rejects(pipeline.render(graph, "render-motion", "CN"), /safe fade rendering still failed/);
+      assert.deepEqual(transitions, ["interpolate", "fade"]);
+    });
+  }
+});
+
 test("B17 moderation, enhanced authorization, signed provenance and irreversible takedown are enforced",async()=>{
   const {privateKey,publicKey}=generateKeyPairSync("ed25519");const service=new SafetyProvenanceService({moderate:async()=>({blocked:[],riskScore:.1,modelVersion:"moderator-v1"})},privateKey.export({type:"pkcs8",format:"pem"}).toString(),publicKey.export({type:"spki",format:"pem"}).toString(),now);const manifest=await service.certify({artifactId:"artifact-1",input:Buffer.from("synthetic-input"),output:Buffer.from("synthetic-output"),traceId:"trace-1",policyVersion:"safety-v1",model:"model-v1",template:"classic",channel:"web",sourceKind:"self_photo",enhancedAuthorization:false});assert.equal(service.verify(manifest),true);await assert.rejects(()=>service.certify({artifactId:"artifact-2",input:Buffer.from("x"),output:Buffer.from("y"),traceId:"trace-2",policyVersion:"safety-v1",model:"model-v1",template:"classic",channel:"web",sourceKind:"public_figure",enhancedAuthorization:false}),/enhanced/);service.takedown("artifact-1",{action:"delete",policyVersion:"safety-v1",reason:"rights dispute confirmed",reviewerId:"reviewer-1"});assert.throws(()=>service.takedown("artifact-1",{action:"restore",policyVersion:"safety-v1",reason:"request",reviewerId:"reviewer-2"}),/cannot be restored/);
 });

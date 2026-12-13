@@ -291,7 +291,7 @@ export class HttpsMediaSafetyScanner implements MediaSafetyScannerPort {
       if (error instanceof BrokerError) throw error;
       throw dependency("media safety scanner is unavailable");
     } finally { requestBytes.fill(0); }
-    assertScannerStatus(response, "media safety scanner");
+    await assertScannerResponse(response, "media safety scanner");
     try {
       const payload = object(await boundedJson(response), "media safety response");
       const authority = this.options.receiptAuthority;
@@ -402,7 +402,7 @@ export class HttpsMediaSafetyScanner implements MediaSafetyScannerPort {
       if (error instanceof BrokerError) throw error;
       throw dependency("media participant identity-review authority is unavailable");
     }
-    assertScannerStatus(response, "media participant identity-review authority");
+    await assertScannerResponse(response, "media participant identity-review authority");
     try {
       const payload = object(await boundedJson(response), "participant mapping response");
       exactKeys(payload, [
@@ -451,7 +451,10 @@ export class HttpsMediaSafetyScanner implements MediaSafetyScannerPort {
         signal: AbortSignal.timeout(this.#timeoutMs),
         headers: { accept: "application/json", authorization: `Bearer ${this.options.tokenFile.read()}` },
       });
-      if (!response.ok) return false;
+      if (!response.ok) {
+        await cancelResponseBody(response);
+        return false;
+      }
       const payload = object(await boundedJson(response), "media scanner readiness");
       exactKeys(payload, ["ready"], "media scanner readiness");
       return payload.ready === true;
@@ -462,10 +465,12 @@ export class HttpsMediaSafetyScanner implements MediaSafetyScannerPort {
 async function boundedJson(response: Response): Promise<unknown> {
   const contentType = response.headers.get("content-type")?.trim() ?? "";
   if (!/^application\/json(?:\s*;\s*charset=utf-8)?$/i.test(contentType)) {
+    await cancelResponseBody(response);
     throw dependency("media scanner response content-type must be application/json", false);
   }
   const declared = response.headers.get("content-length");
   if (declared !== null && (!/^\d+$/.test(declared) || Number(declared) > MAX_SCANNER_RESPONSE_BYTES)) {
+    await cancelResponseBody(response);
     throw dependency("media scanner response is too large", false);
   }
   const reader = response.body?.getReader();
@@ -520,8 +525,14 @@ function responseIdentifiers(value: unknown, label: string, exactLength: number)
   return requestIdentifiers(value, label, exactLength);
 }
 
-function assertScannerStatus(response: Response, dependencyName: string): void {
+async function cancelResponseBody(response: Response): Promise<void> {
+  try { await response.body?.cancel(); }
+  catch { /* releasing an unread upstream response stream must not mask the primary failure */ }
+}
+
+async function assertScannerResponse(response: Response, dependencyName: string): Promise<void> {
   if (response.ok) return;
+  await cancelResponseBody(response);
   if (response.status === 422) throw safetyRejected(`${dependencyName} explicitly rejected the media`);
   if ([401, 403, 404].includes(response.status)) {
     throw configuration(`${dependencyName} authentication or endpoint configuration was rejected`);
