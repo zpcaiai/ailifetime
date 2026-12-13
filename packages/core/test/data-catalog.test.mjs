@@ -57,7 +57,7 @@ test("B02-R01 and B02-R02 canonical 14-aggregate boundaries and resource envelop
     "asset",
     "consent",
     "generation_job",
-    "artwork",
+    "work",
     "share",
     "family",
     "order",
@@ -138,6 +138,14 @@ test("B02-R03 and B02-R04 event contracts enforce schema-version classification 
   assert.deepEqual(classifyEventSchemaVersion(undefined, { schemaVersion: "1.0.0" }), {
     version: "1.0.0",
     supported: true,
+  });
+  assert.deepEqual(classifyEventSchemaVersion(undefined, { schemaVersion: "ltm.mobile.telemetry.v1" }), {
+    version: "ltm.mobile.telemetry.v1",
+    supported: true,
+  });
+  assert.deepEqual(classifyEventSchemaVersion(undefined, { schemaVersion: "external.vendor.v1" }), {
+    version: "external.vendor.v1",
+    supported: false,
   });
   assert.deepEqual(classifyEventSchemaVersion(undefined, { schemaVersion: "ltm.event.v99" }), {
     version: "ltm.event.v99",

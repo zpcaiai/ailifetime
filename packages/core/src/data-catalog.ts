@@ -230,7 +230,7 @@ export const DOMAIN_AGGREGATE_TYPES = Object.freeze([
   "asset",
   "consent",
   "generation_job",
-  "artwork",
+  "work",
   "share",
   "family",
   "order",
@@ -349,10 +349,10 @@ export const DOMAIN_AGGREGATE_CONTRACTS: readonly DomainAggregateContract[] = Ob
     optimisticConcurrencyField: "version",
   }),
   aggregateContract({
-    aggregateType: "artwork",
+    aggregateType: "work",
     boundedContext: "media_generation",
     storageTable: "records",
-    collectionNamespace: "consumer.artworks",
+    collectionNamespace: "consumer.works",
     globalIdField: "id",
     tenantScopeField: "tenant_id",
     actorField: "owner_actor_id",
@@ -532,6 +532,7 @@ export function validateDomainAggregateContracts(
 export const SUPPORTED_EVENT_SCHEMA_VERSIONS = Object.freeze([
   "ltm.event.v1",
   "ltm.external-business-event.v1",
+  "ltm.mobile.telemetry.v1",
   "v1",
   "1.0.0",
 ] as const);
@@ -690,6 +691,8 @@ export function classifyEventSchemaVersion(
   }
   return Object.freeze({
     version: candidate,
-    supported: (SUPPORTED_EVENT_SCHEMA_VERSIONS as readonly string[]).includes(candidate),
+    supported:
+      (SUPPORTED_EVENT_SCHEMA_VERSIONS as readonly string[]).includes(candidate) ||
+      /^ltm\.[a-z0-9-]+(?:\.[a-z0-9-]+)*\.v1$/.test(candidate),
   });
 }
