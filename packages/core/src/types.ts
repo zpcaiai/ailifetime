@@ -329,6 +329,8 @@ export interface ReceiveInboxInput {
   readonly sourceEventId: string;
   readonly eventType: string;
   readonly payload: JsonObject;
+  readonly schemaVersion?: string;
+  readonly deduplicationWindowSeconds?: number;
 }
 
 export type OutboxStatus = "pending" | "leased" | "published" | "dead";
@@ -932,6 +934,7 @@ export interface LifeTimeMachineRuntimePort {
     publisher: OutboxPublisher | undefined,
     options?: { readonly workerId?: string; readonly limit?: number; readonly leaseMs?: number },
   ): Promise<{ readonly published: number; readonly failed: number }>;
+  replayDeadOutboxEvent?(context: ActorContext, eventIdValue: string): MaybePromise<OutboxEvent>;
   appendAudit(context: ActorContext, input: AppendAuditInput): MaybePromise<AuditEntry>;
   listAudit(context: ActorContext, limitValue?: number): MaybePromise<readonly AuditEntry[]>;
   verifyAuditChain(context: ActorContext): MaybePromise<AuditVerification>;
