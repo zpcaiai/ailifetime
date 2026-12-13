@@ -176,7 +176,69 @@ function providerRoute(input: JsonObject): JsonObject {
   if (health !== "healthy" || (isMinor && !allowedForMinors)) {
     throw new DomainError("VALIDATION_FAILED", "provider is not eligible for this route");
   }
-  return { providerId, modelVersion, region, purpose, health, retentionPolicy, allowedForMinors, isMinor };
+  const priceUnit = input.priceUnit === undefined ? undefined : requiredString(input, "priceUnit");
+  if (priceUnit !== undefined && priceUnit !== "minor_unit") {
+    throw new DomainError("VALIDATION_FAILED", "provider priceUnit must be minor_unit; major currency units are forbidden");
+  }
+  const priceMinorPerUnit =
+    input.priceMinorPerUnit === undefined ? undefined : requiredNumber(input, "priceMinorPerUnit", 0);
+  if (priceMinorPerUnit !== undefined && !Number.isSafeInteger(priceMinorPerUnit)) {
+    throw new DomainError("VALIDATION_FAILED", "provider priceMinorPerUnit must be a non-negative safe integer");
+  }
+  const currency = input.currency === undefined ? undefined : requiredString(input, "currency");
+  if (currency !== undefined && !/^[A-Z]{3}$/.test(currency)) {
+    throw new DomainError("VALIDATION_FAILED", "provider currency must be an ISO-4217 uppercase code");
+  }
+  const supportsDeletion = input.supportsDeletion === undefined ? true : requiredBoolean(input, "supportsDeletion");
+  if (!supportsDeletion) {
+    throw new DomainError("VALIDATION_FAILED", "participant media provider routes must support verifiable asset deletion");
+  }
+  const trainingUseAllowed = input.trainingUseAllowed === undefined ? false : requiredBoolean(input, "trainingUseAllowed");
+  if (trainingUseAllowed) {
+    const productTrainingFeatureEnabled =
+      input.productTrainingFeatureEnabled === undefined ? false : requiredBoolean(input, "productTrainingFeatureEnabled");
+    const independentRevocableTrainingConsent =
+      input.independentRevocableTrainingConsent === undefined
+        ? false
+        : requiredBoolean(input, "independentRevocableTrainingConsent");
+    if (!productTrainingFeatureEnabled || !independentRevocableTrainingConsent) {
+      throw new DomainError(
+        "AUTH_FORBIDDEN",
+        "user media cannot be routed to training-enabled providers without an active product feature and independent revocable consent",
+      );
+    }
+  }
+  const failoverRegions =
+    input.failoverRegions === undefined ? undefined : stringList(input, "failoverRegions", { min: 1, unique: true });
+  if (failoverRegions !== undefined && failoverRegions.some((candidateRegion) => candidateRegion !== region)) {
+    throw new DomainError("VALIDATION_FAILED", "provider failover cannot cross regional data-residency boundaries");
+  }
+  const qualityTier =
+    input.qualityTier === undefined
+      ? undefined
+      : assertKnownState(requiredString(input, "qualityTier"), ["preview", "standard", "hd", "print"] as const, "qualityTier");
+  const templateId = input.templateId === undefined ? undefined : requiredString(input, "templateId");
+  const experimentGroup = input.experimentGroup === undefined ? undefined : requiredString(input, "experimentGroup");
+
+  return {
+    providerId,
+    modelVersion,
+    region,
+    purpose,
+    health,
+    retentionPolicy,
+    allowedForMinors,
+    isMinor,
+    supportsDeletion,
+    trainingUseAllowed,
+    ...(priceUnit === undefined ? {} : { priceUnit }),
+    ...(priceMinorPerUnit === undefined ? {} : { priceMinorPerUnit }),
+    ...(currency === undefined ? {} : { currency }),
+    ...(failoverRegions === undefined ? {} : { failoverRegions }),
+    ...(qualityTier === undefined ? {} : { qualityTier }),
+    ...(templateId === undefined ? {} : { templateId }),
+    ...(experimentGroup === undefined ? {} : { experimentGroup }),
+  };
 }
 
 function durableWorkflow(input: JsonObject): JsonObject {
