@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 import { externalBusinessEventReducerRegistry, type CapabilityRegistry } from "@ltm/capabilities";
 import {
   DomainError,
+  assertConsumerUiAccessAllowed,
   hasPermission,
   isDomainError,
   QUALITY_CONTROLS,
@@ -15,7 +16,11 @@ import {
   type LifeTimeMachineRuntimePort,
   type JsonObject,
 } from "@ltm/core";
-import type { RequestAuthenticator } from "./auth.js";
+import {
+  assertBearerTokenNotRevoked,
+  revokeBearerTokenInRuntime,
+  type RequestAuthenticator,
+} from "./auth.js";
 import type { ProductionDomainRuntime } from "./domain-runtime.js";
 import type { BrowserOidcPublicConfiguration } from "./browser-oidc.js";
 import type { ClientIntegrationPorts, MediaDeletionProjection } from "./client-integrations.js";
@@ -88,6 +93,12 @@ const FORBIDDEN_CONTEXT_HEADERS = [
   "x-permissions",
   "x-guardian-verified",
   "x-operation-id",
+  "x-partner-id",
+  "x-partner-tenant-id",
+  "x-partner-role",
+  "x-org-id",
+  "x-impersonate-actor-id",
+  "x-step-up-verified",
 ] as const;
 
 interface ApiMetrics {
@@ -258,19 +269,43 @@ async function handleRequest(
     }
 
     if (method === "POST" && path === "/v1/auth/session/logout") {
-      const identity = requireWechatIdentity(options.clientIntegrations);
       assertEmptyObject(await readJsonBody(request, bodyLimit), "request body");
-      await identity.revokeSession({
-        accessToken: requireBearerToken(request),
-        idempotencyKey: requireIdempotencyKey(request),
-        requestId,
-      });
+      const idempotencyKey = requireIdempotencyKey(request);
+      if (options.clientIntegrations?.wechatIdentity !== undefined) {
+        const rawBearer = requireBearerToken(request);
+        await options.clientIntegrations.wechatIdentity.revokeSession({
+          accessToken: rawBearer,
+          idempotencyKey,
+          requestId,
+        });
+        try {
+          const maybeAuthenticated = await options.authenticator.authenticate({
+            authorization: headerValue(request, "authorization"),
+            purpose: headerValue(request, "x-purpose") ?? "product_operation",
+            requestId,
+          });
+          await revokeBearerTokenInRuntime(options.runtime, maybeAuthenticated, rawBearer, idempotencyKey);
+        } catch {
+          // Broker-managed opaque WeChat tokens not present in the local authenticator are already revoked at the broker.
+        }
+        sendJson(response, 200, { revoked: true, requestId });
+        return;
+      }
+      const context = await authenticate(options, request, requestId, headerValue(request, "x-purpose") ?? "product_operation");
+      const rawBearer = /^Bearer ([^\s]+)$/i.exec(headerValue(request, "authorization") ?? "")?.[1];
+      if (rawBearer === undefined) {
+        throw new DomainError("AUTH_UNAUTHENTICATED", "A bearer token is required");
+      }
+      await revokeBearerTokenInRuntime(options.runtime, context, rawBearer, idempotencyKey);
       sendJson(response, 200, { revoked: true, requestId });
       return;
     }
 
     if (method === "GET" && path === "/v1/session") {
       const context = await authenticate(options, request, requestId);
+      if (headerValue(request, "x-ltm-surface")?.trim().toLowerCase() === "consumer-ui") {
+        assertConsumerUiAccessAllowed(context);
+      }
       sendJson(response, 200, {
         session: {
           actorId: context.actorId,
@@ -295,6 +330,9 @@ async function handleRequest(
 
     if (method === "GET" && path === "/v1/capabilities/visible") {
       const context = await authenticate(options, request, requestId);
+      if (headerValue(request, "x-ltm-surface")?.trim().toLowerCase() === "consumer-ui") {
+        assertConsumerUiAccessAllowed(context);
+      }
       const capabilities = visibleCapabilityCatalog(options.capabilityRegistry, context);
       const portals = visibleCapabilityPortals(context, capabilities);
       sendJson(response, 200, {
@@ -737,6 +775,7 @@ async function authenticate(
   options: ApiServerOptions,
   request: IncomingMessage,
   requestId: string,
+  fallbackPurpose?: string,
 ): Promise<ActorContext> {
   for (const header of FORBIDDEN_CONTEXT_HEADERS) {
     if (request.headers[header] !== undefined) {
@@ -750,11 +789,16 @@ async function authenticate(
   if (sandboxStepUp !== undefined && sandboxStepUp !== "true") {
     throw new DomainError("VALIDATION_FAILED", "x-ltm-step-up must be true when supplied");
   }
+  const authorizationHeader = headerValue(request, "authorization");
   const authenticated = await options.authenticator.authenticate({
-    authorization: headerValue(request, "authorization"),
-    purpose: headerValue(request, "x-purpose"),
+    authorization: authorizationHeader,
+    purpose: headerValue(request, "x-purpose") ?? fallbackPurpose,
     requestId,
   });
+  const rawBearer = /^Bearer ([^\s]+)$/i.exec(authorizationHeader ?? "")?.[1];
+  if (rawBearer !== undefined) {
+    await assertBearerTokenNotRevoked(options.runtime, authenticated.tenantId, rawBearer);
+  }
   return {
     ...authenticated,
     requestId,
