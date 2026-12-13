@@ -18,6 +18,12 @@ import {
 } from "./evidence.js";
 import { DomainError } from "./errors.js";
 import {
+  assertSafeEventPayload,
+  classifyEventSchemaVersion,
+  DEFAULT_EVENT_DEDUPLICATION_WINDOW_SECONDS,
+  MAX_EVENT_DEDUPLICATION_WINDOW_SECONDS,
+} from "./data-catalog.js";
+import {
   assertExternalCommandTransition,
   assertExternalCommandRequestCorrelation,
   externalCommandRequestIdentity,
@@ -2997,8 +3003,32 @@ export class PostgresLifeTimeMachineRuntime implements LifeTimeMachineRuntimePor
     const sourceEventId = token(input.sourceEventId, "source event ID");
     const eventType = token(input.eventType, "event type");
     const payload = jsonObject(input.payload, "event payload");
-    const requestFingerprint = fingerprint("inbox.receive", { source, sourceEventId, eventType, payload });
+    assertSafeEventPayload(payload, "inbox event payload");
+    const versionDecision = classifyEventSchemaVersion(input.schemaVersion, payload);
+    const deduplicationWindowSeconds =
+      input.deduplicationWindowSeconds ?? DEFAULT_EVENT_DEDUPLICATION_WINDOW_SECONDS;
+    if (
+      !Number.isSafeInteger(deduplicationWindowSeconds) ||
+      deduplicationWindowSeconds < 1 ||
+      deduplicationWindowSeconds > MAX_EVENT_DEDUPLICATION_WINDOW_SECONDS
+    ) {
+      throw new DomainError(
+        "VALIDATION_FAILED",
+        `deduplicationWindowSeconds must be between 1 and ${MAX_EVENT_DEDUPLICATION_WINDOW_SECONDS}`,
+      );
+    }
+    const requestFingerprint =
+      input.schemaVersion === undefined && versionDecision.version === "ltm.event.v1"
+        ? fingerprint("inbox.receive", { source, sourceEventId, eventType, payload })
+        : fingerprint("inbox.receive", {
+            source,
+            sourceEventId,
+            eventType,
+            schemaVersion: versionDecision.version,
+            payload,
+          });
     return this.#transaction(context, async (client) => {
+      const receivedAt = this.#now();
       await this.#advisoryLock(client, `inbox\n${context.tenantId}\n${source}\n${sourceEventId}`);
       const existing = await client.query(
         `SELECT * FROM ltm.inbox
@@ -3010,10 +3040,33 @@ export class PostgresLifeTimeMachineRuntime implements LifeTimeMachineRuntimePor
         if (rowString(row, "request_fingerprint") !== requestFingerprint) {
           throw new DomainError("EVENT_FINGERPRINT_CONFLICT", "Event ID was reused with a different payload");
         }
+        const ageMs = new Date(receivedAt).getTime() - new Date(rowTimestamp(row, "received_at")).getTime();
+        if (ageMs > deduplicationWindowSeconds * 1_000) {
+          throw new DomainError(
+            "EVIDENCE_EXPIRED",
+            "Inbox event deduplication window has expired; use a fresh sourceEventId for replay",
+            { details: { source, sourceEventId, deduplicationWindowSeconds } },
+          );
+        }
         return { value: inboxFromRow(row), replayed: true };
       }
       const id = randomUUID();
-      const receivedAt = this.#now();
+      if (!versionDecision.supported) {
+        await client.query(
+          `INSERT INTO ltm.inbox(
+            tenant_id,id,source,source_event_id,event_type,payload,request_fingerprint,status,received_at,processed_at
+          ) VALUES ($1,$2,$3,$4,$5,$6::jsonb,$7,'rejected',$8,$8)`,
+          [context.tenantId, id, source, sourceEventId, eventType, canonicalJson(payload), requestFingerprint, receivedAt],
+        );
+        const quarantined = await this.#requiredInbox(client, context.tenantId, id);
+        await this.#appendAuditInternal(client, context, {
+          action: "inbox.quarantined_unknown_version",
+          resourceType: "inbox_event",
+          resourceId: id,
+          details: { source, sourceEventId, eventType, schemaVersion: versionDecision.version },
+        });
+        return { value: quarantined, replayed: false };
+      }
       await client.query(
         `INSERT INTO ltm.inbox(
           tenant_id,id,source,source_event_id,event_type,payload,request_fingerprint,status,received_at,processed_at
@@ -3025,7 +3078,7 @@ export class PostgresLifeTimeMachineRuntime implements LifeTimeMachineRuntimePor
         action: "inbox.received",
         resourceType: "inbox_event",
         resourceId: id,
-        details: { source, sourceEventId, eventType },
+        details: { source, sourceEventId, eventType, schemaVersion: versionDecision.version },
       });
       await this.#emitOutbox(client, context.tenantId, "inbox_event", id, "inbox.event.received", {
         inboxEventId: id,
@@ -3225,6 +3278,43 @@ export class PostgresLifeTimeMachineRuntime implements LifeTimeMachineRuntimePor
       }
     }
     return { published, failed };
+  }
+
+  async replayDeadOutboxEvent(context: ActorContext, eventIdValue: string): Promise<OutboxEvent> {
+    this.authorize(context, "outbox:publish", { tenantId: context.tenantId });
+    const eventId = token(eventIdValue, "outbox event ID");
+    return this.#transaction(context, async (client) => {
+      const current = await this.#requiredOutbox(client, context.tenantId, eventId);
+      if (current.eventType === "external_command.requested") {
+        throw new DomainError(
+          "VALIDATION_FAILED",
+          "External command requests must use external-command reconciliation rather than raw outbox replay",
+        );
+      }
+      if (current.status !== "dead") {
+        throw new DomainError("VERSION_CONFLICT", "Only dead-lettered outbox events can be replayed", {
+          details: { eventId, status: current.status },
+        });
+      }
+      const now = this.#now();
+      const updated = await client.query(
+        `UPDATE ltm.outbox
+         SET status='pending',available_at=$1,lease_owner=NULL,lease_until=NULL
+         WHERE tenant_id=$2 AND id=$3 AND status='dead'
+         RETURNING *`,
+        [now, context.tenantId, eventId],
+      );
+      if (updated.rows[0] === undefined) {
+        throw new DomainError("VERSION_CONFLICT", "Outbox event is no longer in dead-letter state");
+      }
+      await this.#appendAuditInternal(client, context, {
+        action: "outbox.replayed",
+        resourceType: "outbox_event",
+        resourceId: eventId,
+        details: { eventType: current.eventType, previousAttempts: current.attempts },
+      });
+      return outboxFromRow(updated.rows[0] as DbRow);
+    });
   }
 
   async deadLetterExternalCommand(
@@ -4676,6 +4766,7 @@ export class PostgresLifeTimeMachineRuntime implements LifeTimeMachineRuntimePor
     eventType: string,
     payload: JsonObject,
   ): Promise<OutboxEvent> {
+    assertSafeEventPayload(payload, "outbox event payload");
     const id = randomUUID();
     const now = this.#now();
     const result = await client.query(
