@@ -105,9 +105,24 @@ test("every production Dockerfile copies the repository only behind the shared c
 });
 
 test("every production runtime uses exact pinned inputs, no tooling and a nonroot user", () => {
-  const base = "cgr.dev/chainguard/node:latest@sha256:d33f3c8d96a230358551e4fe707ea41aad4869cee6d139315e888daa455cda05";
-  const preparer = "cgr.dev/chainguard/node:latest-dev@sha256:35a6eb96f6e34b540d0313255868648910d96a94486841744d01b4397dd92f86";
+  const legacy = {
+    base: "cgr.dev/chainguard/node:latest@sha256:d33f3c8d96a230358551e4fe707ea41aad4869cee6d139315e888daa455cda05",
+    preparer: "cgr.dev/chainguard/node:latest-dev@sha256:35a6eb96f6e34b540d0313255868648910d96a94486841744d01b4397dd92f86",
+  };
+  const patched = {
+    base: "cgr.dev/chainguard/node:latest@sha256:a449e368255849f02b2c526bfdcbd3c144696e580f3ca2cdc77d43766f9d7db2",
+    preparer: "cgr.dev/chainguard/node:latest-dev@sha256:d8d07c3a2f262b5fd411f326c4e00addc63a0a347ad2fcb51cac85ba975600de",
+  };
+  const approvedInputs = new Map([
+    ["services/api/Dockerfile", patched],
+    ["services/workers/Dockerfile", legacy],
+    ["services/integration-gateway/Dockerfile", legacy],
+    ["services/client-integration-broker/Dockerfile", legacy],
+    ["services/migrator/Dockerfile", legacy],
+  ]);
+  assert.deepEqual([...approvedInputs.keys()], PRODUCTION_DOCKERFILES);
   for (const file of PRODUCTION_DOCKERFILES) {
+    const { base, preparer } = approvedInputs.get(file);
     const dockerfile = readFileSync(file, "utf8");
     assert.ok(dockerfile.split("\n").includes(`FROM ${base} AS runtime-base`), file);
     assert.ok(dockerfile.split("\n").includes(`FROM ${preparer} AS build`), file);
