@@ -497,6 +497,17 @@ export type PersonaKind =
   | "support"
   | "operations";
 
+export const MANDATORY_PERSONA_KINDS: readonly PersonaKind[] = Object.freeze([
+  "consumer",
+  "family",
+  "minor_guardian",
+  "studio",
+  "gift",
+  "insurance_retirement",
+  "support",
+  "operations",
+]);
+
 export interface Persona {
   readonly id: string;
   readonly kind: PersonaKind;
@@ -504,6 +515,7 @@ export interface Persona {
   readonly contexts: readonly string[];
   readonly accessibilityNeeds: readonly string[];
   readonly prohibitedInferences: readonly string[];
+  readonly automatedDecisioningAllowed?: boolean;
 }
 
 export type BlueprintJourney =
@@ -515,6 +527,17 @@ export type BlueprintJourney =
   | "data_deletion"
   | "partner_onboarding"
   | "failure_recovery";
+
+export const MANDATORY_BLUEPRINT_JOURNEYS: readonly BlueprintJourney[] = Object.freeze([
+  "first_generation",
+  "family_invite",
+  "gift_purchase",
+  "annual_update",
+  "refund",
+  "data_deletion",
+  "partner_onboarding",
+  "failure_recovery",
+]);
 
 export interface BlueprintStep {
   readonly id: string;
@@ -535,108 +558,189 @@ export interface ServiceBlueprint {
   readonly steps: readonly BlueprintStep[];
 }
 
+export type ResearchEvidenceMethod =
+  | "interview"
+  | "usability_test"
+  | "diary_study"
+  | "survey"
+  | "telemetry_experiment";
+
+export type ResearchParticipantCohort =
+  | "external_consumer"
+  | "external_family"
+  | "external_partner"
+  | "minor_with_guardian"
+  | "internal_employee";
+
+export interface ResearchStudyInput {
+  readonly id: string;
+  readonly scriptSha256: string;
+  readonly recruitmentCriteria: readonly string[];
+  readonly anonymizedRecordReferences: readonly string[];
+  readonly sampleSize: number;
+  readonly claimType: "qualitative" | "statistical";
+  readonly insightIds: readonly string[];
+  readonly evidenceMethod?: ResearchEvidenceMethod;
+  readonly participantCohorts?: readonly ResearchParticipantCohort[];
+  readonly internalEmployeeCount?: number;
+  readonly includesMinorParticipants?: boolean;
+  readonly guardianConsentArtifactSha256?: string;
+  readonly containsRealFaceMedia?: boolean;
+  readonly faceAuthorizationArtifactSha256?: string;
+}
+
+export interface ResearchTraceRecord {
+  readonly insightId: string;
+  readonly requirementId: string;
+  readonly batchId: string;
+  readonly experimentId: string;
+  readonly assumptionVersion: number;
+  readonly state: "current" | "revalidate";
+}
+
+const PROHIBITED_AUTOMATED_GOAL =
+  /\b(?:automated\s+underwriting|credit\s+scoring|insurance\s+pricing|claim\s+denial|employment\s+screening|medical\s+diagnosis|eligibility\s+scoring)\b/iu;
+const QUALITATIVE_ONLY_METHODS = new Set<ResearchEvidenceMethod>([
+  "interview",
+  "usability_test",
+  "diary_study",
+]);
+const BATCH_ID_PATTERN = /^B(?:0[0-9]|[1-9][0-9]|1[01][0-9]|12[0-7])$/u;
+
 export class ResearchBlueprintRepository {
   readonly #personas = new Map<string, Persona>();
   readonly #blueprints = new Map<BlueprintJourney, ServiceBlueprint>();
-  readonly #studies = new Map<
-    string,
-    Readonly<{
-      id: string;
-      scriptSha256: string;
-      recruitmentCriteria: readonly string[];
-      anonymizedRecordReferences: readonly string[];
-      sampleSize: number;
-      claimType: "qualitative" | "statistical";
-      insightIds: readonly string[];
-    }>
-  >();
-  readonly #traces = new Map<
-    string,
-    Readonly<{
-      insightId: string;
-      requirementId: string;
-      batchId: string;
-      experimentId: string;
-      assumptionVersion: number;
-      state: "current" | "revalidate";
-    }>
-  >();
+  readonly #studies = new Map<string, Readonly<ResearchStudyInput>>();
+  readonly #traces = new Map<string, Readonly<ResearchTraceRecord>>();
 
   addPersona(value: Persona): void {
+    if (value.automatedDecisioningAllowed === true || value.goals.some((goal) => PROHIBITED_AUTOMATED_GOAL.test(goal))) {
+      throw new ExperienceError(
+        "AUTHORIZATION",
+        "personas are for UX and service design only and cannot drive automated high-impact decisions",
+      );
+    }
     if (
+      value.id.trim() === "" ||
+      !(MANDATORY_PERSONA_KINDS as readonly string[]).includes(value.kind) ||
       value.goals.length === 0 ||
+      value.contexts.length === 0 ||
+      value.accessibilityNeeds.length === 0 ||
       value.prohibitedInferences.length === 0 ||
-      !value.prohibitedInferences.some((item) => /health|wealth|race|religion|sexual|insurance|credit/iu.test(item))
+      !value.prohibitedInferences.some((item) =>
+        /health|wealth|race|religion|sexual|insurance|credit|longevity|lifespan/iu.test(item),
+      )
     ) {
-      throw new ExperienceError("VALIDATION", "persona lacks goals or sensitive-inference boundaries");
+      throw new ExperienceError("VALIDATION", "persona lacks goals, contexts, accessibility needs, or sensitive-inference boundaries");
     }
     this.#personas.set(value.id, Object.freeze(structuredClone(value)));
   }
 
   assertCoverage(): void {
     const kinds = new Set([...this.#personas.values()].map((value) => value.kind));
-    for (const kind of [
-      "consumer",
-      "family",
-      "minor_guardian",
-      "studio",
-      "gift",
-      "insurance_retirement",
-      "support",
-      "operations",
-    ] as const) {
+    for (const kind of MANDATORY_PERSONA_KINDS) {
       if (!kinds.has(kind)) throw new ExperienceError("VALIDATION", `persona coverage lacks ${kind}`);
     }
     const journeys = new Set(this.#blueprints.keys());
-    for (const journey of [
-      "first_generation",
-      "family_invite",
-      "gift_purchase",
-      "annual_update",
-      "refund",
-      "data_deletion",
-      "partner_onboarding",
-      "failure_recovery",
-    ] as const) {
+    for (const journey of MANDATORY_BLUEPRINT_JOURNEYS) {
       if (!journeys.has(journey)) throw new ExperienceError("VALIDATION", `blueprint coverage lacks ${journey}`);
+    }
+    for (const criticalRecoveryJourney of ["refund", "data_deletion", "failure_recovery"] as const) {
+      const bp = this.#blueprints.get(criticalRecoveryJourney);
+      if (bp === undefined || !bp.steps.some((step) => step.risk === "high")) {
+        throw new ExperienceError(
+          "VALIDATION",
+          `critical recovery blueprint ${criticalRecoveryJourney} must model at least one high-risk node`,
+        );
+      }
     }
   }
 
   publishBlueprint(value: ServiceBlueprint): void {
     if (
+      !(MANDATORY_BLUEPRINT_JOURNEYS as readonly string[]).includes(value.journey) ||
       value.steps.length === 0 ||
+      !value.steps.some((step) => step.risk === "high" || step.risk === "medium") ||
       value.steps.some(
         (step) =>
+          step.id.trim() === "" ||
+          step.actor.trim() === "" ||
+          step.frontstage.trim() === "" ||
+          step.backstage.trim() === "" ||
+          step.systems.length === 0 ||
           step.productRequirementId.trim() === "" ||
           step.eventId.trim() === "" ||
           step.remedy.trim() === "" ||
+          !Number.isSafeInteger(step.sloMinutes) ||
           step.sloMinutes < 1 ||
           step.owner.trim() === "",
       )
     ) {
-      throw new ExperienceError("VALIDATION", "service blueprint lacks risk-node requirement, event, remedy, SLO, or owner");
+      throw new ExperienceError(
+        "VALIDATION",
+        "service blueprint lacks valid journey, steps, risk-node requirement, event, remedy, SLO, or owner",
+      );
     }
     this.#blueprints.set(value.journey, Object.freeze(structuredClone(value)));
   }
 
-  recordStudy(value: {
-    readonly id: string;
-    readonly scriptSha256: string;
-    readonly recruitmentCriteria: readonly string[];
-    readonly anonymizedRecordReferences: readonly string[];
-    readonly sampleSize: number;
-    readonly claimType: "qualitative" | "statistical";
-    readonly insightIds: readonly string[];
-  }): void {
+  recordStudy(value: ResearchStudyInput): void {
     if (
+      value.containsRealFaceMedia === true &&
+      !digest(value.faceAuthorizationArtifactSha256)
+    ) {
+      throw new ExperienceError(
+        "AUTHORIZATION",
+        "research materials cannot contain unauthorized real human faces",
+      );
+    }
+    const requiresMinorGuardianConsent =
+      value.includesMinorParticipants === true ||
+      (value.participantCohorts?.includes("minor_with_guardian") ?? false);
+    if (requiresMinorGuardianConsent && !digest(value.guardianConsentArtifactSha256)) {
+      throw new ExperienceError(
+        "AUTHORIZATION",
+        "minor research requires verified guardian consent evidence",
+      );
+    }
+    const allInternalByCount =
+      value.internalEmployeeCount !== undefined &&
+      (!Number.isSafeInteger(value.internalEmployeeCount) ||
+        value.internalEmployeeCount < 0 ||
+        value.internalEmployeeCount >= value.sampleSize);
+    const allInternalByCohort =
+      value.participantCohorts !== undefined &&
+      (value.participantCohorts.length === 0 ||
+        value.participantCohorts.every((cohort) => cohort === "internal_employee"));
+    const allInternalByCriteria =
+      value.recruitmentCriteria.length > 0 &&
+      value.recruitmentCriteria.every((criterion) =>
+        /\binternal\s+(?:employees?|staff|team)(?:\s+only)?\b|^内部员工$/iu.test(criterion.trim()),
+      );
+    if (allInternalByCount || allInternalByCohort || allInternalByCriteria) {
+      throw new ExperienceError(
+        "VALIDATION",
+        "research study sample cannot consist solely of internal employees",
+      );
+    }
+    const qualitativeMethodOverclaim =
+      value.claimType === "statistical" &&
+      value.evidenceMethod !== undefined &&
+      QUALITATIVE_ONLY_METHODS.has(value.evidenceMethod);
+    if (
+      value.id.trim() === "" ||
       !digest(value.scriptSha256) ||
       value.recruitmentCriteria.length === 0 ||
-      value.anonymizedRecordReferences.some((item) => !/^anon_research_ref_/u.test(item)) ||
+      value.anonymizedRecordReferences.length === 0 ||
+      value.anonymizedRecordReferences.some((item) => !/^anon_research_ref_[A-Za-z0-9_-]+$/u.test(item)) ||
+      !Number.isSafeInteger(value.sampleSize) ||
       value.sampleSize < 1 ||
       (value.claimType === "statistical" && value.sampleSize < 100) ||
-      value.insightIds.length === 0
+      qualitativeMethodOverclaim ||
+      value.insightIds.length === 0 ||
+      value.insightIds.some((id) => id.trim() === "")
     ) {
-      throw new ExperienceError("VALIDATION", "research study is unsafe, incomplete, or overclaims a small sample");
+      throw new ExperienceError("VALIDATION", "research study is unsafe, incomplete, or overclaims a small/qualitative sample");
     }
     this.#studies.set(value.id, Object.freeze(structuredClone(value)));
   }
@@ -648,8 +752,21 @@ export class ResearchBlueprintRepository {
     readonly experimentId: string;
     readonly assumptionVersion: number;
   }): void {
-    if (input.assumptionVersion < 1) {
-      throw new ExperienceError("VALIDATION", "research trace assumption version is invalid");
+    if (
+      input.insightId.trim() === "" ||
+      input.requirementId.trim() === "" ||
+      !BATCH_ID_PATTERN.test(input.batchId) ||
+      input.experimentId.trim() === "" ||
+      !Number.isSafeInteger(input.assumptionVersion) ||
+      input.assumptionVersion < 1
+    ) {
+      throw new ExperienceError("VALIDATION", "research trace fields or assumption version are invalid");
+    }
+    if (
+      this.#studies.size > 0 &&
+      ![...this.#studies.values()].some((study) => study.insightIds.includes(input.insightId))
+    ) {
+      throw new ExperienceError("NOT_FOUND", `insight ${input.insightId} is not backed by any recorded study`);
     }
     this.#traces.set(input.insightId, Object.freeze({ ...input, state: "current" }));
   }
@@ -663,6 +780,65 @@ export class ResearchBlueprintRepository {
       }
     }
     return changed;
+  }
+
+  invalidateForBatchChange(batchIds: readonly string[]): number {
+    let changed = 0;
+    for (const [id, trace] of this.#traces) {
+      if (batchIds.includes(trace.batchId)) {
+        this.#traces.set(id, Object.freeze({ ...trace, state: "revalidate" }));
+        changed += 1;
+      }
+    }
+    return changed;
+  }
+
+  revalidateTrace(input: {
+    readonly insightId: string;
+    readonly experimentId: string;
+    readonly nextAssumptionVersion: number;
+  }): ResearchTraceRecord {
+    const current = this.#traces.get(input.insightId);
+    if (current === undefined) {
+      throw new ExperienceError("NOT_FOUND", `trace ${input.insightId} does not exist`);
+    }
+    if (
+      input.experimentId.trim() === "" ||
+      !Number.isSafeInteger(input.nextAssumptionVersion) ||
+      input.nextAssumptionVersion <= current.assumptionVersion
+    ) {
+      throw new ExperienceError("CONFLICT", "revalidation must advance assumptionVersion monotonically");
+    }
+    const updated: ResearchTraceRecord = Object.freeze({
+      ...current,
+      experimentId: input.experimentId,
+      assumptionVersion: input.nextAssumptionVersion,
+      state: "current",
+    });
+    this.#traces.set(input.insightId, updated);
+    return updated;
+  }
+
+  exportSnapshot(): Readonly<{
+    readonly personas: readonly Persona[];
+    readonly blueprints: readonly ServiceBlueprint[];
+    readonly studies: readonly Readonly<ResearchStudyInput>[];
+    readonly traces: readonly Readonly<ResearchTraceRecord>[];
+    readonly snapshotSha256: string;
+  }> {
+    this.assertCoverage();
+    const personas = [...this.#personas.values()].sort((a, b) => a.id.localeCompare(b.id));
+    const blueprints = [...this.#blueprints.values()].sort((a, b) => a.journey.localeCompare(b.journey));
+    const studies = [...this.#studies.values()].sort((a, b) => a.id.localeCompare(b.id));
+    const traces = [...this.#traces.values()].sort((a, b) => a.insightId.localeCompare(b.insightId));
+    const unsigned = { personas, blueprints, studies, traces };
+    return Object.freeze({
+      personas: Object.freeze(personas),
+      blueprints: Object.freeze(blueprints),
+      studies: Object.freeze(studies),
+      traces: Object.freeze(traces),
+      snapshotSha256: sha256(stableJson(unsigned)),
+    });
   }
 }
 
