@@ -1,9 +1,12 @@
-import{readFileSync,writeFileSync,realpathSync,lstatSync}from'node:fs';
+import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, realpathSync, writeFileSync } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
 import{resolve,relative,isAbsolute,sep}from'node:path';
 import{fileURLToPath}from'node:url';
 import{parseArgs}from'node:util';
 const DEFAULT_PROJECT=fileURLToPath(new URL('..',import.meta.url));
+const PROJECT_CONFIG_MAX_BYTES = 1024 * 1024;
+const EXT_CONFIG_MAX_BYTES = 16_384;
+const FILE_IDENTITY_FIELDS = ["dev", "ino", "mode", "size", "mtimeNs", "ctimeNs"];
 function origin(value){
  if(typeof value!=='string'||value!==value.trim()||value.length>1024)throw Error('API_ORIGIN_INVALID');
  let u;try{u=new URL(value);}catch{throw Error('API_ORIGIN_INVALID');}
@@ -12,8 +15,43 @@ function origin(value){
   !/^(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,63}$/.test(h)||/(?:^|\.)(?:localhost|local|test|invalid|example)$/.test(h))throw Error('API_ORIGIN_INVALID');
  return u.origin;
 }
+function readStableConfiguration(path, maxBytes, errorCode, allowMissing = false) {
+ const sameFile = (left, right) => FILE_IDENTITY_FIELDS.every(field => left[field] === right[field]);
+ try {
+   const initial = lstatSync(path, { bigint: true, throwIfNoEntry: !allowMissing });
+   if (initial === undefined) return null;
+   if (!initial.isFile() || initial.size > BigInt(maxBytes) ||
+       !Number.isInteger(constants.O_NOFOLLOW) || !Number.isInteger(constants.O_NONBLOCK)) {
+     throw Error(errorCode);
+   }
+   const descriptor = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+   try {
+     const before = fstatSync(descriptor, { bigint: true });
+     if (!before.isFile() || !sameFile(initial, before)) throw Error(errorCode);
+     const bytes = Buffer.alloc(Number(before.size) + 1);
+     let offset = 0;
+     while (offset < bytes.length) {
+       const count = readSync(descriptor, bytes, offset, bytes.length - offset, offset);
+       if (count === 0) break;
+       offset += count;
+     }
+     const after = fstatSync(descriptor, { bigint: true });
+     if (BigInt(offset) !== before.size || !sameFile(before, after) ||
+         !sameFile(after, lstatSync(path, { bigint: true }))) throw Error(errorCode);
+     return bytes.subarray(0, offset);
+   } finally {
+     closeSync(descriptor);
+   }
+ } catch {
+   throw Error(errorCode);
+ }
+}
+
 function projectConfig(project) {
- const root=realpathSync(project),config=JSON.parse(readFileSync(resolve(root,'project.config.json'),'utf8'));
+ const root = realpathSync(project);
+ const bytes = readStableConfiguration(resolve(root, "project.config.json"), PROJECT_CONFIG_MAX_BYTES,
+   "RELEASE_API_CONFIGURATION_UNAVAILABLE");
+ const config = JSON.parse(bytes);
  if(config.compileType!=='miniprogram'||!/^wx[a-f0-9]{16}$/.test(config.appid)||config.setting?.urlCheck!==true||config.__usePrivacyCheck__!==true)throw Error('PROJECT_CONFIGURATION_INVALID');
  const program=realpathSync(resolve(root,config.miniprogramRoot)),inside=relative(root,program);
  if(inside==='..'||inside.startsWith('..'+sep)||isAbsolute(inside))throw Error('MINIPROGRAM_ROOT_OUTSIDE_PROJECT');
@@ -21,10 +59,8 @@ function projectConfig(project) {
 }
 
 function readConfiguration({ path, appId }, expectedOrigin) {
- const existingFile = lstatSync(path, { throwIfNoEntry: false });
- if (!existingFile) return null;
- if (!existingFile.isFile() || existingFile.size > 16_384) throw Error("EXT_CONFIGURATION_UNSAFE");
- const bytes = readFileSync(path);
+ const bytes = readStableConfiguration(path, EXT_CONFIG_MAX_BYTES, "EXT_CONFIGURATION_UNSAFE", true);
+ if (bytes === null) return null;
  let existing;
  try { existing = JSON.parse(bytes); } catch { throw Error("EXT_CONFIGURATION_INVALID"); }
  const api = existing?.ext?.apiBaseUrl;
