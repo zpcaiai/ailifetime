@@ -68,12 +68,17 @@ function provider(f, phase, kind) {
   return { calls, ci: { Project, preview: operate, upload: operate } };
 }
 
-const healthy = async () => new Response('{"ready":true}', { headers: { 'content-type': 'application/json' } });
+const healthy = async (_url, request) => {
+  const requestId = request.headers['x-request-id'] ?? 'fixture-ready';
+  return new Response(JSON.stringify({ ready: true, requestId }), {
+    headers: { 'content-type': 'application/json', 'cache-control': 'no-store', 'x-request-id': requestId },
+  });
+};
 for (const kind of ['permissions', 'content', 'replacement', 'symlink', 'removed']) {
   test(`preview blocks signing ${kind} observed after readiness before Project`, async t => {
     const f = fixture(t), p = provider(f);
     await assert.rejects(runRelease('preview', f.env, {
-      projectRoot: f.root, ci: p.ci, fetch: async () => { mutate(f, kind); return healthy(); },
+      projectRoot: f.root, ci: p.ci, fetch: async (...args) => { mutate(f, kind); return healthy(...args); },
     }), { message: 'RELEASE_PRIVATE_KEY_CHANGED' });
     assert.deepEqual(p.calls, { project: 0, operation: 0 });
   });

@@ -36,8 +36,14 @@ test("WeChat experience codes require live readiness from the exact configured A
   let reply = { status: 503, body: '{"ready":false,"reason":"private diagnostic"}' };
   const server = createServer((request, response) => {
     requests.push({ path: request.url, method: request.method, auth: request.headers.authorization });
-    response.writeHead(reply.status, { "content-type": reply.type ?? "application/json", ...(reply.headers ?? {}) });
-    response.end(reply.body);
+    const requestId = request.headers["x-request-id"] ?? "fixture-ready";
+    response.writeHead(reply.status, {
+      "content-type": reply.type ?? "application/json",
+      "cache-control": "no-store",
+      "x-request-id": requestId,
+      ...(reply.headers ?? {}),
+    });
+    response.end(reply.fresh ? JSON.stringify({ ready: true, requestId }) : reply.body);
   });
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
@@ -68,7 +74,7 @@ test("WeChat experience codes require live readiness from the exact configured A
     assert.equal(previews, 0);
     assert.equal(projects, 0);
   }
-  reply = { status: 200, body: '{"ready":true}' };
+  reply = { status: 200, fresh: true };
   const extPath = join(value.root, "miniprogram", "ext.json");
   const changeDuringProbe = async (...args) => {
     const response = await dependencies.fetch(...args);
@@ -108,6 +114,43 @@ test("release refuses missing, mismatched, or unsafe API configuration before to
   writeFileSync(path, JSON.stringify({ extEnable: true, extAppid: value.env.LTM_WECHAT_APP_ID,
     ext: { apiBaseUrl: "https://api.product.cn", apiAllowedOrigins: ["https://api.product.cn"], token: "test" } }));
   await assert.rejects(runRelease("upload", value.env, dependencies), /RELEASE_API_CONFIGURATION_UNEXPECTED_FIELDS/);
+});
+
+test("WeChat experience gate never dispatches on a cached or uncorrelated readiness response", async context => {
+  const value = fixture(context);
+  configureApi({ project: value.root, apiBaseUrl: "https://api.product.cn" });
+  const seen = [];
+  let scenario = "cacheable", previews = 0;
+  const server = createServer((request, response) => {
+    const requestId = request.headers["x-request-id"] ?? "fixture-ready";
+    seen.push(requestId);
+    response.writeHead(200, {
+      "content-type": "application/json",
+      "cache-control": scenario === "cacheable" ? "public, max-age=300" : "private, no-store",
+      "x-request-id": scenario === "wrong-header" ? "previous-probe-id" : requestId,
+    });
+    const bodyId = scenario === "wrong-body" ? "previous-probe-id" : requestId;
+    response.end(JSON.stringify({ ready: true, requestId: bodyId }));
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  context.after(() => new Promise(resolve => server.close(resolve)));
+  const dependencies = {
+    projectRoot: value.root,
+    git: args => args[0] === "rev-parse" ? "b".repeat(40) : "",
+    ci: { Project: class {}, preview: async () => { previews++; } },
+    fetch: (url, options) => fetch(`http://127.0.0.1:${server.address().port}${url.pathname}`, options),
+  };
+  for (scenario of ["cacheable", "wrong-header", "wrong-body"]) {
+    await assert.rejects(runRelease("preview", value.env, dependencies), { message: "EXPERIENCE_API_NOT_READY" });
+    assert.equal(previews, 0);
+  }
+  scenario = "fresh";
+  assert.equal((await runRelease("preview", value.env, dependencies)).providerOperation, "preview_completed");
+  assert.equal(previews, 1);
+  assert.equal(seen.length, 4);
+  assert.equal(new Set(seen).size, 4);
+  assert.ok(seen.every(value => /^miniapp-ready-[a-f0-9-]{36}$/.test(value)));
 });
 
 test("release rejects placeholder ids, repo keys, loose permissions and symlinks", (context) => {

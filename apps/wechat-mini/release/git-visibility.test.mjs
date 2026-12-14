@@ -57,9 +57,12 @@ function boundary(f, stage, kind) {
     calls.operation++;
     if (stage === 'provider') hideChange(f, kind);
   };
-  const fetch = async () => {
+  const fetch = async (_url, request) => {
     if (stage === 'readiness') hideChange(f, kind);
-    return new Response('{"ready":true}', { headers: { 'content-type': 'application/json' } });
+    const requestId = request.headers['x-request-id'] ?? 'fixture-ready';
+    return new Response(JSON.stringify({ ready: true, requestId }), {
+      headers: { 'content-type': 'application/json', 'cache-control': 'no-store', 'x-request-id': requestId },
+    });
   };
   return { calls, dependencies: { projectRoot: f.root, git: f.git, fetch,
     ci: { Project, preview: operation, upload: operation } } };

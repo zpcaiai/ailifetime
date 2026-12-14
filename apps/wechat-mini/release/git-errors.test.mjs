@@ -42,9 +42,12 @@ for (const phase of ['initial', 'readiness', 'constructor']) {
         constructor() { calls.project++; if (phase === 'constructor') breakGit(f, kind); }
       }
       const operate = async () => { calls.operation++; };
-      const fetch = async () => {
+      const fetch = async (_url, request) => {
         if (phase === 'readiness') breakGit(f, kind);
-        return new Response('{"ready":true}', { headers: { 'content-type': 'application/json' } });
+        const requestId = request.headers['x-request-id'] ?? 'fixture-ready';
+        return new Response(JSON.stringify({ ready: true, requestId }), {
+          headers: { 'content-type': 'application/json', 'cache-control': 'no-store', 'x-request-id': requestId },
+        });
       };
       await assert.rejects(runRelease(phase === 'readiness' ? 'preview' : 'upload', f.env,
         { projectRoot: f.root, ci: { Project, preview: operate, upload: operate }, fetch }), error => {

@@ -17,7 +17,11 @@ for(const mode of['preview','upload'])for(const changeSource of[false,true])test
  const f=fixture(t);let calls=0;
  const operation=async()=>{calls++;writeFileSync(f.marker,'synthetic provider attempt');if(changeSource)writeFileSync(f.page,'Page({effect:true})');throw Object.assign(new Error(material),{privateKey:material,apiToken:material});};
  const ci={Project:class{},preview:operation,upload:operation};
- await assert.rejects(runRelease(mode,f.env,{projectRoot:f.root,ci,fetch:async()=>new Response('{"ready":true}',{headers:{'content-type':'application/json'}})}),error=>{
+ const fetch = async (_url, request) => {
+  const requestId = request.headers['x-request-id'] ?? 'fixture-ready';
+  return new Response(JSON.stringify({ready:true,requestId}),{headers:{'content-type':'application/json','cache-control':'no-store','x-request-id':requestId}});
+ };
+ await assert.rejects(runRelease(mode,f.env,{projectRoot:f.root,ci,fetch}),error=>{
   assert.equal(error.message,'RELEASE_CONTEXT_REQUIRES_RECONCILIATION');assert.equal(error.code,error.message);assert.equal(error.requiresReconciliation,true);
   assert.equal(error.providerOperation,mode+'_failed_unverified');assert.equal(error.mode,mode);assert.equal(error.commit,f.commit);assert.equal(error.appid,f.env.LTM_WECHAT_APP_ID);assert.equal(error.version,f.env.LTM_WECHAT_VERSION);
   assert.match(error.apiConfigurationSha256,/^[0-9a-f]{64}$/);assert.equal(JSON.stringify(error).includes(material),false);assert.equal(JSON.stringify(error).includes(f.env.LTM_WECHAT_PRIVATE_KEY_PATH),false);return true;

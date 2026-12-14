@@ -26,11 +26,13 @@ function fixture(t) {
   return { root, dir, options: { xhsRoot: root, xhsAppId: appId, productionApiOrigin: apiOrigin, xhsIdentityOrigin: identityOrigin } };
 }
 
-async function readiness(t, mutate) {
+async function readiness(t, mutate, bodyRequestId = requestId => requestId) {
   let calls = 0;
   const server = createServer((req, res) => {
     assert.equal(req.url, '/health/ready'); calls++; mutate();
-    res.writeHead(200, { 'Content-Type': 'application/json' }); res.end('{"ready":true}');
+    const requestId = req.headers['x-request-id'] ?? 'fixture-ready';
+    res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store', 'x-request-id': requestId });
+    res.end(JSON.stringify({ ready: true, requestId: bodyRequestId(requestId) }));
   });
   server.listen(0, '127.0.0.1'); await once(server, 'listening');
   t.after(() => new Promise(resolve => server.close(resolve)));
@@ -47,6 +49,12 @@ test('stable XHS experience binds the complete artifact without claiming certifi
   assert.equal(first.status, 'EXPERIENCE_API_READY'); assert.equal(first.platformRelease, 'NOT_CERTIFIED');
   assert.match(first.artifactSha256, /^[a-f0-9]{64}$/); assert.equal(first.artifactSha256, second.artifactSha256);
   assert.equal(first.apiSha256, second.apiSha256); assert.equal(live.calls(), 2);
+});
+
+test('XHS experience gate refuses a readiness body from an earlier probe', async t => {
+  const f = fixture(t), live = await readiness(t, () => {}, () => 'previous-probe-id');
+  await assert.rejects(preflightXhsExperience(f.options, live.fetcher), { message: 'EXPERIENCE_API_NOT_READY' });
+  assert.equal(live.calls(), 1);
 });
 
 for (const kind of ['page-bytes', 'style-bytes', 'added-file', 'deleted-file', 'renamed-file']) {

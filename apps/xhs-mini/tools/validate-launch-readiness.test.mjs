@@ -366,8 +366,11 @@ async function verifyExperienceReadiness(options, origin, t) {
   const requests = [];
   const server = createServer((request, response) => {
     requests.push(request.url);
-    response.writeHead(ready ? 200 : 503, { "content-type": "application/json" });
-    response.end(JSON.stringify({ ready }));
+    const requestId = request.headers["x-request-id"] ?? "fixture-ready";
+    response.writeHead(ready ? 200 : 503, {
+      "content-type": "application/json", "cache-control": "no-store", "x-request-id": requestId,
+    });
+    response.end(JSON.stringify({ ready, requestId }));
   });
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
