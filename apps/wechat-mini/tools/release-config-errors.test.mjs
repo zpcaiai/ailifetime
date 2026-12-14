@@ -23,12 +23,20 @@ function fault(f, kind) {
   const path = join(f.root, 'project.config.json');
   if (kind === 'missing-project-file') rmSync(path);
   if (kind === 'project-file-directory') { rmSync(path); mkdirSync(path); }
+  if (kind === 'project-file-symlink') {
+    const foreign = join(f.base, 'outside-project.json');
+    writeFileSync(foreign, JSON.stringify(f.config));
+    rmSync(path);
+    symlinkSync(foreign, path);
+  }
+  if (kind === 'oversized-project-file') writeFileSync(path, JSON.stringify(f.config) + ' '.repeat(1024 * 1024));
   if (kind === 'malformed-json') writeFileSync(path, PRIVATE_TEXT);
   if (kind === 'null-json') writeFileSync(path, 'null');
   if (kind === 'missing-miniprogram') rmSync(join(f.root, 'miniprogram'), { recursive: true });
   if (kind === 'invalid-miniprogram-type') writeFileSync(path, JSON.stringify({ ...f.config, miniprogramRoot: { private: PRIVATE_TEXT } }));
 }
-const faults = ['missing-project-file', 'project-file-directory', 'malformed-json', 'null-json', 'missing-miniprogram', 'invalid-miniprogram-type'];
+const faults = ['missing-project-file', 'project-file-directory', 'project-file-symlink', 'oversized-project-file',
+  'malformed-json', 'null-json', 'missing-miniprogram', 'invalid-miniprogram-type'];
 for (const kind of [...faults, 'missing-root']) {
   test(`release configuration ${kind} has a fixed error without raw path or content`, t => {
     const f = fixture(t); fault(f, kind);
@@ -76,8 +84,26 @@ test('verified API configuration retains exact bytes and accepts a valid directo
   assert.deepEqual(readFileSync(f.ext), bytes);
 });
 
+test('a FIFO project configuration is rejected without a writer or a blocking read', t => {
+  const f = fixture(t), path = join(f.root, 'project.config.json');
+  rmSync(path);
+  execFileSync('mkfifo', [path]);
+  const program = `
+    const { readVerifiedApiConfiguration } = await import(process.argv[1]);
+    readVerifiedApiConfiguration(process.argv[2], process.argv[3]);
+  `;
+  const child = spawnSync(process.execPath, [
+    '--input-type=module', '-e', program, new URL('./configure-api.mjs', import.meta.url).href, f.root, APP_ID,
+  ], { encoding: 'utf8', timeout: 5_000 });
+  assert.ifError(child.error);
+  assert.equal(child.status, 1);
+  assert.match(child.stderr, /RELEASE_API_CONFIGURATION_UNAVAILABLE/);
+  assert.equal(child.stderr.includes(f.base), false);
+});
+
 for (const mode of ['preview', 'upload']) {
-  for (const kind of ['missing-project-file', 'malformed-json', 'null-json', 'invalid-miniprogram-type']) {
+  for (const kind of ['missing-project-file', 'project-file-symlink', 'oversized-project-file',
+    'malformed-json', 'null-json', 'invalid-miniprogram-type']) {
     test(`native release CLI ${mode} ${kind} rejects before SDK import with only fixed error`, t => {
       const f = fixture(t);
       writeFileSync(join(f.root, 'package.json'), '{"type":"module"}');
