@@ -2,6 +2,44 @@ import { readFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+const previewProfiles = ['miniapp-staging-api', 'miniapp-staging-identity'];
+const variableNamePattern = /^[A-Z][A-Z0-9_]{0,127}$/;
+const previewFields = ['key', 'targets', 'git_branch', 'custom_environment_ids'];
+const deploymentTargets = ['development', 'preview', 'production'];
+
+function isBranchName(value) {
+ return typeof value === 'string' && value.length > 0 && value.length <= 255 &&
+  value !== '@' && !value.startsWith('-') && !value.endsWith('.') &&
+  !/[\u0000-\u0020\u007f~^:?*\[\\]/.test(value) && !value.includes('..') && !value.includes('@{') &&
+  value.split('/').every(part => part.length > 0 && !part.startsWith('.') && !part.endsWith('.lock'));
+}
+
+/** Accept the projected metadata fields only. Values and raw provider responses
+ * have no place in this inventory. Custom environment rows are a separate scope. */
+function namesForPreviewBranch(rows, branch) {
+ if (!isBranchName(branch) || !Array.isArray(rows) || rows.length > 512) {
+  throw Error('Invalid Preview inventory');
+ }
+ const names = new Set();
+ for (const row of rows) {
+  if (row === null || typeof row !== 'object' || Array.isArray(row) ||
+      Object.keys(row).length !== previewFields.length || !previewFields.every(field => Object.hasOwn(row, field)) ||
+      typeof row.key !== 'string' || !variableNamePattern.test(row.key) ||
+      !Array.isArray(row.targets) || row.targets.length > deploymentTargets.length ||
+      !row.targets.every(target => deploymentTargets.includes(target)) ||
+      (row.git_branch !== null && !isBranchName(row.git_branch)) ||
+      !Array.isArray(row.custom_environment_ids) || row.custom_environment_ids.length > 128 ||
+      !row.custom_environment_ids.every(id => typeof id === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(id))) {
+   throw Error('Invalid Preview inventory row');
+  }
+  if (row.targets.includes('preview') && row.custom_environment_ids.length === 0 &&
+      (row.git_branch === null || row.git_branch === branch)) {
+   names.add(row.key);
+  }
+ }
+ return [...names];
+}
+
 const groups = {
  runtime:[['DATABASE_URL'],['LTM_AUTH_MODE'],['LTM_OIDC_ISSUER'],['LTM_OIDC_AUDIENCE'],['LTM_OIDC_JWKS_URL'],['LTM_EVIDENCE_TRUST_KEYS_JSON'],['LTM_METRICS_TOKEN_SHA256']],
  consent:[['LTM_CONSENT_POLICY_CATALOG_JSON','LTM_CONSENT_POLICY_CATALOG_FILE'],['LTM_CONSENT_POLICY_TRUST_KEYS_JSON'],['LTM_CONSENT_POLICY_JURISDICTION'],['LTM_CONSENT_POLICY_LOCALE']],
@@ -14,11 +52,11 @@ const groups = {
 /** Presence is an inventory, never proof of live credentials or service readiness.
  * No value, caller-provided name, request body or secret is returned. */
 export function inspectSeedreamLaunch({environment,names,profile='production'}={}) {
- if(!['production','miniapp-staging-api','miniapp-staging-identity'].includes(profile))throw Error('Invalid launch inventory profile');
+ if(profile!=='production'&&!previewProfiles.includes(profile))throw Error('Invalid launch inventory profile');
  const identity=profile==='miniapp-staging-identity',staging=profile!=='production';
  if(staging&&environment!==undefined)throw Error('Staging inventory accepts variable names only');
  if((environment===undefined)===(names===undefined))throw Error('Provide environment or variable names');
- if(names!==undefined&&(!Array.isArray(names)||names.length>512||names.some(n=>typeof n!=='string'||!/^[A-Z][A-Z0-9_]{0,127}$/.test(n))))throw Error('Invalid variable name inventory');
+ if(names!==undefined&&(!Array.isArray(names)||names.length>512||names.some(n=>typeof n!=='string'||!variableNamePattern.test(n))))throw Error('Invalid variable name inventory');
  const has=name=>names!==undefined?names.includes(name):typeof environment[name]==='string'&&environment[name].trim().length>0;
  const selected=identity?{
   deployment:[['LTM_VERCEL_PREVIEW_PROFILE'],['LTM_MINIAPP_PREVIEW_DATABASE_URL']],
@@ -83,7 +121,10 @@ if(process.argv[1]&&resolve(process.argv[1])===fileURLToPath(import.meta.url)){
    const bytes=await readFile(args[1]);if(bytes.length>256*1024)throw Error('Inventory too large');input={names:JSON.parse(bytes.toString('utf8'))};
   }else if(args.length===4&&args[0]==='--profile'&&args[2]==='--names-json'){
    const bytes=await readFile(args[3]);if(bytes.length>256*1024)throw Error('Inventory too large');input={profile:args[1],names:JSON.parse(bytes.toString('utf8'))};
+  }else if(args.length===6&&args[0]==='--profile'&&previewProfiles.includes(args[1])&&args[2]==='--preview-inventory'&&args[4]==='--git-branch'){
+   const bytes=await readFile(args[3]);if(bytes.length>256*1024)throw Error('Inventory too large');
+   input={profile:args[1],names:namesForPreviewBranch(JSON.parse(bytes.toString('utf8')),args[5])};
   }else throw Error('Invalid arguments');
   const report=inspectSeedreamLaunch(input);console.log(JSON.stringify(report,null,2));if(report.status==='BLOCKED_INCOMPLETE')process.exitCode=1;
- }catch{console.error('Launch inventory invalid; use no arguments, --names-json PATH, or --profile miniapp-staging-api|miniapp-staging-identity --names-json PATH containing variable names only.');process.exitCode=2;}
+ }catch{console.error('Launch inventory invalid. Use no arguments, --names-json PATH, or --profile miniapp-staging-api|miniapp-staging-identity with --names-json PATH or --preview-inventory PATH --git-branch BRANCH.');process.exitCode=2;}
 }

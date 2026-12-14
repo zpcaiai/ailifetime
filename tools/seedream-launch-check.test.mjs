@@ -159,3 +159,75 @@ test('identity inventory CLI returns actual names-only results and bounded non-s
   }
  }finally{await rm(dir,{recursive:true,force:true});}
 });
+
+test('scoped Preview inventory checks only standard Preview names for the requested branch', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'scoped-preview-inventory-'));
+  const path = join(dir, 'metadata.json');
+  const branch = 'codex/miniapp-launch';
+  const bucket = 'LTM_MINIAPP_PREVIEW_PHOTO_S3_BUCKET';
+  const row = (key, targets = ['preview'], git_branch = null, custom_environment_ids = []) =>
+    ({ key, targets, git_branch, custom_environment_ids });
+  const args = ['tools/seedream-launch-check.mjs', '--profile', stagingProfile,
+    '--preview-inventory', path, '--git-branch', branch];
+  const run = async (entries, command = args) => {
+    await writeFile(path, JSON.stringify(entries));
+    return spawnSync(process.execPath, command, { encoding: 'utf8' });
+  };
+  const metadata = stagingNames.filter(key => key !== bucket).map(key => row(key));
+  try {
+    const excluded = [row(bucket, ['production']), row(bucket, ['preview'], 'other'),
+      row(bucket, ['preview'], branch, ['env_custom'])];
+    const blocked = await run([...metadata, ...excluded]);
+    assert.equal(blocked.status, 1, blocked.stderr);
+    assert.deepEqual(JSON.parse(blocked.stdout).startupInventory.missing, [{ group: 'storage', oneOf: [bucket] }]);
+
+    const scoped = await run([...metadata, ...excluded, row(bucket, ['production', 'preview'], branch), row(bucket)]);
+    assert.equal(scoped.status, 0, scoped.stderr);
+    const report = JSON.parse(scoped.stdout);
+    assert.equal(report.profile, stagingProfile);
+    assert.deepEqual(report.startupInventory, { missing: [], conflicts: [] });
+    assert.equal(report.runtimeVerification, 'NOT_RUN');
+    assert.equal(report.publishable, false);
+
+    const identityArgs = args.map(arg => arg === stagingProfile ? identityProfile : arg);
+    const identity = await run(identityNames.map(key => row(key)), identityArgs);
+    assert.equal(identity.status, 0, identity.stderr);
+    assert.equal(JSON.parse(identity.stdout).presentRequiredNameCount, 13);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('scoped Preview inventory refuses values, malformed scopes and unsupported CLI inputs', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'invalid-preview-inventory-'));
+  const path = join(dir, 'metadata.json');
+  const branch = 'codex/miniapp-launch';
+  const args = ['tools/seedream-launch-check.mjs', '--profile', stagingProfile,
+    '--preview-inventory', path, '--git-branch', branch];
+  const row = { key: 'LTM_AUTH_MODE', targets: ['preview'], git_branch: branch, custom_environment_ids: [] };
+  const marker = 'synthetic-value-never-emit';
+  const invalid = [{ ...row, value: marker }, { ...row, targets: 'preview' },
+    { ...row, targets: ['staging'] }, { ...row, key: 'wrong-name' },
+    { ...row, git_branch: 1 }, { ...row, git_branch: 'a..b' }, { ...row, custom_environment_ids: null },
+    { ...row, custom_environment_ids: [1] }, null];
+  function check(command) {
+    const result = spawnSync(process.execPath, command, { encoding: 'utf8' });
+    assert.equal(result.status, 2, result.stderr);
+    assert.equal(result.stdout, '');
+    assert.equal(result.stderr.includes(marker), false);
+  }
+  try {
+    for (const entry of invalid) {
+      await writeFile(path, JSON.stringify([entry]));
+      check(args);
+    }
+    await writeFile(path, JSON.stringify([row]));
+    check(args.map(value => value === stagingProfile ? 'production' : value));
+    check(args.slice(0, -1));
+    check([...args.slice(0, -1), 'bad branch']);
+    await writeFile(path, ' '.repeat(256 * 1024 + 1));
+    check(args);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
