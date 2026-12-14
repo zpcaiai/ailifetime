@@ -62,9 +62,12 @@ function boundary(f, stage) {
     if (stage === 'provider') ignoredArtifact(f);
   };
   return { calls, dependencies: { projectRoot: f.root, git: f.git,
-    ci: { Project, preview: operation, upload: operation }, fetch: async () => {
+    ci: { Project, preview: operation, upload: operation }, fetch: async (_url, request) => {
       if (stage === 'readiness') ignoredArtifact(f);
-      return new Response('{"ready":true}', { headers: { 'content-type': 'application/json' } });
+      const requestId = request.headers['x-request-id'] ?? 'fixture-ready';
+      return new Response(JSON.stringify({ ready: true, requestId }), {
+        headers: { 'content-type': 'application/json', 'cache-control': 'no-store', 'x-request-id': requestId },
+      });
     },
   } };
 }

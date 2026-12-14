@@ -1,5 +1,5 @@
 import{readFileSync,writeFileSync,realpathSync,lstatSync}from'node:fs';
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import{resolve,relative,isAbsolute,sep}from'node:path';
 import{fileURLToPath}from'node:url';
 import{parseArgs}from'node:util';
@@ -71,18 +71,24 @@ export function readVerifiedApiConfiguration(project, expectedAppId) {
 
 export async function probeApiReadiness(apiOrigin, fetcher = globalThis.fetch) {
  const endpoint = new URL("/health/ready", origin(apiOrigin));
+ const requestId = `miniapp-ready-${randomUUID()}`;
  const maxBytes = 16_384;
  let body;
  try {
    const response = await fetcher(endpoint, {
      method: "GET",
-     headers: { accept: "application/json", "cache-control": "no-cache" },
+     headers: { accept: "application/json", "cache-control": "no-cache", "x-request-id": requestId },
      cache: "no-store",
      redirect: "error",
      signal: AbortSignal.timeout(5_000),
    });
    body = response.body?.getReader();
+   const cacheDirectives = (response.headers.get("cache-control") ?? "")
+     .split(",").map(value => value.trim().toLowerCase());
    if (response.status !== 200 || !body ||
+       response.headers.get("x-request-id") !== requestId ||
+       !cacheDirectives.includes("no-store") ||
+       cacheDirectives.some(value => value.split("=", 1)[0].trim() === "public") ||
        !/^application\/json(?:\s*;|$)/i.test(response.headers.get("content-type") ?? "")) {
      throw Error("API_NOT_READY");
    }
@@ -94,7 +100,7 @@ export async function probeApiReadiness(apiOrigin, fetcher = globalThis.fetch) {
      chunks.push(result.value);
    }
    const readiness = JSON.parse(Buffer.concat(chunks, bytes).toString("utf8"));
-   if (readiness?.ready !== true) throw Error("API_NOT_READY");
+   if (readiness?.ready !== true || readiness.requestId !== requestId) throw Error("API_NOT_READY");
    return Object.freeze({ apiOrigin: endpoint.origin, httpStatus: response.status, checkedAt: new Date().toISOString() });
  } catch {
    throw Error("EXPERIENCE_API_NOT_READY");

@@ -6,6 +6,14 @@ import {execFileSync,spawnSync} from 'node:child_process';
 import {test} from 'node:test';
 import {runRelease} from './upload.mjs';
 import {configureApi} from '../tools/configure-api.mjs';
+
+async function readyResponse(_url, request) {
+ const requestId = request.headers['x-request-id'] ?? 'fixture-ready';
+ return new Response(JSON.stringify({ready:true,requestId}), {
+  headers:{'content-type':'application/json','cache-control':'no-store','x-request-id':requestId},
+ });
+}
+
 function fixture(t) {
  const base=mkdtempSync(join(tmpdir(),'release-source-')),root=join(base,'project');
  t.after(()=>rmSync(base,{recursive:true,force:true}));mkdirSync(join(root,'miniprogram/pages/home'),{recursive:true});
@@ -32,20 +40,20 @@ function provider(f,stage,kind){
 }
 for(const kind of ['dirty','commit'])test(`readiness cannot release ${kind} source through the SDK boundary`,async t=>{
  const f=fixture(t),p=provider(f);
- await assert.rejects(runRelease('preview',f.env,{projectRoot:f.root,ci:p.ci,fetch:async()=>{
-  mutate(f,kind);return new Response('{"ready":true}',{headers:{'content-type':'application/json'}});
+ await assert.rejects(runRelease('preview',f.env,{projectRoot:f.root,ci:p.ci,fetch:async(...args)=>{
+  mutate(f,kind);return readyResponse(...args);
  }}),{message:'RELEASE_CHECKOUT_CHANGED'});
  assert.equal(p.calls.project,0);assert.equal(p.calls.operation,0);
 });
 for(const mode of ['preview','upload'])for(const kind of ['dirty','api'])test(`${mode} refuses ${kind} mutation during SDK project construction`,async t=>{
  const f=fixture(t),p=provider(f,'constructor',kind);
- await assert.rejects(runRelease(mode,f.env,{projectRoot:f.root,ci:p.ci,fetch:async()=>new Response('{"ready":true}',{headers:{'content-type':'application/json'}})}),
+ await assert.rejects(runRelease(mode,f.env,{projectRoot:f.root,ci:p.ci,fetch:readyResponse}),
   {message:kind==='api'?'RELEASE_API_CONFIGURATION_CHANGED':'RELEASE_CHECKOUT_CHANGED'});
  assert.equal(p.calls.project,1);assert.equal(p.calls.operation,0);
 });
 for(const mode of ['preview','upload'])for(const kind of ['dirty','api'])test(`${mode} returned with ${kind} source requires reconciliation and cannot mint a completed receipt`,async t=>{
  const f=fixture(t),p=provider(f,'provider',kind);
- await assert.rejects(runRelease(mode,f.env,{projectRoot:f.root,ci:p.ci,fetch:async()=>new Response('{"ready":true}',{headers:{'content-type':'application/json'}})}),error=>{
+ await assert.rejects(runRelease(mode,f.env,{projectRoot:f.root,ci:p.ci,fetch:readyResponse}),error=>{
   assert.equal(error.message,'RELEASE_CONTEXT_REQUIRES_RECONCILIATION');
   assert.equal(error.requiresReconciliation,true);assert.equal(error.providerOperation,mode+'_returned_unverified');
   assert.equal(error.commit,f.commit);assert.equal(error.mode,mode);assert.equal(error.appid,f.env.LTM_WECHAT_APP_ID);assert.equal(error.version,f.env.LTM_WECHAT_VERSION);return true;
@@ -54,7 +62,7 @@ for(const mode of ['preview','upload'])for(const kind of ['dirty','api'])test(`$
 });
 for(const mode of ['preview','upload'])test(`stable real Git checkout retains ${mode} path and exact receipt binding`,async t=>{
  const f=fixture(t),p=provider(f);
- const r=await runRelease(mode,f.env,{projectRoot:f.root,ci:p.ci,fetch:async()=>new Response('{"ready":true}',{headers:{'content-type':'application/json'}})});
+ const r=await runRelease(mode,f.env,{projectRoot:f.root,ci:p.ci,fetch:readyResponse});
  assert.equal(r.commit,f.commit);assert.equal(r.providerOperation,mode+'_completed');assert.equal(r.externalCertification,'NOT_CERTIFIED');assert.equal(p.calls.operation,1);
 });
 test('CLI reports post-dispatch uncertainty as bounded reconciliation metadata without signing material',t=>{
