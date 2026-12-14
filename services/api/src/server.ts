@@ -631,16 +631,20 @@ async function handleRequest(
         const result = await delivery.retry(operationContext(actor, "timeline.retry", key), commandId, input.targetAge, input.attempt);
         sendJson(response, 200, { data: result, requestId }); return;
       }
+      const purchaseAuthority = photoPurchases(options);
+      await purchaseAuthority.authorizeDelivery(actor, commandId);
       const view = await delivery.get(actor, commandId);
       if (timelineMatch[3] !== undefined) {
         const age = Number(timelineMatch[3]), node = view.nodes.find(node => node.targetAge === age);
         if (String(age) !== timelineMatch[3]) throw new DomainError("VALIDATION_FAILED", "timeline age path must be canonical");
         if (node?.status !== "ready" || !node.asset) throw new DomainError("RESOURCE_NOT_FOUND", "timeline image is not publishable");
         if (!options.timelineArtifacts) throw new DomainError("DEPENDENCY_UNAVAILABLE", "timeline image reader is not configured");
+        await purchaseAuthority.authorizeDelivery(actor, commandId);
         const bytes = await options.timelineArtifacts.read(node.asset, actor);
         if (bytes.byteLength !== node.asset.byteLength || createHash("sha256").update(bytes).digest("hex") !== node.asset.sha256) throw new DomainError("DEPENDENCY_UNAVAILABLE", "timeline image storage binding failed");
         const fresh = (await delivery.get(actor, commandId)).nodes.find(item => item.targetAge === age);
         if (fresh?.status !== "ready" || fresh.asset?.sha256 !== node.asset.sha256) throw new DomainError("VERSION_CONFLICT", "timeline image changed during download");
+        await purchaseAuthority.authorizeDelivery(actor, commandId);
         response.statusCode = 200;
         response.setHeader("cache-control", "private, no-store");
         response.setHeader("content-type", node.asset.mimeType);
@@ -649,6 +653,7 @@ async function handleRequest(
         response.setHeader("x-ltm-ai-generated", "true");
         await streamVerifiedImage(response,bytes);return;
       }
+      await purchaseAuthority.authorizeDelivery(actor, commandId);
       sendJson(response, 200, { data: { ...view, mediaAvailable: options.timelineArtifacts !== undefined,
         nodes: view.nodes.map(node => ({ ...node, downloadPath: node.status === "ready" && options.timelineArtifacts ? `/v1/timelines/${commandId}/nodes/${node.targetAge}/image` : null })) }, requestId }); return;
     }

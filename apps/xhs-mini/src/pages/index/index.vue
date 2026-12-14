@@ -157,6 +157,7 @@
 
 <script setup lang="ts">
 import { ref, computed, onMounted } from 'vue';
+import { onShow, onHide, onUnload } from '@dcloudio/uni-app';
 import {
   AI_SIMULATION_DISCLOSURE,
   type PortraitTemplateSpec,
@@ -175,6 +176,7 @@ import {
   setPreferredTemplateId,
   setPreferredTimeCapsuleSelection,
   setAccessToken,
+  captureSessionContinuity,
 } from '../../services/api';
 import { exchangePlatformSession } from '../../utils/xhs-platform';
 
@@ -182,6 +184,13 @@ const disclosureText = ref(AI_SIMULATION_DISCLOSURE);
 const xhsLiveLogin = !IS_SANDBOX_MODE && getCurrentPlatformChannel() === 'mp-xhs';
 const sessionStatus = ref(xhsLiveLogin ? '请主动登录' : '初始化中...');
 const sessionPending = ref(false);
+let loginVisible = true;
+let loginEpoch = 0;
+let loginRun: object | null = null;
+onShow(() => { loginVisible = true; });
+function cancelLogin() { loginVisible = false; loginEpoch++; loginRun = null; sessionPending.value = false; }
+onHide(cancelLogin);
+onUnload(cancelLogin);
 
 const ageMilestones = [
   { age: 3, tag: '稚气初萌' },
@@ -222,22 +231,29 @@ const filteredTcTemplates = computed(() => {
 });
 
 async function handleInitSession() {
-  if (sessionPending.value) return;
+  if (!loginVisible || sessionPending.value) return;
+  const epoch = loginEpoch, run = {};
+  loginRun = run;
   sessionPending.value = true;
   setAccessToken(null);
+  const sameSession = captureSessionContinuity();
+  const current = () => loginVisible && loginEpoch === epoch && loginRun === run && sameSession();
+  const check = () => { if (!current()) throw new Error('LOGIN_OPERATION_CANCELLED'); };
   try {
-    const mpSession = await exchangePlatformSession((request) => apiClient.exchangeMiniProgramSession(request));
+    const mpSession = await exchangePlatformSession((request) => { check(); return apiClient.exchangeMiniProgramSession(request); });
+    check();
     if (!mpSession) {
       await apiClient.createGuestSession();
+      check();
       sessionStatus.value = '访客会话';
       return;
     }
     setAccessToken(mpSession.access_token);
-    sessionStatus.value = import.meta.env.VITE_SANDBOX_MODE === 'false' ? '已登录' : '本地沙箱会话';
+    sessionStatus.value = IS_SANDBOX_MODE ? '本地沙箱会话' : '已登录';
   } catch {
-    sessionStatus.value = '登录失败，请重试';
+    if (current()) sessionStatus.value = '登录失败，请重试';
   } finally {
-    sessionPending.value = false;
+    if (loginRun === run) { loginRun = null; sessionPending.value = false; }
   }
 }
 

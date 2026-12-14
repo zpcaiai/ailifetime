@@ -10,7 +10,9 @@ Page({
   onShow() {
     const owner = session.get();
     if (!owner) { this.clear(); wx.navigateTo({ url: "/pages/auth/index" }); return; }
-    this.owner = { actorId: owner.actorId, tenantId: owner.tenantId };
+    if (this.owner && (this.owner.actorId !== owner.actorId || this.owner.tenantId !== owner.tenantId || this.owner.accessToken !== owner.accessToken)) this.initialId = "";
+    this.clear();
+    this.owner = { actorId: owner.actorId, tenantId: owner.tenantId, accessToken: owner.accessToken };
     this.active = true; this.refresh();
   },
   onHide() { this.clear(); },
@@ -20,11 +22,15 @@ Page({
     this.setData({ orders: [], selected: null, nextCursor: null, loading: false, busy: false, error: "", message: "" });
   },
   current(epoch) {
+    if (!this.active || epoch !== this.epoch) return false;
     const now = session.get();
-    return this.active && epoch === this.epoch && now && this.owner && now.actorId === this.owner.actorId && now.tenantId === this.owner.tenantId;
+    if (!now || !this.owner || now.actorId !== this.owner.actorId || now.tenantId !== this.owner.tenantId || now.accessToken !== this.owner.accessToken) {
+      this.clear(); this.owner = null; this.initialId = ""; return false;
+    }
+    return true;
   },
   async refresh() {
-    if (!this.active || this.data.busy) return;
+    if (!this.current(this.epoch) || this.data.busy) return;
     const epoch = ++this.epoch;
     this.setData({ loading: true, error: "" });
     try {
@@ -39,7 +45,7 @@ Page({
     finally { if (this.current(epoch)) this.setData({ loading: false }); }
   },
   async more() {
-    if (!this.active || this.data.loading || this.data.busy || !this.data.nextCursor) return;
+    if (!this.current(this.epoch) || this.data.loading || this.data.busy || !this.data.nextCursor) return;
     const epoch = ++this.epoch, cursor = this.data.nextCursor;
     this.setData({ loading: true, error: "" });
     try {
@@ -50,11 +56,12 @@ Page({
     finally { if (this.current(epoch)) this.setData({ loading: false }); }
   },
   showOrder(value) {
+    if (!this.current(this.epoch)) return;
     this.setData({ selected: { ...value, amountText: purchases.money(value.amountMinor), stateText: LABELS[value.paymentState] || "正在核对",
       canResume: ["pending", "paid"].includes(value.paymentState), canOpen: value.sku === "wardrobe-series" || !!value.commandId }, error: "", message: "" });
   },
   async select(event) {
-    if (!this.active || this.data.busy) return;
+    if (!this.current(this.epoch) || this.data.busy) return;
     const epoch = ++this.epoch; this.setData({ loading: true, selected: null, error: "" });
     try {
       const value = await purchases.get(event.currentTarget.dataset.id);
@@ -63,7 +70,7 @@ Page({
     finally { if (this.current(epoch)) this.setData({ loading: false }); }
   },
   async resume() {
-    if (!this.active || this.data.busy || !this.data.selected || !this.data.selected.canResume) return;
+    if (!this.current(this.epoch) || this.data.busy || !this.data.selected || !this.data.selected.canResume) return;
     const epoch = ++this.epoch, selected = this.data.selected;
     this.setData({ busy: true, error: "", message: "正在核对订单，请稍候。" });
     try {

@@ -10,7 +10,7 @@ const discovery={exports:{}};
 runInNewContext(readFileSync(new URL('../miniprogram/services/wardrobe-catalog.js',import.meta.url),'utf8'),{module:discovery});
 function fixture({couple=false,age=37,failCreate=false,version='lifetime-wardrobe.v3'}={}) {
   let page,sequence=0,order=null,releaseCreate;
-  const calls=[],removed=[],timers=new Map();
+  const calls=[],removed=[],timers=new Map(),installedSession={actorId:'user',tenantId:'tenant'};
   const context={sourceAssetId:'source',sourceRootCommandId:'root',sourceCommandId:'root',targetAge:age,policyVersion:'wardrobe-edit-consent-v1',catalogVersion:version,series:wardrobeSeriesForCatalog(version),
     sourceNode:{status:'ready',targetAge:age,asset:{sha256:'a'.repeat(64)},downloadPath:'/original'},participants:(couple?['user','partner']:['user']).map((participantId,index)=>({participantId,position:couple?(index?'right':'left'):'single',authorized:false})),
     styles:wardrobeStylesForCatalog(version).map(s=>({...s,description:s.description??s.label,seriesId:s.seriesId??'legacy',seriesLabel:s.seriesLabel??'原有基础款',minAge:s.minAge??0,maxAge:s.maxAge??100,minPeople:s.minPeople??1,available:age>=(s.minAge??0)&&age<=(s.maxAge??100)&&(couple?2:1)>=(s.minPeople??1),unavailableReason:'适用范围',legacy:!s.seriesId})),
@@ -26,7 +26,7 @@ function fixture({couple=false,age=37,failCreate=false,version='lifetime-wardrob
     async create(input,key){calls.push({create:plain(input),key});if(failCreate)throw Error('NETWORK_UNCERTAIN');order=makeOrder(plain(input));if(releaseCreate)await releaseCreate();return plain(order);},
     async get(id){calls.push({get:id});return plain(order);},async execute(value){calls.push({execute:value.purchaseId});return value;}};
   const module={exports:{}};
-  runInNewContext(readFileSync(new URL('../miniprogram/services/wardrobe-page.js',import.meta.url),'utf8'),{module,require:name=>name.endsWith('/api')?api:name.endsWith('/session')?{get:()=>({actorId:'user',tenantId:'tenant'}),requireSession:()=>({actorId:'user',tenantId:'tenant'})}:name.endsWith('/timeline-media')?{download:async()=> 'private-original',remove:async p=>removed.push(p)}:name.endsWith('/photo-purchases')?purchases:name.endsWith('/wardrobe-catalog')?discovery.exports:name.endsWith('/opposite-self')?policy('opposite-self'):name.endsWith('/wardrobe')?policy('wardrobe'):undefined,
+  runInNewContext(readFileSync(new URL('../miniprogram/services/wardrobe-page.js',import.meta.url),'utf8'),{module,require:name=>name.endsWith('/api')?api:name.endsWith('/session')?{get:()=>installedSession,requireSession:()=>installedSession}:name.endsWith('/timeline-media')?{download:async()=> 'private-original',remove:async p=>removed.push(p)}:name.endsWith('/photo-purchases')?purchases:name.endsWith('/wardrobe-catalog')?discovery.exports:name.endsWith('/opposite-self')?policy('opposite-self'):name.endsWith('/wardrobe')?policy('wardrobe'):undefined,
     wx:{navigateTo(){},switchTab(){},redirectTo(){},pageScrollTo(){}},setTimeout:fn=>{const id=++sequence;timers.set(id,fn);return id;},clearTimeout:id=>timers.delete(id),console});
   page=module.exports(version);
   page.setData=(value,rendered)=>{Object.assign(page.data,value);rendered?.();};
@@ -83,3 +83,54 @@ for(const version of ['lifetime-wardrobe.v4','lifetime-wardrobe.v5'])test(`${ver
   const reopened=fixture({version});reopened.setOrder(f.order);await reopened.page.onLoad({purchaseId:f.order.purchaseId});
   assert.equal(reopened.page.data.creationMode,'opposite');assert.equal(reopened.page.data.hairstyleId,'side-part-v1');assert.equal(reopened.page.data.generationCount,1);assert.deepEqual(plain(reopened.page.data.selectedStyleIds),[keep]);
 });
+
+const appearanceMemberOrders = [
+  ['sourceGender','targetGender','hairstyleId'], ['sourceGender','hairstyleId','targetGender'],
+  ['targetGender','sourceGender','hairstyleId'], ['targetGender','hairstyleId','sourceGender'],
+  ['hairstyleId','sourceGender','targetGender'], ['hairstyleId','targetGender','sourceGender'],
+];
+for (const version of ['lifetime-wardrobe.v3','lifetime-wardrobe.v4','lifetime-wardrobe.v5']) {
+  for (const members of appearanceMemberOrders) test(`${version} accepts equivalent purchase JSON order ${members.join(',')} and recovers the same order`, async () => {
+    const f=fixture({version});
+    const wire=value=>JSON.parse(JSON.stringify({...value,oppositeSelf:Object.fromEntries(members.map(key=>[key,value.oppositeSelf[key]]))}));
+    const create=f.purchases.create,get=f.purchases.get;
+    f.purchases.create=async(...args)=>wire(await create(...args));
+    f.purchases.get=async(...args)=>wire(await get(...args));
+    await f.page.onLoad({rootId:'root',age:'37'});
+    await f.page.chooseMode(event('mode','opposite'));
+    await f.page.chooseSourceGender(event('gender','male'));
+    await f.page.chooseHairstyle(event('hair','soft-waves-v1'));
+    const selection=plain(f.page.data.selectedStyleIds);
+    f.page.data.accepted=true;await f.page.submit();
+    assert.equal(f.page.data.error,'');
+    assert.equal(f.calls.filter(call=>call.execute).length,1);
+    assert.deepEqual(plain(f.page.data.selectedStyleIds),selection);
+    const key=f.page.intent.key,id=f.page.data.purchaseId;
+    f.page.data.accepted=true;await f.page.submit();
+    assert.equal(f.page.data.error,'');
+    assert.equal(f.calls.filter(call=>call.create).length,1);
+    assert.equal(f.calls.filter(call=>call.execute).length,2);
+    assert.equal(f.page.data.purchaseId,id);assert.equal(f.page.intent.key,key);
+    assert.equal(f.page.data.sourceGender,'male');assert.equal(f.page.data.targetGender,'female');
+    assert.equal(f.page.data.hairstyleId,'soft-waves-v1');
+  });
+  for (const changed of ['direction','hairstyle','garment-order']) test(`${version} rejects changed purchase ${changed} and retains reconciliation`, async () => {
+    const f=fixture({version}),create=f.purchases.create;
+    f.purchases.create=async(...args)=>{
+      const value=await create(...args);
+      if(changed==='direction')value.oppositeSelf={...value.oppositeSelf,sourceGender:'female',targetGender:'male'};
+      if(changed==='hairstyle')value.oppositeSelf={...value.oppositeSelf,hairstyleId:'bob-v1'};
+      if(changed==='garment-order')value.selectedStyleIds.reverse();
+      return value;
+    };
+    await f.page.onLoad({rootId:'root',age:'37'});
+    await f.page.chooseMode(event('mode','opposite'));
+    await f.page.chooseSourceGender(event('gender','male'));
+    await f.page.chooseHairstyle(event('hair','soft-waves-v1'));
+    assert.ok(f.page.data.selectedStyleIds.length>1);
+    f.page.data.accepted=true;await f.page.submit();
+    assert.equal(f.page.data.error,'PHOTO_PURCHASE_SCOPE_CHANGED');
+    assert.equal(f.calls.some(call=>call.execute),false);
+    assert.equal(f.page.intent.uncertain,true);
+  });
+}

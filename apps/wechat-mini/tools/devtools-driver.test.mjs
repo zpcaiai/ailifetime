@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { createContext, runInContext } from "node:vm";
+import { performance } from "node:perf_hooks";
 import * as driver from "./devtools-driver.mjs";
 import { buttonByText, cleanupOwnedSession, navigate, tapAndWait, waitForState, withDeadline } from "./devtools-driver.mjs";
 
@@ -51,6 +52,36 @@ test("native tap acknowledgment cannot pass until its event changes observable s
   assert.equal(await tapAndWait("cancel", element, async () => ++observations > 2, { timeoutMs: 100, intervalMs: 1 }), true);
   assert.equal(taps, 1);
   await assert.rejects(tapAndWait("denied", element, async () => false, { timeoutMs: 15, intervalMs: 1 }), /denied.*timed out/);
+});
+
+function blockEventLoop(milliseconds) {
+  const end = performance.now() + milliseconds;
+  while (performance.now() < end) { /* Deliberate, bounded real event-loop blockage. */ }
+}
+
+test("an expired queued native action is rejected before dispatch", async () => {
+  let calls = 0;
+  const pending = withDeadline("queued native action", () => { calls++; return true; }, 10);
+  blockEventLoop(35);
+  await assert.rejects(pending, /queued native action timed out after 10ms/);
+  assert.equal(calls, 0);
+});
+
+test("a late successful RPC cannot beat a delayed deadline timer", async () => {
+  let release;
+  const pending = withDeadline("late successful RPC", () => new Promise(resolve => { release = resolve; }), 100);
+  await Promise.resolve();
+  assert.equal(typeof release, "function");
+  blockEventLoop(130);
+  release("late observable success");
+  await assert.rejects(pending, /late successful RPC timed out after 100ms/);
+});
+
+test("public state polling rejects an observation completed after its monotonic deadline", async () => {
+  await assert.rejects(waitForState("late native observation", async () => {
+    blockEventLoop(35);
+    return "late rendered state";
+  }, { timeoutMs: 10, intervalMs: 1 }), /late native observation timed out after 10ms/);
 });
 
 function sessionTransport({ rejectRoute = false, changeAccount = false } = {}) {

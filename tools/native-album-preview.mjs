@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
-import { cpSync,existsSync,mkdirSync,readFileSync,writeFileSync,readdirSync } from 'node:fs';
-import { dirname,isAbsolute,join,relative,resolve } from 'node:path';
+import { cpSync,existsSync,mkdirSync,readFileSync,writeFileSync,readdirSync,realpathSync } from 'node:fs';
+import { basename,dirname,isAbsolute,join,relative,resolve,sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import ts from 'typescript';
@@ -9,6 +9,12 @@ import { validateMiniProgram } from '../apps/wechat-mini/tools/validate-miniprog
 const DEFAULT_SOURCE=resolve(dirname(fileURLToPath(import.meta.url)),'../apps/wechat-mini');
 const sha=bytes=>createHash('sha256').update(bytes).digest('hex');
 const configModule = bytes => 'module.exports = '+JSON.stringify(JSON.parse(bytes),null,2)+';\n';
+// Reuse only the content-only literal-origin analysis, never configuration,
+// filesystem identity, permissions or runtime acceptance. The policy and
+// parser are fixed for this module instance; every invocation re-reads bytes.
+const ORIGIN_CACHE_LIMIT=256;
+const originAnalysisCache=new Set();
+const originPolicyVersion=`preview-literal-origin.v1:typescript-${ts.version}:`;
 export function verifyNativeAlbumPreviewConfiguration(output) {
   const root=join(output,'miniprogram');
   const bytes=readFileSync(join(root,'ext.json'),'utf8');
@@ -16,22 +22,30 @@ export function verifyNativeAlbumPreviewConfiguration(output) {
   if(sha(bytes)!==manifest.configurationSha256)throw Error('PREVIEW_CONFIG_SOURCE_DIGEST_MISMATCH');
   const modulePath=join(root,'services/native-album-ext.js');
   if(readFileSync(modulePath,'utf8')!==configModule(bytes))throw Error('PREVIEW_CONFIG_MODULE_PROVENANCE_MISMATCH');
+  const analysis={parsedFiles:0,cacheHits:0,evictions:0};
   function scan(directory) {
     for(const entry of readdirSync(directory,{withFileTypes:true})) {
       const path=join(directory,entry.name);
       if(entry.isSymbolicLink())throw Error('PREVIEW_SYMLINK_FORBIDDEN');
       if(entry.isDirectory()){scan(path);continue;}
       if(!entry.name.endsWith('.js')||path===modulePath)continue;
-      const source=ts.createSourceFile(path,readFileSync(path,'utf8'),ts.ScriptTarget.Latest,true,ts.ScriptKind.JS);
+      const content=readFileSync(path),key=originPolicyVersion+sha(content);
+      if(originAnalysisCache.has(key)){analysis.cacheHits++;continue;}
+      const source=ts.createSourceFile(path,content.toString('utf8'),ts.ScriptTarget.Latest,true,ts.ScriptKind.JS);
+      analysis.parsedFiles++;
+      if(source.parseDiagnostics.length)throw Error('PREVIEW_JS_SYNTAX_INVALID');
       function visit(node) {
         if(ts.isStringLiteralLike(node)&&/^https?:\/\//.test(node.text)&&!/^http:\/\/(?:127\.0\.0\.1|localhost)(?::\d+)?$/.test(node.text))throw Error('PREVIEW_BUSINESS_ORIGIN_LITERAL_FORBIDDEN');
         ts.forEachChild(node,visit);
       }
       visit(source);
+      if(originAnalysisCache.size>=ORIGIN_CACHE_LIMIT){originAnalysisCache.clear();analysis.evictions++;}
+      originAnalysisCache.add(key);
     }
   }
   scan(root);
-  return {configurationSha256:sha(bytes),moduleSha256:sha(configModule(bytes))};
+  return {configurationSha256:sha(bytes),moduleSha256:sha(configModule(bytes)),
+    originAnalysis:{...analysis,cacheEntries:originAnalysisCache.size,cacheLimit:ORIGIN_CACHE_LIMIT}};
 }
 function compilePreviewConfiguration(path) {
   const source=ts.createSourceFile(path,readFileSync(path,'utf8'),ts.ScriptTarget.Latest,true,ts.ScriptKind.JS);
@@ -75,7 +89,8 @@ export function prepareNativeAlbumPreview({sourceRoot=DEFAULT_SOURCE,output,apiB
   const https=/^https:\/\/(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,63}$/.test(base)&&!/\.(?:invalid|example|test)$/.test(base);
   const loopback=allowLoopbackDevtools===true&&/^http:\/\/127\.0\.0\.1:\d{1,5}$/.test(base)&&Number(base.split(':').pop())<=65535;
   if(!https&&!loopback)throw Error('ACTUAL_HTTPS_ORIGIN_REQUIRED');
-  const within=relative(sourceRoot,output);if(!within||!within.startsWith('..'))throw Error('OUTPUT_MUST_BE_OUTSIDE_SOURCE');
+  const within=relative(realpathSync(sourceRoot),join(realpathSync(dirname(output)),basename(output)));
+  if(within!=='..'&&!within.startsWith('..'+sep))throw Error('OUTPUT_MUST_BE_OUTSIDE_SOURCE');
   const projectBytes=readFileSync(join(sourceRoot,'project.config.json'));
   const appBytes=readFileSync(join(sourceRoot,'miniprogram/app.json'));
   const project=JSON.parse(projectBytes),app=JSON.parse(appBytes);

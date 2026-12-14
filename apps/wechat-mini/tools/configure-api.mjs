@@ -45,7 +45,15 @@ function isCanonicalOrigin(value) {
  try { return origin(value) === value; } catch { return false; }
 }
 
+const RELEASE_CONFIGURATION_ERRORS = new Set([
+ "PROJECT_CONFIGURATION_INVALID", "MINIPROGRAM_ROOT_OUTSIDE_PROJECT",
+ "RELEASE_PROJECT_APP_ID_MISMATCH", "RELEASE_API_CONFIGURATION_REQUIRED",
+ "EXT_CONFIGURATION_UNSAFE", "EXT_CONFIGURATION_INVALID", "EXT_CONFIGURATION_EXISTS",
+ "EXT_CONFIGURATION_ALLOWLIST_INVALID", "RELEASE_API_CONFIGURATION_UNEXPECTED_FIELDS",
+]);
+
 export function readVerifiedApiConfiguration(project, expectedAppId) {
+ try {
  const config = projectConfig(project);
  if (config.appId !== expectedAppId) throw Error("RELEASE_PROJECT_APP_ID_MISMATCH");
  const result = readConfiguration(config);
@@ -55,6 +63,10 @@ export function readVerifiedApiConfiguration(project, expectedAppId) {
    throw Error("RELEASE_API_CONFIGURATION_UNEXPECTED_FIELDS");
  }
  return { apiOrigin: result.existing.ext.apiBaseUrl, sha256: result.sha256 };
+ } catch (error) {
+   if (error instanceof Error && RELEASE_CONFIGURATION_ERRORS.has(error.message)) throw error;
+   throw new Error("RELEASE_API_CONFIGURATION_UNAVAILABLE");
+ }
 }
 
 export async function probeApiReadiness(apiOrigin, fetcher = globalThis.fetch) {

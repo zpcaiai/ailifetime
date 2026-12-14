@@ -184,7 +184,7 @@ export class WechatIdentityAuthority {
   if(tables.length!==3||tables.some(t=>!t.relrowsecurity||!t.relforcerowsecurity))reject('IDENTITY_UNAVAILABLE',503);
  });}
  private allowed(value:string|undefined){if(!value?.startsWith('Bearer '))return false;const hash=digest(value.slice(7));return timingSafeEqual(Buffer.from(hash),Buffer.from(this.config.workloadDigest));}
- async handle(req:IncomingMessage,res:ServerResponse){
+ async handle(req:IncomingMessage,res:ServerResponse,additionalReadiness?:()=>Promise<void>){
   const send=(status:number,value:unknown)=>{res.statusCode=status;res.setHeader('content-type','application/json; charset=utf-8');res.setHeader('cache-control','private, no-store');res.setHeader('x-content-type-options','nosniff');res.end(JSON.stringify(value));};
   try{
    const url=new URL(req.url??'/','https://identity.invalid');if(url.search)reject('VALIDATION_FAILED');
@@ -192,7 +192,7 @@ export class WechatIdentityAuthority {
    if(req.method==='GET'&&url.pathname==='/.well-known/jwks.json'){send(200,await this.jwks());return;}
    const publicXhs=this.provider==='xhs'&&req.method==='POST'&&url.pathname==='/v1/mini-program/sessions';
    if(!publicXhs&&!this.allowed(req.headers.authorization))reject('AUTH_REQUIRED',401);
-   if(req.method==='GET'&&url.pathname==='/health/ready'){await this.ready();send(200,{ready:true});return;}
+   if(req.method==='GET'&&url.pathname==='/health/ready'){await this.ready();await additionalReadiness?.();send(200,{ready:true});return;}
    if(!publicXhs&&(this.provider!=='wechat'||req.method!=='POST'||!['/v1/wechat/sessions','/v1/wechat/sessions/refresh','/v1/wechat/sessions/revoke'].includes(url.pathname)))reject('RESOURCE_NOT_FOUND',404);
    if(req.headers['content-type']?.split(';')[0]!=='application/json')reject('VALIDATION_FAILED');
    if(Number(req.headers['content-length']??0)>8192)reject('BODY_TOO_LARGE',413);

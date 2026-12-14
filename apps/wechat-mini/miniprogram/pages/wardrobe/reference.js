@@ -24,6 +24,7 @@ module.exports = {
   templateSelection: null,
   clearCustomTemplate() {
     this.templateSelection = null;
+    this.templateRender = null;
     this.setData({ customTemplatePath: "", choosingTemplate: false, templateError: "" });
   },
   loadCustomTemplate(actor) {
@@ -39,11 +40,14 @@ module.exports = {
   },
   async chooseCustomTemplate() {
     if (!this.active || !this.data.context || this.data.busy || this.templateSelection) return;
-    const destination = localTemplatePath(session.get());
+    const actor = session.get(), epoch = this.epoch;
+    const destination = localTemplatePath(actor);
     if (!destination) return;
     const selection = {};
     this.templateSelection = selection;
-    const isCurrent = () => this.active && this.templateSelection === selection && localTemplatePath(session.get()) === destination;
+    this.templateRender = selection;
+    const isCurrent = () => this.active && this.epoch === epoch && session.get() === actor &&
+      this.templateSelection === selection && localTemplatePath(actor) === destination;
     this.setData({ choosingTemplate: true, templateError: "" });
     try {
       await privacy.requireAuthorization();
@@ -58,8 +62,10 @@ module.exports = {
           !Number.isSafeInteger(info.width) || info.width < 1 || !Number.isSafeInteger(info.height) || info.height < 1) throw new Error("WARDROBE_TEMPLATE_INVALID");
 
       // Stage a complete copy before replacing the prior reference.
+      const key = await api.idempotencyKey("preview", { native: true });
+      if (!isCurrent() || !privacy.isAuthorized()) return;
       const fs = wx.getFileSystemManager();
-      const staged = `${destination}.${api.idempotencyKey("preview")}.tmp`;
+      const staged = `${destination}.${key}.tmp`;
       try {
         fs.copyFileSync(file.tempFilePath, staged);
         fs.renameSync(staged, destination);
@@ -68,7 +74,8 @@ module.exports = {
         throw error;
       }
       this.setData({ customTemplatePath: "" }, () => {
-        if (this.active && localTemplatePath(session.get()) === destination) this.loadCustomTemplate(session.get());
+        if (this.active && this.epoch === epoch && this.templateRender === selection && session.get() === actor && privacy.isAuthorized() &&
+            localTemplatePath(actor) === destination) this.loadCustomTemplate(actor);
       });
     } catch (error) {
       if (isCurrent()) this.setData({ templateError: error?.message === "WARDROBE_TEMPLATE_INVALID" ? "请选择 8 MiB 以内的 JPEG 或 PNG 图片。" : "未能保存参考图，请确认相册授权或设备存储空间后重试。" });

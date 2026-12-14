@@ -1,4 +1,5 @@
 let current = null;
+let generation = {};
 const privateUrls = new Set();
 const SESSION_KEYS = ["accessToken", "expiresAt", "tenantId", "actorId", "roles", "purpose"];
 const PROJECTION_KEYS = ["actorId", "tenantId", "roles", "purpose", "stepUp", "guardianVerified", "authenticationState"];
@@ -8,14 +9,17 @@ const ALLOWED_ROLES = new Set([
 ]);
 
 function set(value) {
+  const now = Date.now();
+  const expiresAt = typeof value?.expiresAt === "string" ? Date.parse(value.expiresAt) : NaN;
   if (!isExactObject(value, SESSION_KEYS) || !Array.isArray(value.roles) || value.roles.length < 1 || value.roles.length > 20 ||
       new Set(value.roles).size !== value.roles.length || value.roles.some((role) => !ALLOWED_ROLES.has(role)) ||
       !identifier(value.tenantId) || !identifier(value.actorId) ||
-      Date.parse(value.expiresAt) <= Date.now() || Date.parse(value.expiresAt) > Date.now() + 24 * 60 * 60 * 1000 ||
+      !Number.isFinite(expiresAt) || new Date(expiresAt).toISOString() !== value.expiresAt ||
+      expiresAt <= now || expiresAt > now + 24 * 60 * 60 * 1000 ||
       /[\u0000-\u001f\u007f]/.test(value.accessToken) || /[\u0000-\u001f\u007f]/.test(value.purpose)) {
     throw new Error("INVALID_SESSION");
   }
-  if (!value || typeof value.accessToken !== "string" || value.accessToken.length < 20 ||
+  if (!value || typeof value.accessToken !== "string" || !/^[!-~]{20,4096}$/.test(value.accessToken) ||
       typeof value.expiresAt !== "string" || !Number.isFinite(Date.parse(value.expiresAt)) ||
       typeof value.tenantId !== "string" || typeof value.actorId !== "string" ||
       typeof value.purpose !== "string" || value.purpose.length < 1 || value.purpose.length > 120) {
@@ -29,6 +33,7 @@ function set(value) {
     roles: Array.isArray(value.roles) ? Object.freeze([...value.roles]) : Object.freeze([]),
     purpose: value.purpose,
   });
+  generation = {};
   getApp().globalData.session = current;
   return current;
 }
@@ -71,6 +76,7 @@ function requireSession() {
 }
 
 function clear() {
+  generation = {};
   current = null;
   try { getApp().globalData.session = null; } catch {}
   clearPrivateUrls();
@@ -86,4 +92,9 @@ function clearPrivateUrls() {
   privateUrls.clear();
 }
 
-module.exports = { set, bindServerProjection, get, requireSession, clear, trackPrivateUrl, clearPrivateUrls };
+function captureContinuity() {
+  const expectedGeneration = generation, expectedSession = get();
+  return () => generation === expectedGeneration && get() === expectedSession;
+}
+
+module.exports = { set, bindServerProjection, get, requireSession, clear, captureContinuity, trackPrivateUrl, clearPrivateUrls };

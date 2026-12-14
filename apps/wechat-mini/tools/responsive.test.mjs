@@ -4,6 +4,12 @@ import { test } from "node:test";
 
 const root = new URL("../miniprogram/", import.meta.url);
 const app = JSON.parse(readFileSync(new URL("app.json", root), "utf8"));
+const pages = [...app.pages, ...(app.subpackages ?? []).flatMap(pack => pack.pages.map(page => `${pack.root}/${page}`))];
+
+test("responsive coverage includes every registered page regardless of package placement", () => {
+  assert.equal(pages.length, 12);
+  assert.equal(new Set(pages).size, 12);
+});
 
 test("the native window can resize and rotate without device model routing", () => {
   assert.equal(app.resizable, true);
@@ -14,8 +20,7 @@ test("the native window can resize and rotate without device model routing", () 
 test("design lengths do not grow with the width of an unfolded display", () => {
   // A foldable's logical viewport can double while its pixel density stays the
   // same. Screen-relative fonts and fixed design lengths must not double too.
-  const pages = process.env.LTM_RESPONSIVE_PAGES?.split(",") ?? app.pages;
-  const files = ["app.wxss", ...pages.filter(Boolean).map((page) => `${page}.wxss`)];
+  const files = ["app.wxss", "views/wardrobe.wxss", ...pages.map((page) => `${page}.wxss`)];
   for (const file of files) {
     const css = readFileSync(new URL(file, root), "utf8");
     assert.doesNotMatch(css, /\d(?:rpx|vw)\b/, `${file}: use logical lengths for design details`);

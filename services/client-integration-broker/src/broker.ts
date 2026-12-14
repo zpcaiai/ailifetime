@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
+import { withPrivateBuffers } from "./private-request-body.js";
 import {
   BrokerError,
   bounded,
@@ -253,66 +254,74 @@ export class ClientIntegrationBroker {
   }
 
   async appendUpload(principal: Principal, input: {
-    readonly uploadId: string;
-    readonly bytes: Uint8Array;
-    readonly start: number;
-    readonly end: number;
-    readonly total: number;
-    readonly idempotencyKey: string;
-  }): Promise<{ readonly nextOffset: number }> {
-    const uploadId = identifier(input.uploadId, "uploadId");
-    const bytes = Buffer.from(input.bytes);
-    if (bytes.byteLength < 1 || bytes.byteLength > PART_BYTES) throw validation("upload chunk size is invalid");
-    const start = safeInteger(input.start, "range start", 0, MAX_FILE_BYTES - 1);
-    const end = safeInteger(input.end, "range end", start, MAX_FILE_BYTES - 1);
-    const total = safeInteger(input.total, "range total", 1, MAX_FILE_BYTES);
-    if (end - start + 1 !== bytes.byteLength || end >= total) throw validation("upload chunk does not match Content-Range");
-    if (end + 1 < total && bytes.byteLength !== PART_BYTES) throw validation("non-final S3 multipart chunks must be exactly five MiB");
-    const binding = principalFingerprint(principal);
-    const key = idempotencyKey(input.idempotencyKey);
-    const chunkSha256 = sha256(bytes);
-    return this.dependencies.idempotency.execute(
-      this.#uploadOperation("media-upload.append", binding),
-      key,
-      fingerprint({ uploadId, binding, start, end, total, chunkSha256 }),
-      async () => this.dependencies.uploads.withUploadLease(uploadId, async () => {
-        const current = await this.requiredUpload(uploadId, principal, binding);
-        this.#assertActive(current);
-        if (current.fileSize !== total) throw conflict("upload total changed");
-        if (current.nextOffset !== start) {
-          const replay = current.parts.find((part) => part.start === start && part.end === end && part.sha256 === chunkSha256);
-          if (replay !== undefined && current.nextOffset >= end + 1) return { nextOffset: current.nextOffset };
-          throw conflict("upload offset changed");
-        }
-        const partNumber = current.parts.length + 1;
-        if (partNumber > 10_000) throw validation("multipart upload has too many parts");
-        const sha256Base64 = Buffer.from(chunkSha256, "hex").toString("base64");
-        const stored = await this.dependencies.objects.putPart({
-          objectKey: current.objectKey,
-          providerUploadId: current.providerUploadId,
-          partNumber,
-          bytes,
-          sha256Base64,
-        });
-        if (stored.sha256Base64 !== undefined && stored.sha256Base64 !== sha256Base64) {
-          throw dependency("object store returned a mismatched part checksum", false);
-        }
-        const part: MultipartPart = { partNumber, start, end, etag: bounded(stored.etag, "part ETag", 256), sha256: chunkSha256 };
-        const updated: UploadState = {
-          ...current,
-          nextOffset: end + 1,
-          parts: [...current.parts, part],
-          version: current.version + 1,
-        };
-        if (!await this.dependencies.uploads.compareAndSwap(uploadId, current.version, updated)) {
-          const after = await this.requiredUpload(uploadId, principal, binding);
-          const replay = after.parts.find((candidate) => candidate.partNumber === partNumber && candidate.sha256 === chunkSha256);
-          if (replay === undefined || after.nextOffset < end + 1) throw conflict("upload state changed concurrently");
-          return { nextOffset: after.nextOffset };
-        }
-        return { nextOffset: updated.nextOffset };
-      }),
-    ) as Promise<{ readonly nextOffset: number }>;
+      readonly uploadId: string;
+      readonly bytes: Uint8Array;
+      readonly start: number;
+      readonly end: number;
+      readonly total: number;
+      readonly idempotencyKey: string;
+  }): Promise<{
+      readonly nextOffset: number;
+  }> {
+      const uploadId = identifier(input.uploadId, "uploadId");
+      const bytes = Buffer.from(input.bytes);
+      return withPrivateBuffers([bytes], async () => {
+          if (bytes.byteLength < 1 || bytes.byteLength > PART_BYTES)
+              throw validation("upload chunk size is invalid");
+          const start = safeInteger(input.start, "range start", 0, MAX_FILE_BYTES - 1);
+          const end = safeInteger(input.end, "range end", start, MAX_FILE_BYTES - 1);
+          const total = safeInteger(input.total, "range total", 1, MAX_FILE_BYTES);
+          if (end - start + 1 !== bytes.byteLength || end >= total)
+              throw validation("upload chunk does not match Content-Range");
+          if (end + 1 < total && bytes.byteLength !== PART_BYTES)
+              throw validation("non-final S3 multipart chunks must be exactly five MiB");
+          const binding = principalFingerprint(principal);
+          const key = idempotencyKey(input.idempotencyKey);
+          const chunkSha256 = sha256(bytes);
+          return this.dependencies.idempotency.execute(this.#uploadOperation("media-upload.append", binding), key, fingerprint({ uploadId, binding, start, end, total, chunkSha256 }), async () => this.dependencies.uploads.withUploadLease(uploadId, async () => {
+              const current = await this.requiredUpload(uploadId, principal, binding);
+              this.#assertActive(current);
+              if (current.fileSize !== total)
+                  throw conflict("upload total changed");
+              if (current.nextOffset !== start) {
+                  const replay = current.parts.find((part) => part.start === start && part.end === end && part.sha256 === chunkSha256);
+                  if (replay !== undefined && current.nextOffset >= end + 1)
+                      return { nextOffset: current.nextOffset };
+                  throw conflict("upload offset changed");
+              }
+              const partNumber = current.parts.length + 1;
+              if (partNumber > 10000)
+                  throw validation("multipart upload has too many parts");
+              const sha256Base64 = Buffer.from(chunkSha256, "hex").toString("base64");
+              const stored = await this.dependencies.objects.putPart({
+                  objectKey: current.objectKey,
+                  providerUploadId: current.providerUploadId,
+                  partNumber,
+                  bytes,
+                  sha256Base64,
+              });
+              if (stored.sha256Base64 !== undefined && stored.sha256Base64 !== sha256Base64) {
+                  throw dependency("object store returned a mismatched part checksum", false);
+              }
+              const part: MultipartPart = { partNumber, start, end, etag: bounded(stored.etag, "part ETag", 256), sha256: chunkSha256 };
+              const updated: UploadState = {
+                  ...current,
+                  nextOffset: end + 1,
+                  parts: [...current.parts, part],
+                  version: current.version + 1,
+              };
+              if (!await this.dependencies.uploads.compareAndSwap(uploadId, current.version, updated)) {
+                  const after = await this.requiredUpload(uploadId, principal, binding);
+                  const replay = after.parts.find((candidate) => candidate.partNumber === partNumber && candidate.sha256 === chunkSha256);
+                  if (replay === undefined || after.nextOffset < end + 1)
+                      throw conflict("upload state changed concurrently");
+                  return { nextOffset: after.nextOffset };
+              }
+              return { nextOffset: updated.nextOffset };
+          })) as Promise<{
+              readonly nextOffset: number;
+          }>;
+      });
   }
 
   async completeUpload(principal: Principal, input: {
@@ -909,7 +918,7 @@ export class ClientIntegrationBroker {
 
   async readiness(): Promise<{
     readonly ready: boolean;
-    readonly checks: Readonly<Record<"redis" | "mediaAssetRegistry" | "s3" | "idp" | "wechatAppSecret" | "mediaSafetyScanner", boolean>>;
+    readonly checks: Readonly<Record<"redis" | "mediaAssetRegistry" | "s3" | "idp" | "wechatAppSecret" | "mediaSafetyScanner" | "mediaLifecyclePolicy", boolean>>;
   }> {
     const [idempotency, uploads, mediaAssetRegistry, s3, idp, wechat, mediaSafetyScanner] = await Promise.all([
       this.dependencies.idempotency.readiness().catch(() => false),
@@ -920,7 +929,13 @@ export class ClientIntegrationBroker {
       this.dependencies.wechat.readiness().catch(() => false),
       this.dependencies.safetyScanner.readiness().catch(() => false),
     ]);
-    const checks = { redis: idempotency && uploads, mediaAssetRegistry, s3, idp, wechatAppSecret: wechat, mediaSafetyScanner } as const;
+    let mediaLifecyclePolicy = true;
+    try { this.#lifecycle.assertCurrent(this.#clock()); }
+    catch (error) {
+      if (!(error instanceof BrokerError) || error.code !== "POLICY_EXPIRED") throw error;
+      mediaLifecyclePolicy = false;
+    }
+    const checks = { redis: idempotency && uploads, mediaAssetRegistry, s3, idp, wechatAppSecret: wechat, mediaSafetyScanner, mediaLifecyclePolicy } as const;
     return { ready: Object.values(checks).every(Boolean), checks };
   }
 
@@ -1320,27 +1335,27 @@ export class ClientIntegrationBroker {
   }
 
   async #readObject(objectKey: string, maximumBytes: number): Promise<{
-    readonly bytes: Buffer;
-    readonly sha256: string;
+      readonly bytes: Buffer;
+      readonly sha256: string;
   }> {
-    const sha256Hash = createHash("sha256");
-    const chunks: Buffer[] = [];
-    let total = 0;
-    for await (const chunk of await this.dependencies.objects.read({ objectKey, maximumBytes })) {
-      const bytes = Buffer.from(chunk);
-      total += bytes.byteLength;
-      if (total > maximumBytes) {
-        for (const stored of chunks) stored.fill(0);
-        bytes.fill(0);
-        throw dependency("object store returned oversized media", false);
-      }
-      sha256Hash.update(bytes);
-      chunks.push(bytes);
-    }
-    if (total < 1) throw dependency("object store returned empty media", false);
-    const combined = Buffer.concat(chunks, total);
-    for (const chunk of chunks) chunk.fill(0);
-    return { bytes: combined, sha256: sha256Hash.digest("hex") };
+      const sha256Hash = createHash("sha256");
+      const chunks: Buffer[] = [];
+      return withPrivateBuffers(chunks, async () => {
+          let total = 0;
+          for await (const chunk of await this.dependencies.objects.read({ objectKey, maximumBytes })) {
+              const bytes = Buffer.from(chunk);
+              chunks.push(bytes);
+              total += bytes.byteLength;
+              if (total > maximumBytes) {
+                  throw dependency("object store returned oversized media", false);
+              }
+              sha256Hash.update(bytes);
+          }
+          if (total < 1)
+              throw dependency("object store returned empty media", false);
+          const combined = Buffer.concat(chunks, total);
+          return { bytes: combined, sha256: sha256Hash.digest("hex") };
+      });
   }
 
   async #ensureCanonicalObject(state: UploadState): Promise<void> {

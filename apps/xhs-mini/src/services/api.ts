@@ -92,6 +92,7 @@ const ephemeralPreviewRegistry = new Set<string>();
 const sandboxShares = new Map<string, Share>();
 const sandboxOrders = new Map<string, Order>();
 let currentAccessToken: string | null = null;
+let currentSessionGeneration: object = {};
 let latestShareId = 'shr_xhs_latest';
 let latestOrderId = 'ord_xhs_latest';
 let preferredTemplateId = 'tpl_xhs_silver_halide_0_100';
@@ -211,7 +212,14 @@ export function getEphemeralPreviewCount(): number {
 }
 
 export function setAccessToken(token: string | null): void {
+  currentSessionGeneration = {};
   currentAccessToken = token;
+}
+
+export function captureSessionContinuity(): () => boolean {
+  const token = currentAccessToken;
+  const generation = currentSessionGeneration;
+  return () => currentAccessToken === token && currentSessionGeneration === generation;
 }
 
 export function getLatestShareId(): string {
@@ -2957,7 +2965,7 @@ export function compilePhotobookLayoutManifest(params: {
   };
 }
 
-async function requestLive<T>(req: HttpTransportRequest, baseUrl = DEFAULT_API_BASE_URL): Promise<T> {
+async function requestLive<T>(req: HttpTransportRequest, baseUrl = DEFAULT_API_BASE_URL, responseType?: 'arraybuffer'): Promise<T> {
   validateProductionApiOrigin(baseUrl, false);
   const path = req.path.slice(baseUrl.length);
   if (!req.path.startsWith(baseUrl) || !path.startsWith('/v1/')) {
@@ -2966,6 +2974,12 @@ async function requestLive<T>(req: HttpTransportRequest, baseUrl = DEFAULT_API_B
   const isPublic = path === '/v1/guest-sessions' || path === '/v1/mini-program/sessions' ||
     (req.method === 'GET' && (path === '/v1/templates' || path.startsWith('/v1/templates/')));
   if (!isPublic && !req.headers.Authorization) throw new Error('MINI_PROGRAM_LOGIN_REQUIRED');
+  const token = currentAccessToken;
+  const fenced = !isPublic || path === '/v1/mini-program/sessions';
+  const sameSession = captureSessionContinuity();
+  if (!isPublic && (!token || req.headers.Authorization !== `Bearer ${token}`)) {
+    throw new Error('MINI_PROGRAM_SESSION_CHANGED');
+  }
   return new Promise<T>((resolve, reject) => {
     uni.request({
       url: req.path,
@@ -2973,40 +2987,63 @@ async function requestLive<T>(req: HttpTransportRequest, baseUrl = DEFAULT_API_B
       header: req.headers,
       data: req.body as Record<string, unknown> | undefined,
       timeout: 15000,
+      ...(responseType ? { responseType, dataType: '其他' } : {}),
       success: (res) => {
+        if (fenced && !sameSession()) { reject(new Error('MINI_PROGRAM_SESSION_CHANGED')); return; }
         if (res.statusCode >= 200 && res.statusCode < 300) {
           resolve(res.data as T);
           return;
         }
-        if (res.statusCode === 401 && req.headers.Authorization === `Bearer ${currentAccessToken}`) {
+        if (!isPublic && res.statusCode === 401 && req.headers.Authorization === `Bearer ${currentAccessToken}`) {
           setAccessToken(null);
         }
         reject(new Error(`API_HTTP_${res.statusCode}`));
       },
-      fail: () => reject(new Error('API_NETWORK_FAILED')),
+      fail: (error) => {
+        if (fenced && !sameSession()) { reject(new Error('MINI_PROGRAM_SESSION_CHANGED')); return; }
+        const message = typeof error?.errMsg === 'string' ? error.errMsg.toLowerCase() : '';
+        const code = message.includes('not in domain list') ? 'NETWORK_DOMAIN_NOT_ENROLLED'
+          : ['ssl', 'tls', 'certificate', '证书'].some(part => message.includes(part)) ? 'NETWORK_TLS_FAILED'
+          : message.includes('timeout') || message.includes('timed out') ? 'NETWORK_TIMEOUT'
+          : 'API_NETWORK_FAILED';
+        reject(new Error(code));
+      },
     });
   });
 }
 
 export function photoRequestForCurrentSession(): PhotoRequest {
+  return requestForCapturedMiniSession('age_transformation');
+}
+
+export function privacyRequestForCurrentSession(): PhotoRequest {
+  return requestForCapturedMiniSession('privacy_rights');
+}
+
+function requestForCapturedMiniSession(purpose: 'age_transformation' | 'privacy_rights'): PhotoRequest {
   const token = currentAccessToken;
+  const sameSession = captureSessionContinuity();
   if (IS_SANDBOX_MODE || getCurrentPlatformChannel() !== 'mp-xhs' || !token) {
     throw new Error('MINI_PROGRAM_LOGIN_REQUIRED');
   }
   return async (path, options = {}) => {
-    if (currentAccessToken !== token) throw new Error('MINI_PROGRAM_SESSION_CHANGED');
+    if (!sameSession()) throw new Error('MINI_PROGRAM_SESSION_CHANGED');
+    const callerHeaders = { ...options.headers };
+    for (const name of Object.keys(callerHeaders)) {
+      if (['authorization', 'x-purpose'].includes(name.toLowerCase())) delete callerHeaders[name];
+    }
     const result = await requestLive<unknown>({
       path: `${DEFAULT_API_BASE_URL}${path}`,
       method: options.method ?? 'POST',
       headers: {
         'Content-Type': 'application/json',
-        ...options.headers,
+        ...callerHeaders,
         Authorization: `Bearer ${token}`,
-        'X-Purpose': 'age_transformation',
+        'X-Purpose': purpose,
       },
       body: options.body,
-    });
-    if (currentAccessToken !== token) throw new Error('MINI_PROGRAM_SESSION_CHANGED');
+    }, DEFAULT_API_BASE_URL, options.responseType);
+    if (!sameSession()) throw new Error('MINI_PROGRAM_SESSION_CHANGED');
     return result;
   };
 }

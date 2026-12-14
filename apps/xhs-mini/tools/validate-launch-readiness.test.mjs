@@ -1,4 +1,8 @@
 import test from "node:test";
+import './real-privacy-rights.test.mjs';
+import './session-transport.test.mjs';
+import './profile-continuity.test.mjs';
+import './home-login-continuity.test.mjs';
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -225,7 +229,137 @@ test("configured builds embed the target AppID and HTTPS origin without simulate
   await assert.rejects(preflightXhsExperience(options, () => assert.fail("tampered artifact must not reach the network")),
     { code: "PRODUCTION_XHS_ARTIFACT_CONFIG_MISMATCH" });
   await verifyCompiledOrderPage(join(root, "dist", "build", "mp-xhs"), t);
+  await verifyCompiledPhotoStudio(join(root, "dist", "build", "mp-xhs"));
+  await verifyCompiledPhotoHistory(join(root, "dist", "build", "mp-xhs"));
 });
+
+async function verifyCompiledPhotoStudio(dir) {
+  const template = readFileSync(join(dir, 'components/LivePhotoStudio.xhsml'), 'utf8');
+  const binding = label => {
+    const match = new RegExp('bindtap="\\{\\{(\\w+)\\}\\}"[^>]*>' + label + '</button>').exec(template);
+    assert.ok(match, label + ' entrypoint missing');
+    return match[1];
+  };
+  for (const dispose of [false, true]) {
+    let component, watcher, unmount, mount, completeSave, saveIsCurrent, refreshes = 0, saves = 0, reconciles = 0;
+    const refs = [];
+    const order = { purchaseId: 'photo-' + '4'.repeat(64), amountMinor: 590, paymentState: 'paid', readyCount: 1,
+      result: { downloadPath: '/bound-result' } };
+    const request = () => {};
+    const props = { active: true };
+    const vendor = {
+      defineComponent: value => value, _export_sfc: value => value,
+      ref(value) { const ref = { value }; refs.push(ref); return ref; },
+      watch: (_, handler) => { watcher = handler; }, onBeforeUnmount: handler => { unmount = handler; },
+      onMounted: handler => { mount = handler; },
+      e: (...objects) => Object.assign({}, ...objects), o: handler => handler, t: value => value, unref: value => value,
+      f: (items, render) => items.map(render),
+    };
+    const services = {
+      '../common/vendor.js': vendor,
+      '../services/api.js': { photoRequestForCurrentSession: () => request },
+      '../sdk/index.js': { createIdempotencyKey: prefix => prefix + '-fixture-key' },
+      '../services/real-photo-upload.js': { chooseAndUploadXhsPhoto: async () => ({ assetId: 'fixture-asset' }) },
+      '../services/real-photo-generation.js': {
+        PHOTO_CONSENT_TEXT: 'consent', verifiedPhotoActor: async () => 'fixture-actor',
+        createXhsPhotoPurchase: async () => order,
+        refreshXhsPhotoPurchase: async () => { refreshes++; return order; },
+      },
+      '../services/real-photo-export.js': { reconcileXhsPhotoExports() { reconciles++; },
+        saveXhsPhotoResult(received, quote, key, isCurrent) {
+        assert.equal(received, request);
+        assert.equal(quote.purchaseId, order.purchaseId);
+        assert.ok(key.startsWith('xhs-export-'));
+        saves++; saveIsCurrent = isCurrent;
+        return new Promise(resolve => { completeSave = resolve; });
+      } },
+      '../utils/xhs-platform.js': {},
+    };
+    runInNewContext(readFileSync(join(dir, 'components/LivePhotoStudio.js'), 'utf8'), {
+      xhs: { createComponent(value) { component = value; } },
+      require(path) { assert.ok(services[path], path); return services[path]; },
+    });
+    const render = component.setup(props);
+    assert.equal(typeof mount, 'function');
+    mount();
+    assert.equal(reconciles, 1);
+    refs[0].value = true;
+    // The upload button label is a dynamic text binding in compiled XHSML.
+    const uploadBinding = /bindtap="\{\{(\w+)\}\}"[^>]*>\{\{\w+\}\}<\/button>/.exec(template)[1];
+    await render()[uploadBinding]();
+    refs[1].value = '34'; refs[2].value = '62';
+    await render()[binding('获取服务端报价')]();
+    assert.equal(saves, 0);
+    const saving = render()[binding('保存 AI 照片到相册')]();
+    await setImmediate();
+    assert.equal(saves, 1);
+    assert.equal(saveIsCurrent(), true);
+    props.active = false; watcher(false);
+    assert.equal(saveIsCurrent(), false);
+    if (dispose) unmount();
+    props.active = true; watcher(true);
+    completeSave();
+    await saving; await setImmediate();
+    assert.equal(refreshes, dispose ? 0 : 1);
+    if (!dispose) assert.ok(Object.values(render()).includes(order.purchaseId));
+  }
+}
+
+async function verifyCompiledPhotoHistory(dir) {
+  const template = readFileSync(join(dir, 'components/LivePhotoStudio.xhsml'), 'utf8');
+  const button = label => {
+    const match = new RegExp('bindtap="\\{\\{(\\w+)\\}\\}"[^>]*>' + label + '</button>').exec(template);
+    assert.ok(match, label + ' missing'); return match[1];
+  };
+  const restoreBinding = /bindtap="\{\{\w+\.(\w+)\}\}"[^>]*>查看照片订单<\/button>/.exec(template);
+  assert.ok(restoreBinding, 'history row restore entrypoint missing');
+  const id = 'photo-' + '8'.repeat(64), unsupportedId = 'photo-' + '9'.repeat(64);
+  const row = { purchaseId: id, title: '合成照片订单', sku: 'selected-age', priceVersion: 'photo-retail-cny.v3',
+    amountMinor: 590, currency: 'CNY', expectedCount: 1, paymentState: 'pending', createdAt: '2026-12-04T00:00:00.000Z' };
+  const detail = { ...row, schemaVersion: 'ltm.photo-purchase.v1', scopeSha256: 'b'.repeat(64),
+    state: 'awaiting_payment', readyCount: 0, items: [{ itemId: 'age-62', targetAge: 62, status: 'awaiting_payment' }] };
+  const calls = [];
+  const request = async (path, options) => {
+    assert.equal(options.method, 'GET'); calls.push(path);
+    if (path === '/v1/session') return { session: { authenticationState: 'server_verified', purpose: 'age_transformation',
+      actorId: 'fixture-consumer', roles: ['consumer'] } };
+    if (path === '/v1/photo-purchases') return { data: { items: [row, { ...row, purchaseId: unsupportedId,
+      sku: 'lifespan-21', amountMinor: 4990, expectedCount: 21 }], nextCursor: null } };
+    assert.equal(path, '/v1/photo-purchases/' + id); return { data: detail };
+  };
+  const generation = {};
+  runInNewContext(readFileSync(join(dir, 'services/real-photo-generation.js'), 'utf8'), { exports: generation });
+  for (let boot = 0; boot < 2; boot++) {
+    let component, mount, hidden;
+    const props = { active: true };
+    const vendor = { defineComponent: c => c, _export_sfc: c => c, ref: value => ({ value }),
+      watch: (_, fn) => { hidden = fn; }, onBeforeUnmount() {}, onMounted: fn => { mount = fn; },
+      e: (...objects) => Object.assign({}, ...objects), o: fn => fn, t: value => value, unref: value => value,
+      f: (items, render) => items.map(render) };
+    const ports = { '../common/vendor.js': vendor, '../services/api.js': { photoRequestForCurrentSession: () => request },
+      '../services/real-photo-upload.js': {}, '../services/real-photo-generation.js': generation,
+      '../utils/xhs-platform.js': {}, '../services/real-photo-export.js': { reconcileXhsPhotoExports() {} },
+      '../sdk/index.js': {} };
+    runInNewContext(readFileSync(join(dir, 'components/LivePhotoStudio.js'), 'utf8'), {
+      xhs: { createComponent(value) { component = value; } },
+      require(path) { assert.ok(ports[path], path); return ports[path]; },
+    });
+    const render = component.setup(props); mount();
+    await render()[button('查询我的照片订单')]();
+    const rows = Object.values(render()).find(Array.isArray);
+    assert.equal(rows.length, 2);
+    const selected = rows.find(row => Object.values(row).includes(id));
+    assert.equal(typeof selected[restoreBinding[1]], 'function');
+    await selected[restoreBinding[1]]();
+    assert.ok(Object.values(render()).includes(id));
+    await render()[button('开始新照片')]();
+    assert.ok(!Object.values(render()).includes(id));
+    props.active = false; hidden(false);
+    assert.ok(!Object.values(render()).some(value => Array.isArray(value) && value.length));
+  }
+  assert.equal(calls.filter(path => path === '/v1/photo-purchases/' + id).length, 2);
+  assert.ok(!calls.some(path => /fulfill|confirm|checkout/.test(path)));
+}
 
 async function verifyExperienceReadiness(options, origin, t) {
   let ready = false;
@@ -272,6 +406,30 @@ async function verifyCompiledIdentityRequest(dir, identityOrigin) {
   assert.equal(requests[0].url, identityOrigin + "/v1/mini-program/sessions");
   assert.equal(requests[0].header.Authorization, undefined);
   assert.equal(requests[0].data.js_code, "one-use-fixture-code");
+  const photoRequest = api.photoRequestForCurrentSession();
+  const path = '/v1/timelines/photo-' + '1'.repeat(64) + '%3Aage/nodes/62/image';
+  await photoRequest(path, { method: 'GET', responseType: 'arraybuffer' });
+  assert.equal(requests[1].responseType, 'arraybuffer');
+  assert.equal(requests[1].dataType, '其他');
+  assert.equal(requests[1].method, 'GET');
+  assert.equal(requests[1].header.Authorization, 'Bearer previous-business-access-token');
+  assert.equal(requests[1].header['X-Purpose'], 'age_transformation');
+  const privacyRequest = api.privacyRequestForCurrentSession();
+  await privacyRequest('/v1/queries', { body: { query: 'rights-request.list', input: { limit: 50 } },
+    headers: { 'X-Purpose': 'commerce' } });
+  assert.equal(requests.at(-1).header['X-Purpose'], 'privacy_rights');
+  assert.equal(requests.at(-1).header.Authorization, 'Bearer previous-business-access-token');
+  vendor.index.request = options => requests.push(options);
+  const pending = photoRequest(path, { method: 'GET', responseType: 'arraybuffer' });
+  api.setAccessToken('new-account-token');
+  requests.at(-1).success({ statusCode: 200, data: new ArrayBuffer(4) });
+  await assert.rejects(pending, { message: 'MINI_PROGRAM_SESSION_CHANGED' });
+  const count = requests.length;
+  await assert.rejects(photoRequest(path, { method: 'GET', responseType: 'arraybuffer' }),
+    { message: 'MINI_PROGRAM_SESSION_CHANGED' });
+  assert.equal(requests.length, count);
+  await assert.rejects(privacyRequest('/v1/queries', { body: {} }), { message: 'MINI_PROGRAM_SESSION_CHANGED' });
+  assert.equal(requests.length, count);
 }
 
 async function verifyCompiledOrderPage(dir, t) {
@@ -293,18 +451,26 @@ async function verifyCompiledOrderPage(dir, t) {
     e: (...objects) => Object.assign({}, ...objects),
     o: handler => handler,
     t: value => value,
+    f: (items, handler) => items.map(handler),
     index: { login: ({ success }) => success({ code: "native-fixture-code" }) },
   };
   const orderId = "order_review_1";
   let token;
   let state = "awaiting-payment";
   let queries = 0;
+  const sessionApi = {}, sessionSdk = {};
+  runInNewContext(readFileSync(join(dir, "sdk/index.js"), "utf8"), { exports: sessionSdk });
+  runInNewContext(readFileSync(join(dir, "services/api.js"), "utf8"), {
+    exports: sessionApi, require: path => path.includes("vendor") ? vendor : sessionSdk,
+  });
   const api = {
     IS_SANDBOX_MODE: false,
     getCurrentPlatformChannel: () => "mp-xhs",
     getLatestShareId: () => "",
     getTrackedShare: () => null,
-    setAccessToken: value => { token = value; },
+    purgeEphemeralMediaCache() {},
+    captureSessionContinuity: sessionApi.captureSessionContinuity,
+    setAccessToken: value => { token = value; sessionApi.setAccessToken(value); },
     apiClient: {
       async exchangeMiniProgramSession(body) {
         assert.deepEqual({ ...body }, { platform: "mp-xhs", js_code: "native-fixture-code" });

@@ -14,6 +14,7 @@ import shlex
 import shutil
 import stat
 import subprocess
+import sys
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -368,6 +369,26 @@ def resolve_executable(argv: list[str], checkout: Path) -> dict[str, Any]:
     if located is None:
         raise TrustError(f"Allowlisted acceptance executable is unavailable: {executable}")
     resolved = Path(located).resolve()
+    if sys.platform == "darwin" and executable == "python3" and resolved == Path("/usr/bin/python3"):
+        # The Apple launcher resolves Xcode on each invocation. Pin the actual
+        # interpreter before starting the acceptance command's timeout.
+        try:
+            discovery = subprocess.run(
+                ["/usr/bin/xcrun", "--find", "python3"],
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                text=True, timeout=10, check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise TrustError("Unable to resolve the Xcode Python interpreter") from exc
+        selected = discovery.stdout.strip()
+        if discovery.returncode != 0 or not selected or "\x00" in selected or "\n" in selected:
+            raise TrustError("Unable to resolve the Xcode Python interpreter")
+        interpreter = Path(selected)
+        if not interpreter.is_absolute():
+            raise TrustError("Xcode Python interpreter path must be absolute")
+        resolved = interpreter.resolve()
+        if resolved == Path("/usr/bin/python3") or not os.access(resolved, os.X_OK):
+            raise TrustError("Xcode Python interpreter is not an executable binary")
     if not resolved.is_file():
         raise TrustError(f"Acceptance executable is not a regular file: {resolved}")
     return {

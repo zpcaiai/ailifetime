@@ -1,4 +1,4 @@
-import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { closeSync, constants, existsSync, fstatSync, lstatSync, openSync, opendirSync, readSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -105,13 +105,90 @@ function validateXhsReleaseArtifact(dir, project, options) {
   return { appId, apiOrigin, apiSha256 };
 }
 
+function experienceArtifactSnapshot(root) {
+  try {
+    if (!Number.isInteger(constants.O_NOFOLLOW) || !Number.isInteger(constants.O_NONBLOCK)) {
+      throw new Error("Artifact descriptor flags unavailable");
+    }
+    const same = (left, right) => ["dev", "ino", "mode", "size", "mtimeNs", "ctimeNs"].every(key => left[key] === right[key]);
+    const rootState = lstatSync(root, { bigint: true });
+    if (!rootState.isDirectory() || rootState.isSymbolicLink()) throw new Error("Unsafe artifact root");
+    const hash = createHash("sha256");
+    const stack = [{ path: root, name: "", depth: 0 }];
+    const directories = [{ path: root, state: rootState }];
+    let totalBytes = 0;
+    let entries = 0;
+    while (stack.length) {
+      const current = stack.pop();
+      if (current.depth > 32) throw new Error("Artifact depth exceeded");
+      const children = [];
+      const directory = opendirSync(current.path, { encoding: "buffer" });
+      try {
+        for (let child = directory.readSync(); child; child = directory.readSync()) {
+          if (++entries > 4096) throw new Error("Artifact entry limit exceeded");
+          const name = child.name.toString("utf8");
+          if (!Buffer.from(name, "utf8").equals(child.name)) throw new Error("Artifact filename is not UTF-8");
+          children.push(name);
+        }
+      } finally {
+        directory.closeSync();
+      }
+      children.sort();
+      for (const child of children) {
+        const path = join(current.path, child);
+        const name = current.name ? `${current.name}/${child}` : child;
+        const state = lstatSync(path, { bigint: true });
+        if (state.isSymbolicLink() || (!state.isFile() && !state.isDirectory())) throw new Error("Unsafe artifact entry");
+        const encoded = Buffer.from(name, "utf8");
+        hash.update(state.isDirectory() ? "D" : "F").update(`${encoded.length}:`).update(encoded);
+        if (state.isDirectory()) {
+          directories.push({ path, state });
+          stack.push({ path, name, depth: current.depth + 1 });
+          continue;
+        }
+        if (state.size > BigInt(MAX_MAIN_PACKAGE_BYTES - totalBytes)) throw new Error("Artifact byte limit exceeded");
+        const descriptor = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+        try {
+          const before = fstatSync(descriptor, { bigint: true });
+          if (!before.isFile() || !same(state, before)) throw new Error("Artifact entry replaced");
+          const bytes = Buffer.alloc(Number(before.size) + 1);
+          let offset = 0;
+          while (offset < bytes.length) {
+            const count = readSync(descriptor, bytes, offset, bytes.length - offset, offset);
+            if (count === 0) break;
+            offset += count;
+          }
+          const after = fstatSync(descriptor, { bigint: true });
+          if (BigInt(offset) !== before.size || !same(before, after) || !same(after, lstatSync(path, { bigint: true }))) {
+            throw new Error("Artifact bytes changed during read");
+          }
+          totalBytes += offset;
+          hash.update(`${offset}:`).update(bytes.subarray(0, offset));
+        } finally {
+          closeSync(descriptor);
+        }
+      }
+    }
+    for (const directory of directories) {
+      if (!same(directory.state, lstatSync(directory.path, { bigint: true }))) throw new Error("Artifact directory changed");
+    }
+    return hash.digest("hex");
+  } catch {
+    fail("EXPERIENCE_ARTIFACT_UNSAFE", "the compiled artifact must be a stable bounded regular-file tree");
+  }
+}
+
 export async function preflightXhsExperience(options = {}, fetcher = globalThis.fetch) {
   const dir = join(options.xhsRoot ?? XHS_MINI_ROOT, "dist/build/mp-xhs");
   const projectPath = join(dir, "project.config.json");
+  const artifactSha256 = experienceArtifactSnapshot(dir);
   const candidate = validateXhsReleaseArtifact(dir, readJson(projectPath), options);
+  if (experienceArtifactSnapshot(dir) !== artifactSha256) {
+    fail("EXPERIENCE_ARTIFACT_CHANGED", "the compiled artifact changed during configuration validation");
+  }
   const readiness = await probeApiReadiness(candidate.apiOrigin, fetcher);
   const checked = validateXhsReleaseArtifact(dir, readJson(projectPath), options);
-  if (checked.apiSha256 !== candidate.apiSha256) {
+  if (checked.apiSha256 !== candidate.apiSha256 || experienceArtifactSnapshot(dir) !== artifactSha256) {
     fail("EXPERIENCE_ARTIFACT_CHANGED", "the compiled API binding changed during the readiness check");
   }
   return Object.freeze({
@@ -119,6 +196,7 @@ export async function preflightXhsExperience(options = {}, fetcher = globalThis.
     platformRelease: "NOT_CERTIFIED",
     appId: candidate.appId,
     apiSha256: candidate.apiSha256,
+    artifactSha256,
     readiness,
   });
 }

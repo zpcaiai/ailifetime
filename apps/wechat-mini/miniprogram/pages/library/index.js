@@ -248,15 +248,21 @@ Page({
     if (this.data.nativeAlbumTest) return;
     const node = this.data.selectedNode;
     if (this.data.timelineBusy || !node || !node.canRetry) return;
-    const epoch = this.timelineEpoch;
+    const epoch = this.timelineEpoch, loadEpoch = this.loadEpoch, actor = session.get();
+    const commandId = this.data.activeCommandId, targetAge = node.targetAge, attempt = node.attempts + 1;
+    const current = () => this.shareCurrent(loadEpoch, actor) && epoch === this.timelineEpoch &&
+      this.data.activeCommandId === commandId && this.data.selectedNode === node && node.targetAge === targetAge && node.attempts + 1 === attempt;
     this.setData({ timelineBusy: true, timelineMessage: "" });
     try {
-      await api.requestForPurpose(`/v1/timelines/${encodeURIComponent(this.data.activeCommandId)}/retry`, "age_transformation", {
-        data: { targetAge: node.targetAge, attempt: node.attempts + 1 }, headers: { "Idempotency-Key": api.idempotencyKey("timeline-retry") },
+      const key = await api.idempotencyKey("timeline-retry", { native: true });
+      if (!current()) return;
+      await api.requestForPurpose(`/v1/timelines/${encodeURIComponent(commandId)}/retry`, "age_transformation", {
+        data: { targetAge, attempt }, headers: { "Idempotency-Key": key },
       });
-      if (epoch !== this.timelineEpoch) return;
+      if (!current()) return;
       this.setData({ timelineBusy: false }); await this.refreshTimeline();
-    } catch (error) { if (epoch === this.timelineEpoch) this.setData({ timelineBusy: false, timelineMessage: timelineError(error) }); }
+    } catch (error) { if (current()) this.setData({ timelineMessage: timelineError(error) }); }
+    finally { if (epoch === this.timelineEpoch) this.setData({timelineBusy: false}); }
   },
   async prepareShare(event) {
     if (this.data.nativeAlbumTest) { this.setData({ error: "测试图片仅用于相册保存验证。" }); return; }
@@ -278,8 +284,10 @@ Page({
       delete this.shareGrants[workId];
       await this.ensureExplicitSharingConsent(workId, item.participantIds, epoch, actor);
       if (!this.shareCurrent(epoch, actor)) return;
+      const key = await api.idempotencyKey("share", { native: true });
+      if (!this.shareCurrent(epoch, actor) || this.data.items.find(candidate => candidate.id === workId) !== item) return;
+      policy.requireCapabilities(["B10"], session.requireSession().roles);
       const expiresAt = new Date(Date.now() + 15 * 60_000).toISOString();
-      const key = api.idempotencyKey("share");
       const result = await api.requestForPurpose("/v1/capabilities/B10", "sharing", {
         data: { workId, participantIds: item.participantIds, format: "single_image", visibility: "link", expiresAt, aiLabel: true, provenanceId: item.provenanceId, revocable: true, containsMinor: false },
         headers: { "Idempotency-Key": key },
@@ -308,7 +316,7 @@ Page({
   },
   shareCurrent(epoch, actor) {
     const current = session.get();
-    return epoch === this.loadEpoch && actor && current && actor.actorId === current.actorId && actor.tenantId === current.tenantId && actor.accessToken === current.accessToken;
+    return epoch === this.loadEpoch && actor && current === actor && actor.actorId === current.actorId && actor.tenantId === current.tenantId && actor.accessToken === current.accessToken;
   },
   async ensureExplicitSharingConsent(workId, participantIds, epoch = this.loadEpoch, actor = session.get()) {
     const activeSession = session.requireSession();
@@ -329,7 +337,8 @@ Page({
     }));
     if (!this.shareCurrent(epoch, actor)) throw new Error("SHARE_REQUEST_CANCELLED");
     if (!confirmation || confirmation.confirm !== true) throw new Error("SHARING_CONSENT_NOT_CONFIRMED");
-    const consentId = api.idempotencyKey("sharing-consent");
+    const consentId = await api.idempotencyKey("sharing-consent", { native: true });
+    if (!this.shareCurrent(epoch, actor)) throw new Error("SHARE_REQUEST_CANCELLED");
     await api.requestForPurpose("/v1/commands", "sharing", {
       data: {
         command: "consent.grant",
@@ -408,6 +417,8 @@ Page({
   },
   async revoke(event) {
     const workId = event.currentTarget.dataset.id;
+    if (!validReference(workId) || this.shareSubmitting.has(workId)) return;
+    const submitting = this.shareSubmitting; submitting.add(workId);
     const epoch = this.loadEpoch, actor = session.get();
     try {
       const grants = grantsForWork(this.shareGrants, workId);
@@ -418,9 +429,11 @@ Page({
       this.setShareReady(workId, false);
       for (const grant of grants) {
         if (!this.shareCurrent(epoch, actor)) return;
+        const key = await api.idempotencyKey("share-revoke", { native: true });
+        if (!this.shareCurrent(epoch, actor)) return;
         await api.requestForPurpose("/v1/commands", "sharing", {
           data: { command: "share-grant.revoke", input: { exportCommandId: grant.commandId, reason: "user_requested" } },
-          headers: { "Idempotency-Key": api.idempotencyKey("share-revoke") },
+          headers: { "Idempotency-Key": key },
         });
         this.stopSharePolling(grant.commandId);
       }
@@ -428,6 +441,7 @@ Page({
       this.setData({ error: "撤销请求已提交；等待服务商签名确认" });
       await Promise.all(grants.map((grant) => this.refreshShareRevocation(workId, grant.commandId)));
     } catch (error) { if (this.shareCurrent(epoch, actor)) this.setData({ error: error instanceof Error ? error.message : "SHARE_REVOKE_FAILED" }); }
+    finally { submitting.delete(workId); }
   },
   async refreshShareRevocation(workId, exportCommandId) {
     const epoch = this.loadEpoch, actor = session.get();

@@ -20,7 +20,7 @@ TRUSTED_EXECUTION_PATH = Path(__file__).resolve().parents[2] / "certifying-life-
 if str(TRUSTED_EXECUTION_PATH) not in sys.path:
     sys.path.insert(0, str(TRUSTED_EXECUTION_PATH))
 
-from trusted_execution import (  # noqa: E402
+from trusted_execution import (
     BUNDLE_SCHEMA,
     ENVIRONMENT_POLICY,
     RECEIPT_SCHEMA,
@@ -321,7 +321,7 @@ def execute_argv(
     cwd: Path,
     environment: dict[str, str],
     timeout_seconds: int,
-) -> tuple[int, bytes, bytes, bool]:
+) -> tuple[int, bytes, bytes, bool, int]:
     process = subprocess.Popen(
         argv,
         cwd=cwd,
@@ -333,13 +333,13 @@ def execute_argv(
     )
     try:
         stdout, stderr = process.communicate(timeout=timeout_seconds)
-        return process.returncode, stdout, stderr, False
+        return process.returncode, stdout, stderr, False, process.pid
     except subprocess.TimeoutExpired as exc:
         if process.poll() is None:
             with contextlib.suppress(ProcessLookupError):
                 os.killpg(process.pid, signal.SIGKILL)
         stdout, stderr = process.communicate()
-        return 124, stdout if stdout is not None else (exc.stdout or b""), stderr if stderr is not None else (exc.stderr or b""), True
+        return 124, stdout if stdout is not None else (exc.stdout or b""), stderr if stderr is not None else (exc.stderr or b""), True, process.pid
 
 
 def run_acceptance_gates(repo: Path, record: dict, batch_id: str) -> dict[str, Any]:
@@ -391,11 +391,12 @@ def run_acceptance_gates(repo: Path, record: dict, batch_id: str) -> dict[str, A
             )
             environment_sha256 = sha256_bytes(canonical_json_bytes(environment))
             timeout_seconds = int(record.get("acceptance_timeout_seconds", 900))
-            for index, (spec, executable) in enumerate(zip(specs, executable_records, strict=True)):
+            for index, spec in enumerate(specs):
+                executable = executable_records[index]
                 argv = list(spec["argv"])
                 actual_argv = [str(executable["resolved_path"]), *argv[1:]]
                 command_started = datetime.now(timezone.utc)
-                exit_code, stdout, stderr, timed_out = execute_argv(
+                exit_code, stdout, stderr, timed_out, child_pid = execute_argv(
                     actual_argv,
                     cwd=checkout,
                     environment=environment,
@@ -429,6 +430,7 @@ def run_acceptance_gates(repo: Path, record: dict, batch_id: str) -> dict[str, A
                     "duration_ms": max(0, int((command_completed - command_started).total_seconds() * 1000)),
                     "timeout_seconds": timeout_seconds,
                     "timed_out": timed_out,
+                    "child_pid": child_pid,
                     "exit_code": exit_code,
                     "status": "passed" if exit_code == 0 and not timed_out else "failed",
                     "stdout": {

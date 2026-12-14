@@ -3,7 +3,7 @@ import test from 'node:test';
 import {readFileSync} from 'node:fs';
 import {runInNewContext} from 'node:vm';
 function fixture(overrides={}) {
- let p,actor={actorId:'user',tenantId:'tenant'},payments=0;const navigation=[],calls=[];
+ let p,actor={actorId:'user',tenantId:'tenant',accessToken:'synthetic-owner-token'},payments=0;const navigation=[],calls=[];
  const quote={purchaseId:'photo-order',sku:'selected-age',title:'停在某一岁',amountMinor:590,paymentState:'pending',expectedCount:1,readyCount:0,commandId:null,state:'awaiting_payment'};
  const purchases={listPage:async()=>({items:[{...quote,amountText:'¥5.90'}],nextCursor:null}),get:async id=>{calls.push(id);return{...quote};},execute:async(value,options)=>{payments++;assert.equal(options.isCurrent(),true);return{...value,paymentState:'paid',commandId:'age-job',state:'processing'};},money:value=>`¥${(value/100).toFixed(2)}`,errorText:error=>error.message,...overrides};
  runInNewContext(readFileSync(new URL('../miniprogram/pages/commerce/index.js',import.meta.url),'utf8'),{Page:value=>p=value,require:name=>name.endsWith('/session')?{get:()=>actor}:purchases,wx:{navigateTo:value=>navigation.push(value.url)}});
@@ -44,4 +44,22 @@ test('more orders appends unique purchases, keeps recovery selection and ignores
  const calls=[];const f=fixture({listPage:async cursor=>{calls.push(cursor);return cursor?{items:[{purchaseId:'first'},{purchaseId:'second'}],nextCursor:null}:{items:[{purchaseId:'first'}],nextCursor:'first'};}});
  await f.p.refresh();f.p.showOrder(f.quote);await f.p.more();assert.deepEqual(Array.from(f.p.data.orders,i=>i.purchaseId),['first','second']);assert.equal(f.p.data.selected.purchaseId,f.quote.purchaseId);assert.equal(f.payments,0);assert.deepEqual(calls,[undefined,'first']);
  let release;const g=fixture({listPage:()=>new Promise(resolve=>release=resolve)});g.p.setData({nextCursor:'cursor'});const pending=g.p.more();g.p.onHide();release({items:[{purchaseId:'late'}],nextCursor:null});await pending;assert.equal(g.p.data.orders.length,0);
+});
+test('same-account token replacement clears a late order and ends loading without accepting old metadata',async()=>{
+ let release;const f=fixture({get:()=>new Promise(resolve=>release=resolve)});const pending=f.p.select({currentTarget:{dataset:{id:'photo-order'}}});
+ f.account({actorId:'user',tenantId:'tenant',accessToken:'synthetic-new-token'});release(f.quote);await pending;
+ assert.equal(f.p.data.selected,null);assert.equal(f.p.data.loading,false);assert.equal(f.p.data.orders.length,0);
+});
+test('every order action checks the original session before sending another request or using a retained selection',async()=>{
+ for(const action of ['refresh','more','select','resume','open']){
+  let requests=0;const f=fixture({listPage:async()=>{requests++;return{items:[],nextCursor:null};},get:async()=>{requests++;return f.quote;},execute:async()=>{requests++;return f.quote;}});
+  f.p.showOrder({...f.quote,commandId:'private-command'});f.p.setData({orders:[f.quote],nextCursor:'cursor'});
+  f.account({actorId:'user',tenantId:'tenant',accessToken:'synthetic-new-token'});
+  await f.p[action]({currentTarget:{dataset:{id:'photo-order'}}});assert.equal(requests,0,action);assert.equal(f.navigation.length,0);
+  assert.equal(f.p.data.selected,null);assert.equal(f.p.data.orders.length,0);assert.equal(f.p.data.busy,false);
+ }
+});
+test('order foreground load removes old private metadata before the new lookup settles',async()=>{
+ let release;const f=fixture({listPage:()=>new Promise(resolve=>release=resolve)});f.p.showOrder(f.quote);f.p.setData({orders:[f.quote]});
+ f.p.onShow();const selected=f.p.data.selected,count=f.p.data.orders.length;release({items:[],nextCursor:null});await new Promise(resolve=>setImmediate(resolve));assert.equal(selected,null);assert.equal(count,0);
 });

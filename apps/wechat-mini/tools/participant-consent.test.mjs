@@ -4,9 +4,14 @@ import { readFileSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
 function page(actorId, request) {
   let result; const decisions=[]; const nav=[];
-  runInNewContext(readFileSync(new URL('../miniprogram/pages/privacy/index.js',import.meta.url),'utf8'),{Page:p=>result=p,getApp:()=>({globalData:{privacyRequest:null}}),wx:{navigateBack:x=>nav.push(x),navigateTo:x=>nav.push(x),switchTab:x=>nav.push(x)},require:name=>{
+  const app={globalData:{privacyRequest:null}},sessionModule={exports:{}};
+  runInNewContext(readFileSync(new URL('../miniprogram/services/session.js',import.meta.url),'utf8'),{
+    module:sessionModule,getApp:()=>app,wx:{removeStorageSync(){}}});
+  if(actorId)sessionModule.exports.set({actorId,tenantId:'synthetic-tenant',accessToken:'synthetic-invitation-session-token',
+    expiresAt:new Date(Date.now()+3600000).toISOString(),roles:['consumer'],purpose:'age_transformation'});
+  runInNewContext(readFileSync(new URL('../miniprogram/pages/privacy/index.js',import.meta.url),'utf8'),{Page:p=>result=p,getApp:()=>app,wx:{navigateBack:x=>nav.push(x),navigateTo:x=>nav.push(x),switchTab:x=>nav.push(x)},require:name=>{
     if(name.endsWith('/privacy'))return{decide:x=>decisions.push(x)};
-    if(name.endsWith('/session'))return{get:()=>actorId?{actorId}:null};
+    if(name.endsWith('/session'))return sessionModule.exports;
     if(name.endsWith('/api'))return{idempotencyKey:()=> 'pair-consent-key',requestForPurpose:request};
     if(name.endsWith('/age-transformation'))return{version:'privacy-v1'};
     if(name.endsWith('/wardrobe'))return{version:'wardrobe-edit-consent-v1'};
