@@ -4,7 +4,7 @@ const session = require("./session");
 const activeCheckouts = new Set();
 const intentsByOrder = new Map();
 
-async function requestPayment(input, beforeNativePayment) {
+async function requestPayment(input, beforeNativePayment, checkOperation) {
   const expected = validateCheckoutInput(input);
   if (activeCheckouts.has(expected.checkoutId)) throw new Error("PAYMENT_ALREADY_IN_PROGRESS");
   activeCheckouts.add(expected.checkoutId);
@@ -13,7 +13,9 @@ async function requestPayment(input, beforeNativePayment) {
     const current = () => {
       const now = session.get();
       if (!now || now !== owner || now.actorId !== identity.actorId || now.tenantId !== identity.tenantId || now.accessToken !== identity.accessToken) throw new Error("PHOTO_ACCOUNT_CHANGED");
+      checkOperation?.();
     };
+    checkOperation?.();
     const key = await api.idempotencyKey("wechat-pay", { native: true });
     current();
     const response = await api.requestForPurpose("/v1/wechat/payments", "commerce", {
