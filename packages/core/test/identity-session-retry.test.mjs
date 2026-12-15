@@ -164,4 +164,36 @@ for (const backend of ["sqlite", "postgres"]) {
       assert.equal(migrated.data.title, id[0]);
     }
   });
+
+  test(`B06 ${backend} device logout reaches a session beyond the first page`, options, async (context) => {
+    const { runtime, authority, tenantId } = await identityFixture(context, backend);
+    const sessions = [];
+    for (let index = 0; index <= 200; index += 1) {
+      sessions.push(await authority.createAnonymousGuestSession({
+        tenantId, deviceId: `fixture-device-${index}`, idempotencyKey: `open-guest-${index}`,
+      }));
+    }
+    const firstPage = await runtime.listRecords({
+      tenantId, actorId: "system:fixture-inventory", identityKind: "service_account",
+      roles: ["service_account"], permissions: ["record:read"], purpose: "identity_security", requestId: "find-last-family",
+    }, { collection: "identity.session-families", limit: 200 });
+    assert.equal(firstPage.length, 200);
+    const firstPageIds = new Set(firstPage.map(({ id }) => id));
+    const target = sessions.find(({ familyId }) => !firstPageIds.has(familyId));
+    const unrelated = sessions.find(({ familyId }) => firstPageIds.has(familyId));
+    assert.ok(target && unrelated);
+
+    const revoked = await authority.revokeDevice({
+      tenantId, actorId: target.actorId, deviceId: target.deviceId, reason: "fixture device logout",
+      idempotencyKey: "l".repeat(200),
+    });
+    assert.deepEqual(revoked.revokedFamilyIds, [target.familyId]);
+    await assert.rejects(authority.verifyAccessToken({
+      tenantId, accessToken: target.accessToken, purpose: "age_transformation", requestId: "logged-out-device",
+    }), domainError("AUTH_UNAUTHENTICATED"));
+    const active = await authority.verifyAccessToken({
+      tenantId, accessToken: unrelated.accessToken, purpose: "age_transformation", requestId: "unrelated-device",
+    });
+    assert.equal(active.actorId, unrelated.actorId);
+  });
 }

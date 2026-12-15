@@ -846,28 +846,33 @@ export class IdentitySessionAuthority {
     const idempotencyKey = assertIdentifier(input.idempotencyKey, "idempotencyKey", 200);
     const reason = input.reason.trim().slice(0, 200) || "device_revoked";
     const system = this.#authorityActor(tenantId, "revoke-device");
-    const families = await this.runtime.listRecords<StoredSessionFamilyData>(system, {
-      collection: SESSION_FAMILIES_COLLECTION,
-      limit: 200,
-    });
     const revokedFamilyIds: string[] = [];
-    for (const envelope of families) {
-      if (envelope.data.actorId === actorId && envelope.data.deviceId === deviceId && envelope.data.status === "active") {
-        await this.runtime.updateRecord(system, {
-          collection: SESSION_FAMILIES_COLLECTION,
-          id: envelope.id,
-          expectedVersion: envelope.version,
-          data: {
-            ...envelope.data,
-            status: "revoked",
-            revokeReason: reason,
-          },
-          ownerActorId: actorId,
-          idempotencyKey: `device.revoke:${idempotencyKey}:${envelope.id}`,
-        });
-        revokedFamilyIds.push(envelope.id);
+    let cursor: string | undefined;
+    do {
+      const page: RecordScanPage<StoredSessionFamilyData> = await this.runtime.scanRecordPage(system, {
+        collection: SESSION_FAMILIES_COLLECTION,
+        limit: 200,
+        ...(cursor === undefined ? {} : { cursor }),
+      });
+      for (const envelope of page.records) {
+        if (envelope.data.actorId === actorId && envelope.data.deviceId === deviceId && envelope.data.status === "active") {
+          await this.runtime.updateRecord(system, {
+            collection: SESSION_FAMILIES_COLLECTION,
+            id: envelope.id,
+            expectedVersion: envelope.version,
+            data: {
+              ...envelope.data,
+              status: "revoked",
+              revokeReason: reason,
+            },
+            ownerActorId: actorId,
+            idempotencyKey: identityWriteKey("device.revoke", idempotencyKey, envelope.id),
+          });
+          revokedFamilyIds.push(envelope.id);
+        }
       }
-    }
+      cursor = page.nextCursor;
+    } while (cursor !== undefined);
     await this.runtime.appendAudit(system, {
       action: "identity.device.revoked",
       resourceType: PRINCIPALS_COLLECTION,
