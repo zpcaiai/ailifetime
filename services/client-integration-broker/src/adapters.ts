@@ -759,7 +759,7 @@ export class AwsS3MultipartObjectStore implements MultipartObjectStore {
         }), this.#requestOptions());
       } catch { throw dependency("S3 object inventory failed"); }
       for (const item of output.Contents ?? []) {
-        if (item.Key !== undefined) keys.push(objectKey(item.Key));
+        keys.push(inventoryObjectKey(item.Key, prefix));
         if (keys.length > maximum) throw dependency("S3 object inventory exceeded its fail-closed bound", false);
       }
       if (output.IsTruncated !== true) break;
@@ -814,12 +814,14 @@ export class AwsS3MultipartObjectStore implements MultipartObjectStore {
       observedEntries += (output.Versions?.length ?? 0) + (output.DeleteMarkers?.length ?? 0);
       if (observedEntries > maximum) throw dependency("S3 version inventory exceeded its fail-closed bound", false);
       for (const item of output.Versions ?? []) {
-        if (item.Key === undefined || (locator.objectKey !== undefined && item.Key !== locator.objectKey)) continue;
-        versions.push({ key: objectKey(item.Key), ...(item.VersionId === undefined ? {} : { versionId: bounded(item.VersionId, "S3 version ID", 1_024) }) });
+        const key = inventoryObjectKey(item.Key, prefix);
+        if (locator.objectKey !== undefined && key !== locator.objectKey) continue;
+        versions.push({ key, ...(item.VersionId === undefined ? {} : { versionId: bounded(item.VersionId, "S3 version ID", 1_024) }) });
       }
       for (const item of output.DeleteMarkers ?? []) {
-        if (item.Key === undefined || (locator.objectKey !== undefined && item.Key !== locator.objectKey)) continue;
-        markers.push({ key: objectKey(item.Key), ...(item.VersionId === undefined ? {} : { versionId: bounded(item.VersionId, "S3 version ID", 1_024) }) });
+        const key = inventoryObjectKey(item.Key, prefix);
+        if (locator.objectKey !== undefined && key !== locator.objectKey) continue;
+        markers.push({ key, ...(item.VersionId === undefined ? {} : { versionId: bounded(item.VersionId, "S3 version ID", 1_024) }) });
       }
       keyMarker = output.IsTruncated === true ? output.NextKeyMarker : undefined;
       versionIdMarker = output.IsTruncated === true ? output.NextVersionIdMarker : undefined;
@@ -1047,6 +1049,13 @@ function objectKey(value: string): string {
     throw validation("S3 object key is invalid");
   }
   return value;
+}
+
+function inventoryObjectKey(value: string | undefined, prefix: string): string {
+  if (value === undefined || !value.startsWith(prefix)) {
+    throw dependency("S3 inventory response is outside the requested prefix", false);
+  }
+  return objectKey(value);
 }
 
 function objectPrefix(value: string): string {

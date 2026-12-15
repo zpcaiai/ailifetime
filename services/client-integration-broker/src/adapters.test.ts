@@ -401,6 +401,63 @@ test("B05 S3 current object inventory rejects excess empty pages with the real S
   assert.deepEqual(requests.map((url) => url.searchParams.get("continuation-token")), [null, "empty-page-1", "empty-page-2"]);
 });
 
+test("B05 S3 deletion rejects out-of-prefix version and marker inventory with the real SDK", async (context) => {
+  const prefix = "media/v1/fixture/";
+  for (const entryType of ["Version", "DeleteMarker"]) {
+    await context.test(entryType, async (caseContext) => {
+      const versions = `<ListVersionsResult><IsTruncated>false</IsTruncated><${entryType}><Key>media/v1/other-fixture/draft.jpeg</Key><VersionId>fixture-v1</VersionId></${entryType}></ListVersionsResult>`;
+      const { store, requests } = await s3InventoryServer(caseContext, (url) => {
+        if (url.searchParams.has("versions")) return versions;
+        if (url.searchParams.has("list-type")) return currentInventory([]);
+        return undefined;
+      });
+      await assert.rejects(store.deleteVerified({ prefix, maximumObjects: 4 }), {
+        code: "DEPENDENCY_UNAVAILABLE",
+        message: "S3 inventory response is outside the requested prefix",
+      });
+      assert.equal(requests.length, 1);
+      assert.equal(requests[0]?.searchParams.has("versions"), true);
+    });
+  }
+});
+
+test("B05 S3 absence verification rejects current inventory entries without keys or outside the prefix", async (context) => {
+  for (const [label, current] of [
+    ["missing key", "<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Size>5</Size></Contents></ListBucketResult>"],
+    ["outside prefix", currentInventory(["media/v1/other-fixture/draft.jpeg"])],
+  ] as const) {
+    await context.test(label, async (caseContext) => {
+      const { store, requests } = await s3InventoryServer(caseContext, (url) => {
+        if (url.searchParams.has("versions")) return "<ListVersionsResult><IsTruncated>false</IsTruncated></ListVersionsResult>";
+        if (url.searchParams.has("list-type")) return current;
+        return undefined;
+      });
+      await assert.rejects(store.verifyAbsent({ objectKey: "media/v1/fixture/draft.jpeg", maximumObjects: 4 }), {
+        code: "DEPENDENCY_UNAVAILABLE",
+        message: "S3 inventory response is outside the requested prefix",
+      });
+      assert.equal(requests.length, 2);
+      assert.equal(requests[1]?.searchParams.get("list-type"), "2");
+    });
+  }
+});
+
+test("B05 S3 exact-object absence ignores in-prefix siblings with the real SDK", async (context) => {
+  const key = "media/v1/fixture/draft.jpeg";
+  const sibling = `${key}.preview`;
+  const { store, requests } = await s3InventoryServer(context, (url) => {
+    if (url.searchParams.has("versions")) {
+      return `<ListVersionsResult><IsTruncated>false</IsTruncated><Version><Key>${sibling}</Key><VersionId>fixture-v1</VersionId></Version></ListVersionsResult>`;
+    }
+    if (url.searchParams.has("list-type")) return currentInventory([sibling]);
+    return undefined;
+  });
+  const result = await store.verifyAbsent({ objectKey: key, maximumObjects: 4 });
+  assert.equal(result.absent, true);
+  assert.equal(result.objectCount, 0);
+  assert.deepEqual(requests.map((url) => url.searchParams.get("prefix")), [key, key]);
+});
+
 test("AWS verified deletion removes every exact version and delete marker only after Object Lock checks", async () => {
   class VersionedS3 {
     readonly commands: Array<{ readonly name: string; readonly input: Record<string, unknown> }> = [];
