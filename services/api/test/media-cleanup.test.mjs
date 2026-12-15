@@ -9,12 +9,12 @@ import {PostgresGeneratedMedia} from '../dist/generated-media.js';
 import {drainExpiredMedia} from '../dist/media-cleanup.js';
 import {syntheticPng} from './timeline-fixtures.mjs';
 
-test('real SQL cleanup drains21 photos, preserves failed deletion for retry and honors object/time budgets',async()=>{
+test('real SQL cleanup drains21 photos, preserves failed deletion for retry and honors object/time budgets',async t=>{
  assert.ok(process.env.LTM_PHOTO_TEST_POSTGRES_URL,'disposable PostgreSQL required');
  const pool=new Pool({connectionString:process.env.LTM_PHOTO_TEST_POSTGRES_URL,max:3}),directory=await mkdtemp(join(tmpdir(),'cleanup-drain-'));
  const owner={tenantId:'cleanup-'+randomUUID(),actorId:'owner'},path=key=>join(directory,key.replaceAll('/','_'));
- let fail=false,delay=0;
- const objects={put:(key,bytes)=>writeFile(path(key),bytes,{flag:'wx'}),get:key=>readFile(path(key)),exists:async key=>{try{await access(path(key));return true;}catch(e){if(e.code==='ENOENT')return false;throw e;}},remove:async key=>{if(fail)throw Error('object boundary unavailable');if(delay)await new Promise(r=>setTimeout(r,delay));await rm(path(key),{force:true});}};
+ let fail=false,delay=0,afterRemove;
+ const objects={put:(key,bytes)=>writeFile(path(key),bytes,{flag:'wx'}),get:key=>readFile(path(key)),exists:async key=>{try{await access(path(key));return true;}catch(e){if(e.code==='ENOENT')return false;throw e;}},remove:async key=>{if(fail)throw Error('object boundary unavailable');if(delay)await new Promise(r=>setTimeout(r,delay));await rm(path(key),{force:true});await afterRemove?.();}};
  const media=new PostgresGeneratedMedia(pool,objects),lock=await pool.connect();
  await lock.query("SELECT pg_advisory_lock(hashtextextended('ltm-photo-test:retention',0))");
  try{
@@ -38,6 +38,51 @@ test('real SQL cleanup drains21 photos, preserves failed deletion for retry and 
   delay=20;assert.deepEqual(await drainExpiredMedia(media,{timeBudgetMs:1}),{claimed:1,deleted:1,retrying:0,stopped:'time_budget'});delay=0;
   assert.deepEqual(await drainExpiredMedia(media),{claimed:1,deleted:1,retrying:0,stopped:'empty'});
   for(const limits of [{maximumObjects:0},{maximumObjects:1001},{timeBudgetMs:0},{timeBudgetMs:150001}])await assert.rejects(drainExpiredMedia(media,limits),{code:'VALIDATION_FAILED'});
+
+  const readLease=async id=>(await pool.query(
+   'SELECT object_key,state,attempts,fence,deleted_at FROM photo_service.media WHERE tenant_id=$1 AND actor_id=$2 AND asset_id=$3',
+   [owner.tenantId,owner.actorId,id])).rows[0];
+  const expireLease=async id=>{
+   const result=await pool.query(
+    "UPDATE photo_service.media SET lease_until=clock_timestamp()-interval '1 second' WHERE tenant_id=$1 AND actor_id=$2 AND asset_id=$3 AND state='deleting' RETURNING fence",
+    [owner.tenantId,owner.actorId,id]);
+   assert.equal(result.rowCount,1);
+   return result.rows[0].fence;
+  };
+  await t.test('counts a deletion whose confirmation lease expired as retrying',async()=>{
+   const id='expired-fence-0';
+   await create(1,'expired-fence-');
+   afterRemove=async()=>{afterRemove=undefined;await expireLease(id);};
+   const stale=await media.cleanup(1);
+   const pending=await readLease(id);
+   assert.equal(pending.state,'deleting');
+   assert.equal(pending.deleted_at,null);
+   assert.equal(await objects.exists(pending.object_key),false);
+   assert.deepEqual(await media.cleanup(1),{claimed:1,deleted:1,retrying:0});
+   const done=await readLease(id);
+   assert.equal(done.state,'deleted');
+   assert.equal(done.attempts,2);
+   assert.notEqual(done.fence,pending.fence);
+   assert.deepEqual(stale,{claimed:1,deleted:0,retrying:1});
+  });
+  await t.test('preserves the newer worker confirmation when a stale attempt returns',async()=>{
+   const id='reclaimed-fence-0';
+   await create(1,'reclaimed-fence-');
+   let staleFence;
+   afterRemove=async()=>{
+    afterRemove=undefined;
+    staleFence=await expireLease(id);
+    assert.deepEqual(await new PostgresGeneratedMedia(pool,objects).cleanup(1),{claimed:1,deleted:1,retrying:0});
+   };
+   const stale=await media.cleanup(1);
+   const done=await readLease(id);
+   assert.equal(done.state,'deleted');
+   assert.equal(done.attempts,2);
+   assert.ok(done.deleted_at);
+   assert.notEqual(done.fence,staleFence);
+   assert.equal(await objects.exists(done.object_key),false);
+   assert.deepEqual(stale,{claimed:1,deleted:0,retrying:1});
+  });
  }finally{
   await pool.query('DELETE FROM photo_service.media WHERE tenant_id=$1',[owner.tenantId]);await lock.query("SELECT pg_advisory_unlock(hashtextextended('ltm-photo-test:retention',0))");lock.release();await pool.end();await rm(directory,{recursive:true,force:true});
  }
