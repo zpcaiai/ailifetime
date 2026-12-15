@@ -263,18 +263,14 @@ export class RedisBrokerStore implements IdempotencyStore, UploadStateStore, Med
   }
 
   async getAsset(mediaReference: string): Promise<MediaAssetRecord | undefined> {
+    let key: string;
     let value: string | null;
-    try { value = await this.client.get(this.#assetKey(identifier(mediaReference, "mediaReference"))); }
-    catch { throw dependency("Redis media asset registry is unavailable"); }
-    if (value === null) return undefined;
     try {
-      const asset = JSON.parse(value) as MediaAssetRecord;
-      validateMediaAssetRecord(asset);
-      return asset;
-    } catch (error) {
-      if (error instanceof BrokerError && error.code === "DEPENDENCY_UNAVAILABLE") throw error;
-      throw dependency("stored media asset is invalid", false);
+      key = this.#assetKey(identifier(mediaReference, "mediaReference"));
+      value = await this.client.get(key);
     }
+    catch { throw dependency("Redis media asset registry is unavailable"); }
+    return value === null ? undefined : this.#storedAsset(value, key);
   }
 
   async listAssets(input: { readonly cursor?: string; readonly limit: number }): Promise<{
@@ -284,22 +280,22 @@ export class RedisBrokerStore implements IdempotencyStore, UploadStateStore, Med
     const limit = safeInteger(input.limit, "asset inventory limit", 1, 1_000);
     const cursor = input.cursor ?? "0";
     if (!/^\d{1,32}$/.test(cursor)) throw validation("asset inventory cursor is invalid");
+    const keyPrefix = this.#assetKeyPrefix();
     let result: { readonly cursor: string; readonly keys: readonly string[] };
     try {
-      result = await this.client.scan(cursor, { MATCH: `${this.#prefix}:asset:*`, COUNT: limit });
+      result = await this.client.scan(cursor, { MATCH: `${keyPrefix}*`, COUNT: limit });
     } catch { throw dependency("Redis media asset inventory is unavailable"); }
     if (!/^\d{1,32}$/.test(result.cursor) || result.keys.length > limit) throw dependency("Redis media asset inventory response is invalid", false);
     const assets: MediaAssetRecord[] = [];
     for (const key of result.keys) {
+      if (typeof key !== "string" || !key.startsWith(keyPrefix) || !/^[a-f0-9]{64}$/.test(key.slice(keyPrefix.length))) {
+        throw dependency("Redis media asset inventory key is invalid", false);
+      }
       let raw: string | null;
       try { raw = await this.client.get(key); }
       catch { throw dependency("Redis media asset inventory is unavailable"); }
       if (raw === null) continue;
-      let asset: MediaAssetRecord;
-      try { asset = JSON.parse(raw) as MediaAssetRecord; }
-      catch { throw dependency("stored media asset is invalid", false); }
-      validateMediaAssetRecord(asset);
-      assets.push(asset);
+      assets.push(this.#storedAsset(raw, key));
     }
     return { assets, ...(result.cursor === "0" ? {} : { cursor: result.cursor }) };
   }
@@ -374,8 +370,20 @@ export class RedisBrokerStore implements IdempotencyStore, UploadStateStore, Med
     } catch { throw dependency("stored idempotency state is invalid", false); }
   }
 
+  #storedAsset(raw: string, key: string): MediaAssetRecord {
+    let asset: MediaAssetRecord;
+    try { asset = JSON.parse(raw) as MediaAssetRecord; }
+    catch { throw dependency("stored media asset is invalid", false); }
+    validateMediaAssetRecord(asset);
+    if (this.#assetKey(asset.mediaReference) !== key) {
+      throw dependency("stored media asset key binding is invalid", false);
+    }
+    return asset;
+  }
+
   #uploadKey(uploadId: string): string { return `${this.#prefix}:upload:${sha256(uploadId)}`; }
-  #assetKey(mediaReference: string): string { return `${this.#prefix}:asset:${sha256(mediaReference)}`; }
+  #assetKeyPrefix(): string { return `${this.#prefix}:asset:`; }
+  #assetKey(mediaReference: string): string { return `${this.#assetKeyPrefix()}${sha256(mediaReference)}`; }
 }
 
 export class OfficialWechatCodeExchange implements WechatCodeExchangePort {

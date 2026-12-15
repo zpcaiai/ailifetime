@@ -202,14 +202,11 @@ test("Redis upload work fails closed if its owner-token lease disappears", async
   );
 });
 
-test("Redis media asset registry is non-expiring and preserves a durable deletion tombstone", async () => {
-  const redis = new FakeRedis();
-  const prefix = "ltm:test:durable-assets";
-  const store = new RedisBrokerStore(redis as never, prefix);
+function availableMediaAsset(): MediaAssetRecord {
   const sourceSha256 = sha256("source");
   const canonicalSha256 = sha256("canonical");
   const now = "2026-08-24T08:00:00.000Z";
-  const asset: MediaAssetRecord = {
+  return {
     schemaVersion: "ltm.media-asset.v1",
     mediaReference: "media-durable-1",
     uploadId: "upload-durable-1",
@@ -244,6 +241,13 @@ test("Redis media asset registry is non-expiring and preserves a durable deletio
     createdAt: now,
     updatedAt: now,
   };
+}
+
+test("Redis media asset registry is non-expiring and preserves a durable deletion tombstone", async () => {
+  const redis = new FakeRedis();
+  const prefix = "ltm:test:durable-assets";
+  const store = new RedisBrokerStore(redis as never, prefix);
+  const asset = availableMediaAsset();
   assert.deepEqual(await store.createAvailableAsset(asset), asset);
   const assetKey = `${prefix}:asset:${sha256(asset.mediaReference)}`;
   assert.deepEqual(redis.setOptions.get(assetKey), { condition: "NX" });
@@ -257,12 +261,80 @@ test("Redis media asset registry is non-expiring and preserves a durable deletio
       auditId: "audit-durable-1",
       requestedByActorId: "admin-1",
       reason: "retention expired",
-      requestedAt: now,
+      requestedAt: asset.createdAt,
     },
   };
   assert.equal(await store.compareAndSwapAsset(asset.mediaReference, 1, pending), true);
   assert.deepEqual(await store.getAsset(asset.mediaReference), pending);
   assert.equal(redis.values.has(assetKey), true);
+});
+
+test("B05 Redis asset registry requires the exact storage key for each asset", async (context) => {
+  const asset = availableMediaAsset();
+  const prefix = "ltm:test:asset-binding";
+  const correctKey = `${prefix}:asset:${sha256(asset.mediaReference)}`;
+  const wrongReference = "media-wrong-reference";
+  const wrongKey = `${prefix}:asset:${sha256(wrongReference)}`;
+  const encoded = JSON.stringify(asset);
+  const bindingError = { code: "DEPENDENCY_UNAVAILABLE", message: "stored media asset key binding is invalid", retryable: false };
+
+  await context.test("direct lookup rejects a valid record under a different reference", async () => {
+    const redis = new FakeRedis();
+    redis.values.set(wrongKey, encoded);
+    const store = new RedisBrokerStore(redis as never, prefix);
+    await assert.rejects(store.getAsset(wrongReference), bindingError);
+  });
+
+  await context.test("inventory rejects a record returned under the wrong digest", async () => {
+    const redis = new FakeRedis();
+    redis.values.set(wrongKey, encoded);
+    const store = new RedisBrokerStore(redis as never, prefix);
+    await assert.rejects(store.listAssets({ limit: 4 }), bindingError);
+  });
+
+  for (const [label, key] of [
+    ["foreign namespace", `ltm:other:test:asset:${sha256(asset.mediaReference)}`],
+    ["malformed digest", `${prefix}:asset:not-a-hash`],
+  ] as const) {
+    await context.test(label, async () => {
+      const redis = new FakeRedis();
+      redis.values.set(key, encoded);
+      const reads: string[] = [];
+      const get = redis.get.bind(redis);
+      redis.get = async (requested) => { reads.push(requested); return get(requested); };
+      redis.scan = async () => ({ cursor: "0", keys: [key] });
+      const store = new RedisBrokerStore(redis as never, prefix);
+      const outcome = await store.listAssets({ limit: 4 }).catch((error: unknown) => error);
+      assert.deepEqual(reads, []);
+      assert.ok(outcome instanceof BrokerError);
+      assert.equal(outcome.code, "DEPENDENCY_UNAVAILABLE");
+      assert.equal(outcome.message, "Redis media asset inventory key is invalid");
+      assert.equal(outcome.retryable, false);
+    });
+  }
+
+  await context.test("valid v1 records and missing keys remain supported", async () => {
+    const redis = new FakeRedis();
+    redis.values.set(correctKey, encoded);
+    redis.scan = async () => ({ cursor: "7", keys: [wrongKey, correctKey] });
+    const store = new RedisBrokerStore(redis as never, prefix);
+    assert.deepEqual(await store.getAsset(asset.mediaReference), asset);
+    assert.equal(await store.getAsset(wrongReference), undefined);
+    assert.deepEqual(await store.listAssets({ limit: 4 }), { assets: [asset], cursor: "7" });
+  });
+
+  await context.test("decode failures and Redis outages retain their distinct errors", async () => {
+    const redis = new FakeRedis();
+    redis.values.set(correctKey, "{");
+    const store = new RedisBrokerStore(redis as never, prefix);
+    await assert.rejects(store.getAsset(asset.mediaReference), {
+      code: "DEPENDENCY_UNAVAILABLE", message: "stored media asset is invalid", retryable: false,
+    });
+    redis.get = async () => { throw new Error("test Redis connection unavailable"); };
+    await assert.rejects(store.getAsset(asset.mediaReference), {
+      code: "DEPENDENCY_UNAVAILABLE", message: "Redis media asset registry is unavailable", retryable: true,
+    });
+  });
 });
 
 class FakeS3 {
