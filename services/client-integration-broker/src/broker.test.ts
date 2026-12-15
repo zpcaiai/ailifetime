@@ -12,6 +12,7 @@ import {
   conflict,
   dependency,
   sha256,
+  validateMediaAssetRecord,
   type EnterpriseIdentityPort,
   type IdempotencyStore,
   type JsonValue,
@@ -716,6 +717,40 @@ test("durable asset registry survives upload-state expiry and deletion removes t
   assert.equal(objects.deleted.has(asset.objectKey), true);
   assert.equal(store.assets.get(completed.mediaReference)?.state, "deleted");
   assert.equal(store.assets.get(completed.mediaReference)?.deletion?.auditId, receipt.auditId);
+  const tombstone = store.assets.get(completed.mediaReference);
+  assert.ok(tombstone?.deletion);
+  const deletion = tombstone.deletion;
+  assert.ok(deletion.targetReceipts);
+  const [primary, ...others] = deletion.targetReceipts;
+  assert.ok(primary);
+  validateMediaAssetRecord(tombstone);
+  validateMediaAssetRecord({
+    ...tombstone,
+    deletion: { ...deletion, targetReceipts: [...others, primary] },
+  });
+  const withoutAbsence = { ...primary };
+  delete withoutAbsence.verifiedAbsent;
+  const withoutMarkers = { ...primary };
+  delete withoutMarkers.deletedMarkers;
+  for (const invalid of [
+    { ...primary, targetKind: "s3-prefix" as const },
+    withoutAbsence,
+    withoutMarkers,
+    { ...primary, deletedVersions: -1 },
+    { ...primary, providerReceiptId: "provider-proof-for-wrong-kind" },
+  ]) {
+    assert.throws(() => validateMediaAssetRecord({
+      ...tombstone,
+      deletion: { ...deletion, targetReceipts: [invalid, ...others] },
+    }), { code: "DEPENDENCY_UNAVAILABLE" });
+  }
+  const incomplete = { ...deletion, targetReceipts: [withoutAbsence] };
+  delete incomplete.deletedAt;
+  assert.throws(() => validateMediaAssetRecord({
+    ...tombstone,
+    state: "deletion_pending",
+    deletion: incomplete,
+  }), { code: "DEPENDENCY_UNAVAILABLE" });
   await assert.rejects(
     broker.resolveMediaIntake(PRINCIPAL, completed.mediaReference, ["participant-1"], cachedIntakeKey),
     (error: unknown) => error instanceof BrokerError && error.code === "RESOURCE_NOT_FOUND",
@@ -1035,6 +1070,29 @@ test("remote backup revalidation failure durably reopens the tombstone and retri
   const admin: Principal = { ...PRINCIPAL, actorId: "admin-1", roles: ["platform_admin"], purpose: "product_operation" };
   await broker.deleteMediaAsset(admin, completed.mediaReference, "delete every copy", "remote-revalidation-delete-key");
   assert.equal(store.assets.get(completed.mediaReference)?.deletion?.targetReceipts?.length, 3);
+  const tombstone = store.assets.get(completed.mediaReference);
+  assert.ok(tombstone?.deletion);
+  const deletion = tombstone.deletion;
+  const targetReceipts = deletion.targetReceipts;
+  assert.ok(targetReceipts);
+  const remoteReceipt = targetReceipts.find((receipt) => receipt.targetKind === "https");
+  assert.ok(remoteReceipt);
+  validateMediaAssetRecord(tombstone);
+  const withoutProviderId = { ...remoteReceipt };
+  delete withoutProviderId.providerReceiptId;
+  for (const invalid of [
+    withoutProviderId,
+    { ...remoteReceipt, providerReceiptId: "invalid receipt id" },
+    { ...remoteReceipt, verifiedAbsent: true as const },
+  ]) {
+    assert.throws(() => validateMediaAssetRecord({
+      ...tombstone,
+      deletion: {
+        ...deletion,
+        targetReceipts: targetReceipts.map((receipt) => receipt.targetId === remoteReceipt.targetId ? invalid : receipt),
+      },
+    }), { code: "DEPENDENCY_UNAVAILABLE" });
+  }
   const maintenance: Principal = {
     actorId: "media-maintenance-1",
     tenantId: PRINCIPAL.tenantId,
