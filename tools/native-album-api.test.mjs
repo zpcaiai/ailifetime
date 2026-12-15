@@ -5,11 +5,24 @@ import { mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createNativeAlbumService } from './native-album-api.mjs';
+import { FileTimelineArtifactStore } from '../services/api/dist/timeline-artifacts.js';
 
-test('real isolated SQLite/API delivers one and21 integrity-bound test images with expiring authentication', {timeout:15000}, async () => {
+test('real isolated SQLite/API delivers one and21 integrity-bound test images with expiring authentication', {timeout:15000}, async context => {
   const parent = mkdtempSync(join(tmpdir(), 'ltm-native-album-'));
   const issuedAt = Date.parse('2030-01-01T00:00:00Z');
   let identityTime = issuedAt;
+  const put = FileTimelineArtifactStore.prototype.put;
+  let pendingWrites = 0, peakWrites = 0, completedWrites = 0;
+  context.mock.method(FileTimelineArtifactStore.prototype, 'put', async function (...args) {
+    peakWrites = Math.max(peakWrites, ++pendingWrites);
+    try {
+      const asset = await put.apply(this, args);
+      completedWrites++;
+      return asset;
+    } finally {
+      pendingWrites--;
+    }
+  });
   let service;
   try {
     service = await createNativeAlbumService({
@@ -47,12 +60,45 @@ test('real isolated SQLite/API delivers one and21 integrity-bound test images wi
     assert.equal(statSync(join(parent, 'service/identity.json')).mode & 0o077, 0);
     assert.equal(statSync(join(parent, 'service/runtime.sqlite')).size > 0, true);
     assert.equal(JSON.parse(readFileSync(join(parent, 'service/manifest.json'))).nativeAcceptance, 'NOT_RUN');
+    assert.equal(completedWrites, 22);
+    assert.equal(peakWrites, 4);
+    assert.equal(pendingWrites, 0);
     identityTime = issuedAt + 2999;
     assert.equal((await fetch(base + '/native-album/config', {headers})).status, 200);
     identityTime = issuedAt + 3000;
     assert.equal((await fetch(base + '/native-album/config', {headers})).status, 401);
     assert.equal((await fetch(base + '/v1/timelines/root', {headers})).status, 401);
   } finally { if (service) await service.close(); rmSync(parent, {recursive:true, force:true}); }
+});
+
+test('native album startup waits for in-flight file writes before reporting a seed failure', async context => {
+  const parent = mkdtempSync(join(tmpdir(), 'ltm-native-album-write-failure-'));
+  const put = FileTimelineArtifactStore.prototype.put;
+  const failure = Error('controlled file-store delivery failure');
+  const writes = [];
+  let activeWrites = 0;
+  context.mock.method(FileTimelineArtifactStore.prototype, 'put', async function (id, ...args) {
+    if (id === 'native-test-5') throw failure;
+    activeWrites++;
+    const write = put.call(this, id, ...args);
+    writes.push(write);
+    try {
+      return await write;
+    } finally {
+      activeWrites--;
+    }
+  });
+  try {
+    await assert.rejects(
+      createNativeAlbumService({directory:join(parent, 'service'), syntheticTestImages:true}),
+      error => error === failure,
+    );
+    assert.equal(writes.length, 3);
+    assert.equal(activeWrites, 0);
+  } finally {
+    await Promise.allSettled(writes);
+    rmSync(parent,{recursive:true,force:true});
+  }
 });
 
 test('service requires explicit synthetic-image scope and a new isolated directory', async () => {

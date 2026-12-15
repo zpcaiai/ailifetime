@@ -9,6 +9,8 @@ import { createApiServer, StaticTokenAuthenticator } from '../services/api/dist/
 import { FileTimelineArtifactStore } from '../services/api/dist/timeline-artifacts.js';
 import { timelineFixture } from '../services/api/test/timeline-fixtures.mjs';
 
+const ASSET_WRITE_CONCURRENCY = 4;
+
 function syntheticPng(age, width = 512, height = 512) {
   if (!Number.isInteger(age) || age < 0 || age > 100 || width !== 512 || height !== 512) throw Error('NATIVE_IMAGE_SCOPE_INVALID');
   function chunk(type, data) {
@@ -39,7 +41,17 @@ export async function createNativeAlbumService({
     fixture = await timelineFixture(join(directory, 'runtime.sqlite'), {verifiedConsent:true});
     const store = new FileTimelineArtifactStore(join(directory, 'images'));
     const batch = [];
-    for (let age = 0; age <= 100; age += 5) batch.push(await fixture.readyNode(await store.put(`native-test-${age}`, syntheticPng(age, 512, 512), 'image/png'), age));
+    const ages = Array.from({length:21}, (_, index) => index * 5);
+    for (let index = 0; index < ages.length; index += ASSET_WRITE_CONCURRENCY) {
+      const group = ages.slice(index, index + ASSET_WRITE_CONCURRENCY);
+      const writes = await Promise.allSettled(group.map(async age =>
+        store.put(`native-test-${age}`, syntheticPng(age, 512, 512), 'image/png')));
+      const failure = writes.find(write => write.status === 'rejected');
+      if (failure) throw failure.reason;
+      for (const [position, {value: asset}] of writes.entries()) {
+        batch.push(await fixture.readyNode(asset, group[position]));
+      }
+    }
     const manifest = nodes => ({schemaVersion:'ltm.timeline-results.v1', sourceAssetId:'source', planVersion:'age-portrait-plan.v1', aiLabel:true, nodes});
     fixture.runtime.applyExternalBusinessEvent(fixture.service, fixture.callback('root', 'succeeded', manifest(batch)));
     await fixture.registry.execute(fixture.runtime, 'B14', {actor:fixture.actor, idempotencyKey:'single-root', input:{
