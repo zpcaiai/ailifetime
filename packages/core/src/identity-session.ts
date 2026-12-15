@@ -14,6 +14,7 @@ import type {
   LifeTimeMachineRuntimePort,
   PrivilegedAdminOperation,
   RecordEnvelope,
+  RecordScanPage,
   Role,
 } from "./types.js";
 
@@ -345,18 +346,18 @@ export class IdentitySessionAuthority {
     for (const collection of new Set(input.draftCollections ?? [])) {
       let cursor: string | undefined;
       do {
-        const page: readonly RecordEnvelope[] = await this.runtime.listRecords({ ...guestContext, purpose }, {
+        const page: RecordScanPage = await this.runtime.scanRecordPage({ ...guestContext, purpose }, {
           collection,
           limit: 100,
           ...(cursor === undefined ? {} : { cursor }),
         });
-        for (const record of page) {
+        for (const record of page.records) {
           if (record.ownerActorId !== guestContext.actorId || record.tenantId !== tenantId) {
             throw new DomainError("AUTH_FORBIDDEN", "Guest draft lookup returned a record outside the guest scope");
           }
           guestDrafts.push(record);
         }
-        cursor = page.at(-1)?.id;
+        cursor = page.nextCursor;
       } while (cursor !== undefined);
     }
 
