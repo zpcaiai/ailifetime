@@ -58,7 +58,7 @@ test('actual isolated identity bundle serves real HTTP and refuses missing produ
  }finally{if(server)await new Promise(r=>server.close(r));await rm(directory,{recursive:true,force:true});}
 });
 
-test('bundled identity Preview requires an isolated database and refuses production fallback before SQL', async()=>{
+test('bundled identity Preview requires an isolated database and refuses production fallback before SQL', async t=>{
  const directory=await mkdtemp(join(tmpdir(),'identity-preview-boundary-'));
  const workload='synthetic-identity-workload-token';let productionConnections=0,previewConnections=0,server;
  const production=createTcpServer(socket=>{productionConnections++;socket.destroy();});
@@ -104,6 +104,29 @@ test('bundled identity Preview requires an isolated database and refuses product
   const rotated=await fetch(base+'/health/ready',{headers:{authorization:'Bearer '+workload}});
   assert.equal(rotated.status,503);assert.equal((await rotated.json()).error.code,'XHS_APP_ACCESS_TOKEN_UNAVAILABLE');
   assert.equal(productionConnections,0);assert.equal(previewConnections,0,'revoked provider credential must be reread before SQL');
+
+  const fixtureOrigin = hostname => `postgresql://synthetic:fixture@${hostname}/fixture?sslmode=verify-full`;
+  const direct = 'ep-example-fixture.us-east-2.aws.neon.tech';
+  const pooled = 'ep-example-fixture-pooler.us-east-2.aws.neon.tech';
+  const cases = [
+   ['rejects a pooled reference to the same Neon database', direct, pooled, 503],
+   ['rejects a direct reference to the same Neon database', pooled, direct, 503],
+   ['rejects host case and root-dot variation of the same Neon database', direct, pooled.toUpperCase()+'.', 503],
+   ['accepts a distinct Neon compute with the same database name', direct, 'ep-other-fixture-pooler.us-east-2.aws.neon.tech', 200],
+   ['preserves a pooler-like name outside Neon', 'ep-fixture.database.example', 'ep-fixture-pooler.database.example', 200],
+  ];
+  for(const [index,[label,productionHost,previewHost,status]] of cases.entries()){
+   await t.test(label,async()=>{
+    apply({...configuration,DATABASE_URL:fixtureOrigin(productionHost),LTM_MINIAPP_PREVIEW_DATABASE_URL:fixtureOrigin(previewHost)});
+    ({default:handler}=await import(pathToFileURL(join(output,'api/index.mjs')).href+'?alias='+index));
+    // Liveness exercises bundled configuration admission without attempting a database connection.
+    const response=await fetch(base+'/health/live');
+    assert.equal(response.status,status);
+    assert.deepEqual(await response.json(),status===503?{error:{code:'IDENTITY_NOT_CONFIGURED'}}:{status:'alive'});
+    assert.equal(productionConnections,0);
+    assert.equal(previewConnections,0);
+   });
+  }
  }finally{
   apply(original);if(server)await new Promise(resolve=>server.close(resolve));
   await Promise.all([new Promise(resolve=>production.close(resolve)),new Promise(resolve=>preview.close(resolve))]);

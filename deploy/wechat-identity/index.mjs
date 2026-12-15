@@ -1,4 +1,5 @@
 import {WechatIdentityAuthority} from '../../services/api/src/wechat-identity.ts';
+import {canonicalPostgresEndpointHost} from '../../services/api/src/staging-postgres-endpoint.ts';
 let authority;
 let xhsAuthority;
 const sharedRoutes = new Set(['/health/live', '/health/ready', '/.well-known/jwks.json']);
@@ -15,7 +16,8 @@ function identityEnvironment(environment){
  }
  if(environment.DATABASE_URL){
   const production=new URL(environment.DATABASE_URL);
-  if(production.hostname===database.hostname&&(production.port||'5432')===(database.port||'5432')&&
+  if(canonicalPostgresEndpointHost(production.hostname)===canonicalPostgresEndpointHost(database.hostname)&&
+     (production.port||'5432')===(database.port||'5432')&&
      decodeURIComponent(production.pathname.slice(1))===name)throw new Error('STAGING_IDENTITY_CONFIGURATION_INVALID');
  }
  // Keep credential reads attached to the host's rotating source. Only the
