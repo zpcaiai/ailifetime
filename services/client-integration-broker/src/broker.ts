@@ -1262,7 +1262,8 @@ export class ClientIntegrationBroker {
         throw dependency(`media deletion target ${target.targetId} remains pending`);
       }
     }
-    if ((deletion.targetReceipts?.length ?? 0) !== lifecycle.deletionTargets.length) {
+    const targetReceipts = deletion.targetReceipts ?? [];
+    if (targetReceipts.length !== lifecycle.deletionTargets.length) {
       throw new BrokerError("DELETION_PENDING", "media deletion target receipts are incomplete", 409, true);
     }
     const deletedAt = this.#clock().toISOString();
@@ -1271,7 +1272,11 @@ export class ClientIntegrationBroker {
       state: "deleted",
       version: asset.version + 1,
       updatedAt: deletedAt,
-      deletion: { ...this.#deletionBase(deletion), deletedAt },
+      deletion: {
+        ...this.#deletionBase(deletion),
+        deletedAt,
+        targetReceipts: this.#orderCompleteReceipts(lifecycle, targetReceipts),
+      },
     };
     if (!await this.dependencies.assets.compareAndSwapAsset(asset.mediaReference, asset.version, deleted)) {
       const after = await this.#requiredTenantAsset(asset.mediaReference, asset.tenantId);
@@ -1316,8 +1321,22 @@ export class ClientIntegrationBroker {
       retentionExpiresAt: asset.lifecycle.retentionExpiresAt,
       encrypted: true,
       deletionTargets: asset.lifecycle.deletionTargets.map((target) => target.targetId),
-      targetReceipts: asset.deletion.targetReceipts,
+      targetReceipts: this.#orderCompleteReceipts(asset.lifecycle, asset.deletion.targetReceipts),
     };
+  }
+
+  #orderCompleteReceipts(
+    lifecycle: MediaLifecycleBinding,
+    receipts: readonly MediaDeletionTargetReceipt[],
+  ): readonly MediaDeletionTargetReceipt[] {
+    const byTarget = new Map(receipts.map((receipt) => [receipt.targetId, receipt]));
+    return lifecycle.deletionTargets.map((target) => {
+      const receipt = byTarget.get(target.targetId);
+      if (receipt === undefined || receipt.targetKind !== target.kind) {
+        throw dependency("media deletion receipt does not match its lifecycle target", false);
+      }
+      return receipt;
+    });
   }
 
   async #readObject(objectKey: string, maximumBytes: number): Promise<{

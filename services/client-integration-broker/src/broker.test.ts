@@ -772,7 +772,7 @@ test("media deletion resumes from its durable pending record after an S3 respons
   assert.equal(store.assets.get(completed.mediaReference)?.state, "deleted");
 });
 
-test("maintenance CAS-quarantines a resurrected tombstone and honors nextRetryAt before reconciliation", async () => {
+test("maintenance CAS-quarantines a resurrected tombstone and honors nextRetryAt before reconciliation", async (context) => {
   let clock = new Date(NOW);
   const { broker, store, objects } = fixture(new FakeSafetyScanner(), { clock: () => new Date(clock) });
   const bytes = await validJpeg();
@@ -803,7 +803,7 @@ test("maintenance CAS-quarantines a resurrected tombstone and honors nextRetryAt
   assert.ok(stored);
   const canonical = Buffer.from(objects.objects.get(stored.objectKey) ?? Buffer.alloc(0));
   const admin: Principal = { ...PRINCIPAL, actorId: "admin-1", roles: ["platform_admin"], purpose: "product_operation" };
-  await broker.deleteMediaAsset(admin, completed.mediaReference, "initial deletion", "resurrection-delete-key");
+  const initial = await broker.deleteMediaAsset(admin, completed.mediaReference, "initial deletion", "resurrection-delete-key");
   assert.equal(store.assets.get(completed.mediaReference)?.state, "deleted");
 
   objects.objects.set(stored.objectKey, canonical);
@@ -832,8 +832,41 @@ test("maintenance CAS-quarantines a resurrected tombstone and honors nextRetryAt
   clock = new Date(Date.parse(quarantined?.deletion?.nextRetryAt ?? "") + 1);
   const reconciled = await broker.runMediaLifecycleMaintenance(maintenance, { limit: 100 });
   assert.equal(reconciled.reconciled, 1);
-  assert.equal(store.assets.get(completed.mediaReference)?.state, "deleted");
-  assert.equal(store.assets.get(completed.mediaReference)?.deletion?.targetReceipts?.length, 2);
+  const recovered = await store.getAsset(completed.mediaReference);
+  assert.equal(recovered?.state, "deleted");
+  assert.ok(recovered.deletion?.targetReceipts);
+  assert.deepEqual(recovered.deletion.targetReceipts.map(receipt => receipt.targetId), initial.deletionTargets);
+  assert.equal(recovered.deletion.deletionRequestId, initial.deletionRequestId);
+  assert.deepEqual(recovered.deletion.targetReceipts[1], initial.targetReceipts[1]);
+
+  // Read an existing tombstone written before receipt ordering was enforced.
+  assert.equal(await store.compareAndSwapAsset(recovered.mediaReference, recovered.version, {
+    ...recovered,
+    version: recovered.version + 1,
+    deletion: { ...recovered.deletion, targetReceipts: [...recovered.deletion.targetReceipts].reverse() },
+  }), true);
+  const token = "broker-workload-token-resurrection-123456789";
+  const server = createBrokerHttpServer({ broker, workloadAuthenticator: new DigestBearerAuthenticator([sha256(token)]) });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  context.after(async () => {
+    server.closeAllConnections();
+    await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
+  });
+  const address = server.address();
+  assert.ok(address && typeof address !== "string");
+  const response = await fetch(`http://127.0.0.1:${address.port}/v1/media/assets/${completed.mediaReference}/delete`, {
+    method: "POST",
+    headers: {
+      authorization: `Bearer ${token}`, "content-type": "application/json",
+      "idempotency-key": "verify-recovered-receipts", "x-request-id": "verify-recovered-receipts-request",
+    },
+    body: JSON.stringify({ principal: admin, reason: "initial deletion" }),
+  });
+  assert.equal(response.status, 200);
+  const projection = await response.json() as typeof initial;
+  assert.deepEqual(projection.targetReceipts, recovered.deletion.targetReceipts);
+  assert.deepEqual(projection.deletionTargets, initial.deletionTargets);
 });
 
 test("B05 S3 revalidation failure is recorded per asset and maintenance continues", async () => {
