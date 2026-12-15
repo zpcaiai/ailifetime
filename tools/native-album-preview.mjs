@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
-import { constants,cpSync,existsSync,mkdirSync,readFileSync,writeFileSync,readdirSync } from 'node:fs';
+import { constants,cpSync,existsSync,mkdirSync,readFileSync,realpathSync,writeFileSync,readdirSync } from 'node:fs';
 import { createRequire } from 'node:module';
-import { dirname,isAbsolute,join,relative,resolve } from 'node:path';
+import { basename,dirname,isAbsolute,join,relative,resolve,sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import ts from 'typescript';
@@ -94,7 +94,10 @@ export function prepareNativeAlbumPreview({sourceRoot=DEFAULT_SOURCE,output,apiB
   const https=/^https:\/\/(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,63}$/.test(base)&&!/\.(?:invalid|example|test)$/.test(base);
   const loopback=allowLoopbackDevtools===true&&/^http:\/\/127\.0\.0\.1:\d{1,5}$/.test(base)&&Number(base.split(':').pop())<=65535;
   if(!https&&!loopback)throw Error('ACTUAL_HTTPS_ORIGIN_REQUIRED');
-  const within=relative(sourceRoot,output);if(!within||!within.startsWith('..'))throw Error('OUTPUT_MUST_BE_OUTSIDE_SOURCE');
+  sourceRoot=realpathSync(sourceRoot);
+  output=join(realpathSync(dirname(output)),basename(output));
+  const within=relative(sourceRoot,output);
+  if(!within||(!isAbsolute(within)&&within!=='..'&&!within.startsWith(`..${sep}`)))throw Error('OUTPUT_MUST_BE_OUTSIDE_SOURCE');
   const projectBytes=readFileSync(join(sourceRoot,'project.config.json'));
   const appBytes=readFileSync(join(sourceRoot,'miniprogram/app.json'));
   const project=JSON.parse(projectBytes),app=JSON.parse(appBytes);

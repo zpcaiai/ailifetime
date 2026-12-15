@@ -1,11 +1,28 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { mkdtempSync,readFileSync,rmSync,writeFileSync } from 'node:fs';
+import { existsSync,mkdirSync,mkdtempSync,readFileSync,rmSync,symlinkSync,writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { prepareNativeAlbumPreview,verifyNativeAlbumPreviewConfiguration } from './native-album-preview.mjs';
 import { validateMiniProgram } from '../apps/wechat-mini/tools/validate-miniprogram.mjs';
+
+test('preview rejects output inside the physical source through a dot-prefixed child or a linked parent',()=>{
+  const directory=mkdtempSync(join(tmpdir(),'ltm-native-preview-location-'));
+  const sourceRoot=join(directory,'source'), alias=join(directory,'alias');
+  try {
+    mkdirSync(sourceRoot);
+    symlinkSync(sourceRoot,alias,'dir');
+    for(const [source,output] of [
+      [sourceRoot,join(sourceRoot,'..preview')],
+      [sourceRoot,join(alias,'preview')],
+      [alias,join(sourceRoot,'preview')],
+    ]) {
+      assert.throws(()=>prepareNativeAlbumPreview({sourceRoot:source,output,apiBaseUrl:'https://album-test.product.cn'}),/OUTPUT_MUST_BE_OUTSIDE_SOURCE/);
+      assert.equal(existsSync(output),false);
+    }
+  } finally {rmSync(directory,{recursive:true,force:true});}
+});
 
 test('isolated preview adds only a development entry, keeps source and security gates intact',()=>{
   const directory=mkdtempSync(join(tmpdir(),'ltm-native-preview-'));
