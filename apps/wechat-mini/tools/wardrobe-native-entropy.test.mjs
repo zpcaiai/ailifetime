@@ -61,3 +61,108 @@ test('native wardrobe uncertain same-owner retry reuses all intent IDs without n
   const intent = f.page.intent, keys = writes(f).map(row => row.key); await f.run();
   assert.equal(f.entropy.length, 2); assert.equal(f.page.intent, intent); assert.deepEqual(writes(f).slice(keys.length).map(row => row.key), keys);
 });
+
+const seriesPurchaseId = 'photo-' + 'd'.repeat(64);
+const seriesItemId = 'daily-white-v1';
+const seriesOrderPath = '/v1/photo-purchases/' + seriesPurchaseId;
+const seriesRetryPath = `${seriesOrderPath}/items/${seriesItemId}/retry`;
+const itemEvent = { currentTarget: { dataset: { item: seriesItemId } } };
+
+async function retrySeriesFixture(t, holdRetryResponse = false) {
+  const { WARDROBE_STYLES, WARDROBE_SERIES } = await import('../../../packages/capabilities/dist/wardrobe-plan.js');
+  const age = 37;
+  const wardrobePath = '/v1/timelines/synthetic-root/nodes/37/wardrobe?catalogVersion=lifetime-wardrobe.v3';
+  const context = {
+    sourceAssetId: 'synthetic-source', sourceRootCommandId: 'synthetic-root', targetAge: age,
+    policyVersion: 'wardrobe-edit-consent-v1', catalogVersion: 'lifetime-wardrobe.v3', series: WARDROBE_SERIES,
+    sourceNode: { status: 'ready', targetAge: age, asset: { sha256: 'a'.repeat(64) } },
+    participants: [{ participantId: 'self', position: 'single', authorized: true }],
+    styles: WARDROBE_STYLES.map(style => ({
+      ...style, description: style.description ?? style.label, seriesId: style.seriesId ?? 'legacy',
+      seriesLabel: style.seriesLabel ?? '基础款', minAge: style.minAge ?? 0, maxAge: style.maxAge ?? 100,
+      minPeople: style.minPeople ?? 1, legacy: !style.seriesId, unavailableReason: '',
+      available: age >= (style.minAge ?? 0) && age <= (style.maxAge ?? 100) && (style.minPeople ?? 1) <= 1,
+    })),
+  };
+  let enteredRetry, releaseRetry;
+  const retryReceived = new Promise(resolve => { enteredRetry = resolve; });
+  const retryResponse = new Promise(resolve => { releaseRetry = resolve; });
+  t.after(releaseRetry);
+  let retryCount = 0;
+  const f = await nativeJourney(t, async row => {
+    if (row.path === wardrobePath && row.method === 'GET') return { body: { data: context } };
+    if (row.path === seriesOrderPath && row.method === 'GET') return { body: { data: {
+      schemaVersion: 'ltm.photo-purchase.v1', purchaseId: seriesPurchaseId, sku: 'wardrobe-series',
+      sourceRootCommandId: 'synthetic-root', seriesId: 'daily', priceVersion: 'photo-retail-cny.v1', amountMinor: 990,
+      currency: 'CNY', scopeSha256: 'b'.repeat(64), expectedCount: 1, readyCount: 0,
+      state: 'processing', paymentState: 'paid',
+      items: [{ itemId: seriesItemId, targetAge: age, status: retryCount ? 'retrying' : 'failed',
+        attempts: retryCount ? 2 : 1, canRetry: !retryCount }],
+    } } };
+    if (row.path === seriesRetryPath && row.method === 'POST') {
+      retryCount++;
+      enteredRetry();
+      if (holdRetryResponse) await retryResponse;
+      return { body: { data: {} } };
+    }
+    assert.fail(`Unexpected series request ${row.method} ${row.path}`);
+  }, { deferEntropy: true, wx: { requestPayment() { assert.fail('An item retry must not request payment'); } } });
+  const page = f.page('wardrobe');
+  await page.onLoad({ purchaseId: seriesPurchaseId });
+  assert.equal(page.data.error, '');
+  assert.equal(page.data.seriesItems[0]?.attempts, 1);
+  assert.equal(page.data.seriesItems[0]?.canRetry, true);
+  return { ...f, page, retryReceived, releaseRetry, wardrobePath };
+}
+
+for (const change of ['hide', 'replace order', 'replace item', 'advance attempt']) {
+  test(`native wardrobe series retry blocks ${change} during key preparation`, { timeout: 5000 }, async t => {
+    const f = await retrySeriesFixture(t);
+    const before = f.calls.length;
+    const pending = f.page.retrySeries(itemEvent);
+    assert.equal(f.entropy.length, 1);
+    assert.equal(f.calls.length, before);
+    if (change === 'hide') f.page.onHide();
+    else if (change === 'replace order') f.page.setData({ purchaseId: 'photo-' + 'e'.repeat(64) });
+    else if (change === 'replace item') f.page.setData({ seriesItems: [{ ...f.page.data.seriesItems[0] }] });
+    else f.page.data.seriesItems[0].attempts++;
+    f.release();
+    await pending;
+    assert.equal(f.calls.length, before, 'a stale series retry must not dispatch after key preparation');
+    assert.equal(f.page.data.busy, false);
+  });
+}
+
+test('native wardrobe series retry stops read-back when the page hides during the POST', { timeout: 5000 }, async t => {
+  const f = await retrySeriesFixture(t, true);
+  const before = f.calls.length;
+  const pending = f.page.retrySeries(itemEvent);
+  f.release();
+  try {
+    await f.retryReceived;
+    f.page.onHide();
+  } finally { f.releaseRetry(); }
+  await pending;
+  assert.deepEqual(f.calls.slice(before).map(row => [row.method, row.path]), [['POST', seriesRetryPath]],
+    'a stale series retry response must not dispatch a purchase read-back');
+  assert.equal(f.page.data.seriesItems.length, 0);
+});
+
+test('native wardrobe series retry preserves its order, key and refreshed item on an active page', { timeout: 5000 }, async t => {
+  const f = await retrySeriesFixture(t);
+  const before = f.calls.length;
+  const pending = f.page.retrySeries(itemEvent);
+  const suffix = f.release();
+  await pending;
+  const calls = f.calls.slice(before);
+  assert.deepEqual(calls.map(row => [row.method, row.path]), [
+    ['POST', seriesRetryPath], ['GET', seriesOrderPath], ['GET', f.wardrobePath], ['GET', seriesOrderPath],
+  ]);
+  assert.deepEqual(calls[0].body, { attempt: 2 });
+  assert.match(calls[0].key, /^photo-order-\d+-[a-f0-9]{32}$/);
+  assert.ok(calls[0].key.endsWith(suffix));
+  assert.equal(f.page.data.purchaseId, seriesPurchaseId);
+  assert.equal(f.page.data.seriesItems[0].status, 'retrying');
+  assert.equal(f.page.data.seriesItems[0].attempts, 2);
+  assert.equal(f.page.data.busy, false);
+});
