@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
-import { constants, closeSync, lstatSync, mkdirSync, openSync, readSync, realpathSync } from "node:fs";
-import { link, open, unlink } from "node:fs/promises";
+import { constants, lstatSync, mkdirSync, realpathSync } from "node:fs";
+import { link, open, unlink, type FileHandle } from "node:fs/promises";
 import { isAbsolute, join } from "node:path";
 import { DomainError, parseTimelineImageAsset, type ActorContext, type TimelineImageAsset } from "@ltm/core";
 
@@ -48,16 +48,22 @@ export class FileTimelineArtifactStore implements TimelineArtifactReader {
   private path(asset: TimelineImageAsset): string { return join(this.directory, `${asset.sha256}.${asset.mimeType === "image/png" ? "png" : "jpg"}`); }
   async read(value: TimelineImageAsset): Promise<Uint8Array> {
     const asset = parseTimelineImageAsset(value);
-    let fd: number;
-    try { fd = openSync(this.path(asset), constants.O_RDONLY | constants.O_NOFOLLOW); }
+    let file: FileHandle;
+    try { file = await open(this.path(asset), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK); }
     catch { return invalid("timeline image is unavailable"); }
     let bytes: Buffer;
     try {
-      const buffer = Buffer.alloc(asset.byteLength + 1); let total = 0, amount = 0;
-      do { amount = readSync(fd, buffer, total, buffer.byteLength-total, null); total += amount; } while (amount > 0 && total < buffer.byteLength);
+      if (!(await file.stat()).isFile()) return invalid("timeline image is unavailable");
+      const buffer = Buffer.alloc(asset.byteLength + 1);
+      let total = 0;
+      while (total < buffer.byteLength) {
+        const { bytesRead } = await file.read(buffer, total, buffer.byteLength - total, null);
+        if (bytesRead === 0) break;
+        total += bytesRead;
+      }
       if (total !== asset.byteLength) return invalid("timeline image byte length changed");
-      bytes = buffer.subarray(0,total);
-    } finally { closeSync(fd); }
+      bytes = buffer.subarray(0, total);
+    } finally { await file.close(); }
     if (createHash("sha256").update(bytes).digest("hex") !== asset.sha256) return invalid("timeline image digest changed");
     const dimensions = imageDimensions(bytes, asset.mimeType);
     if (dimensions.width !== asset.width || dimensions.height !== asset.height) return invalid("timeline image dimensions changed");

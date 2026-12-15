@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import test from 'node:test';
-import { existsSync, mkdtempSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { FileTimelineArtifactStore,configuredTimelineArtifacts } from '../dist/timeline-artifacts.js';
@@ -24,6 +24,9 @@ test('real immutable file bytes roundtrip and tamper/symlink/length/MIME mismatc
     await assert.rejects(store.read(asset),/digest/);
     rmSync(join(directory,`${asset.sha256}.png`)); symlinkSync('/etc/hosts',join(directory,`${asset.sha256}.png`));
     await assert.rejects(store.read(asset),/unavailable/);
+    const path = join(directory,`${asset.sha256}.png`);
+    rmSync(path); mkdirSync(path);
+    await assert.rejects(store.read(asset),{code:'DEPENDENCY_UNAVAILABLE',message:'timeline image is unavailable'});
   } finally { rmSync(directory,{recursive:true,force:true}); }
 });
 
