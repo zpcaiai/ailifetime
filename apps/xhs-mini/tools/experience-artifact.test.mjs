@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
 import { tmpdir } from 'node:os';
@@ -101,6 +101,43 @@ test('XHS rejects malformed or absent captured inputs without probing readiness'
   await assert.rejects(preflightXhsExperience(f.options, noFetch), {
     code: 'FILE_MISSING', message: 'FILE_MISSING: release-build.json',
   });
+});
+
+for (const segment of ['dist', 'dist/build']) {
+  test(`XHS rejects an aliased artifact ancestor ${segment} before probing`, async t => {
+    const f = fixture(t), ancestor = join(f.root, segment);
+    const separate = mkdtempSync(join(tmpdir(), 'xhs-other-artifact-'));
+    t.after(() => rmSync(separate, { recursive: true, force: true }));
+    const otherDirectory = join(separate, 'package');
+    renameSync(ancestor, otherDirectory);
+    symlinkSync(otherDirectory, ancestor);
+    const live = await readiness(t, () => {});
+    await assert.rejects(preflightXhsExperience(f.options, live.fetcher),
+      { code: 'EXPERIENCE_ARTIFACT_UNSAFE' });
+    assert.equal(live.calls(), 0);
+  });
+}
+
+test('XHS rejects a byte-identical replacement artifact directory after readiness', async t => {
+  const f = fixture(t), replacement = join(f.root, 'replacement');
+  cpSync(f.dir, replacement, { recursive: true });
+  const live = await readiness(t, () => {
+    renameSync(f.dir, join(f.root, 'former-artifact'));
+    renameSync(replacement, f.dir);
+  });
+  await assert.rejects(preflightXhsExperience(f.options, live.fetcher), { code: 'EXPERIENCE_ARTIFACT_CHANGED' });
+  assert.equal(live.calls(), 1);
+});
+
+test('XHS preflight accepts a deliberately selected project-root alias', async t => {
+  const f = fixture(t), aliasParent = mkdtempSync(join(tmpdir(), 'xhs-project-alias-'));
+  t.after(() => rmSync(aliasParent, { recursive: true, force: true }));
+  const alias = join(aliasParent, 'project');
+  symlinkSync(f.root, alias);
+  const live = await readiness(t, () => {});
+  const report = await preflightXhsExperience({ ...f.options, xhsRoot: alias }, live.fetcher);
+  assert.equal(report.status, 'EXPERIENCE_API_READY');
+  assert.equal(live.calls(), 1);
 });
 
 for (const kind of ['file-alias', 'directory-alias', 'fifo', 'oversized', 'entry-limit', 'depth-limit', 'root-alias']) {

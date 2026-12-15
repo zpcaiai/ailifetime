@@ -1,4 +1,4 @@
-import { closeSync, constants, existsSync, fstatSync, lstatSync, openSync, opendirSync, readSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { closeSync, constants, existsSync, fstatSync, lstatSync, openSync, opendirSync, readSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -121,14 +121,24 @@ function validateXhsReleaseArtifact(dir, project, options, snapshot) {
   return { appId, apiOrigin, apiSha256 };
 }
 
-function experienceArtifactSnapshot(root) {
+function directoryIdentity(state) {
+  if (!state.isDirectory()) throw new Error("Unsafe artifact directory");
+  return `${state.dev}:${state.ino}:${state.mode}`;
+}
+
+function experienceArtifactSnapshot(projectRoot) {
   try {
     if (!Number.isInteger(constants.O_NOFOLLOW) || !Number.isInteger(constants.O_NONBLOCK)) {
       throw new Error("Artifact descriptor flags unavailable");
     }
     const same = (left, right) => ["dev", "ino", "mode", "size", "mtimeNs", "ctimeNs"].every(key => left[key] === right[key]);
-    const rootState = lstatSync(root, { bigint: true });
-    if (!rootState.isDirectory() || rootState.isSymbolicLink()) throw new Error("Unsafe artifact root");
+    const project = realpathSync(projectRoot);
+    const root = join(project, "dist", "build", "mp-xhs");
+    const layout = [project, join(project, "dist"), join(project, "dist", "build"), root].map(path => {
+      const state = lstatSync(path, { bigint: true });
+      return { path, state, identity: directoryIdentity(state) };
+    });
+    const rootState = layout.at(-1).state;
     const hash = createHash("sha256");
     const files = new Map();
     const stack = [{ path: root, name: "", depth: 0 }];
@@ -191,25 +201,34 @@ function experienceArtifactSnapshot(root) {
     for (const directory of directories) {
       if (!same(directory.state, lstatSync(directory.path, { bigint: true }))) throw new Error("Artifact directory changed");
     }
-    return { sha256: hash.digest("hex"), files };
+    for (const directory of layout) {
+      if (directoryIdentity(lstatSync(directory.path, { bigint: true })) !== directory.identity) {
+        throw new Error("Artifact directory ancestry changed");
+      }
+    }
+    return { root, directoryBinding: layout.map(directory => directory.identity).join("/"), sha256: hash.digest("hex"), files };
   } catch {
     fail("EXPERIENCE_ARTIFACT_UNSAFE", "the compiled artifact must be a stable bounded regular-file tree");
   }
 }
 
+function sameExperienceArtifact(before, after) {
+  return before.root === after.root && before.directoryBinding === after.directoryBinding && before.sha256 === after.sha256;
+}
+
 export async function preflightXhsExperience(options = {}, fetcher = globalThis.fetch) {
-  const dir = join(options.xhsRoot ?? XHS_MINI_ROOT, "dist/build/mp-xhs");
-  const before = experienceArtifactSnapshot(dir);
-  const candidate = validateXhsReleaseArtifact(dir, capturedJson(before, "project.config.json"), options, before);
-  if (experienceArtifactSnapshot(dir).sha256 !== before.sha256) {
+  const root = options.xhsRoot ?? XHS_MINI_ROOT;
+  const before = experienceArtifactSnapshot(root);
+  const candidate = validateXhsReleaseArtifact(before.root, capturedJson(before, "project.config.json"), options, before);
+  if (!sameExperienceArtifact(before, experienceArtifactSnapshot(root))) {
     fail("EXPERIENCE_ARTIFACT_CHANGED", "the compiled artifact changed during configuration validation");
   }
   const readiness = await probeApiReadiness(candidate.apiOrigin, fetcher);
-  const after = experienceArtifactSnapshot(dir);
-  if (after.sha256 !== before.sha256) {
+  const after = experienceArtifactSnapshot(root);
+  if (!sameExperienceArtifact(before, after)) {
     fail("EXPERIENCE_ARTIFACT_CHANGED", "the compiled artifact changed during the readiness check");
   }
-  validateXhsReleaseArtifact(dir, capturedJson(after, "project.config.json"), options, after);
+  validateXhsReleaseArtifact(after.root, capturedJson(after, "project.config.json"), options, after);
   return Object.freeze({
     status: "EXPERIENCE_API_READY",
     platformRelease: "NOT_CERTIFIED",
