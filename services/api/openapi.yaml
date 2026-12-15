@@ -412,6 +412,41 @@ paths:
                 $ref: "#/components/schemas/BrowserOidcConfiguration"
         "503":
           $ref: "#/components/responses/Error"
+  /v1/auth/guest/session:
+    post:
+      operationId: issueConsumerGuest
+      description: An authenticated workload with identity:guest:issue in the server-enrolled consumer tenant issues a short-lived anonymous access token. Issuance uses the consumer_guest_issuance purpose. A consumed idempotency key yields a conflict without reissuing or revealing a token. The issuer must reconcile an uncertain response.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [deviceId]
+              properties:
+                deviceId: { type: string, pattern: '^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$' }
+      responses:
+        "201":
+          description: A guest session with a short-lived access token.
+          headers:
+            Cache-Control:
+              schema: { const: no-store }
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [session, requestId]
+                properties:
+                  session: { $ref: "#/components/schemas/ClientSession" }
+                  requestId: { type: string }
+        "409":
+          $ref: "#/components/responses/Error"
+        default: { $ref: "#/components/responses/Error" }
   /v1/auth/guest/upgrade:
     post:
       operationId: upgradeConsumerGuest

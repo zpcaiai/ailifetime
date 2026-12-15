@@ -12,11 +12,13 @@ import {
   assertConsumerUiAccessAllowed,
   hasPermission,
   isDomainError,
+  resolveIdentityPrincipalKind,
   QUALITY_CONTROLS,
   listQualityRecords,
   type ActorContext,
   type ConsentProductFeature,
   type ExternalBusinessEventReducerRegistry,
+  type IssuedInteractiveSession,
   type LifeTimeMachineRuntimePort,
   type JsonObject,
 } from "@ltm/core";
@@ -91,6 +93,7 @@ const DEFAULT_STATIC_DIRECTORY = fileURLToPath(new URL("../../../apps/web/public
 const REQUEST_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{7,127}$/;
 const CONSUMER_GUEST_TENANT_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 const CONSUMER_IDENTITY_BEARER = /^Bearer ltm_at_[A-Za-z0-9_-]{43}$/i;
+const CONSUMER_GUEST_ISSUANCE = "consumer_guest_issuance";
 const FORBIDDEN_CONTEXT_HEADERS = [
   "x-actor-id",
   "x-actor-role",
@@ -252,6 +255,31 @@ async function handleRequest(
       return;
     }
 
+    if (method === "POST" && path === "/v1/auth/guest/session") {
+      const tenantId = options.consumerGuestTenantId;
+      if (tenantId === undefined) {
+        throw new DomainError("DEPENDENCY_UNAVAILABLE", "Consumer guest identity is not configured");
+      }
+      const issuer = await authenticate(options, request, requestId, CONSUMER_GUEST_ISSUANCE);
+      if (issuer.tenantId !== tenantId || issuer.purpose !== CONSUMER_GUEST_ISSUANCE ||
+          resolveIdentityPrincipalKind(issuer) !== "service_account" || !issuer.roles.includes("service_account") ||
+          issuer.permissions?.includes("identity:guest:issue") !== true) {
+        throw new DomainError("AUTH_FORBIDDEN", "Guest issuance requires an authorized workload in the enrolled consumer tenant");
+      }
+      const body = object(await readJsonBody(request, bodyLimit), "request body");
+      assertExactKeys(body, ["deviceId"], "request body");
+      const deviceId = requestIdentifier(body.deviceId, "deviceId");
+      const key = requireIdempotencyKey(request);
+      const scoped = operationContext(issuer, "consumer.guest.issue", key);
+      const issued = await new IdentitySessionAuthority(options.runtime).createAnonymousGuestSession({
+        tenantId,
+        deviceId,
+        idempotencyKey: `consumer-guest:${scoped.operationId!}`,
+      });
+      sendJson(response, 201, { session: projectConsumerSession(issued), requestId });
+      return;
+    }
+
     if (method === "POST" && path === "/v1/auth/guest/upgrade") {
       const tenantId = options.consumerGuestTenantId;
       if (tenantId === undefined) {
@@ -276,14 +304,7 @@ async function handleRequest(
         idempotencyKey: `consumer-upgrade:${requestKey}`,
       });
       sendJson(response, 200, {
-        session: {
-          accessToken: upgraded.accessToken,
-          expiresAt: upgraded.accessExpiresAt,
-          tenantId: upgraded.tenantId,
-          actorId: upgraded.actorId,
-          roles: upgraded.roles,
-          purpose: "age_transformation",
-        },
+        session: projectConsumerSession(upgraded),
         migratedRecordIds: upgraded.migratedRecordIds,
         requestId,
       });
@@ -865,6 +886,17 @@ async function handleRequest(
   } catch (error) {
     writeError(response, error, requestId, logger, method, path);
   }
+}
+
+function projectConsumerSession(issued: IssuedInteractiveSession) {
+  return {
+    accessToken: issued.accessToken,
+    expiresAt: issued.accessExpiresAt,
+    tenantId: issued.tenantId,
+    actorId: issued.actorId,
+    roles: issued.roles,
+    purpose: "age_transformation",
+  };
 }
 
 function assertServerResolvedContext(request: IncomingMessage): void {

@@ -12,14 +12,21 @@ import { StaticTokenAuthenticator, createApiServer } from "../dist/index.js";
 const postgresUrl = process.env.LTM_TEST_POSTGRES_URL;
 const password = "GuestUpgradeFixture!2026";
 const upgradePath = "/v1/auth/guest/upgrade";
+const issuePath = "/v1/auth/guest/session";
 const staticToken = "ordinary-consumer-api-test-token";
+const issuerToken = "b06-guest-issuer-test-token";
+const wildcardToken = "b06-wildcard-issuer-test-token";
+const foreignIssuerToken = "b06-other-tenant-issuer-test-token";
 
 async function startServer(context, runtime, tenantId, binding) {
   const server = createApiServer({
     runtime, staticDirectory: null, appEnvironment: "test", capabilityRegistry: createCapabilityRegistry(),
-    authenticator: new StaticTokenAuthenticator([{
-      token: staticToken, actorId: "standard-consumer", tenantId, roles: ["consumer"], allowedPurposes: ["age_transformation"],
-    }]),
+    authenticator: new StaticTokenAuthenticator([
+      { token: staticToken, actorId: "standard-consumer", tenantId, roles: ["consumer"], allowedPurposes: ["age_transformation", "consumer_guest_issuance"] },
+      { token: issuerToken, actorId: "guest-issuer", tenantId, roles: ["service_account"], permissions: ["identity:guest:issue"], allowedPurposes: ["consumer_guest_issuance"] },
+      { token: wildcardToken, actorId: "wildcard-issuer", tenantId, roles: ["service_account"], permissions: ["identity:guest:*"], allowedPurposes: ["consumer_guest_issuance"] },
+      { token: foreignIssuerToken, actorId: "foreign-guest-issuer", tenantId: `${tenantId}-foreign`, roles: ["service_account"], permissions: ["identity:guest:issue"], allowedPurposes: ["consumer_guest_issuance"] },
+    ]),
     ...binding,
   });
   context.after(async () => {
@@ -42,6 +49,14 @@ const upgrade = (base, token, body = { password }, headers = {}) => fetch(base +
 const session = (base, token, purpose = "age_transformation") => fetch(base + "/v1/session", {
   headers: { authorization: `Bearer ${token}`, "x-purpose": purpose, "x-ltm-surface": "consumer-ui" },
 });
+const issue = (base, token, body = { deviceId: "browser-device" }, headers = {}) => fetch(base + issuePath, {
+  method: "POST",
+  headers: {
+    ...(token === undefined ? {} : { authorization: `Bearer ${token}` }),
+    "content-type": "application/json", "idempotency-key": "issue-guest-http", ...headers,
+  },
+  body: JSON.stringify(body),
+});
 
 for (const backend of ["sqlite", "postgres"]) {
   test(`B06 ${backend} consumer API upgrades a bound guest and verifies the issued session`, {
@@ -54,7 +69,28 @@ for (const backend of ["sqlite", "postgres"]) {
       : await PostgresLifeTimeMachineRuntime.connect({ connectionString: postgresUrl, applicationName: "ltm-guest-http" });
     try {
       const authority = new IdentitySessionAuthority(runtime);
-      const guest = await authority.createAnonymousGuestSession({ tenantId, deviceId: "browser-device", idempotencyKey: "open-http-guest" });
+      const base = await startServer(context, runtime, tenantId, { consumerGuestTenantId: tenantId });
+      const disabled = await startServer(context, runtime, tenantId, {});
+      assert.equal((await issue(disabled, issuerToken)).status, 503);
+      assert.equal((await issue(base, undefined)).status, 401);
+      for (const unadmitted of [staticToken, wildcardToken, foreignIssuerToken]) {
+        assert.equal((await issue(base, unadmitted)).status, 403);
+      }
+      assert.equal((await issue(base, issuerToken, { deviceId: "browser-device", tenantId })).status, 422);
+      assert.equal((await issue(base, issuerToken, undefined, { "x-tenant-id": tenantId })).status, 403);
+
+      const issuance = await Promise.all([issue(base, issuerToken), issue(base, issuerToken)]);
+      assert.deepEqual(issuance.map(item => item.status).sort(), [201, 409]);
+      const issued = issuance.find(item => item.status === 201);
+      assert.equal(issued.headers.get("cache-control"), "no-store");
+      const { session: guest } = await issued.json();
+      assert.equal(guest.tenantId, tenantId);
+      assert.deepEqual(guest.roles, ["consumer"]);
+      assert.equal(guest.refreshToken, undefined);
+      const duplicate = issuance.find(item => item.status === 409);
+      assert.equal((await duplicate.json()).error.code, "IDEMPOTENCY_CONFLICT");
+      assert.equal((await issue(base, issuerToken, { deviceId: "other-browser-device" })).status, 409);
+      assert.equal((await session(base, guest.accessToken)).status, 200);
       const foreign = await authority.createAnonymousGuestSession({
         tenantId: `${tenantId}-foreign`, deviceId: "browser-device", idempotencyKey: "open-http-foreign",
       });
@@ -68,8 +104,6 @@ for (const backend of ["sqlite", "postgres"]) {
         });
       }
 
-      const base = await startServer(context, runtime, tenantId, { consumerGuestTenantId: tenantId });
-      const disabled = await startServer(context, runtime, tenantId, {});
       assert.equal((await upgrade(disabled, guest.accessToken)).status, 503);
       assert.equal((await upgrade(base, foreign.accessToken)).status, 401);
       assert.equal((await upgrade(base, staticToken)).status, 401);
