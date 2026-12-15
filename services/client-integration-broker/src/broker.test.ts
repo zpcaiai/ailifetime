@@ -1286,6 +1286,86 @@ test("HTTP media intake resolution retries failures, replays once, and rejects o
   assert.equal(store.assets.get(completed.mediaReference)?.state, "deleted");
 });
 
+test("B05 orphan inventory only reports unregistered objects under the requesting tenant", async (context) => {
+  const { broker, objects, store } = fixture();
+  const bytes = await validJpeg();
+  const fileDigest = sha256(bytes);
+  const tenantB: Principal = { ...PRINCIPAL, tenantId: "tenant-2", actorId: "actor-2" };
+  const storedKeys: string[] = [];
+  for (const [principal, label] of [[PRINCIPAL, "first"], [tenantB, "second"]] as const) {
+    const { uploadId } = await broker.createUpload(principal, {
+      fileSize: bytes.byteLength,
+      fileDigest,
+      digestAlgorithm: "sha256",
+      contentType: "image/jpeg",
+      clientRequestId: `orphan-scan-${label}`,
+      idempotencyKey: `orphan-create-${label}`,
+    });
+    await broker.appendUpload(principal, {
+      uploadId, bytes, start: 0, end: bytes.byteLength - 1, total: bytes.byteLength, idempotencyKey: `orphan-part-${label}`,
+    });
+    const { mediaReference } = await broker.completeUpload(principal, {
+      uploadId, fileDigest, digestAlgorithm: "sha256", idempotencyKey: `orphan-complete-${label}`,
+    });
+    const asset = await store.getAsset(mediaReference);
+    assert.ok(asset);
+    storedKeys.push(asset.objectKey);
+  }
+  const [registeredA, registeredB] = storedKeys;
+  assert.ok(registeredA && registeredB);
+  const folder = (key: string) => key.slice(0, key.lastIndexOf("/") + 1);
+  const orphanA = `${folder(registeredA)}orphan-a.jpeg`;
+  const orphanB = `${folder(registeredB)}orphan-b.jpeg`;
+  objects.objects.set(`${registeredA}.derived/preview.jpeg`, bytes);
+  objects.objects.set(orphanA, bytes);
+  objects.objects.set(orphanB, bytes);
+
+  const token = "broker-workload-token-value-123456789";
+  const server = createBrokerHttpServer({
+    broker,
+    workloadAuthenticator: new DigestBearerAuthenticator([sha256(token)]),
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  context.after(() => server.close());
+  const address = server.address();
+  assert.ok(address !== null && typeof address !== "string");
+
+  const scan = (principal: Principal): Promise<Response> =>
+    fetch(`http://127.0.0.1:${address.port}/v1/media/lifecycle/orphan-scan`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${token}`, "content-type": "application/json",
+        "idempotency-key": "orphan-scan-http", "x-request-id": "orphan-scan-http",
+      },
+      body: JSON.stringify({
+        principal: { ...principal, roles: ["service_account"], purpose: "privacy_compliance" },
+        maximumObjects: 10,
+      }),
+    });
+  for (const [principal, orphanObjectKeys, inspectedObjects] of [
+    [PRINCIPAL, [orphanA], 3],
+    [tenantB, [orphanB], 2],
+  ] as const) {
+    const response = await scan(principal);
+    assert.equal(response.status, 200);
+    const report = await response.json() as Awaited<ReturnType<ClientIntegrationBroker["scanMediaOrphans"]>>;
+    assert.equal(report.inspectedObjects, inspectedObjects);
+    assert.deepEqual(report.orphanObjectKeys, orphanObjectKeys);
+    assert.match(report.evidenceSha256, /^[a-f0-9]{64}$/u);
+  }
+
+  objects.listObjectKeys = async ({ prefix }) => {
+    assert.equal(prefix, folder(registeredA));
+    return [orphanA, orphanB];
+  };
+  const malformedInventory = await scan(PRINCIPAL);
+  assert.equal(malformedInventory.status, 503);
+  const rejected = await malformedInventory.json() as { error: { code: string }; orphanObjectKeys?: unknown };
+  assert.equal(rejected.error.code, "DEPENDENCY_UNAVAILABLE");
+  assert.equal(rejected.orphanObjectKeys, undefined);
+});
+
 test("HTTP wire contract enforces workload bearer digest and never authenticates a client locally", async (context) => {
   const { broker, identity } = fixture();
   const token = "broker-workload-token-value-123456789";

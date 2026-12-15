@@ -218,8 +218,7 @@ export class ClientIntegrationBroker {
         const referenceNonce = randomUUID();
         const uploadId = `upload_${referenceNonce}`;
         const mediaReference = `media_${referenceNonce}`;
-        const tenantSegment = sha256(principal.tenantId).slice(0, 24);
-        const objectKey = `${this.#prefix}/${tenantSegment}/${mediaReference}.jpeg`;
+        const objectKey = `${this.#tenantObjectPrefix(principal.tenantId)}${mediaReference}.jpeg`;
         const providerUploadId = await this.dependencies.objects.create({ objectKey, contentType: "image/jpeg" });
         const now = this.#clock();
         const state: UploadState = {
@@ -905,9 +904,11 @@ export class ClientIntegrationBroker {
       cursor = page.cursor;
       if (known.size > maximumObjects) throw dependency("asset inventory exceeds the orphan scan bound", false);
     } while (cursor !== undefined);
-    const keys = await this.dependencies.objects.listObjectKeys({ prefix: `${this.#prefix}/`, maximumObjects });
+    const prefix = this.#tenantObjectPrefix(principal.tenantId);
+    const keys = await this.dependencies.objects.listObjectKeys({ prefix, maximumObjects });
+    if (keys.some((key) => !key.startsWith(prefix))) throw dependency("object inventory exceeds the tenant namespace", false);
     const orphanObjectKeys = keys.filter((key) => !known.has(key) && ![...known].some((entry) => entry.endsWith("/") && key.startsWith(entry))).sort();
-    return { inspectedObjects: keys.length, orphanObjectKeys, evidenceSha256: sha256(JSON.stringify({ prefix: this.#prefix, keys, known: [...known].sort(), orphanObjectKeys })) };
+    return { inspectedObjects: keys.length, orphanObjectKeys, evidenceSha256: sha256(JSON.stringify({ prefix, keys, known: [...known].sort(), orphanObjectKeys })) };
   }
 
   async readiness(): Promise<{
@@ -1022,6 +1023,10 @@ export class ClientIntegrationBroker {
 
   #uploadOperation(operation: string, principalSha256: string): string {
     return `${operation}.${principalSha256.slice(0, 32)}`;
+  }
+
+  #tenantObjectPrefix(tenantId: string): string {
+    return `${this.#prefix}/${sha256(tenantId).slice(0, 24)}/`;
   }
 
   #assetFromUpload(state: UploadState): MediaAssetRecord {
