@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { spawnSync } from 'node:child_process';
-import { mkdtemp,writeFile,rm } from 'node:fs/promises';
+import { execFileSync,spawnSync } from 'node:child_process';
+import { mkdtemp,symlink,writeFile,rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { inspectSeedreamLaunch } from './seedream-launch-check.mjs';
@@ -230,4 +230,48 @@ test('scoped Preview inventory refuses values, malformed scopes and unsupported 
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+for(const [label,inventoryArgs] of [
+ ['production names',path=>['--names-json',path]],
+ ['profile names',path=>['--profile',identityProfile,'--names-json',path]],
+ ['branch metadata',path=>['--profile',stagingProfile,'--preview-inventory',path,'--git-branch','codex/miniapp-launch']],
+]){
+ test(`inventory CLI rejects a pipe without waiting for a writer: ${label}`,async t=>{
+  const dir=await mkdtemp(join(tmpdir(),'preview-inventory-nonregular-'));
+  t.after(()=>rm(dir,{recursive:true,force:true}));
+  const path=join(dir,'synthetic-private-inventory-marker');
+  execFileSync('mkfifo',[path]);
+  const input=join(dir,'inventory-alias');
+  await symlink(path,input);
+  const child=spawnSync(process.execPath,['tools/seedream-launch-check.mjs',...inventoryArgs(input)],
+   {encoding:'utf8',timeout:3000});
+  assert.ifError(child.error);
+  assert.equal(child.status,2);
+  assert.equal(child.stdout,'');
+  assert.match(child.stderr,/^Launch inventory invalid\./);
+  assert.equal(child.stderr.includes(dir),false);
+  assert.equal(child.stderr.includes('synthetic-private-inventory-marker'),false);
+ });
+}
+
+test('branch inventory accepts the exact byte limit through a regular-file alias',async t=>{
+ const dir=await mkdtemp(join(tmpdir(),'preview-inventory-size-'));
+ t.after(()=>rm(dir,{recursive:true,force:true}));
+ const path=join(dir,'metadata.json'),alias=join(dir,'metadata-alias');
+ const metadata=JSON.stringify(stagingNames.map(key=>({
+  key,targets:['preview'],git_branch:'codex/miniapp-launch',custom_environment_ids:[],
+ })));
+ await writeFile(path,metadata+' '.repeat(256*1024-Buffer.byteLength(metadata)));
+ await symlink(path,alias);
+ const args=['tools/seedream-launch-check.mjs','--profile',stagingProfile,'--preview-inventory',alias,'--git-branch','codex/miniapp-launch'];
+ const complete=spawnSync(process.execPath,args,{encoding:'utf8',timeout:3000});
+ assert.ifError(complete.error);
+ assert.equal(complete.status,0,complete.stderr);
+ assert.equal(JSON.parse(complete.stdout).deploymentVerification,'NOT_RUN');
+ await writeFile(path,metadata+' '.repeat(256*1024+1-Buffer.byteLength(metadata)));
+ const oversized=spawnSync(process.execPath,args,{encoding:'utf8',timeout:3000});
+ assert.ifError(oversized.error);
+ assert.equal(oversized.status,2);
+ assert.equal(oversized.stdout,'');
 });

@@ -1,4 +1,5 @@
-import { readFile } from 'node:fs/promises';
+import { constants } from 'node:fs';
+import { open } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -6,6 +7,31 @@ const previewProfiles = ['miniapp-staging-api', 'miniapp-staging-identity'];
 const variableNamePattern = /^[A-Z][A-Z0-9_]{0,127}$/;
 const previewFields = ['key', 'targets', 'git_branch', 'custom_environment_ids'];
 const deploymentTargets = ['development', 'preview', 'production'];
+const maxInventoryBytes = 256 * 1024;
+
+async function readInventoryJson(path) {
+ if (!Number.isInteger(constants.O_NONBLOCK)) throw Error('Inventory input unavailable');
+ const file = await open(path, constants.O_RDONLY | constants.O_NONBLOCK);
+ try {
+  const before = await file.stat({ bigint: true });
+  if (!before.isFile() || before.size > BigInt(maxInventoryBytes)) throw Error('Invalid inventory file');
+  const bytes = Buffer.alloc(Number(before.size) + 1);
+  let offset = 0;
+  while (offset < bytes.length) {
+   const { bytesRead } = await file.read(bytes, offset, bytes.length - offset, offset);
+   if (!bytesRead) break;
+   offset += bytesRead;
+  }
+  const after = await file.stat({ bigint: true });
+  if (BigInt(offset) !== before.size || before.size !== after.size ||
+      before.mtimeNs !== after.mtimeNs || before.ctimeNs !== after.ctimeNs) {
+   throw Error('Inventory file changed during read');
+  }
+  return JSON.parse(bytes.subarray(0, offset).toString('utf8'));
+ } finally {
+  await file.close();
+ }
+}
 
 function isBranchName(value) {
  return typeof value === 'string' && value.length > 0 && value.length <= 255 &&
@@ -118,12 +144,11 @@ if(process.argv[1]&&resolve(process.argv[1])===fileURLToPath(import.meta.url)){
   const args=process.argv.slice(2);let input;
   if(args.length===0)input={environment:process.env};
   else if(args.length===2&&args[0]==='--names-json'){
-   const bytes=await readFile(args[1]);if(bytes.length>256*1024)throw Error('Inventory too large');input={names:JSON.parse(bytes.toString('utf8'))};
+   input={names:await readInventoryJson(args[1])};
   }else if(args.length===4&&args[0]==='--profile'&&args[2]==='--names-json'){
-   const bytes=await readFile(args[3]);if(bytes.length>256*1024)throw Error('Inventory too large');input={profile:args[1],names:JSON.parse(bytes.toString('utf8'))};
+   input={profile:args[1],names:await readInventoryJson(args[3])};
   }else if(args.length===6&&args[0]==='--profile'&&previewProfiles.includes(args[1])&&args[2]==='--preview-inventory'&&args[4]==='--git-branch'){
-   const bytes=await readFile(args[3]);if(bytes.length>256*1024)throw Error('Inventory too large');
-   input={profile:args[1],names:namesForPreviewBranch(JSON.parse(bytes.toString('utf8')),args[5])};
+   input={profile:args[1],names:namesForPreviewBranch(await readInventoryJson(args[3]),args[5])};
   }else throw Error('Invalid arguments');
   const report=inspectSeedreamLaunch(input);console.log(JSON.stringify(report,null,2));if(report.status==='BLOCKED_INCOMPLETE')process.exitCode=1;
  }catch{console.error('Launch inventory invalid. Use no arguments, --names-json PATH, or --profile miniapp-staging-api|miniapp-staging-identity with --names-json PATH or --preview-inventory PATH --git-branch BRANCH.');process.exitCode=2;}
