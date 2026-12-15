@@ -670,7 +670,20 @@ async function uploadOutcomeFixture(t) {
   const bytes = jpeg.encode({ data: Buffer.alloc(512 * 512 * 4, 127), width: 512, height: 512 }, 80).data;
   writeFileSync(original, bytes);
   const native = platform(original), rows = [], hooks = {}, props = { active: true };
-  const state = { create: 'ok', chunk: 'ok', complete: 'ok', cancel: 'ok', hidden: '', current: true, changedSession: false };
+  const state = { create: 'ok', chunk: 'ok', complete: 'ok', cancel: 'ok', hidden: '', current: true,
+    changedSession: false, selected: original, reads: 0 };
+  let sessionVersion = 0;
+  let requestedKeys = 0;
+  native.chooseImage = ({ success }) => success({ tempFilePaths: [state.selected] });
+  native.compressImage = ({ src, success }) => {
+    const copy = src + '.compressed.jpg';
+    copyFileSync(src, copy);
+    success({ tempFilePath: copy });
+  };
+  const filesystem = native.getFileSystemManager();
+  const readFile = filesystem.readFile;
+  filesystem.readFile = input => { state.reads++; readFile(input); };
+  native.getFileSystemManager = () => filesystem;
   const server = createServer(async (req, res) => {
     const parts = []; for await (const part of req) parts.push(part);
     const body = Buffer.concat(parts); rows.push({ path: req.url, body, key: req.headers['idempotency-key'] });
@@ -681,7 +694,7 @@ async function uploadOutcomeFixture(t) {
     const data = stage === 'create' ? state.create === 'null' ? null : {
       uploadId: state.create === 'id' ? '../foreign' : 'owned-upload',
       nextOffset: state.create === 'offset' ? 1 : 0, chunkBytes: 5242880,
-    } : stage === 'chunk' ? { nextOffset: bytes.length }
+    } : stage === 'chunk' ? { nextOffset: body.length }
       : stage === 'complete' ? { uploadId: state.complete === 'id' ? 'other-upload' : 'owned-upload',
         assetId: 'synthetic-asset', state: state.complete === 'invalid' ? 'scanning' : 'available' }
       : state.cancel === 'null' ? null : state.cancel === 'empty' ? {} : { cancelled: state.cancel !== 'false', requestId: 'synthetic-request' };
@@ -708,7 +721,14 @@ async function uploadOutcomeFixture(t) {
   const ports = {
     vue: { defineComponent: c => c, ref: value => ({ value }), watch: (_, handler) => { hooks.watch = handler; },
       onMounted: handler => { hooks.mount = handler; }, onBeforeUnmount: handler => { hooks.unmount = handler; } },
-    '../services/api': { photoRequestForCurrentSession: () => request, createIdempotencyKey: prefix => prefix + '-outcome' },
+    '../services/api': {
+      photoRequestForCurrentSession: () => request,
+      createIdempotencyKey: prefix => `${prefix}-outcome-${++requestedKeys}`,
+      captureSessionContinuity() {
+        const captured = sessionVersion;
+        return () => captured === sessionVersion && !state.changedSession;
+      },
+    },
     '../services/real-photo-upload': upload,
     '../services/real-photo-generation': { ...generation, verifiedPhotoActor: async () => 'synthetic-consumer' },
     '../services/real-photo-export': { reconcileXhsPhotoExports() {} },
@@ -723,6 +743,12 @@ async function uploadOutcomeFixture(t) {
   const ui = component.default.setup(props, { expose() {} }); hooks.mount();
   return { state, rows, ui, props, hooks, bytes, original,
     run: () => upload.chooseAndUploadXhsPhoto(request, 'owned-operation', () => state.current),
+    selectDifferentPhoto() {
+      const path = join(directory, 'alternate.jpg');
+      writeFileSync(path, jpeg.encode({ data: Buffer.alloc(512 * 512 * 4, 63), width: 512, height: 512 }, 80).data);
+      state.selected = path;
+    },
+    reinstallSession() { sessionVersion++; },
     assertLocalCleanup() { assert.deepEqual(readdirSync(directory), ['synthetic.jpg']); assert.deepEqual(readFileSync(original), bytes); },
   };
 }
@@ -875,3 +901,67 @@ for (const mode of ['unknown', 'available', 'confirmed-abort']) {
     } finally { recover(); }
   });
 }
+
+for (const outcome of ['create', 'cancel', 'complete', 'local-cleanup']) {
+  test(`XHS unresolved ${outcome} fences the same photo but allows another photo`, async t => {
+    const f = await uploadOutcomeFixture(t);
+    if (outcome === 'cancel') f.state.chunk = 'reject';
+    const restoreCleanup = outcome === 'local-cleanup' ? denyLocalCleanup(f, 'complete', 'ok') : undefined;
+    if (!restoreCleanup) f.state[outcome] = 'reject';
+    f.ui.acceptConsent({ detail: { value: ['self'] } });
+    try {
+      await f.ui.uploadPhoto();
+      assert.match(f.ui.message.value, /上传状态尚未确认/);
+      assert.equal(f.ui.asset.value, null);
+      if (restoreCleanup) assertPendingCopy(f);
+      else f.assertLocalCleanup();
+    } finally { restoreCleanup?.(); }
+    Object.assign(f.state, { create: 'ok', chunk: 'ok', cancel: 'ok', complete: 'ok' });
+    const priorRequests = f.rows.length;
+    const priorReads = f.state.reads;
+    assert.ok(priorRequests > 0);
+    await f.ui.uploadPhoto();
+    assert.equal(f.rows.length, priorRequests, 'the same photo must not make another upload request');
+    assert.equal(f.state.reads, priorReads);
+    assert.equal(f.ui.asset.value, null);
+    assert.match(f.ui.message.value, /上传状态尚未确认/);
+    f.assertLocalCleanup();
+    f.selectDifferentPhoto();
+    await f.ui.uploadPhoto();
+    assert.deepEqual(f.rows.slice(priorRequests).map(row => row.path), [
+      '/v1/uploads', '/v1/uploads/owned-upload/chunks', '/v1/uploads/owned-upload/complete',
+    ]);
+    assert.equal(f.ui.asset.value?.assetId, 'synthetic-asset');
+    assert.deepEqual(readFileSync(f.original), f.bytes);
+    assert.equal(existsSync(f.state.selected + '.compressed.jpg'), false);
+  });
+}
+
+test('XHS confirmed abort allows the same photo to retry', async t => {
+  const f = await uploadOutcomeFixture(t);
+  f.ui.acceptConsent({ detail: { value: ['self'] } });
+  f.state.chunk = 'reject';
+  await f.ui.uploadPhoto();
+  assert.equal(f.ui.asset.value, null);
+  assert.doesNotMatch(f.ui.message.value, /上传状态尚未确认/);
+  f.state.chunk = 'ok';
+  await f.ui.uploadPhoto();
+  const creates = f.rows.filter(row => row.path === '/v1/uploads');
+  assert.equal(creates.length, 2);
+  assert.notEqual(creates[0].key, creates[1].key);
+  assert.equal(f.ui.asset.value?.assetId, 'synthetic-asset');
+  f.assertLocalCleanup();
+});
+
+test('XHS unresolved upload digests do not cross a replaced login session', async t => {
+  const f = await uploadOutcomeFixture(t);
+  f.ui.acceptConsent({ detail: { value: ['self'] } });
+  f.state.create = 'reject';
+  await f.ui.uploadPhoto();
+  f.reinstallSession();
+  f.state.create = 'ok';
+  await f.ui.uploadPhoto();
+  assert.equal(f.rows.filter(row => row.path === '/v1/uploads').length, 2);
+  assert.equal(f.ui.asset.value?.assetId, 'synthetic-asset');
+  f.assertLocalCleanup();
+});

@@ -69,12 +69,14 @@ let historyCursors = new Set<string>();
 let purchaseId: string | null = null;
 let purchaseQuote: PhotoQuote | undefined;
 let purchaseRequest: PhotoRequest | null = null;
+let uploadScope: { isCurrent: () => boolean; pendingDigests: Set<string> } | undefined;
 let pageVersion = 0;
 let consentVersion = 0;
 let disposed = false;
 
 function clearMedia() {
   pageVersion++;
+  uploadScope = undefined;
   accepted.value = false;
   asset.value = null;
   quoteInput.value = null;
@@ -191,7 +193,14 @@ async function uploadPhoto() {
   if (!accepted.value || asset.value) return;
   await run(async (isCurrent) => {
     const connection = await connectedRequest(isCurrent);
-    const uploaded = await chooseAndUploadXhsPhoto(connection.request, createIdempotencyKey('xhs-upload'), isCurrent);
+    const uploaded = await chooseAndUploadXhsPhoto(
+      connection.request, createIdempotencyKey('xhs-upload'), isCurrent, () => {
+        if (!uploadScope?.isCurrent()) {
+          uploadScope = { isCurrent: captureSessionContinuity(), pendingDigests: new Set() };
+        }
+        return uploadScope.pendingDigests;
+      },
+    );
     if (isCurrent()) asset.value = { ...connection, ...uploaded };
   }, '暂时无法上传。请确认登录，并选择 4 MiB 以内、至少 512×512 的本人 JPEG 照片。');
 }
