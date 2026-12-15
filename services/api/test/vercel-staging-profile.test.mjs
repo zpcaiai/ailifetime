@@ -168,6 +168,36 @@ test("Preview accepts a genuinely different encoded database and rejects malform
   }
 });
 
+const neonDirectFixture = "ep-example-fixture.us-east-2.aws.neon.tech";
+const neonPooledFixture = "ep-example-fixture-pooler.us-east-2.aws.neon.tech";
+
+function neonPreviewFixture(productionHost, previewHost) {
+  return {
+    ...fixture(),
+    DATABASE_URL: `postgresql://production:fixture@${productionHost}/fixture?sslmode=verify-full`,
+    LTM_MINIAPP_PREVIEW_DATABASE_URL: `postgresql://preview:fixture@${previewHost}/fixture?sslmode=verify-full`,
+  };
+}
+
+for (const [label, productionHost, previewHost] of [
+  ["pooled Preview", neonDirectFixture, neonPooledFixture],
+  ["direct Preview", neonPooledFixture, neonDirectFixture],
+  ["DNS spelling variation", neonDirectFixture, neonPooledFixture.toUpperCase() + "."],
+]) {
+  test(`Preview rejects an equivalent Neon production database: ${label}`, async () => {
+    const env = neonPreviewFixture(productionHost, previewHost);
+    await assert.rejects(load(env), { message: "STAGING_PREVIEW_CONFIGURATION_INVALID" });
+  });
+}
+
+test("Preview retains a distinct Neon database configuration and staging trust", async () => {
+  const env = neonPreviewFixture(neonDirectFixture, "ep-other-fixture-pooler.us-east-2.aws.neon.tech");
+  const configuration = await load(env);
+  assert.equal(configuration.appEnvironment, "staging");
+  assert.equal(configuration.postgresRuntimeOptions.connectionString, env.LTM_MINIAPP_PREVIEW_DATABASE_URL);
+  assert.equal(configuration.postgresRuntimeOptions.evidenceEnvironment, "staging");
+});
+
 for (const profile of [undefined, "production", "stagng"]) {
   for (const route of ["/health/ready", "/internal/media-cleanup"]) {
     test(`Preview execution refuses production defaults before SQL connections: ${profile} ${route}`, async () => {
