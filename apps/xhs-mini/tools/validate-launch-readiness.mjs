@@ -9,6 +9,7 @@ const CURRENT_DIR = dirname(fileURLToPath(import.meta.url));
 const XHS_MINI_ROOT = resolve(CURRENT_DIR, "..");
 const WECHAT_MINI_ROOT = resolve(XHS_MINI_ROOT, "../wechat-mini");
 const MAX_MAIN_PACKAGE_BYTES = 2 * 1024 * 1024; // 2 MiB
+const EXPERIENCE_VALIDATION_FILES = new Set(["project.config.json", "release-build.json", "services/api.js"]);
 
 export class LaunchReadinessError extends Error {
   constructor(code, message) {
@@ -67,9 +68,24 @@ function isPublicHttpsOrigin(value) {
   }
 }
 
-function validateArtifactBinding(dir, platform, appId, expectedOrigin, expectedIdentityOrigin) {
-  const binding = readJson(join(dir, "release-build.json"));
-  const api = readFileSync(join(dir, "services/api.js"));
+function capturedFile(snapshot, name) {
+  const bytes = snapshot.files.get(name);
+  if (bytes === undefined) fail("FILE_MISSING", name);
+  return bytes;
+}
+
+function capturedJson(snapshot, name) {
+  const bytes = capturedFile(snapshot, name);
+  try {
+    return JSON.parse(bytes);
+  } catch {
+    fail("JSON_INVALID", `${name} is not valid JSON`);
+  }
+}
+
+function validateArtifactBinding(dir, platform, appId, expectedOrigin, expectedIdentityOrigin, snapshot) {
+  const binding = snapshot ? capturedJson(snapshot, "release-build.json") : readJson(join(dir, "release-build.json"));
+  const api = snapshot ? capturedFile(snapshot, "services/api.js") : readFileSync(join(dir, "services/api.js"));
   if (binding.version !== 1 || binding.platform !== platform || binding.appId !== appId ||
       !isPublicHttpsOrigin(binding.apiOrigin) || (expectedOrigin && binding.apiOrigin !== expectedOrigin) ||
       !api.includes(JSON.stringify(binding.apiOrigin)) || api.includes("st_sandbox_") ||
@@ -81,7 +97,7 @@ function validateArtifactBinding(dir, platform, appId, expectedOrigin, expectedI
   return binding.apiSha256;
 }
 
-function validateXhsReleaseArtifact(dir, project, options) {
+function validateXhsReleaseArtifact(dir, project, options, snapshot) {
   const appId = options.xhsAppId ?? process.env.LTM_XHS_APP_ID;
   if (typeof appId !== "string" || !/^[A-Za-z0-9_-]{8,128}$/.test(appId) ||
       /placeholder|^your_|^tourist/i.test(appId)) {
@@ -101,7 +117,7 @@ function validateXhsReleaseArtifact(dir, project, options) {
   if (!isPublicHttpsOrigin(identityOrigin)) {
     fail("PRODUCTION_XHS_IDENTITY_ORIGIN_REQUIRED", "provide the enrolled identity broker HTTPS origin");
   }
-  const apiSha256 = validateArtifactBinding(dir, "mp-xhs", appId, apiOrigin, identityOrigin);
+  const apiSha256 = validateArtifactBinding(dir, "mp-xhs", appId, apiOrigin, identityOrigin, snapshot);
   return { appId, apiOrigin, apiSha256 };
 }
 
@@ -114,6 +130,7 @@ function experienceArtifactSnapshot(root) {
     const rootState = lstatSync(root, { bigint: true });
     if (!rootState.isDirectory() || rootState.isSymbolicLink()) throw new Error("Unsafe artifact root");
     const hash = createHash("sha256");
+    const files = new Map();
     const stack = [{ path: root, name: "", depth: 0 }];
     const directories = [{ path: root, state: rootState }];
     let totalBytes = 0;
@@ -163,7 +180,9 @@ function experienceArtifactSnapshot(root) {
             throw new Error("Artifact bytes changed during read");
           }
           totalBytes += offset;
-          hash.update(`${offset}:`).update(bytes.subarray(0, offset));
+          const content = bytes.subarray(0, offset);
+          hash.update(`${offset}:`).update(content);
+          if (EXPERIENCE_VALIDATION_FILES.has(name)) files.set(name, content);
         } finally {
           closeSync(descriptor);
         }
@@ -172,7 +191,7 @@ function experienceArtifactSnapshot(root) {
     for (const directory of directories) {
       if (!same(directory.state, lstatSync(directory.path, { bigint: true }))) throw new Error("Artifact directory changed");
     }
-    return hash.digest("hex");
+    return { sha256: hash.digest("hex"), files };
   } catch {
     fail("EXPERIENCE_ARTIFACT_UNSAFE", "the compiled artifact must be a stable bounded regular-file tree");
   }
@@ -180,23 +199,23 @@ function experienceArtifactSnapshot(root) {
 
 export async function preflightXhsExperience(options = {}, fetcher = globalThis.fetch) {
   const dir = join(options.xhsRoot ?? XHS_MINI_ROOT, "dist/build/mp-xhs");
-  const projectPath = join(dir, "project.config.json");
-  const artifactSha256 = experienceArtifactSnapshot(dir);
-  const candidate = validateXhsReleaseArtifact(dir, readJson(projectPath), options);
-  if (experienceArtifactSnapshot(dir) !== artifactSha256) {
+  const before = experienceArtifactSnapshot(dir);
+  const candidate = validateXhsReleaseArtifact(dir, capturedJson(before, "project.config.json"), options, before);
+  if (experienceArtifactSnapshot(dir).sha256 !== before.sha256) {
     fail("EXPERIENCE_ARTIFACT_CHANGED", "the compiled artifact changed during configuration validation");
   }
   const readiness = await probeApiReadiness(candidate.apiOrigin, fetcher);
-  const checked = validateXhsReleaseArtifact(dir, readJson(projectPath), options);
-  if (checked.apiSha256 !== candidate.apiSha256 || experienceArtifactSnapshot(dir) !== artifactSha256) {
-    fail("EXPERIENCE_ARTIFACT_CHANGED", "the compiled API binding changed during the readiness check");
+  const after = experienceArtifactSnapshot(dir);
+  if (after.sha256 !== before.sha256) {
+    fail("EXPERIENCE_ARTIFACT_CHANGED", "the compiled artifact changed during the readiness check");
   }
+  validateXhsReleaseArtifact(dir, capturedJson(after, "project.config.json"), options, after);
   return Object.freeze({
     status: "EXPERIENCE_API_READY",
     platformRelease: "NOT_CERTIFIED",
     appId: candidate.appId,
     apiSha256: candidate.apiSha256,
-    artifactSha256,
+    artifactSha256: before.sha256,
     readiness,
   });
 }

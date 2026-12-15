@@ -73,6 +73,36 @@ for (const kind of ['page-bytes', 'style-bytes', 'added-file', 'deleted-file', '
   });
 }
 
+for (const file of ['project.config.json', 'release-build.json', 'services/api.js']) {
+  test(`XHS checks snapshot drift before revalidating changed ${file}`, async t => {
+    const f = fixture(t);
+    const changed = join(f.dir, file);
+    const live = await readiness(t, () => writeFileSync(changed, '{"synthetic-broken":'));
+    await assert.rejects(preflightXhsExperience(f.options, live.fetcher), error => {
+      assert.equal(error.code, 'EXPERIENCE_ARTIFACT_CHANGED');
+      assert.equal(error.message.includes(changed), false);
+      assert.equal(error.message.includes('synthetic-broken'), false);
+      return true;
+    });
+    assert.equal(live.calls(), 1);
+  });
+}
+
+test('XHS rejects malformed or absent captured inputs without probing readiness', async t => {
+  const f = fixture(t), meta = join(f.dir, 'release-build.json');
+  writeFileSync(meta, '{"synthetic-private-fragment":');
+  const noFetch = () => assert.fail('invalid artifact reached readiness');
+  await assert.rejects(preflightXhsExperience(f.options, noFetch), error => {
+    assert.equal(error.code, 'JSON_INVALID');
+    assert.equal(error.message, 'JSON_INVALID: release-build.json is not valid JSON');
+    return true;
+  });
+  rmSync(meta);
+  await assert.rejects(preflightXhsExperience(f.options, noFetch), {
+    code: 'FILE_MISSING', message: 'FILE_MISSING: release-build.json',
+  });
+});
+
 for (const kind of ['file-alias', 'directory-alias', 'fifo', 'oversized', 'entry-limit', 'depth-limit', 'root-alias']) {
   test(`XHS experience rejects ${kind} before a network request`, async t => {
     const f = fixture(t);
