@@ -10,7 +10,7 @@ import { createApiServer } from "./server.js";
 import { B127_PRODUCTION_RELEASE_AUTHORITY_ROLE, loadApiConfiguration } from "./config.js";
 import { ProductionDomainRuntime } from "./domain-runtime.js";
 import { PostgresGeneratedMedia } from "./generated-media.js";
-import { PrivateS3Images, assertPrivatePhotoObjectProvider } from "./private-s3.js";
+import { PrivateS3Images, validatePrivateS3Configuration, type PrivateS3Configuration } from "./private-s3.js";
 import { PHOTO_PRICE_VERSION,PHOTO_PRODUCTS } from "./photo-catalog.js";
 import { configuredPhotoScoring } from "./photo-score-config.js";
 import { TimelinePhotoQualityService } from "./timeline-photo-quality.js";
@@ -87,11 +87,21 @@ export function vercelRuntimeEnvironment(environment: NodeJS.ProcessEnv): NodeJS
   return env;
 }
 
+function photoStorageConfiguration(env: NodeJS.ProcessEnv): PrivateS3Configuration {
+  return {
+    endpoint: required(env, "LTM_PHOTO_S3_ENDPOINT"),
+    region: required(env, "LTM_PHOTO_S3_REGION"),
+    bucket: required(env, "LTM_PHOTO_S3_BUCKET"),
+    accessKeyId: required(env, "LTM_PHOTO_S3_ACCESS_KEY_ID"),
+    secretAccessKey: required(env, "LTM_PHOTO_S3_SECRET_ACCESS_KEY"),
+  };
+}
+
 function verifyPreviewIsolation(env: NodeJS.ProcessEnv, configured: NodeJS.ProcessEnv): void {
   if (env.APP_ENV !== "staging") return;
   const database = new URL(required(env, "DATABASE_URL"));
-  const storage = new URL(required(env, "LTM_PHOTO_S3_ENDPOINT"));
-  for (const field of photoStorageFields) required(env, `LTM_PHOTO_S3_${field}`);
+  const objectStorage = photoStorageConfiguration(env);
+  const storage = new URL(objectStorage.endpoint);
   const originalDatabase = configured.DATABASE_URL ? new URL(configured.DATABASE_URL) : undefined;
   const originalStorage = configured.LTM_PHOTO_S3_ENDPOINT ? new URL(configured.LTM_PHOTO_S3_ENDPOINT) : undefined;
   // pg decodes the database component before connecting. Compare the same
@@ -107,10 +117,10 @@ function verifyPreviewIsolation(env: NodeJS.ProcessEnv, configured: NodeJS.Proce
         canonicalPostgresEndpointHost(originalDatabase.hostname) === canonicalPostgresEndpointHost(database.hostname)) ||
       storage.protocol !== "https:" || !storage.hostname || storage.username || storage.password ||
       storage.search || storage.hash || storage.pathname !== "/" ||
-      (originalStorage?.origin === storage.origin && configured.LTM_PHOTO_S3_BUCKET === env.LTM_PHOTO_S3_BUCKET)) {
+      (originalStorage?.origin === storage.origin && configured.LTM_PHOTO_S3_BUCKET === objectStorage.bucket)) {
     throw new Error("STAGING_PREVIEW_CONFIGURATION_INVALID");
   }
-  assertPrivatePhotoObjectProvider(storage);
+  validatePrivateS3Configuration(objectStorage);
 }
 
 function decodedDatabaseName(database: URL): string {
@@ -172,7 +182,7 @@ export function createVercelHandler(environment: NodeJS.ProcessEnv,productRoot: 
     verifyPreviewIsolation(env, environment);
     const connectionString=required(env,"DATABASE_URL"),url=new URL(connectionString);
     if (url.searchParams.get("sslmode")!=="verify-full") throw new Error("CONFIGURATION_INVALID");
-    const objects=new PrivateS3Images({endpoint:required(env,"LTM_PHOTO_S3_ENDPOINT"),region:required(env,"LTM_PHOTO_S3_REGION"),bucket:required(env,"LTM_PHOTO_S3_BUCKET"),accessKeyId:required(env,"LTM_PHOTO_S3_ACCESS_KEY_ID"),secretAccessKey:required(env,"LTM_PHOTO_S3_SECRET_ACCESS_KEY")});
+    const objects=new PrivateS3Images(photoStorageConfiguration(env));
     const pool=new Pool({connectionString,max:2,connectionTimeoutMillis:5000,idleTimeoutMillis:10_000,statement_timeout:15_000,query_timeout:20_000,application_name:"ltm-vercel-media"});
     storage={media:new PostgresGeneratedMedia(pool,objects),pool,objects};return storage;
   }

@@ -198,6 +198,29 @@ test("Preview retains a distinct Neon database configuration and staging trust",
   assert.equal(configuration.postgresRuntimeOptions.evidenceEnvironment, "staging");
 });
 
+const tosPreview = {
+  LTM_MINIAPP_PREVIEW_PHOTO_S3_ENDPOINT: "https://tos-s3-cn-beijing.volces.com",
+  LTM_MINIAPP_PREVIEW_PHOTO_S3_REGION: "cn-beijing",
+};
+
+for (const [label, values] of [
+  ["invalid private bucket name", { LTM_MINIAPP_PREVIEW_PHOTO_S3_BUCKET: "Invalid Bucket" }],
+  ["TOS endpoint and region mismatch", { ...tosPreview, LTM_MINIAPP_PREVIEW_PHOTO_S3_REGION: "cn-shanghai" }],
+  ["dotted TOS bucket", { ...tosPreview, LTM_MINIAPP_PREVIEW_PHOTO_S3_BUCKET: "miniapp.preview.photos" }],
+]) {
+  test(`staging configuration rejects ${label} before runtime initialization`, async () => {
+    await assert.rejects(load({ ...fixture(), ...values }), { code: "CONFIGURATION_INVALID" });
+  });
+}
+
+test("staging configuration accepts matching TOS endpoint, region and bucket", async () => {
+  const env = { ...fixture(), ...tosPreview };
+  const config = await load(env);
+  assert.equal(config.appEnvironment, "staging");
+  assert.equal(config.postgresRuntimeOptions.connectionString, previewDb);
+  assert.equal(config.postgresRuntimeOptions.consentPolicyCatalog.environment, "staging");
+});
+
 for (const profile of [undefined, "production", "stagng"]) {
   for (const route of ["/health/ready", "/internal/media-cleanup"]) {
     test(`Preview execution refuses production defaults before SQL connections: ${profile} ${route}`, async () => {
