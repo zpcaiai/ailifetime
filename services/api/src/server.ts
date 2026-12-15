@@ -8,6 +8,7 @@ import {
   CONSENT_PRODUCT_FEATURES,
   ConsentJourneyAuthority,
   DomainError,
+  IdentitySessionAuthority,
   assertConsumerUiAccessAllowed,
   hasPermission,
   isDomainError,
@@ -80,12 +81,16 @@ export interface ApiServerOptions {
   /** Production bounded-context composition; omitted only for local/test fixtures. */
   readonly domainRuntime?: ProductionDomainRuntime;
   readonly browserOidcConfiguration?: BrowserOidcPublicConfiguration;
+  /** Server-enrolled tenant for the consumer guest identity authority. */
+  readonly consumerGuestTenantId?: string;
   readonly logger?: (entry: ApiLogEntry) => void;
 }
 
 const DEFAULT_BODY_LIMIT = 256 * 1024;
 const DEFAULT_STATIC_DIRECTORY = fileURLToPath(new URL("../../../apps/web/public/", import.meta.url));
 const REQUEST_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{7,127}$/;
+const CONSUMER_GUEST_TENANT_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
+const CONSUMER_IDENTITY_BEARER = /^Bearer ltm_at_[A-Za-z0-9_-]{43}$/i;
 const FORBIDDEN_CONTEXT_HEADERS = [
   "x-actor-id",
   "x-actor-role",
@@ -131,6 +136,9 @@ const MIME_TYPES: Readonly<Record<string, string>> = {
 };
 
 export function createApiServer(options: ApiServerOptions): Server {
+  if (options.consumerGuestTenantId !== undefined && !CONSUMER_GUEST_TENANT_ID.test(options.consumerGuestTenantId)) {
+    throw new DomainError("CONFIGURATION_INVALID", "Consumer guest identity requires a valid server-enrolled tenant");
+  }
   if (options.appEnvironment === "production" && options.timelineArtifacts instanceof FileTimelineArtifactStore) {
     throw new DomainError("CONFIGURATION_INVALID", "local timeline file storage cannot run in production");
   }
@@ -244,6 +252,44 @@ async function handleRequest(
       return;
     }
 
+    if (method === "POST" && path === "/v1/auth/guest/upgrade") {
+      const tenantId = options.consumerGuestTenantId;
+      if (tenantId === undefined) {
+        throw new DomainError("DEPENDENCY_UNAVAILABLE", "Consumer guest identity is not configured");
+      }
+      const { authority, context, accessToken } = await authenticateConsumerIdentity(options, request, requestId, tenantId, "account_upgrade");
+      if (context.identityKind !== "anonymous_guest") {
+        throw new DomainError("AUTH_FORBIDDEN", "Consumer upgrade requires an active anonymous guest");
+      }
+      const body = object(await readJsonBody(request, bodyLimit), "request body");
+      assertExactKeys(body, ["password"], "request body");
+      const key = requireIdempotencyKey(request);
+      const accountKey = createHash("sha256").update(JSON.stringify([tenantId, context.actorId]), "utf8").digest("hex");
+      const requestKey = createHash("sha256").update(JSON.stringify([context.actorId, key]), "utf8").digest("hex");
+      const upgraded = await authority.upgradeAnonymousGuestToConsumer({
+        tenantId,
+        guestAccessToken: accessToken,
+        targetConsumerActorId: `consumer-${accountKey.slice(0, 24)}`,
+        draftCollections: ["timeline.drafts"],
+        draftPurpose: "age_transformation",
+        password: requestString(body.password, "password", 256),
+        idempotencyKey: `consumer-upgrade:${requestKey}`,
+      });
+      sendJson(response, 200, {
+        session: {
+          accessToken: upgraded.accessToken,
+          expiresAt: upgraded.accessExpiresAt,
+          tenantId: upgraded.tenantId,
+          actorId: upgraded.actorId,
+          roles: upgraded.roles,
+          purpose: "age_transformation",
+        },
+        migratedRecordIds: upgraded.migratedRecordIds,
+        requestId,
+      });
+      return;
+    }
+
     if (method === "POST" && path === "/v1/auth/wechat/session") {
       const identity = requireWechatIdentity(options.clientIntegrations);
       const body = object(await readJsonBody(request, bodyLimit), "request body");
@@ -305,7 +351,10 @@ async function handleRequest(
     }
 
     if (method === "GET" && path === "/v1/session") {
-      const context = await authenticate(options, request, requestId);
+      const tenantId = options.consumerGuestTenantId;
+      const context = tenantId !== undefined && CONSUMER_IDENTITY_BEARER.test(headerValue(request, "authorization") ?? "")
+        ? (await authenticateConsumerIdentity(options, request, requestId, tenantId, "age_transformation")).context
+        : await authenticate(options, request, requestId);
       if (headerValue(request, "x-ltm-surface")?.trim().toLowerCase() === "consumer-ui") {
         assertConsumerUiAccessAllowed(context);
       }
@@ -818,17 +867,43 @@ async function handleRequest(
   }
 }
 
+function assertServerResolvedContext(request: IncomingMessage): void {
+  for (const header of FORBIDDEN_CONTEXT_HEADERS) {
+    if (request.headers[header] !== undefined) {
+      throw new DomainError("AUTH_FORBIDDEN", `${header} is server-resolved and must not be client supplied`);
+    }
+  }
+}
+
+async function authenticateConsumerIdentity(
+  options: ApiServerOptions,
+  request: IncomingMessage,
+  requestId: string,
+  tenantId: string,
+  purpose: "account_upgrade" | "age_transformation",
+) {
+  assertServerResolvedContext(request);
+  const callerPurpose = headerValue(request, "x-purpose");
+  if (request.headers["x-ltm-step-up"] !== undefined || (callerPurpose !== undefined && callerPurpose !== purpose)) {
+    throw new DomainError("AUTH_FORBIDDEN", "Consumer identity requires the route's server-resolved purpose");
+  }
+  if (!CONSUMER_IDENTITY_BEARER.test(headerValue(request, "authorization") ?? "")) {
+    throw new DomainError("AUTH_UNAUTHENTICATED", "A consumer identity access token is required");
+  }
+  const accessToken = requireBearerToken(request);
+  const authority = new IdentitySessionAuthority(options.runtime);
+  const context = await authority.verifyAccessToken({ tenantId, accessToken, purpose, surface: "consumer_ui", requestId });
+  await assertBearerTokenNotRevoked(options.runtime, context.tenantId, accessToken);
+  return { authority, context, accessToken };
+}
+
 async function authenticate(
   options: ApiServerOptions,
   request: IncomingMessage,
   requestId: string,
   fallbackPurpose?: string,
 ): Promise<ActorContext> {
-  for (const header of FORBIDDEN_CONTEXT_HEADERS) {
-    if (request.headers[header] !== undefined) {
-      throw new DomainError("AUTH_FORBIDDEN", `${header} is server-resolved and must not be client supplied`);
-    }
-  }
+  assertServerResolvedContext(request);
   const sandboxStepUp = request.headers["x-ltm-step-up"];
   if (sandboxStepUp !== undefined && options.allowSandboxStepUpHeader !== true) {
     throw new DomainError("AUTH_FORBIDDEN", "x-ltm-step-up is disabled outside explicit local sandbox mode");
