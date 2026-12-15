@@ -130,7 +130,14 @@ async function save(request: PhotoRequest, quote: Pick<PhotoPurchase, 'purchaseI
   if (!image) throw new Error('PHOTO_RESULT_NOT_READY');
   const bytes = await request(image.downloadPath, { method: 'GET', responseType: 'arraybuffer' });
   live(isCurrent);
-  if (!(bytes instanceof ArrayBuffer) || bytes.byteLength !== image.byteLength) throw new Error('PHOTO_RESULT_INTEGRITY_FAILED');
+  let byteLength: number;
+  try {
+    // The intrinsic getter verifies the actual buffer across JS realms.
+    byteLength = Reflect.get(ArrayBuffer.prototype, 'byteLength', bytes);
+  } catch (cause) {
+    throw new Error('PHOTO_RESULT_INTEGRITY_FAILED', { cause });
+  }
+  if (byteLength !== image.byteLength) throw new Error('PHOTO_RESULT_INTEGRITY_FAILED');
   const directory = `${root}/ltm-export-${operationKey}`;
   const filename = image.mimeType === 'image/jpeg' ? 'result.jpg' : 'result.png';
   const filePath = `${directory}/${filename}`;
@@ -139,7 +146,7 @@ async function save(request: PhotoRequest, quote: Pick<PhotoPurchase, 'purchaseI
   try {
     fs.writeFileSync(`${directory}/.owner`, OWNER);
     requireOwnership(fs, directory);
-    fs.writeFileSync(filePath, bytes);
+    fs.writeFileSync(filePath, bytes as ArrayBuffer);
     const info = await call(fs.getFileInfo.bind(fs), { filePath, digestAlgorithm: 'sha256' as const }, 'PHOTO_RESULT_VERIFY_FAILED');
     live(isCurrent);
     if (info.size !== image.byteLength || info.digest !== image.sha256) throw new Error('PHOTO_RESULT_INTEGRITY_FAILED');

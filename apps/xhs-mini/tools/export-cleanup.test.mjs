@@ -95,6 +95,50 @@ for (const extension of ['jpg', 'png']) test(`XHS normal ${extension} export lea
   const f = await fixture(t, extension); await f.exporter.saveXhsPhotoResult(f.request, f.quote, 'success', () => true);
   assert.equal(fs.existsSync(join(f.root, 'ltm-export-success')), false); assert.equal(f.rows.length, 3); assert.equal(f.saved.length, 1); f.untouched();
 });
+test('XHS exports an original received as an ArrayBuffer from another JS realm', async t => {
+  const f = await fixture(t);
+  const request = async (path, options) => {
+    const value = await f.request(path, options);
+    if (options.responseType !== 'arraybuffer') return value;
+    const bridged = runInNewContext('Uint8Array.from(bytes).buffer', { bytes: new Uint8Array(value) });
+    assert.equal(bridged instanceof ArrayBuffer, false);
+    return bridged;
+  };
+  await f.exporter.saveXhsPhotoResult(request, f.quote, 'bridged', () => true);
+  assert.equal(f.rows.length, 3);
+  assert.equal(f.saved.length, 1);
+  assert.equal(fs.existsSync(join(f.root, 'ltm-export-bridged')), false);
+  f.untouched();
+});
+
+for (const response of ['wrong length', 'shadowed length', 'lookalike', 'wrong digest']) {
+  test(`XHS rejects an original with ${response} before album export`, async t => {
+    const f = await fixture(t);
+    const request = async (path, options) => {
+      const value = await f.request(path, options);
+      if (options.responseType !== 'arraybuffer') return value;
+      const shortened = value.slice(1);
+      switch (response) {
+        case 'wrong length': return shortened;
+        case 'shadowed length':
+          return Object.defineProperty(shortened, 'byteLength', { value: value.byteLength });
+        case 'lookalike':
+          return Object.create(ArrayBuffer.prototype, { byteLength: { value: value.byteLength } });
+        case 'wrong digest':
+          new Uint8Array(value)[value.byteLength - 1] ^= 1;
+          return value;
+      }
+    };
+    await assert.rejects(f.exporter.saveXhsPhotoResult(request, f.quote, 'invalid', () => true),
+      { message: 'PHOTO_RESULT_INTEGRITY_FAILED' });
+    assert.equal(f.rows.length, 2);
+    assert.equal(f.saved.length, 0);
+    assert.equal(fs.existsSync(join(f.root, 'ltm-export-invalid')), false);
+    assert.equal(f.attempts.some(attempt => attempt.target === 'image'), response === 'wrong digest');
+    f.untouched();
+  });
+}
+
 test('XHS unknown owned contents block cleanup without deleting any file', async t => {
   const f = await fixture(t), path = f.owned(); fs.writeFileSync(join(path, 'unrelated.txt'), 'preserve');
   assert.throws(() => f.exporter.reconcileXhsPhotoExports(), { message: 'PHOTO_EXPORT_CLEANUP_FAILED' });
