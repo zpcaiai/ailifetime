@@ -1,11 +1,16 @@
 import assert from 'node:assert/strict';
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { test } from 'node:test';
 import { configureApi } from '../tools/configure-api.mjs';
 import { runRelease } from './upload.mjs';
+
+function commitFixture(git) {
+  git(['-c', 'user.name=Synthetic Visibility Test', '-c', 'user.email=synthetic@example.invalid',
+    'commit', '--quiet', '-m', 'synthetic release artifact']);
+}
 
 function fixture(t) {
   const base = mkdtempSync(join(tmpdir(), 'release-visibility-'));
@@ -23,8 +28,7 @@ function fixture(t) {
   const git = args => execFileSync('git', ['-C', root, ...args], { encoding: 'utf8', timeout: 10_000 }).trim();
   git(['init', '--quiet']);
   git(['add', '.']);
-  git(['-c', 'user.name=Synthetic Visibility Test', '-c', 'user.email=synthetic@example.invalid',
-    'commit', '--quiet', '-m', 'synthetic release artifact']);
+  commitFixture(git);
   git(['config', 'status.showUntrackedFiles', 'no']);
   const key = join(base, 'private.key');
   writeFileSync(key, 'synthetic-visibility-key-'.repeat(16), { mode: 0o600 });
@@ -67,6 +71,53 @@ function boundary(f, stage, kind) {
   return { calls, dependencies: { projectRoot: f.root, git: f.git, fetch,
     ci: { Project, preview: operation, upload: operation } } };
 }
+
+function addNonRegularIndexEntry(f, kind) {
+  const relativePath = 'miniprogram/fixture-entry';
+  const entry = join(f.root, relativePath);
+  if (kind === 'symlink') {
+    symlinkSync('pages/home/index.js', entry);
+  } else {
+    mkdirSync(entry);
+    const nestedGit = args => f.git(['-C', entry, ...args]);
+    nestedGit(['init', '--quiet']);
+    writeFileSync(join(entry, 'fixture.txt'), 'synthetic gitlink contents\n');
+    nestedGit(['add', 'fixture.txt']);
+    commitFixture(nestedGit);
+  }
+  f.git(['-c', 'advice.addEmbeddedRepo=false', 'add', '--', relativePath]);
+  commitFixture(f.git);
+  assert.match(f.git(['ls-files', '--stage', '--', relativePath]),
+    kind === 'symlink' ? /^120000 / : /^160000 /);
+  assert.equal(f.git(['status', '--porcelain', '--untracked-files=all', '--ignore-submodules=none']), '');
+}
+
+for (const mode of ['preview', 'upload']) {
+  for (const kind of ['symlink', 'gitlink']) {
+    test(`${mode} rejects committed ${kind} in a clean checkout before the provider boundary`, async t => {
+      const f = fixture(t), b = boundary(f);
+      addNonRegularIndexEntry(f, kind);
+      let probes = 0;
+      const fetch = (...args) => { probes++; return b.dependencies.fetch(...args); };
+      await assert.rejects(runRelease(mode, f.env, { ...b.dependencies, git: undefined, fetch }),
+        { message: 'RELEASE_CHECKOUT_INDEX_UNSAFE' });
+      assert.equal(probes, 0);
+      assert.deepEqual(b.calls, { project: 0, operation: 0 });
+    });
+  }
+}
+
+test('stable upload accepts the executable regular-file Git mode', async t => {
+  const f = fixture(t), b = boundary(f);
+  const entry = 'miniprogram/executable fixture.js';
+  writeFileSync(join(f.root, entry), 'module.exports = {};\n', { mode: 0o755 });
+  f.git(['add', '--chmod=+x', '--', entry]);
+  commitFixture(f.git);
+  assert.match(f.git(['ls-files', '--stage', '--', entry]), /^100755 /);
+  assert.equal((await runRelease('upload', f.env, { ...b.dependencies, git: undefined })).providerOperation,
+    'upload_completed');
+  assert.deepEqual(b.calls, { project: 1, operation: 1 });
+});
 
 for (const mode of ['preview', 'upload']) {
   test(`${mode} refuses initially hidden untracked artifact`, async t => {

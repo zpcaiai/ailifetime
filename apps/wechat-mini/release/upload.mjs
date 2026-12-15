@@ -49,9 +49,9 @@ export async function runRelease(mode, environment = process.env, dependencies =
   const git = dependencies.git ?? ((args) => execFileSync("git", ["-C", config.projectRoot, ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim());
   const commit = readReleaseGit(git, ["rev-parse", "HEAD"]);
   if (!/^[0-9a-f]{40}$/.test(commit) || readReleaseGit(git, ["status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none"]) !== "") throw new Error("RELEASE_CHECKOUT_NOT_CLEAN");
+  const { apiOrigin, sha256: apiConfigurationSha256 } = readVerifiedApiConfiguration(config.projectRoot, config.appid);
   assertReleaseIndexVisibility(git);
   assertNoIgnoredReleaseArtifacts(git);
-  const { apiOrigin, sha256: apiConfigurationSha256 } = readVerifiedApiConfiguration(config.projectRoot, config.appid);
   const apiReadiness = mode === "preview" ? await probeApiReadiness(apiOrigin, dependencies.fetch) : undefined;
   assertReleaseSource(config, git, commit, apiConfigurationSha256, privateKeyIdentity);
   let ci;
@@ -101,8 +101,9 @@ function readReleaseGit(git, args) {
 }
 
 function assertReleaseIndexVisibility(git) {
-  const entries = readReleaseGit(git, ["ls-files", "-v", "-z"]);
-  if (typeof entries !== "string" || entries.split("\0").some(entry => entry !== "" && entry[0] !== "H")) {
+  const entries = readReleaseGit(git, ["ls-files", "-v", "--stage", "-z"]);
+  const visibleRegularEntry = /^H 100(?:644|755) [a-f0-9]{40} 0\t[\s\S]+$/;
+  if (typeof entries !== "string" || entries.split("\0").some(entry => entry !== "" && !visibleRegularEntry.test(entry))) {
     throw new Error("RELEASE_CHECKOUT_INDEX_UNSAFE");
   }
 }
