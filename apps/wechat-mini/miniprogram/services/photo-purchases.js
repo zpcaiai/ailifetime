@@ -55,12 +55,14 @@ function validate(value, expected) {
       value.items.some((item, index) => item.itemId !== expected.items?.[index]?.itemId || item.targetAge !== expected.items?.[index]?.targetAge))) throw new Error("PHOTO_PURCHASE_SCOPE_CHANGED");
   return value;
 }
-async function call(path, data, key) {
+async function call(path, data, key, checkOperation) {
   const initial = session.requireSession(), owner = { actorId: initial.actorId, tenantId: initial.tenantId, accessToken: initial.accessToken };
   const current = () => {
     const now = session.get();
     if (!now || now !== initial || now.actorId !== owner.actorId || now.tenantId !== owner.tenantId || now.accessToken !== owner.accessToken) throw new Error("PHOTO_ACCOUNT_CHANGED");
+    checkOperation?.();
   };
+  checkOperation?.();
   const requestKey = data === undefined ? undefined : key || await api.idempotencyKey("photo-order", { native: true });
   current();
   const response = await api.requestForPurpose(path, "age_transformation", data === undefined ? { method: "GET" } : { data, headers: { "Idempotency-Key": requestKey } });
@@ -80,7 +82,9 @@ async function create(input, key) {
   return value;
 }
 async function get(id) { if (!validId(id)) throw new Error("PHOTO_PURCHASE_INVALID"); const value = validate(await call(`/v1/photo-purchases/${id}`)); if (value.purchaseId !== id) throw new Error("PHOTO_PURCHASE_SCOPE_CHANGED"); return value; }
-async function operation(value, action, data = {}) { return validate(await call(`/v1/photo-purchases/${value.purchaseId}/${action}`, data), value); }
+async function operation(value, action, checkOperation) {
+  return validate(await call(`/v1/photo-purchases/${value.purchaseId}/${action}`, {}, undefined, checkOperation), value);
+}
 async function listPage(cursor) {
   if (cursor !== undefined && cursor !== null && !validId(cursor)) throw new Error("PHOTO_ORDERS_INVALID");
   const result = await call("/v1/photo-purchases" + (cursor ? `?cursor=${encodeURIComponent(cursor)}` : ""));
@@ -107,21 +111,22 @@ async function execute(value, options = {}) {
       const accepted = await new Promise((resolve,reject) => wx.showModal({ title: expected.seriesTitle || expected.title, content: `本单共 ${expected.expectedCount} 张照片，总价 ${money(expected.amountMinor)}。已支付的订单只核对状态，不重复付款。`, confirmText: "确认并继续", success: r => resolve(r.confirm), fail: reject }));
       if (!accepted) throw new Error("PAYMENT_USER_CANCELLED");
     }
-    current();let purchase = await operation(expected, "checkout");current();purchase = await operation(purchase, "confirm");current();
+    let purchase = await operation(expected, "checkout", current);
+    purchase = await operation(purchase, "confirm", current);
     if (purchase.paymentState === "pending") {
       await commerce.requestPayment({ checkoutId: purchase.purchaseId }, intent => {
         current();if (intent.amountMinor !== expected.amountMinor || intent.currency !== expected.currency) throw new Error("PHOTO_PAYMENT_AMOUNT_CHANGED");
-      });
+      }, current);
       current();
       for (let i=0;i<attempts;i++) {
-        purchase = await operation(purchase,"confirm");current();
+        purchase = await operation(purchase, "confirm", current);
         if (purchase.paymentState !== "pending") break;
         if (i+1<attempts) await new Promise(resolve=>setTimeout(resolve,intervalMs));
       }
     }
     if (purchase.paymentState === "pending") throw new Error("PHOTO_PAYMENT_CONFIRMATION_PENDING");
     if (purchase.paymentState !== "paid") throw new Error("PHOTO_PAYMENT_NOT_PAID");
-    current();return await operation(purchase,"fulfill");
+    return await operation(purchase, "fulfill", current);
   } finally { active.delete(expected.purchaseId); }
 }
 async function retry(id, itemId, attempt) {

@@ -4,12 +4,23 @@ import { nativeJourney } from './native-journey-harness.mjs';
 
 const id = 'photo-' + 'a'.repeat(64);
 const input = () => ({ sku: 'selected-age', generation: { targetAges: [37] } });
-async function fixture(t) {
+async function fixture(t, awaitingPayment = false) {
   const quote = { schemaVersion: 'ltm.photo-purchase.v1', purchaseId: id, sku: 'selected-age', title: 'Synthetic quote', priceVersion: 'photo-retail-cny.v1',
     amountMinor: 590, currency: 'CNY', expectedCount: 1, seriesId: null, seriesTitle: null, scopeSha256: 'b'.repeat(64), checkout: null, paymentState: 'pending',
     commandId: null, state: 'awaiting_payment', readyCount: 0, items: [{ itemId: 'age-37', targetAge: 37, status: 'awaiting_payment', attempts: 0, canRetry: false, commandId: null, downloadPath: null }] };
-  const f = await nativeJourney(t, row => ({ body: { data: row.path === '/v1/photo-purchases' && row.method === 'GET' ? { items: [quote], nextCursor: null } : quote } }), { deferEntropy: true });
-  return { ...f, purchases: f.load('services/photo-purchases.js') };
+  const paid = { ...quote, paymentState: 'paid', state: 'processing',
+    items: [{ ...quote.items[0], status: 'pending' }] };
+  const f = await nativeJourney(t, row => {
+    if (row.path === '/v1/wechat/payments') {
+      return { status: 503, body: { error: { code: 'SYNTHETIC_NO_PAYMENT_CHANNEL' } } };
+    }
+    if (row.path === '/v1/photo-purchases' && row.method === 'GET') {
+      return { body: { data: { items: [quote], nextCursor: null } } };
+    }
+    const orderAction = row.path.startsWith(`/v1/photo-purchases/${id}/`);
+    return { body: { data: orderAction && !awaitingPayment ? paid : quote } };
+  }, { deferEntropy: true, wx: { requestPayment() { assert.fail('the fixture must never invoke native payment'); } } });
+  return { ...f, quote, paid, purchases: f.load('services/photo-purchases.js') };
 }
 function start(f, action) { const pending = action === 'create' ? f.purchases.create(input()) : f.purchases.retry(id, 'age-37', 1); pending.catch(() => {}); return pending; }
 for (const action of ['create', 'retry']) test(`native order ${action} binds its callback key before actual HTTP`, async t => {
@@ -40,4 +51,69 @@ test('native order rejects invalid selected ages before requesting entropy or HT
   const f = await fixture(t); await assert.rejects(f.purchases.create({ sku: 'selected-age', generation: { targetAges: [101] } }), /PHOTO_PURCHASE_INVALID/);
   for (const value of [null, undefined, [], 'synthetic-invalid-input']) await assert.rejects(f.purchases.create(value), /PHOTO_PURCHASE_INVALID/);
   assert.equal(f.entropy.length, 0); assert.equal(f.calls.length, 0);
+});
+
+function waitForEntropy(f, index) {
+  if (f.entropy[index]) return Promise.resolve();
+  return new Promise(resolve => {
+    const getRandomValues = f.wx.getRandomValues;
+    f.wx.getRandomValues = function (input) {
+      const result = getRandomValues.call(this, input);
+      if (f.entropy[index]) {
+        f.wx.getRandomValues = getRandomValues;
+        resolve();
+      }
+      return result;
+    };
+  });
+}
+
+const checkoutPath = `/v1/photo-purchases/${id}/checkout`;
+const confirmPath = `/v1/photo-purchases/${id}/confirm`;
+const fulfillPath = `/v1/photo-purchases/${id}/fulfill`;
+
+for (const [stage, earlier] of [
+  ['checkout', []],
+  ['confirm', [checkoutPath]],
+  ['fulfill', [checkoutPath, confirmPath]],
+  ['payment intent', [checkoutPath, confirmPath]],
+]) {
+  test(`native order execution fences a stale ${stage} after waiting for entropy`, { timeout: 5000 }, async t => {
+    const awaitingPayment = stage === 'payment intent';
+    const f = await fixture(t, awaitingPayment);
+    let active = true;
+    const outcome = f.purchases.execute(awaitingPayment ? f.quote : f.paid, { isCurrent: () => active })
+      .then(() => 'resolved', error => error.message);
+    if (awaitingPayment) {
+      assert.equal(f.modals.length, 1);
+      f.modals[0].success({ confirm: true });
+    }
+    for (const [index] of earlier.entries()) {
+      await waitForEntropy(f, index);
+      f.release(index);
+    }
+    await waitForEntropy(f, earlier.length);
+    assert.deepEqual(f.calls.map(row => row.path), earlier);
+    active = false;
+    f.release(earlier.length);
+    const result = await outcome;
+    assert.deepEqual(f.calls.map(row => row.path), earlier, 'a stale native callback must not send another order request');
+    assert.equal(result, 'PHOTO_BACKGROUND_RECOVERY_REQUIRED');
+  });
+}
+
+test('native order execution preserves the three key-bound requests for a current paid order', { timeout: 5000 }, async t => {
+  const f = await fixture(t);
+  const pending = f.purchases.execute(f.paid, { isCurrent: () => true });
+  const suffixes = [];
+  for (const index of [0, 1, 2]) {
+    await waitForEntropy(f, index);
+    suffixes.push(f.release(index));
+  }
+  const result = await pending;
+  assert.equal(result.purchaseId, id);
+  assert.deepEqual(f.calls.map(row => row.path), [checkoutPath, confirmPath, fulfillPath]);
+  assert.ok(f.calls.every((row, index) => /^photo-order-\d+-[a-f0-9]{32}$/.test(row.key) &&
+    row.key.endsWith(suffixes[index]) && row.purpose === 'age_transformation'));
+  assert.equal(f.modals.length, 0);
 });
