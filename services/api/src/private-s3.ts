@@ -1,6 +1,9 @@
 import { S3Client, PutObjectCommand, GetObjectCommand, DeleteObjectCommand, HeadObjectCommand, HeadBucketCommand, GetBucketVersioningCommand } from "@aws-sdk/client-s3";
+import { Readable } from "node:stream";
 import { DomainError } from "@ltm/core";
 import type { PrivateImageObjects } from "./generated-media.js";
+
+const objectRequestTimeoutMs = 20_000;
 
 export interface PrivateS3Configuration {
   endpoint: string; region: string; bucket: string; accessKeyId: string; secretAccessKey: string;
@@ -34,7 +37,7 @@ export class PrivateS3Images implements PrivateImageObjects {
     const addressing = validatePrivateS3Configuration(config);
     this.bucket = config.bucket;
     this.client = new S3Client({ ...addressing, region: config.region, maxAttempts: 1,
-      requestHandler: { connectionTimeout: 5000, requestTimeout: 20_000, throwOnRequestTimeout: true, socketTimeout: 20_000 },
+      requestHandler: { connectionTimeout: 5000, requestTimeout: objectRequestTimeoutMs, throwOnRequestTimeout: true, socketTimeout: objectRequestTimeoutMs },
       requestChecksumCalculation: "WHEN_REQUIRED", responseChecksumValidation: "WHEN_REQUIRED",
       credentials: { accessKeyId: config.accessKeyId, secretAccessKey: config.secretAccessKey } });
   }
@@ -66,17 +69,33 @@ export class PrivateS3Images implements PrivateImageObjects {
   }
   async get(key: string, maximumBytes: number): Promise<Uint8Array> {
     if (!Number.isSafeInteger(maximumBytes) || maximumBytes < 1 || maximumBytes > 25*1024*1024) throw new DomainError("VALIDATION_FAILED","invalid object read size");
-    const response = await this.client.send(new GetObjectCommand({ Bucket: this.bucket, Key: this.key(key) }));
-    const body = response.Body;
-    if (!body || !(Symbol.asyncIterator in body)) throw new DomainError("DEPENDENCY_UNAVAILABLE","object body is unavailable");
-    const chunks: Uint8Array[] = []; let length = 0;
-    for await (const chunk of body as AsyncIterable<Uint8Array>) {
-      length += chunk.byteLength;
-      if (length > maximumBytes) throw new DomainError("DEPENDENCY_UNAVAILABLE","object exceeds its immutable size");
-      chunks.push(chunk);
+    const command = new GetObjectCommand({ Bucket: this.bucket, Key: this.key(key) });
+    // The SDK request timer can finish at response headers. Keep the abort
+    // signal on the request until the signed response body finishes as well.
+    const deadline = AbortSignal.timeout(objectRequestTimeoutMs);
+    try {
+      const { Body: body, ContentLength: declaredBytes } = await this.client.send(command, { abortSignal: deadline });
+      if (!(body instanceof Readable)) throw new DomainError("DEPENDENCY_UNAVAILABLE","object body is unavailable");
+      if (declaredBytes !== undefined && declaredBytes !== maximumBytes) {
+        body.destroy();
+        throw new DomainError("DEPENDENCY_UNAVAILABLE", declaredBytes > maximumBytes
+          ? "object exceeds its immutable size" : "object has an unexpected size");
+      }
+      const chunks: Uint8Array[] = [];
+      let length = 0;
+      for await (const chunk of body as AsyncIterable<Uint8Array>) {
+        length += chunk.byteLength;
+        if (length > maximumBytes) throw new DomainError("DEPENDENCY_UNAVAILABLE","object exceeds its immutable size");
+        chunks.push(chunk);
+      }
+      if (length !== maximumBytes) throw new DomainError("DEPENDENCY_UNAVAILABLE","object has an unexpected size");
+      return Buffer.concat(chunks, length);
+    } catch (error) {
+      if (deadline.aborted) {
+        throw new DomainError("DEPENDENCY_UNAVAILABLE", "private object read deadline exceeded", { retryable: true });
+      }
+      throw error;
     }
-    if (length !== maximumBytes) throw new DomainError("DEPENDENCY_UNAVAILABLE","object has an unexpected size");
-    return Buffer.concat(chunks);
   }
   async remove(key: string): Promise<void> { this.key(key);await this.unversioned();await this.client.send(new DeleteObjectCommand({ Bucket: this.bucket, Key: key })); }
   async exists(key: string): Promise<boolean> {

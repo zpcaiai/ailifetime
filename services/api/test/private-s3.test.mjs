@@ -9,6 +9,75 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import { PrivateS3Images } from '../dist/private-s3.js';
 
+async function openReadFixture(t, handler) {
+ const server=createServer(handler);
+ server.listen(0,'127.0.0.1');
+ await once(server,'listening');
+ const store=new PrivateS3Images({endpoint:'http://127.0.0.1:'+server.address().port,region:'us-east-1',
+  bucket:'private-photos',accessKeyId:'synthetic-key',secretAccessKey:'synthetic-secret',testLoopback:true});
+ t.after(async()=>{store.close();await new Promise(resolve=>server.close(resolve));});
+ return store;
+}
+
+test('a mismatched declared size closes a signed read before its body is sent',async t=>{
+ for(const [name,size,message] of [
+  ['short',8,'object has an unexpected size'],['long',32,'object exceeds its immutable size'],
+ ]){
+  await t.test(name,async context=>{
+   let sent=false,signature;
+   let observeClose;
+   const closed=new Promise(resolve=>{observeClose=resolve;});
+   const store=await openReadFixture(context,(req,res)=>{
+    signature=req.headers.authorization;
+    res.writeHead(200,{'content-length':size});
+    res.flushHeaders();
+    const fallback=setTimeout(()=>{sent=true;res.end(Buffer.alloc(size,7));},1_500);
+    res.once('close',()=>{clearTimeout(fallback);observeClose();});
+   });
+   await assert.rejects(store.get('generated/'+'d'.repeat(64)+'.png',16),
+    {code:'DEPENDENCY_UNAVAILABLE',message});
+   await closed;
+   assert.match(signature,/^AWS4-HMAC-SHA256 /);
+   assert.equal(sent,false,'the mismatched response released the socket without consuming a body');
+  });
+ }
+});
+
+test('a signed chunked response is checked against the exact requested size',async t=>{
+ const store=await openReadFixture(t,(_req,res)=>{
+  res.writeHead(200,{'transfer-encoding':'chunked'});
+  res.write(Buffer.from('photo-'));
+  res.end(Buffer.from('fixture'));
+ });
+ const key='generated/'+'e'.repeat(64)+'.png';
+ assert.deepEqual(await store.get(key,13),Buffer.from('photo-fixture'));
+ await assert.rejects(store.get(key,12),{code:'DEPENDENCY_UNAVAILABLE',message:'object exceeds its immutable size'});
+ await assert.rejects(store.get(key,14),{code:'DEPENDENCY_UNAVAILABLE',message:'object has an unexpected size'});
+});
+
+test('the deadline covers a slow signed read after valid headers',{timeout:40_000},async t=>{
+ let requestCount=0,finishedBody=false,observeClose;
+ const closed=new Promise(resolve=>{observeClose=resolve;});
+ const expected=64;
+ const store=await openReadFixture(t,(_req,res)=>{
+  requestCount++;
+  let sent=1;
+  res.writeHead(200,{'content-length':expected});
+  res.write(Buffer.from([1]));
+  const drip=setInterval(()=>{sent++;res.write(Buffer.from([1]));},750);
+  const fallback=setTimeout(()=>{clearInterval(drip);finishedBody=true;res.end(Buffer.alloc(expected-sent,1));},26_000);
+  res.once('close',()=>{clearInterval(drip);clearTimeout(fallback);observeClose();});
+ });
+ const start=performance.now();
+ await assert.rejects(store.get('generated/'+'f'.repeat(64)+'.png',expected),
+  {code:'DEPENDENCY_UNAVAILABLE',message:'private object read deadline exceeded',retryable:true});
+ const elapsed=performance.now()-start;
+ await closed;
+ assert.ok(elapsed>=19_000&&elapsed<26_000,`actual signed read deadline elapsed ${elapsed}ms`);
+ assert.equal(requestCount,1);
+ assert.equal(finishedBody,false);
+});
+
 test('real S3 SDK signs HTTP, keeps objects private, bounds downloads and does not equate403 with absence',async()=>{
  const objects=new Map(),calls=[];let forbidden=false,versioning='';
  // Only the external S3 service is synthetic; the actual SDK signer/HTTP/parser execute.
