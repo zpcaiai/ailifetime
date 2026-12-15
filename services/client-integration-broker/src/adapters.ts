@@ -669,7 +669,14 @@ export class AwsS3MultipartObjectStore implements MultipartObjectStore {
   }> {
     const locator = deletionLocator(input);
     const inventory = await this.#versionInventory(locator, input.maximumObjects);
-    for (const version of inventory.versions) {
+    // A current object can be missing from ListObjectVersions. Check it before any deletion.
+    const versionedKeys = new Set(inventory.versions.map(({ key }) => key));
+    const currentOnlyKeys = inventory.currentKeys.filter((key) => !versionedKeys.has(key));
+    const objectsToCheck = [
+      ...inventory.versions,
+      ...currentOnlyKeys.map((key) => ({ key, versionId: undefined })),
+    ];
+    for (const version of objectsToCheck) {
       const hold = await this.#objectLock(locator, version.key, version.versionId);
       if (hold !== undefined) {
         return {
@@ -692,23 +699,9 @@ export class AwsS3MultipartObjectStore implements MultipartObjectStore {
       await this.#deleteVersion(marker.key, marker.versionId);
       deletedMarkers += 1;
     }
-    // An unversioned current object may not appear in ListObjectVersions.
-    for (const key of inventory.currentKeys) {
-      if (!inventory.versions.some((entry) => entry.key === key)) {
-        const hold = await this.#objectLock(locator, key, undefined);
-        if (hold !== undefined) {
-          return {
-            state: "held",
-            deletedVersions,
-            deletedMarkers,
-            verifiedAbsent: false,
-            evidenceSha256: sha256(JSON.stringify({ locator, key, hold, deletedVersions, deletedMarkers })),
-            hold,
-          };
-        }
-        await this.#deleteVersion(key, undefined);
-        deletedVersions += 1;
-      }
+    for (const key of currentOnlyKeys) {
+      await this.#deleteVersion(key, undefined);
+      deletedVersions += 1;
     }
     const verification = await this.verifyAbsent(input);
     if (!verification.absent) throw dependency("S3 deletion verification found a surviving version or delete marker");

@@ -335,11 +335,14 @@ test("AWS adapter binds KMS encryption, multipart checksums, and completion part
 async function s3InventoryServer(
   context: TestContext,
   inventory: (url: URL, requestNumber: number) => string | undefined,
+  onDelete?: (url: URL) => string,
 ): Promise<{ readonly store: AwsS3MultipartObjectStore; readonly requests: readonly URL[] }> {
   const requests: URL[] = [];
   const server = createServer((request, response) => {
     const url = new URL(request.url ?? "/", "http://127.0.0.1");
-    const body = request.method === "GET" ? inventory(url, requests.length + 1) : undefined;
+    let body: string | undefined;
+    if (request.method === "GET") body = inventory(url, requests.length + 1);
+    if (request.method === "DELETE") body = onDelete?.(url);
     requests.push(url);
     response.writeHead(body === undefined ? 503 : 200, { "content-type": "application/xml" });
     response.end(body ?? "<Error><Code>ServiceUnavailable</Code></Error>");
@@ -488,6 +491,72 @@ test("B05 S3 version inventory rejects excess empty pages with the real SDK", as
   );
   assert.deepEqual(requests.map((url) => url.searchParams.get("key-marker")), [null, `${prefix}page-1`, `${prefix}page-2`]);
   assert.equal(requests.every((url) => url.searchParams.has("versions")), true);
+});
+
+test("B05 S3 mixed inventory completes every Object Lock check before deleting", async (context) => {
+  const prefix = "media/v1/fixture/";
+  const versioned = `${prefix}versioned.jpeg`;
+  const current = `${prefix}current.jpeg`;
+  for (const protection of ["held", "unknown", "clear"] as const) {
+    await context.test(protection, async (caseContext) => {
+      const operations: string[] = [];
+      const liveVersions = new Set(["version-1", "marker-1"]);
+      let currentExists = true;
+      const { store } = await s3InventoryServer(caseContext, (url) => {
+        if (url.searchParams.has("versions")) {
+          const entries = [...liveVersions].map((id) => {
+            const tag = id === "marker-1" ? "DeleteMarker" : "Version";
+            return `<${tag}><Key>${versioned}</Key><VersionId>${id}</VersionId></${tag}>`;
+          });
+          return `<ListVersionsResult><IsTruncated>false</IsTruncated>${entries.join("")}</ListVersionsResult>`;
+        }
+        if (url.searchParams.has("list-type")) return currentInventory(currentExists ? [current] : []);
+        const object = url.pathname.endsWith(current) ? "current" : "versioned";
+        if (url.searchParams.has("legal-hold")) {
+          operations.push(`legal-hold:${object}`);
+          const status = object === "current" && protection === "held" ? "ON" : "OFF";
+          return `<LegalHold><Status>${status}</Status></LegalHold>`;
+        }
+        if (url.searchParams.has("retention")) {
+          operations.push(`retention:${object}`);
+          return object === "current" && protection === "unknown" ? undefined : "<Retention/>";
+        }
+        return undefined;
+      }, (url) => {
+        const id = url.searchParams.get("versionId");
+        operations.push(`delete:${id ?? "current"}`);
+        if (id === null) currentExists = false;
+        else liveVersions.delete(id);
+        return "";
+      });
+      const deletion = store.deleteVerified({ prefix, maximumObjects: 10 });
+      const ownershipChecks = ["legal-hold:versioned", "retention:versioned", "legal-hold:current"];
+      if (protection === "held") {
+        const receipt = await deletion;
+        assert.equal(receipt.state, "held");
+        assert.equal(receipt.hold?.reason, "legal-hold");
+        assert.equal(receipt.deletedVersions, 0);
+        assert.equal(receipt.deletedMarkers, 0);
+        assert.equal(receipt.verifiedAbsent, false);
+        assert.deepEqual(operations, ownershipChecks);
+      } else if (protection === "unknown") {
+        await assert.rejects(deletion, {
+          code: "DEPENDENCY_UNAVAILABLE",
+          message: "S3 Object Lock verification failed",
+        });
+        assert.deepEqual(operations, [...ownershipChecks, "retention:current"]);
+      } else {
+        const receipt = await deletion;
+        assert.equal(receipt.state, "deleted");
+        assert.equal(receipt.deletedVersions, 2);
+        assert.equal(receipt.deletedMarkers, 1);
+        assert.equal(receipt.verifiedAbsent, true);
+        assert.deepEqual(operations, [
+          ...ownershipChecks, "retention:current", "delete:version-1", "delete:marker-1", "delete:current",
+        ]);
+      }
+    });
+  }
 });
 
 test("AWS verified deletion removes every exact version and delete marker only after Object Lock checks", async () => {
