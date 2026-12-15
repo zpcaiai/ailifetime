@@ -111,8 +111,8 @@ async function chooseAndUpload(request: PhotoRequest, operationKey: string,
     const result = await uploadCopy(request, operationKey, isCurrent, fs, filePath, xhs.getImageInfo.bind(xhs));
     // A completed remote upload must not turn into a generic retry prompt if
     // removal of its local private copy fails. Retain this until cleanup.
-    owned.outcomeError = uploadReconciliationError(new Error('PHOTO_UPLOAD_CLEANUP_FAILED'));
-    return result;
+    owned.outcomeError = uploadReconciliationError(new Error('PHOTO_UPLOAD_CLEANUP_FAILED'), result.uploadId);
+    return { assetId: result.assetId };
   } catch (error) {
     if (error instanceof Error && 'requiresReconciliation' in error && error.requiresReconciliation === true) {
       owned.outcomeError = uploadReconciliationError(error,
@@ -125,7 +125,7 @@ async function chooseAndUpload(request: PhotoRequest, operationKey: string,
 
 async function uploadCopy(request: PhotoRequest, operationKey: string,
   isCurrent: () => boolean, fs: FileSystem, filePath: string,
-  getImageInfo: PhotoPlatform['getImageInfo']): Promise<{ assetId: string }> {
+  getImageInfo: PhotoPlatform['getImageInfo']): Promise<{ uploadId: string; assetId: string }> {
   live(isCurrent);
   const [info, file] = await Promise.all([
     call(getImageInfo, { src: filePath }),
@@ -186,7 +186,7 @@ async function uploadCopy(request: PhotoRequest, operationKey: string,
       throw new Error('PHOTO_UPLOAD_RESULT_INVALID');
     }
     live(isCurrent);
-    return { assetId: result.assetId };
+    return { uploadId, assetId: result.assetId };
   } catch (error) {
     // Completion may have made media available even when its reply is lost.
     // The cancellation endpoint only aborts active uploads.

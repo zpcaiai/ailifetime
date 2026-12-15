@@ -835,15 +835,19 @@ for (const [scenario, stage, value, message, uploadId] of [
 test('XHS available upload with denied local unlink is pending until the owned copy is cleaned', async t => {
   const f = await uploadOutcomeFixture(t), recover = denyLocalCleanup(f, 'complete', 'ok');
   try {
-    await assert.rejects(f.run(), e => {
-      assertUnknownUpload(e, 'PHOTO_UPLOAD_CLEANUP_FAILED', undefined); assert.equal(e.cleanupRequired, true); return true;
-    });
+    const pending = e => {
+      assertUnknownUpload(e, 'PHOTO_UPLOAD_CLEANUP_FAILED', 'owned-upload');
+      assert.equal(e.cleanupRequired, true);
+      return true;
+    };
+    await assert.rejects(f.run(), pending);
     assertPendingCopy(f); assert.equal(f.rows.filter(r => r.path.endsWith('/complete')).length, 1);
     const before = f.rows.length;
-    await assert.rejects(f.run(), e => { assert.equal(e.requiresReconciliation, true); assert.equal(e.cleanupRequired, true); return true; });
+    await assert.rejects(f.run(), pending);
     assert.equal(f.rows.length, before);
   } finally { recover(); }
-  assert.equal((await f.run()).assetId, 'synthetic-asset'); f.assertLocalCleanup();
+  assert.deepEqual({ ...(await f.run()) }, { assetId: 'synthetic-asset' });
+  f.assertLocalCleanup();
 });
 test('XHS confirmed remote abort plus denied unlink stays a local cleanup error', async t => {
   const f = await uploadOutcomeFixture(t); f.state.chunk = 'reject';
