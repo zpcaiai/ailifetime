@@ -854,7 +854,11 @@ export class AwsS3MultipartObjectStore implements MultipartObjectStore {
     } catch (error) {
       if (!awsObjectLockNotConfigured(error)) throw dependency("S3 Object Lock verification failed");
     }
-    if (legalHold?.LegalHold?.Status === "ON") return { reason: "legal-hold" };
+    const holdStatus = legalHold?.LegalHold?.Status;
+    if (holdStatus === "ON") return { reason: "legal-hold" };
+    if (holdStatus !== undefined && holdStatus !== "OFF") {
+      throw dependency("S3 legal hold response status is invalid", false);
+    }
     let retention;
     try {
       retention = await this.#client.send(new GetObjectRetentionCommand({
@@ -863,9 +867,15 @@ export class AwsS3MultipartObjectStore implements MultipartObjectStore {
     } catch (error) {
       if (!awsObjectLockNotConfigured(error)) throw dependency("S3 Object Lock verification failed");
     }
-    const retainUntil = retention?.Retention?.RetainUntilDate;
-    if (retainUntil !== undefined && retainUntil.getTime() > Date.now()) {
-      return { reason: "retention", expiresAt: retainUntil.toISOString() };
+    const retentionMode = retention?.Retention?.Mode;
+    const retainUntil = retention?.Retention?.RetainUntilDate?.getTime();
+    if ((retentionMode !== undefined &&
+        (retainUntil === undefined || (retentionMode !== "GOVERNANCE" && retentionMode !== "COMPLIANCE"))) ||
+        (retainUntil !== undefined && !Number.isFinite(retainUntil))) {
+      throw dependency("S3 retention response is invalid", false);
+    }
+    if (retainUntil !== undefined && retainUntil > Date.now()) {
+      return { reason: "retention", expiresAt: new Date(retainUntil).toISOString() };
     }
     if (locator.objectKey === undefined && !key.startsWith(locator.prefix ?? "")) throw dependency("S3 Object Lock result escaped its prefix", false);
     return undefined;

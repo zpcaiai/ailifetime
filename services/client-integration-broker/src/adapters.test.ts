@@ -690,6 +690,58 @@ test("B05 S3 mixed inventory completes every Object Lock check before deleting",
   }
 });
 
+test("B05 S3 deletion requires coherent Object Lock response fields", async (context) => {
+  const key = "media/v1/fixture/draft.jpeg";
+  const expiredAt = "2000-01-01T00:00:00.000Z";
+  const futureAt = "2099-01-01T00:00:00.000Z";
+  const cases = [
+    { name: "unknown hold status", status: "UNKNOWN", retention: "", expected: "invalid" },
+    { name: "retention mode without expiry", status: "OFF", retention: "<Mode>GOVERNANCE</Mode>", expected: "invalid" },
+    { name: "unknown retention mode with expired date", status: "OFF", retention: `<Mode>UNKNOWN</Mode><RetainUntilDate>${expiredAt}</RetainUntilDate>`, expected: "invalid" },
+    { name: "expired fixed retention", status: "OFF", retention: `<Mode>GOVERNANCE</Mode><RetainUntilDate>${expiredAt}</RetainUntilDate>`, expected: "deleted" },
+    { name: "active fixed retention", status: "OFF", retention: `<Mode>COMPLIANCE</Mode><RetainUntilDate>${futureAt}</RetainUntilDate>`, expected: "held" },
+  ] as const;
+  for (const fixture of cases) {
+    await context.test(fixture.name, async (caseContext) => {
+      const deletes: Array<string | null> = [];
+      const { store, requests } = await s3InventoryServer(caseContext, (url) => {
+        if (url.searchParams.has("versions")) {
+          const entry = deletes.length === 0 ? `<Version><Key>${key}</Key><VersionId>v1</VersionId></Version>` : "";
+          return `<ListVersionsResult><IsTruncated>false</IsTruncated>${entry}</ListVersionsResult>`;
+        }
+        if (url.searchParams.has("list-type")) return currentInventory([]);
+        if (url.searchParams.has("legal-hold")) return `<LegalHold><Status>${fixture.status}</Status></LegalHold>`;
+        if (url.searchParams.has("retention")) return `<Retention>${fixture.retention}</Retention>`;
+        return undefined;
+      }, (url) => {
+        deletes.push(url.searchParams.get("versionId"));
+        return "";
+      });
+      const result = store.deleteVerified({ objectKey: key, maximumObjects: 4 });
+      if (fixture.expected === "invalid") {
+        const outcome = await result.catch((error: unknown) => error);
+        assert.deepEqual(deletes, []);
+        assert.ok(outcome instanceof BrokerError);
+        assert.equal(outcome.code, "DEPENDENCY_UNAVAILABLE");
+        assert.equal(outcome.retryable, false);
+        const expected = fixture.status === "UNKNOWN" ? "S3 legal hold response status is invalid" : "S3 retention response is invalid";
+        assert.equal(outcome.message, expected);
+        assert.equal(requests.some((url) => url.searchParams.has("retention")), fixture.status === "OFF");
+      } else if (fixture.expected === "held") {
+        const receipt = await result;
+        assert.equal(receipt.state, "held");
+        assert.deepEqual(receipt.hold, { reason: "retention", expiresAt: futureAt });
+        assert.deepEqual(deletes, []);
+      } else {
+        const receipt = await result;
+        assert.equal(receipt.state, "deleted");
+        assert.equal(receipt.verifiedAbsent, true);
+        assert.deepEqual(deletes, ["v1"]);
+      }
+    });
+  }
+});
+
 test("AWS verified deletion removes every exact version and delete marker only after Object Lock checks", async () => {
   class VersionedS3 {
     readonly commands: Array<{ readonly name: string; readonly input: Record<string, unknown> }> = [];
