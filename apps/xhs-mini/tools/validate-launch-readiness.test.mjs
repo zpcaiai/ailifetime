@@ -6,7 +6,7 @@ import './home-login-continuity.test.mjs';
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { createServer } from "node:http";
 import { once } from "node:events";
@@ -33,6 +33,46 @@ test("local validation covers the native WeChat source and both uni-app artifact
   assert.equal(report.uniXhsMini.pages, 4);
   assert.equal(report.uniXhsMini.albumPermissionDeclared, true);
   assert.ok(report.uniXhsMini.totalBytes > 10_000 && report.uniXhsMini.totalBytes < 2 * 1024 * 1024);
+});
+
+function copiedBuilds(t) {
+  const appRoot = fileURLToPath(new URL("..", import.meta.url));
+  const root = mkdtempSync(join(tmpdir(), "ltm-compiled-validation-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  mkdirSync(join(root, "src"));
+  copyFileSync(join(appRoot, "src/manifest.json"), join(root, "src/manifest.json"));
+  copyFileSync(join(appRoot, ".env.production.example"), join(root, ".env.production.example"));
+  cpSync(join(appRoot, "dist"), join(root, "dist"), { recursive: true });
+  return root;
+}
+
+for (const platform of ["mp-weixin", "mp-xhs"]) {
+  test(`compiled validation rejects an extra symbolic link in ${platform}`, t => {
+    const root = copiedBuilds(t);
+    const externalFile = join(root, "private-fixture.txt");
+    writeFileSync(externalFile, "synthetic bytes outside the compiled package");
+    symlinkSync(externalFile, join(root, "dist/build", platform, "extra-link.txt"));
+    assert.throws(() => validateDualMiniProgramLaunchReadiness({ xhsRoot: root, release: false }),
+      { code: "COMPILED_ARTIFACT_UNSAFE" });
+  });
+}
+
+test("compiled validation requires page artifacts to be regular files", t => {
+  const root = copiedBuilds(t);
+  const bundle = join(root, "dist/build/mp-xhs");
+  const { pages } = JSON.parse(readFileSync(join(bundle, "app.json"), "utf8"));
+  const pageJson = join(bundle, `${pages[0]}.json`);
+  rmSync(pageJson);
+  mkdirSync(pageJson);
+  assert.throws(() => validateDualMiniProgramLaunchReadiness({ xhsRoot: root, release: false }),
+    { code: "COMPILED_XHS_PAGE_MISSING" });
+});
+
+test("compiled validation keeps the platform package-size error when a bundle exceeds its limit", t => {
+  const root = copiedBuilds(t);
+  writeFileSync(join(root, "dist/build/mp-weixin", "oversized.bin"), Buffer.alloc(2 * 1024 * 1024 + 1));
+  assert.throws(() => validateDualMiniProgramLaunchReadiness({ xhsRoot: root, release: false }),
+    { code: "MP_WEIXIN_PACKAGE_TOO_LARGE" });
 });
 
 test("release submission gate fails closed when production AppIDs or HTTPS API origins are missing", () => {

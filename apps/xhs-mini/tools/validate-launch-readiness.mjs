@@ -1,4 +1,4 @@
-import { closeSync, constants, existsSync, fstatSync, lstatSync, openSync, opendirSync, readSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { closeSync, constants, existsSync, fstatSync, lstatSync, openSync, opendirSync, readSync, readFileSync, realpathSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -9,7 +9,9 @@ const CURRENT_DIR = dirname(fileURLToPath(import.meta.url));
 const XHS_MINI_ROOT = resolve(CURRENT_DIR, "..");
 const WECHAT_MINI_ROOT = resolve(XHS_MINI_ROOT, "../wechat-mini");
 const MAX_MAIN_PACKAGE_BYTES = 2 * 1024 * 1024; // 2 MiB
-const EXPERIENCE_VALIDATION_FILES = new Set(["project.config.json", "release-build.json", "services/api.js"]);
+const CAPTURED_BUILD_FILES = new Set([
+  "app.json", "project.config.json", "release-build.json", "services/api.js", "utils/xhs-platform.js", "pages/studio/index.js",
+]);
 
 export class LaunchReadinessError extends Error {
   constructor(code, message) {
@@ -32,28 +34,6 @@ function readJson(filePath) {
   } catch (err) {
     fail("JSON_INVALID", `${filePath}: ${err instanceof Error ? err.message : String(err)}`);
   }
-}
-
-function computeDirectoryBytes(dirPath) {
-  if (!existsSync(dirPath)) {
-    fail("BUNDLE_DIR_MISSING", dirPath);
-  }
-  let total = 0;
-  let files = 0;
-  const stack = [dirPath];
-  while (stack.length > 0) {
-    const current = stack.pop();
-    for (const entry of readdirSync(current, { withFileTypes: true })) {
-      const full = join(current, entry.name);
-      if (entry.isDirectory()) {
-        stack.push(full);
-      } else if (entry.isFile()) {
-        total += statSync(full).size;
-        files += 1;
-      }
-    }
-  }
-  return { totalBytes: total, fileCount: files };
 }
 
 function isPublicHttpsOrigin(value) {
@@ -83,21 +63,21 @@ function capturedJson(snapshot, name) {
   }
 }
 
-function validateArtifactBinding(dir, platform, appId, expectedOrigin, expectedIdentityOrigin, snapshot) {
-  const binding = snapshot ? capturedJson(snapshot, "release-build.json") : readJson(join(dir, "release-build.json"));
-  const api = snapshot ? capturedFile(snapshot, "services/api.js") : readFileSync(join(dir, "services/api.js"));
-  if (binding.version !== 1 || binding.platform !== platform || binding.appId !== appId ||
+function validateArtifactBinding(snapshot, appId, expectedOrigin, expectedIdentityOrigin) {
+  const binding = capturedJson(snapshot, "release-build.json");
+  const api = capturedFile(snapshot, "services/api.js");
+  if (binding.version !== 1 || binding.platform !== "mp-xhs" || binding.appId !== appId ||
       !isPublicHttpsOrigin(binding.apiOrigin) || (expectedOrigin && binding.apiOrigin !== expectedOrigin) ||
       !api.includes(JSON.stringify(binding.apiOrigin)) || api.includes("st_sandbox_") ||
       !isPublicHttpsOrigin(binding.identityOrigin) || binding.identityOrigin !== expectedIdentityOrigin ||
       !api.includes(JSON.stringify(binding.identityOrigin)) ||
       binding.apiSha256 !== createHash("sha256").update(api).digest("hex")) {
-    fail("PRODUCTION_XHS_ARTIFACT_CONFIG_MISMATCH", `${platform} build configuration does not match the artifact`);
+    fail("PRODUCTION_XHS_ARTIFACT_CONFIG_MISMATCH", "mp-xhs build configuration does not match the artifact");
   }
   return binding.apiSha256;
 }
 
-function validateXhsReleaseArtifact(dir, project, options, snapshot) {
+function validateXhsReleaseArtifact(project, options, snapshot) {
   const appId = options.xhsAppId ?? process.env.LTM_XHS_APP_ID;
   if (typeof appId !== "string" || !/^[A-Za-z0-9_-]{8,128}$/.test(appId) ||
       /placeholder|^your_|^tourist/i.test(appId)) {
@@ -117,7 +97,7 @@ function validateXhsReleaseArtifact(dir, project, options, snapshot) {
   if (!isPublicHttpsOrigin(identityOrigin)) {
     fail("PRODUCTION_XHS_IDENTITY_ORIGIN_REQUIRED", "provide the enrolled identity broker HTTPS origin");
   }
-  const apiSha256 = validateArtifactBinding(dir, "mp-xhs", appId, apiOrigin, identityOrigin, snapshot);
+  const apiSha256 = validateArtifactBinding(snapshot, appId, apiOrigin, identityOrigin);
   return { appId, apiOrigin, apiSha256 };
 }
 
@@ -126,14 +106,14 @@ function directoryIdentity(state) {
   return `${state.dev}:${state.ino}:${state.mode}`;
 }
 
-function experienceArtifactSnapshot(projectRoot) {
+function compiledArtifactSnapshot(projectRoot, platform, { experience = false } = {}) {
   try {
     if (!Number.isInteger(constants.O_NOFOLLOW) || !Number.isInteger(constants.O_NONBLOCK)) {
       throw new Error("Artifact descriptor flags unavailable");
     }
     const same = (left, right) => ["dev", "ino", "mode", "size", "mtimeNs", "ctimeNs"].every(key => left[key] === right[key]);
     const project = realpathSync(projectRoot);
-    const root = join(project, "dist", "build", "mp-xhs");
+    const root = join(project, "dist", "build", platform);
     const layout = [project, join(project, "dist"), join(project, "dist", "build"), root].map(path => {
       const state = lstatSync(path, { bigint: true });
       return { path, state, identity: directoryIdentity(state) };
@@ -141,6 +121,7 @@ function experienceArtifactSnapshot(projectRoot) {
     const rootState = layout.at(-1).state;
     const hash = createHash("sha256");
     const files = new Map();
+    const fileNames = new Set();
     const stack = [{ path: root, name: "", depth: 0 }];
     const directories = [{ path: root, state: rootState }];
     let totalBytes = 0;
@@ -173,7 +154,10 @@ function experienceArtifactSnapshot(projectRoot) {
           stack.push({ path, name, depth: current.depth + 1 });
           continue;
         }
-        if (state.size > BigInt(MAX_MAIN_PACKAGE_BYTES - totalBytes)) throw new Error("Artifact byte limit exceeded");
+        if (state.size > BigInt(MAX_MAIN_PACKAGE_BYTES - totalBytes)) {
+          const code = platform === "mp-xhs" ? "MP_XHS_PACKAGE_TOO_LARGE" : "MP_WEIXIN_PACKAGE_TOO_LARGE";
+          fail(code, `${BigInt(totalBytes) + state.size} > ${MAX_MAIN_PACKAGE_BYTES}`);
+        }
         const descriptor = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
         try {
           const before = fstatSync(descriptor, { bigint: true });
@@ -192,7 +176,8 @@ function experienceArtifactSnapshot(projectRoot) {
           totalBytes += offset;
           const content = bytes.subarray(0, offset);
           hash.update(`${offset}:`).update(content);
-          if (EXPERIENCE_VALIDATION_FILES.has(name)) files.set(name, content);
+          fileNames.add(name);
+          if (CAPTURED_BUILD_FILES.has(name)) files.set(name, content);
         } finally {
           closeSync(descriptor);
         }
@@ -206,9 +191,12 @@ function experienceArtifactSnapshot(projectRoot) {
         throw new Error("Artifact directory ancestry changed");
       }
     }
-    return { root, directoryBinding: layout.map(directory => directory.identity).join("/"), sha256: hash.digest("hex"), files };
-  } catch {
-    fail("EXPERIENCE_ARTIFACT_UNSAFE", "the compiled artifact must be a stable bounded regular-file tree");
+    return { root, directoryBinding: layout.map(directory => directory.identity).join("/"),
+      sha256: hash.digest("hex"), files, fileNames, totalBytes };
+  } catch (error) {
+    if (!experience && error instanceof LaunchReadinessError) throw error;
+    fail(experience ? "EXPERIENCE_ARTIFACT_UNSAFE" : "COMPILED_ARTIFACT_UNSAFE",
+      "the compiled artifact must be a stable bounded regular-file tree");
   }
 }
 
@@ -218,17 +206,18 @@ function sameExperienceArtifact(before, after) {
 
 export async function preflightXhsExperience(options = {}, fetcher = globalThis.fetch) {
   const root = options.xhsRoot ?? XHS_MINI_ROOT;
-  const before = experienceArtifactSnapshot(root);
-  const candidate = validateXhsReleaseArtifact(before.root, capturedJson(before, "project.config.json"), options, before);
-  if (!sameExperienceArtifact(before, experienceArtifactSnapshot(root))) {
+  const capture = () => compiledArtifactSnapshot(root, "mp-xhs", { experience: true });
+  const before = capture();
+  const candidate = validateXhsReleaseArtifact(capturedJson(before, "project.config.json"), options, before);
+  if (!sameExperienceArtifact(before, capture())) {
     fail("EXPERIENCE_ARTIFACT_CHANGED", "the compiled artifact changed during configuration validation");
   }
   const readiness = await probeApiReadiness(candidate.apiOrigin, fetcher);
-  const after = experienceArtifactSnapshot(root);
+  const after = capture();
   if (!sameExperienceArtifact(before, after)) {
     fail("EXPERIENCE_ARTIFACT_CHANGED", "the compiled artifact changed during the readiness check");
   }
-  validateXhsReleaseArtifact(after.root, capturedJson(after, "project.config.json"), options, after);
+  validateXhsReleaseArtifact(capturedJson(after, "project.config.json"), options, after);
   return Object.freeze({
     status: "EXPERIENCE_API_READY",
     platformRelease: "NOT_CERTIFIED",
@@ -270,9 +259,9 @@ export function validateDualMiniProgramLaunchReadiness(options = {}) {
   }
 
   // 3. Validate compiled mp-weixin bundle (dist/build/mp-weixin)
-  const mpWeixinDir = join(xhsRoot, "dist/build/mp-weixin");
-  const mpWeixinApp = readJson(join(mpWeixinDir, "app.json"));
-  const mpWeixinProject = readJson(join(mpWeixinDir, "project.config.json"));
+  const mpWeixin = compiledArtifactSnapshot(xhsRoot, "mp-weixin");
+  const mpWeixinApp = capturedJson(mpWeixin, "app.json");
+  const mpWeixinProject = capturedJson(mpWeixin, "project.config.json");
   if (mpWeixinApp.__usePrivacyCheck__ !== true) {
     fail("COMPILED_WEIXIN_PRIVACY_CHECK_MISSING", "dist/build/mp-weixin/app.json must include __usePrivacyCheck__: true");
   }
@@ -281,44 +270,32 @@ export function validateDualMiniProgramLaunchReadiness(options = {}) {
   }
   for (const page of mpWeixinApp.pages || []) {
     for (const ext of [".js", ".json", ".wxml", ".wxss"]) {
-      if (!existsSync(join(mpWeixinDir, `${page}${ext}`))) {
+      if (!mpWeixin.fileNames.has(`${page}${ext}`)) {
         fail("COMPILED_WEIXIN_PAGE_MISSING", `${page}${ext}`);
       }
     }
   }
-  const mpWeixinStats = computeDirectoryBytes(mpWeixinDir);
-  if (mpWeixinStats.totalBytes > MAX_MAIN_PACKAGE_BYTES) {
-    fail("MP_WEIXIN_PACKAGE_TOO_LARGE", `${mpWeixinStats.totalBytes} > ${MAX_MAIN_PACKAGE_BYTES}`);
-  }
-
   // 4. Validate compiled mp-xhs bundle (dist/build/mp-xhs)
-  const mpXhsDir = join(xhsRoot, "dist/build/mp-xhs");
-  const mpXhsApp = readJson(join(mpXhsDir, "app.json"));
-  const mpXhsProject = readJson(join(mpXhsDir, "project.config.json"));
+  const mpXhs = compiledArtifactSnapshot(xhsRoot, "mp-xhs");
+  const mpXhsApp = capturedJson(mpXhs, "app.json");
+  const mpXhsProject = capturedJson(mpXhs, "project.config.json");
   if (mpXhsProject.setting?.urlCheck !== true || mpXhsProject.setting?.minified !== true) {
     fail("COMPILED_XHS_SETTING_INVALID", "dist/build/mp-xhs/project.config.json must enforce urlCheck and minified");
   }
   for (const page of mpXhsApp.pages || []) {
     for (const ext of [".js", ".json", ".xhsml", ".css"]) {
-      if (!existsSync(join(mpXhsDir, `${page}${ext}`))) {
+      if (!mpXhs.fileNames.has(`${page}${ext}`)) {
         fail("COMPILED_XHS_PAGE_MISSING", `${page}${ext}`);
       }
     }
   }
-  const mpXhsStats = computeDirectoryBytes(mpXhsDir);
-  if (mpXhsStats.totalBytes > MAX_MAIN_PACKAGE_BYTES) {
-    fail("MP_XHS_PACKAGE_TOO_LARGE", `${mpXhsStats.totalBytes} > ${MAX_MAIN_PACKAGE_BYTES}`);
-  }
-
   // 5. Verify required integration references in the compiled bundles.
-  for (const [bundleLabel, dir] of [
-    ["mp-weixin", mpWeixinDir],
-    ["mp-xhs", mpXhsDir],
+  for (const [bundleLabel, snapshot] of [
+    ["mp-weixin", mpWeixin],
+    ["mp-xhs", mpXhs],
   ]) {
-    const apiJs = readFileSync(join(dir, "services/api.js"), "utf8");
-    const platformJs = readFileSync(join(dir, "utils/xhs-platform.js"), "utf8");
-    const studioJs = readFileSync(join(dir, "pages/studio/index.js"), "utf8");
-    const combined = `${apiJs}\n${platformJs}\n${studioJs}`;
+    const combined = ["services/api.js", "utils/xhs-platform.js", "pages/studio/index.js"]
+      .map(name => capturedFile(snapshot, name).toString("utf8")).join("\n");
     for (const requiredToken of [
       "life_0_100",
       "personal_intro",
@@ -336,7 +313,7 @@ export function validateDualMiniProgramLaunchReadiness(options = {}) {
 
   // 6. Release admission is stricter than local artifact validation.
   if (release) {
-    validateXhsReleaseArtifact(mpXhsDir, mpXhsProject, options);
+    validateXhsReleaseArtifact(mpXhsProject, options, mpXhs);
     const wechatAppId = options.wechatAppId ?? process.env.LTM_WECHAT_APP_ID;
     if (!wechatAppId || readJson(join(wechatRoot, "project.config.json")).appid !== wechatAppId) {
       fail("PRODUCTION_WECHAT_ARTIFACT_APP_ID_MISMATCH", "the native WeChat project must embed the enrolled AppID");
@@ -352,14 +329,14 @@ export function validateDualMiniProgramLaunchReadiness(options = {}) {
     nativeWechatMini: nativeWechatReport,
     uniWeixinMini: {
       pages: mpWeixinApp.pages.length,
-      files: mpWeixinStats.fileCount,
-      totalBytes: mpWeixinStats.totalBytes,
+      files: mpWeixin.fileNames.size,
+      totalBytes: mpWeixin.totalBytes,
       privacyCheckEnabled: mpWeixinApp.__usePrivacyCheck__ === true,
     },
     uniXhsMini: {
       pages: mpXhsApp.pages.length,
-      files: mpXhsStats.fileCount,
-      totalBytes: mpXhsStats.totalBytes,
+      files: mpXhs.fileNames.size,
+      totalBytes: mpXhs.totalBytes,
       albumPermissionDeclared: Boolean(mpXhsApp.permission?.["scope.writePhotosAlbum"]?.desc),
     },
   });
