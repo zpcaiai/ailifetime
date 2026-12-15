@@ -260,14 +260,36 @@ export class IdentitySessionAuthority {
       previousSecretGraceExpiresAt: null,
     };
 
-    await this.runtime.createRecord(system, {
+    const registration = {
       collection: PRINCIPALS_COLLECTION,
       id: actorId,
       data,
       processingPurpose: "identity_security",
       ownerActorId: actorId,
       idempotencyKey: `principal.register:${idempotencyKey}`,
-    });
+    };
+    try {
+      await this.runtime.createRecord(system, registration);
+    } catch (error) {
+      if (input.password === undefined || !(error instanceof DomainError) || error.code !== "IDEMPOTENCY_CONFLICT") {
+        throw error;
+      }
+      let existing: RecordEnvelope<StoredPrincipalData>;
+      try {
+        existing = await this.runtime.getRecord<StoredPrincipalData>(system, PRINCIPALS_COLLECTION, actorId);
+      } catch (readError) {
+        if (readError instanceof DomainError && readError.code === "RESOURCE_NOT_FOUND") throw error;
+        throw readError;
+      }
+      if (existing.data.passwordSaltHex === null) throw error;
+      // The store still compares the entire original request. Reusing the original
+      // salt only removes the randomness that made an exact retry look different.
+      const { saltHex, scryptHex } = hashPassword(input.password, existing.data.passwordSaltHex);
+      await this.runtime.createRecord(system, {
+        ...registration,
+        data: { ...data, passwordSaltHex: saltHex, passwordScryptHex: scryptHex },
+      });
+    }
     await this.runtime.appendAudit(system, {
       action: "identity.principal.registered",
       resourceType: PRINCIPALS_COLLECTION,

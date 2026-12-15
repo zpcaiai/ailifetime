@@ -1,0 +1,120 @@
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import { DomainError, IdentitySessionAuthority, LifeTimeMachineRuntime, PostgresLifeTimeMachineRuntime } from "../dist/index.js";
+
+const postgresUrl = process.env.LTM_TEST_POSTGRES_URL;
+const password = "FixtureConsumerPassword!2026";
+const collection = "timeline.drafts";
+
+async function identityFixture(context, backend) {
+  const tenantId = `identity-retry-${randomUUID()}`;
+  let runtime;
+  if (backend === "postgres") {
+    assert.ok(postgresUrl);
+    runtime = await PostgresLifeTimeMachineRuntime.connect({
+      connectionString: postgresUrl,
+      applicationName: "ltm-identity-retry",
+    });
+    context.after(() => runtime.close());
+  } else {
+    const directory = mkdtempSync(join(tmpdir(), "ltm-identity-retry-"));
+    runtime = new LifeTimeMachineRuntime({ databasePath: join(directory, "identity.sqlite") });
+    context.after(async () => {
+      await runtime.close();
+      rmSync(directory, { recursive: true, force: true });
+    });
+  }
+  return { tenantId, runtime, authority: new IdentitySessionAuthority(runtime) };
+}
+
+function domainError(code) {
+  return (error) => error instanceof DomainError && error.code === code;
+}
+
+for (const backend of ["sqlite", "postgres"]) {
+  const options = {
+    skip: backend === "postgres" && postgresUrl === undefined ? "requires a migrated disposable PostgreSQL runtime" : false,
+  };
+
+  test(`B06 ${backend} replays password registration without accepting changed input`, options, async (context) => {
+    const { authority, tenantId } = await identityFixture(context, backend);
+    const request = {
+      tenantId,
+      actorId: "consumer-registration-retry",
+      identityKind: "consumer",
+      roles: ["consumer"],
+      allowedPurposes: ["age_transformation"],
+      password,
+      idempotencyKey: "register-consumer-retry",
+    };
+    const first = await authority.registerPrincipal(request);
+    assert.deepEqual(await authority.registerPrincipal(request), first);
+    await assert.rejects(
+      authority.registerPrincipal({ ...request, password: "DifferentFixturePassword!2026" }),
+      domainError("IDEMPOTENCY_CONFLICT"),
+    );
+    await assert.rejects(
+      authority.registerPrincipal({ ...request, allowedPurposes: ["*"] }),
+      domainError("IDEMPOTENCY_CONFLICT"),
+    );
+    await assert.rejects(
+      authority.registerPrincipal({ ...request, idempotencyKey: "different-registration" }),
+      domainError("VERSION_CONFLICT"),
+    );
+    const login = await authority.loginWithPassword({
+      tenantId, actorId: request.actorId, password, deviceId: "fixture-device",
+      surface: "consumer_ui", idempotencyKey: "login-registered-consumer",
+    });
+    assert.equal(login.actorId, request.actorId);
+
+    const concurrent = { ...request, actorId: "concurrent-registration", idempotencyKey: "register-concurrently" };
+    const results = await Promise.all([authority.registerPrincipal(concurrent), authority.registerPrincipal(concurrent)]);
+    assert.deepEqual(results, Array(2).fill({ tenantId, actorId: concurrent.actorId, identityKind: "consumer" }));
+  });
+
+  test(`B06 ${backend} can retry guest upgrade after a concurrent draft edit`, options, async (context) => {
+    const { runtime, authority, tenantId } = await identityFixture(context, backend);
+    const guest = await authority.createAnonymousGuestSession({
+      tenantId, deviceId: "fixture-guest-device", idempotencyKey: "open-guest",
+    });
+    const guestActor = await authority.verifyAccessToken({
+      tenantId, accessToken: guest.accessToken, purpose: "age_transformation", requestId: "load-guest-draft",
+    });
+    const draft = (await runtime.createRecord(guestActor, {
+      collection, id: "retry-draft", data: { title: "initial" }, processingPurpose: "age_transformation",
+      idempotencyKey: "create-retry-draft",
+    })).value;
+    const updateRecord = runtime.updateRecord.bind(runtime);
+    runtime.updateRecord = async (actor, mutation) => {
+      if (mutation.collection === collection && mutation.id === draft.id) {
+        runtime.updateRecord = updateRecord;
+        await updateRecord(guestActor, {
+          collection, id: draft.id, expectedVersion: draft.version, data: { title: "concurrent edit" },
+          idempotencyKey: "edit-before-upgrade",
+        });
+      }
+      return updateRecord(actor, mutation);
+    };
+    const request = {
+      tenantId, guestAccessToken: guest.accessToken, targetConsumerActorId: "consumer-upgrade-retry",
+      password, draftCollections: [collection], idempotencyKey: "retry-guest-upgrade",
+    };
+    await assert.rejects(authority.upgradeAnonymousGuestToConsumer(request), domainError("VERSION_CONFLICT"));
+    const afterConflict = await runtime.getRecord(guestActor, collection, draft.id);
+    assert.equal(afterConflict.ownerActorId, guest.actorId);
+    assert.equal(afterConflict.data.title, "concurrent edit");
+
+    const upgraded = await authority.upgradeAnonymousGuestToConsumer(request);
+    assert.deepEqual(upgraded.migratedRecordIds, [draft.id]);
+    const consumer = await authority.verifyAccessToken({
+      tenantId, accessToken: upgraded.accessToken, purpose: "age_transformation", requestId: "read-after-upgrade",
+    });
+    const migrated = await runtime.getRecord(consumer, collection, draft.id);
+    assert.equal(migrated.ownerActorId, request.targetConsumerActorId);
+    assert.equal(migrated.data.title, "concurrent edit");
+  });
+}
