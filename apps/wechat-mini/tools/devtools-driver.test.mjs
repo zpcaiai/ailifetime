@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
+import { performance } from "node:perf_hooks";
 import test from "node:test";
+import { setImmediate as eventLoopTurn } from "node:timers/promises";
 import { createContext, runInContext } from "node:vm";
 import * as driver from "./devtools-driver.mjs";
 import { buttonByText, cleanupOwnedSession, navigate, tapAndWait, waitForState, withDeadline } from "./devtools-driver.mjs";
@@ -15,10 +17,36 @@ test("a rejected native RPC retains its actual failure", async () => {
   await assert.rejects(withDeadline("route", async () => { throw failure; }, 100), error => error === failure);
 });
 
-test("state polling waits for an observable change and rejects a missing change", async () => {
-  let count = 0;
-  assert.equal(await waitForState("render", async () => ++count === 3 && "rendered", { timeoutMs: 100, intervalMs: 1 }), "rendered");
-  await assert.rejects(waitForState("checkbox", async () => false, { timeoutMs: 15, intervalMs: 1 }), /checkbox.*timed out/);
+test("state polling waits for an observable change and rejects a missing change", async (context) => {
+  let count = 0, now = 0;
+  context.mock.method(performance, "now", () => now);
+  context.mock.timers.enable({ apis: ["setTimeout"] });
+  const render = waitForState("render", async () => ++count === 3 && "rendered", { timeoutMs: 100, intervalMs: 1 });
+  for (const observation of [1, 2]) {
+    await eventLoopTurn();
+    assert.equal(count, observation);
+    now += 1;
+    context.mock.timers.tick(1);
+  }
+  assert.equal(await render, "rendered");
+  const missing = assert.rejects(waitForState("checkbox", async () => false, { timeoutMs: 15, intervalMs: 1 }), /checkbox.*timed out/);
+  await eventLoopTurn();
+  now += 15;
+  context.mock.timers.tick(15);
+  await missing;
+});
+
+test("state polling rejects a successful observation delivered at the deadline", async (context) => {
+  let now = 0;
+  context.mock.method(performance, "now", () => now);
+  context.mock.timers.enable({ apis: ["setTimeout"] });
+  await assert.rejects(
+    waitForState("render", async () => {
+      now = 100;
+      return "rendered";
+    }, { timeoutMs: 100, intervalMs: 1 }),
+    /render timed out after 100ms/,
+  );
 });
 
 test("button lookup uses the SDK collection API, not its single-element API", async () => {

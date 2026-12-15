@@ -52,6 +52,7 @@ export async function waitForState(name, observe, { timeoutMs = 8000, intervalMs
     const end = performance.now() + timeoutMs;
     while (performance.now() < end) {
       const value = await withDeadline(name, observe, Math.max(1, end - performance.now()));
+      if (performance.now() >= end) break;
       if (value) return value;
       await sleep(Math.min(intervalMs, Math.max(1, end - performance.now())));
     }
