@@ -404,6 +404,31 @@ test("B05 S3 current object inventory rejects excess empty pages with the real S
   assert.deepEqual(requests.map((url) => url.searchParams.get("continuation-token")), [null, "empty-page-1", "empty-page-2"]);
 });
 
+test("B05 S3 deletion rejects the same current key on an advancing inventory page", async (context) => {
+  const key = "media/v1/fixture/draft.jpeg";
+  const deleteRequests: URL[] = [];
+  const { store, requests } = await s3InventoryServer(context, (url, page) => {
+    if (url.searchParams.has("versions")) return "<ListVersionsResult><IsTruncated>false</IsTruncated></ListVersionsResult>";
+    if (url.searchParams.has("list-type")) {
+      if (deleteRequests.length > 0) return currentInventory([]);
+      return page === 2 ? currentInventory([key], "next-current-page") : currentInventory([key]);
+    }
+    if (url.searchParams.has("legal-hold")) return "<LegalHold><Status>OFF</Status></LegalHold>";
+    if (url.searchParams.has("retention")) return "<Retention/>";
+    return undefined;
+  }, (url) => {
+    deleteRequests.push(url);
+    return "";
+  });
+  const outcome = await store.deleteVerified({ objectKey: key, maximumObjects: 4 }).catch((error: unknown) => error);
+  assert.equal(deleteRequests.length, 0);
+  assert.deepEqual(requests.map((url) => url.searchParams.get("continuation-token")), [null, null, "next-current-page"]);
+  assert.ok(outcome instanceof BrokerError);
+  assert.equal(outcome.code, "DEPENDENCY_UNAVAILABLE");
+  assert.equal(outcome.message, "S3 object inventory contains a duplicate key");
+  assert.equal(outcome.retryable, false);
+});
+
 test("B05 S3 deletion rejects out-of-prefix version and marker inventory with the real SDK", async (context) => {
   const prefix = "media/v1/fixture/";
   for (const entryType of ["Version", "DeleteMarker"]) {
@@ -551,6 +576,52 @@ test("B05 S3 exact-version deletion preserves the explicit null version ID", asy
   assert.deepEqual(requests
     .filter((url) => url.searchParams.has("legal-hold") || url.searchParams.has("retention"))
     .map((url) => url.searchParams.get("versionId")), ["null", "null"]);
+});
+
+test("B05 S3 deletion rejects repeated version identities across advancing pages", async (context) => {
+  const key = "media/v1/fixture/draft.jpeg";
+  for (const [first, duplicate] of [
+    ["Version", "Version"],
+    ["DeleteMarker", "DeleteMarker"],
+    ["Version", "DeleteMarker"],
+  ] as const) {
+    await context.test(`${first} then ${duplicate}`, async (caseContext) => {
+      const deleteRequests: URL[] = [];
+      const { store, requests } = await s3InventoryServer(caseContext, (url, page) => {
+        if (url.searchParams.has("versions")) {
+          if (deleteRequests.length > 0) return "<ListVersionsResult><IsTruncated>false</IsTruncated></ListVersionsResult>";
+          const tag = page === 1 ? first : duplicate;
+          const markers = page === 1 ? `<NextKeyMarker>${key}</NextKeyMarker><NextVersionIdMarker>repeated-id</NextVersionIdMarker>` : "";
+          return `<ListVersionsResult><IsTruncated>${page === 1}</IsTruncated>${markers}<${tag}><Key>${key}</Key><VersionId>repeated-id</VersionId></${tag}></ListVersionsResult>`;
+        }
+        if (url.searchParams.has("list-type")) return currentInventory([]);
+        if (url.searchParams.has("legal-hold")) return "<LegalHold><Status>OFF</Status></LegalHold>";
+        if (url.searchParams.has("retention")) return "<Retention/>";
+        return undefined;
+      }, (url) => {
+        deleteRequests.push(url);
+        return "";
+      });
+      const outcome = await store.deleteVerified({ objectKey: key, maximumObjects: 4 }).catch((error: unknown) => error);
+      assert.deepEqual(deleteRequests.map((url) => url.searchParams.get("versionId")), []);
+      assert.deepEqual(requests.map((url) => url.searchParams.get("version-id-marker")), [null, "repeated-id"]);
+      assert.ok(outcome instanceof BrokerError);
+      assert.equal(outcome.code, "DEPENDENCY_UNAVAILABLE");
+      assert.equal(outcome.message, "S3 version inventory contains a duplicate object version");
+      assert.equal(outcome.retryable, false);
+    });
+  }
+});
+
+test("B05 S3 version inventory keeps the null versions of distinct keys", async (context) => {
+  const prefix = "media/v1/fixture/";
+  const { store } = await s3InventoryServer(context, (url) => {
+    if (url.searchParams.has("list-type")) return currentInventory([]);
+    return `<ListVersionsResult><IsTruncated>false</IsTruncated><Version><Key>${prefix}a.jpeg</Key><VersionId>null</VersionId></Version><Version><Key>${prefix}b.jpeg</Key><VersionId>null</VersionId></Version></ListVersionsResult>`;
+  });
+  const result = await store.verifyAbsent({ prefix, maximumObjects: 4 });
+  assert.equal(result.absent, false);
+  assert.equal(result.objectCount, 2);
 });
 
 test("B05 S3 mixed inventory completes every Object Lock check before deleting", async (context) => {

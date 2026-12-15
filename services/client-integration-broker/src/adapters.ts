@@ -738,7 +738,7 @@ export class AwsS3MultipartObjectStore implements MultipartObjectStore {
   async listObjectKeys(input: Parameters<MultipartObjectStore["listObjectKeys"]>[0]): Promise<readonly string[]> {
     const prefix = objectPrefix(input.prefix);
     const maximum = safeInteger(input.maximumObjects, "maximumObjects", 1, 10_000);
-    const keys: string[] = [];
+    const keys = new Set<string>();
     const seenTokens = new Set<string>();
     let continuationToken: string | undefined;
     do {
@@ -747,13 +747,15 @@ export class AwsS3MultipartObjectStore implements MultipartObjectStore {
         output = await this.#client.send(new ListObjectsV2Command({
           Bucket: this.bucket,
           Prefix: prefix,
-          MaxKeys: Math.min(1_000, maximum - keys.length + 1),
+          MaxKeys: Math.min(1_000, maximum - keys.size + 1),
           ...(continuationToken === undefined ? {} : { ContinuationToken: continuationToken }),
         }), this.#requestOptions());
       } catch { throw dependency("S3 object inventory failed"); }
       for (const item of output.Contents ?? []) {
-        keys.push(inventoryObjectKey(item.Key, prefix));
-        if (keys.length > maximum) throw dependency("S3 object inventory exceeded its fail-closed bound", false);
+        const key = inventoryObjectKey(item.Key, prefix);
+        if (keys.has(key)) throw dependency("S3 object inventory contains a duplicate key", false);
+        keys.add(key);
+        if (keys.size > maximum) throw dependency("S3 object inventory exceeded its fail-closed bound", false);
       }
       if (output.IsTruncated !== true) break;
       continuationToken = output.NextContinuationToken;
@@ -764,7 +766,7 @@ export class AwsS3MultipartObjectStore implements MultipartObjectStore {
       if (seenTokens.size >= maximum) throw dependency("S3 object inventory pagination exceeded its fail-closed bound", false);
       seenTokens.add(continuationToken);
     } while (continuationToken !== undefined);
-    return keys;
+    return [...keys];
   }
 
   async readiness(): Promise<boolean> {
@@ -789,6 +791,7 @@ export class AwsS3MultipartObjectStore implements MultipartObjectStore {
     const prefix = locator.objectKey ?? locator.prefix ?? "";
     const versions: Array<{ key: string; versionId: string }> = [];
     const markers: Array<{ key: string; versionId: string }> = [];
+    const versionIdentities = new Set<string>();
     let observedEntries = 0;
     let keyMarker: string | undefined;
     let versionIdMarker: string | undefined;
@@ -806,15 +809,17 @@ export class AwsS3MultipartObjectStore implements MultipartObjectStore {
       } catch { throw dependency("S3 version inventory failed"); }
       observedEntries += (output.Versions?.length ?? 0) + (output.DeleteMarkers?.length ?? 0);
       if (observedEntries > maximum) throw dependency("S3 version inventory exceeded its fail-closed bound", false);
-      for (const item of output.Versions ?? []) {
-        const key = inventoryObjectKey(item.Key, prefix);
-        if (locator.objectKey !== undefined && key !== locator.objectKey) continue;
-        versions.push({ key, versionId: inventoryVersionId(item.VersionId) });
-      }
-      for (const item of output.DeleteMarkers ?? []) {
-        const key = inventoryObjectKey(item.Key, prefix);
-        if (locator.objectKey !== undefined && key !== locator.objectKey) continue;
-        markers.push({ key, versionId: inventoryVersionId(item.VersionId) });
+      const groupedEntries = [[output.Versions, versions], [output.DeleteMarkers, markers]] as const;
+      for (const [listed, accepted] of groupedEntries) {
+        for (const item of listed ?? []) {
+          const key = inventoryObjectKey(item.Key, prefix);
+          if (locator.objectKey !== undefined && key !== locator.objectKey) continue;
+          const versionId = inventoryVersionId(item.VersionId);
+          const identity = JSON.stringify([key, versionId]);
+          if (versionIdentities.has(identity)) throw dependency("S3 version inventory contains a duplicate object version", false);
+          versionIdentities.add(identity);
+          accepted.push({ key, versionId });
+        }
       }
       keyMarker = output.IsTruncated === true ? output.NextKeyMarker : undefined;
       versionIdMarker = output.IsTruncated === true ? output.NextVersionIdMarker : undefined;
