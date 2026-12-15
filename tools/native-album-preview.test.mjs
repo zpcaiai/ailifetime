@@ -7,17 +7,23 @@ import { fileURLToPath } from 'node:url';
 import { prepareNativeAlbumPreview,verifyNativeAlbumPreviewConfiguration } from './native-album-preview.mjs';
 import { validateMiniProgram } from '../apps/wechat-mini/tools/validate-miniprogram.mjs';
 
-test('preview rejects output inside the physical source through a dot-prefixed child or a linked parent',()=>{
+test('preview rejects output inside the physical source through dot-prefixed children and aliases',t=>{
   const directory=mkdtempSync(join(tmpdir(),'ltm-native-preview-location-'));
   const sourceRoot=join(directory,'source'), alias=join(directory,'alias');
   try {
     mkdirSync(sourceRoot);
     symlinkSync(sourceRoot,alias,'dir');
-    for(const [source,output] of [
+    const locations=[
       [sourceRoot,join(sourceRoot,'..preview')],
       [sourceRoot,join(alias,'preview')],
       [alias,join(sourceRoot,'preview')],
-    ]) {
+    ];
+    const alternateCase=join(directory,'SOURCE');
+    if(existsSync(alternateCase)) {
+      locations.push([sourceRoot,join(alternateCase,'case-preview')]);
+      t.diagnostic('Case-insensitive source alias exercised');
+    }
+    for(const [source,output] of locations) {
       assert.throws(()=>prepareNativeAlbumPreview({sourceRoot:source,output,apiBaseUrl:'https://album-test.product.cn'}),/OUTPUT_MUST_BE_OUTSIDE_SOURCE/);
       assert.equal(existsSync(output),false);
     }

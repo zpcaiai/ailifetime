@@ -94,8 +94,8 @@ export function prepareNativeAlbumPreview({sourceRoot=DEFAULT_SOURCE,output,apiB
   const https=/^https:\/\/(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,63}$/.test(base)&&!/\.(?:invalid|example|test)$/.test(base);
   const loopback=allowLoopbackDevtools===true&&/^http:\/\/127\.0\.0\.1:\d{1,5}$/.test(base)&&Number(base.split(':').pop())<=65535;
   if(!https&&!loopback)throw Error('ACTUAL_HTTPS_ORIGIN_REQUIRED');
-  sourceRoot=realpathSync(sourceRoot);
-  output=join(realpathSync(dirname(output)),basename(output));
+  sourceRoot=realpathSync.native(sourceRoot);
+  output=join(realpathSync.native(dirname(output)),basename(output));
   const within=relative(sourceRoot,output);
   if(!within||(!isAbsolute(within)&&within!=='..'&&!within.startsWith(`..${sep}`)))throw Error('OUTPUT_MUST_BE_OUTSIDE_SOURCE');
   const projectBytes=readFileSync(join(sourceRoot,'project.config.json'));
