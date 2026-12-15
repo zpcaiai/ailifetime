@@ -814,6 +814,9 @@ export class CatalogPricingService {
     if (input.proposedBy.trim() === "" || input.reason.trim() === "" || input.ticketId.trim() === "") {
       throw new CommerceError("VALIDATION", "price change requires actor, reason, and ticket");
     }
+    const id = sha256(stableJson(input));
+    const existing = this.#changes.get(id);
+    if (existing !== undefined) return Object.freeze(structuredClone(existing));
     this.#validatePriceCandidate(input.proposal);
     this.#requiredSku(input.proposal.tenantId, input.proposal.sku, input.proposal.skuVersion);
 
@@ -829,7 +832,6 @@ export class CatalogPricingService {
       (paid) => paid.tenantId === input.proposal.tenantId && paid.sku === input.proposal.sku,
     ).length;
 
-    const id = sha256(stableJson(input));
     const change: PriceChange = Object.freeze({
       id,
       proposal: structuredClone({
@@ -852,12 +854,13 @@ export class CatalogPricingService {
       state: "draft",
     });
     this.#changes.set(id, change);
-    return change;
+    return Object.freeze(structuredClone(change));
   }
 
   approvePrice(changeId: string, actorId: string): PriceChange {
     const current = this.#changes.get(changeId);
     if (current === undefined) throw new CommerceError("NOT_FOUND", "price change does not exist");
+    if (current.state === "applied") throw new CommerceError("CONFLICT", "an applied price change cannot be approved again");
     if (actorId.trim() === "" || actorId === current.proposedBy || current.approvals.includes(actorId)) {
       throw new CommerceError("AUTHORIZATION", "price change approval must be independent and unique");
     }
@@ -868,7 +871,7 @@ export class CatalogPricingService {
       state: approvals.length >= 2 ? ("approved" as const) : ("draft" as const),
     });
     this.#changes.set(changeId, next);
-    return next;
+    return Object.freeze(structuredClone(next));
   }
 
   applyPrice(changeId: string, actorId: string): PriceChange {
@@ -896,7 +899,7 @@ export class CatalogPricingService {
         occurredAt: this.now().toISOString(),
       }),
     });
-    return next;
+    return Object.freeze(structuredClone(next));
   }
 
   audit(): readonly CatalogAuditEntry[] {

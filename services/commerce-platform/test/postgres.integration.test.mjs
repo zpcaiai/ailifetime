@@ -73,3 +73,41 @@ test("B25 PostgreSQL rejects a stale catalog snapshot and retains the committed 
   await restarted.hydrateFromRepository(repository, tenantId);
   assert.deepEqual(restarted.audit().map((entry) => entry.ticketId), ["ORIGINAL", "WINNER", "RETRY"]);
 });
+
+test("B25 PostgreSQL preserves approvals on proposal retry and closes an applied change", { skip: databaseRequired }, async (t) => {
+  const pool = new Pool({ connectionString });
+  t.after(() => pool.end());
+  const repository = new PostgresCommerceFinanceRepository(pool);
+  const tenantId = `catalog-approval-${randomUUID()}`;
+  const catalog = new CatalogPricingService(now);
+  const sku = "BOOK_RETAIL";
+  catalog.publishSku({
+    sku, version: 1, tenantId, kind: "print", title: sku, activeFrom: now().toISOString(),
+    entitlement: {
+      ageNodes: 1, participants: 1, resolution: "hd", redoCount: 0,
+      retentionDays: 30, exportAllowed: true, printAllowed: true, supportTier: "standard",
+    },
+  });
+  const proposal = {
+    proposal: {
+      id: "approved-price", tenantId, sku, skuVersion: 1, version: 1, region: "CN", currency: "CNY",
+      channel: "web", unitAmountMinor: 4900, estimatedCostMinor: 1200, taxBasisPoints: 0, activeFrom: now().toISOString(),
+    },
+    proposedBy: "pricing-admin", reason: "retail launch", ticketId: "CAT-RETAIL",
+  };
+  const { id } = catalog.proposePrice(proposal);
+  catalog.approvePrice(id, "finance-one");
+  await catalog.persistToRepository(repository, tenantId);
+
+  const restarted = new CatalogPricingService(now);
+  await restarted.hydrateFromRepository(repository, tenantId);
+  const replay = restarted.proposePrice(proposal);
+  assert.equal(replay.id, id);
+  assert.deepEqual(replay.approvals, ["finance-one"]);
+  assert.equal(restarted.approvePrice(id, "finance-two").state, "approved");
+  assert.equal(restarted.applyPrice(id, "release-admin").state, "applied");
+  assert.equal(restarted.proposePrice(proposal).state, "applied");
+  assert.throws(() => restarted.approvePrice(id, "independent-reviewer"), { code: "CONFLICT" });
+  await restarted.persistToRepository(repository, tenantId);
+  assert.equal(await repository.read(tenantId, (state) => state.catalogState.audit.length), 1);
+});
