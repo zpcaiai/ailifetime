@@ -202,13 +202,13 @@ test("Redis upload work fails closed if its owner-token lease disappears", async
   );
 });
 
-function availableMediaAsset(): MediaAssetRecord {
+function availableMediaAsset(mediaReference = "media-durable-1"): MediaAssetRecord {
   const sourceSha256 = sha256("source");
   const canonicalSha256 = sha256("canonical");
   const now = "2026-08-24T08:00:00.000Z";
   return {
     schemaVersion: "ltm.media-asset.v1",
-    mediaReference: "media-durable-1",
+    mediaReference,
     uploadId: "upload-durable-1",
     tenantId: "tenant-1",
     ownerActorId: "actor-1",
@@ -228,7 +228,7 @@ function availableMediaAsset(): MediaAssetRecord {
       provider: "scanner-1",
       tenantId: "tenant-1",
       actorId: "actor-1",
-      mediaReference: "media-durable-1",
+      mediaReference,
       canonicalSha256,
       malwareState: "clean",
       contentPolicyState: "allowed",
@@ -267,6 +267,111 @@ test("Redis media asset registry is non-expiring and preserves a durable deletio
   assert.equal(await store.compareAndSwapAsset(asset.mediaReference, 1, pending), true);
   assert.deepEqual(await store.getAsset(asset.mediaReference), pending);
   assert.equal(redis.values.has(assetKey), true);
+});
+
+test("B05 Redis asset inventory resumes an oversized SCAN reply within the page limit", async () => {
+  const redis = new FakeRedis();
+  const prefix = "ltm:test:scan-continuation";
+  const store = new RedisBrokerStore(redis as never, prefix);
+  const otherWorker = new RedisBrokerStore(redis as never, prefix);
+  const assets = ["first", "second", "third", "fourth"].map((id) => availableMediaAsset(`media-${id}`));
+  for (const asset of assets) await store.createAvailableAsset(asset);
+  const keys = assets.map((asset) => `${prefix}:asset:${sha256(asset.mediaReference)}`);
+  const requests: Array<[string, number]> = [];
+  redis.scan = async (cursor, options) => {
+    requests.push([cursor, options.COUNT]);
+    assert.equal(options.MATCH, `${prefix}:asset:*`);
+    return cursor === "0"
+      ? { cursor: "47", keys: keys.slice(0, 3) }
+      : { cursor: "0", keys: keys.slice(3) };
+  };
+
+  const first = await store.listAssets({ limit: 1 });
+  assert.deepEqual(first.assets, assets.slice(0, 1));
+  assert.ok(first.cursor && first.cursor.length <= 32);
+  const second = await otherWorker.listAssets({ limit: 1, cursor: first.cursor });
+  assert.deepEqual(second.assets, assets.slice(1, 2));
+  assert.ok(second.cursor && second.cursor !== first.cursor);
+  assert.deepEqual(await store.listAssets({ limit: 1, cursor: first.cursor }), second);
+  const third = await store.listAssets({ limit: 1, cursor: second.cursor });
+  assert.deepEqual(third, { assets: assets.slice(2, 3), cursor: "47" });
+  assert.deepEqual(requests, [["0", 1]]);
+  assert.deepEqual(await store.listAssets({ limit: 1, cursor: third.cursor }), { assets: assets.slice(3) });
+  assert.deepEqual(requests, [["0", 1], ["47", 1]]);
+});
+
+test("B05 Redis asset inventory drains a terminal SCAN reply and rejects lost continuation state", async () => {
+  const redis = new FakeRedis();
+  const prefix = "ltm:test:scan-terminal";
+  const store = new RedisBrokerStore(redis as never, prefix);
+  const assets = ["first", "second", "third"].map((id) => availableMediaAsset(`media-${id}`));
+  for (const asset of assets) await store.createAvailableAsset(asset);
+  const keys = [...redis.values.keys()];
+  redis.scan = async () => ({ cursor: "0", keys });
+
+  const first = await store.listAssets({ limit: 1 });
+  assert.ok(first.cursor);
+  const [continuationKey] = [...redis.values.keys()].filter((key) => !keys.includes(key));
+  assert.ok(continuationKey);
+  assert.equal(redis.setOptions.get(continuationKey)?.expiration?.type, "PX");
+  assert.ok((redis.setOptions.get(continuationKey)?.expiration?.value ?? 0) > 0);
+  const missingKey = keys[1];
+  assert.ok(missingKey);
+  await redis.del(missingKey);
+  assert.deepEqual(await store.listAssets({ limit: 2, cursor: first.cursor }), { assets: assets.slice(2) });
+  await assert.rejects(store.listAssets({ limit: 2, cursor: first.cursor.replace(/\.1$/, ".3") }), {
+    code: "VALIDATION_FAILED",
+  });
+  const continuation = redis.values.get(continuationKey);
+  assert.ok(continuation);
+  redis.values.set(continuationKey, JSON.stringify({ cursor: "12", keys: [] }));
+  await assert.rejects(store.listAssets({ limit: 2, cursor: first.cursor }), {
+    code: "DEPENDENCY_UNAVAILABLE", retryable: false,
+  });
+  await redis.del(continuationKey);
+  await assert.rejects(store.listAssets({ limit: 2, cursor: first.cursor }), {
+    code: "DEPENDENCY_UNAVAILABLE", retryable: false,
+  });
+});
+
+test("B05 Redis asset inventory validates all SCAN keys before reading or buffering an overflow", async () => {
+  const redis = new FakeRedis();
+  const prefix = "ltm:test:scan-overflow-boundary";
+  const store = new RedisBrokerStore(redis as never, prefix);
+  const asset = availableMediaAsset();
+  await store.createAvailableAsset(asset);
+  const key = `${prefix}:asset:${sha256(asset.mediaReference)}`;
+  redis.scan = async () => ({ cursor: "0", keys: [key, `foreign:asset:${sha256("foreign")}`] });
+  const reads: string[] = [];
+  const get = redis.get.bind(redis);
+  redis.get = async (requested) => { reads.push(requested); return get(requested); };
+  await assert.rejects(store.listAssets({ limit: 1 }), {
+    code: "DEPENDENCY_UNAVAILABLE", message: "Redis media asset inventory key is invalid", retryable: false,
+  });
+  assert.deepEqual(reads, []);
+  assert.deepEqual([...redis.values.keys()], [key]);
+  redis.scan = async () => ({ cursor: "0", keys: Array<string>(10_001).fill(key) });
+  await assert.rejects(store.listAssets({ limit: 1 }), {
+    code: "DEPENDENCY_UNAVAILABLE", message: "Redis media asset inventory response is invalid", retryable: false,
+  });
+  assert.deepEqual(reads, []);
+});
+
+test("B05 Redis asset inventory never acknowledges an overflow whose continuation was not stored", async () => {
+  const redis = new FakeRedis();
+  const prefix = "ltm:test:scan-write-failure";
+  const store = new RedisBrokerStore(redis as never, prefix);
+  for (const id of ["first", "second"]) await store.createAvailableAsset(availableMediaAsset(`media-${id}`));
+  const keys = [...redis.values.keys()];
+  redis.scan = async () => ({ cursor: "0", keys });
+  const set = redis.set.bind(redis);
+  redis.set = async () => null;
+  await assert.rejects(store.listAssets({ limit: 1 }), {
+    code: "DEPENDENCY_UNAVAILABLE", message: "Redis media asset inventory is unavailable", retryable: true,
+  });
+  assert.deepEqual([...redis.values.keys()], keys);
+  redis.set = set;
+  assert.ok((await store.listAssets({ limit: 1 })).cursor);
 });
 
 test("B05 Redis asset registry requires the exact storage key for each asset", async (context) => {

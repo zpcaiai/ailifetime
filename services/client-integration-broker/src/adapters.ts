@@ -52,6 +52,14 @@ const IDEMPOTENCY_RESULT_TTL_MS = 7 * 24 * 60 * 60_000;
 const UPLOAD_STATE_TTL_MS = 25 * 60 * 60_000;
 const UPLOAD_LEASE_TTL_MS = 60_000;
 const UPLOAD_LEASE_RENEWAL_MS = 20_000;
+const ASSET_SCAN_CONTINUATION_TTL_MS = 60 * 60_000;
+const MAX_ASSET_SCAN_KEYS = 10_000;
+const MAX_ASSET_SCAN_CONTINUATION_BYTES = 2 * 1024 * 1024;
+
+interface RedisAssetScanPage {
+  readonly cursor: string;
+  readonly keys: readonly string[];
+}
 
 interface RedisClientPort {
   readonly isReady: boolean;
@@ -61,10 +69,7 @@ interface RedisClientPort {
     readonly condition?: "NX";
   }): Promise<string | null>;
   del(key: string): Promise<number>;
-  scan(cursor: string, options: { readonly MATCH: string; readonly COUNT: number }): Promise<{
-    readonly cursor: string;
-    readonly keys: readonly string[];
-  }>;
+  scan(cursor: string, options: { readonly MATCH: string; readonly COUNT: number }): Promise<RedisAssetScanPage>;
   eval(script: string, options: { readonly keys: readonly string[]; readonly arguments: readonly string[] }): Promise<unknown>;
   ping(): Promise<string>;
   close(): Promise<void>;
@@ -279,23 +284,36 @@ export class RedisBrokerStore implements IdempotencyStore, UploadStateStore, Med
   }> {
     const limit = safeInteger(input.limit, "asset inventory limit", 1, 1_000);
     const cursor = input.cursor ?? "0";
-    if (!/^\d{1,32}$/.test(cursor)) throw validation("asset inventory cursor is invalid");
+    const continuation = /^p([A-Za-z0-9_-]{22})\.([1-9]\d{0,3})$/.exec(cursor);
+    if (continuation === null && !/^\d{1,32}$/.test(cursor)) throw validation("asset inventory cursor is invalid");
+    const continuationId = continuation?.[1];
+    const offset = Number(continuation?.[2] ?? "0");
     const keyPrefix = this.#assetKeyPrefix();
-    let result: { readonly cursor: string; readonly keys: readonly string[] };
-    try {
-      result = await this.client.scan(cursor, { MATCH: `${keyPrefix}*`, COUNT: limit });
-    } catch { throw dependency("Redis media asset inventory is unavailable"); }
-    if (!/^\d{1,32}$/.test(result.cursor) || result.keys.length > limit) throw dependency("Redis media asset inventory response is invalid", false);
-    const assets: MediaAssetRecord[] = [];
+    const result = await this.#assetScanPage(cursor, limit, continuationId);
+    if (typeof result?.cursor !== "string" || !/^\d{1,32}$/.test(result.cursor) ||
+        !Array.isArray(result.keys) || result.keys.length > MAX_ASSET_SCAN_KEYS) {
+      throw dependency("Redis media asset inventory response is invalid", false);
+    }
+    if (continuationId !== undefined && offset >= result.keys.length) throw validation("asset inventory cursor is invalid");
     for (const key of result.keys) {
       if (typeof key !== "string" || !key.startsWith(keyPrefix) || !/^[a-f0-9]{64}$/.test(key.slice(keyPrefix.length))) {
         throw dependency("Redis media asset inventory key is invalid", false);
       }
+    }
+    const end = offset + limit;
+    const assets: MediaAssetRecord[] = [];
+    for (const key of result.keys.slice(offset, end)) {
       let raw: string | null;
       try { raw = await this.client.get(key); }
       catch { throw dependency("Redis media asset inventory is unavailable"); }
       if (raw === null) continue;
       assets.push(this.#storedAsset(raw, key));
+    }
+    // Redis COUNT is a work hint. Keep its batch intact and resume at a bounded offset
+    // before exposing the Redis cursor, including when Redis has already returned zero.
+    if (end < result.keys.length) {
+      const id = continuationId ?? await this.#saveAssetScanPage(result);
+      return { assets, cursor: `p${id}.${end}` };
     }
     return { assets, ...(result.cursor === "0" ? {} : { cursor: result.cursor }) };
   }
@@ -381,6 +399,35 @@ export class RedisBrokerStore implements IdempotencyStore, UploadStateStore, Med
     return asset;
   }
 
+  async #assetScanPage(cursor: string, limit: number, continuationId: string | undefined): Promise<RedisAssetScanPage> {
+    let stored: string | null;
+    try {
+      if (continuationId === undefined) {
+        return await this.client.scan(cursor, { MATCH: `${this.#assetKeyPrefix()}*`, COUNT: limit });
+      }
+      stored = await this.client.get(this.#assetScanKey(continuationId));
+    } catch { throw dependency("Redis media asset inventory is unavailable"); }
+    if (stored === null || stored.length > MAX_ASSET_SCAN_CONTINUATION_BYTES || this.#assetScanDigest(stored) !== continuationId) {
+      throw dependency("Redis media asset inventory continuation is invalid or expired", false);
+    }
+    try { return JSON.parse(stored) as RedisAssetScanPage; }
+    catch { throw dependency("Redis media asset inventory continuation is invalid or expired", false); }
+  }
+
+  async #saveAssetScanPage({ cursor, keys }: RedisAssetScanPage): Promise<string> {
+    const stored = JSON.stringify({ cursor, keys });
+    const id = this.#assetScanDigest(stored);
+    try {
+      const saved = await this.client.set(this.#assetScanKey(id), stored, {
+        expiration: { type: "PX", value: ASSET_SCAN_CONTINUATION_TTL_MS },
+      });
+      if (saved !== "OK") throw new Error("Redis did not store the inventory continuation");
+    } catch { throw dependency("Redis media asset inventory is unavailable"); }
+    return id;
+  }
+
+  #assetScanDigest(raw: string): string { return Buffer.from(sha256(raw).slice(0, 32), "hex").toString("base64url"); }
+  #assetScanKey(id: string): string { return `${this.#prefix}:asset-scan:${id}`; }
   #uploadKey(uploadId: string): string { return `${this.#prefix}:upload:${sha256(uploadId)}`; }
   #assetKeyPrefix(): string { return `${this.#prefix}:asset:`; }
   #assetKey(mediaReference: string): string { return `${this.#assetKeyPrefix()}${sha256(mediaReference)}`; }
