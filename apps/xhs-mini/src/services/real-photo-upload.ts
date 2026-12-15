@@ -50,7 +50,7 @@ function uploadReconciliationError(error: unknown, uploadId?: string) {
 let uploading = false;
 // A failed deletion remains pending within this runtime. Never start another
 // private copy until its predecessor is removed. This is not crash recovery.
-type PendingUploadCopy = { fs: FileSystem; filePath: string;
+type PendingUploadCopy = { fs: FileSystem; filePath: string; digest?: string;
   outcomeError?: ReturnType<typeof uploadReconciliationError> };
 let pendingCleanup: PendingUploadCopy | undefined;
 function cleanUploadCopy() {
@@ -73,18 +73,19 @@ export async function chooseAndUploadXhsPhoto(
   request: PhotoRequest,
   operationKey: string,
   isCurrent: () => boolean,
+  pendingDigestsForSession?: () => Set<string>,
 ): Promise<{ assetId: string }> {
   if (uploading) throw new Error('PHOTO_UPLOAD_BUSY');
   uploading = true;
   try {
     cleanUploadCopy();
-    return await chooseAndUpload(request, operationKey, isCurrent);
+    live(isCurrent);
+    return await chooseAndUpload(request, operationKey, isCurrent, pendingDigestsForSession?.());
   } finally { uploading = false; }
 }
 
 async function chooseAndUpload(request: PhotoRequest, operationKey: string,
-  isCurrent: () => boolean): Promise<{ assetId: string }> {
-  live(isCurrent);
+  isCurrent: () => boolean, pendingDigests?: Set<string>): Promise<{ assetId: string }> {
   if (typeof xhs === 'undefined' || !xhs?.chooseImage || !xhs.compressImage ||
       !xhs.getImageInfo || !xhs.getFileSystemManager) throw new Error('XHS_PHOTO_UNAVAILABLE');
   const fs = xhs.getFileSystemManager();
@@ -107,11 +108,13 @@ async function chooseAndUpload(request: PhotoRequest, operationKey: string,
   if (typeof filePath !== 'string' || !filePath || filePath === selected) throw new Error('PHOTO_SOURCE_INVALID');
   const owned: PendingUploadCopy = { fs, filePath };
   pendingCleanup = owned;
+  let completed = false;
   try {
-    const result = await uploadCopy(request, operationKey, isCurrent, fs, filePath, xhs.getImageInfo.bind(xhs));
+    const result = await uploadCopy(request, operationKey, isCurrent, owned, xhs.getImageInfo.bind(xhs), pendingDigests);
     // A completed remote upload must not turn into a generic retry prompt if
     // removal of its local private copy fails. Retain this until cleanup.
     owned.outcomeError = uploadReconciliationError(new Error('PHOTO_UPLOAD_CLEANUP_FAILED'), result.uploadId);
+    completed = true;
     return { assetId: result.assetId };
   } catch (error) {
     if (error instanceof Error && 'requiresReconciliation' in error && error.requiresReconciliation === true) {
@@ -120,12 +123,17 @@ async function chooseAndUpload(request: PhotoRequest, operationKey: string,
     }
     throw error;
   }
-  finally { cleanUploadCopy(); }
+  finally {
+    if (owned.outcomeError && owned.digest) pendingDigests?.add(owned.digest);
+    cleanUploadCopy();
+    if (completed && owned.digest) pendingDigests?.delete(owned.digest);
+  }
 }
 
 async function uploadCopy(request: PhotoRequest, operationKey: string,
-  isCurrent: () => boolean, fs: FileSystem, filePath: string,
-  getImageInfo: PhotoPlatform['getImageInfo']): Promise<{ uploadId: string; assetId: string }> {
+  isCurrent: () => boolean, owned: PendingUploadCopy, getImageInfo: PhotoPlatform['getImageInfo'],
+  pendingDigests?: Set<string>): Promise<{ uploadId: string; assetId: string }> {
+  const { fs, filePath } = owned;
   live(isCurrent);
   const [info, file] = await Promise.all([
     call(getImageInfo, { src: filePath }),
@@ -141,6 +149,10 @@ async function uploadCopy(request: PhotoRequest, operationKey: string,
     throw new Error('PHOTO_SIZE_OR_DIGEST_INVALID');
   }
   live(isCurrent);
+  owned.digest = digest;
+  if (pendingDigests?.has(digest)) {
+    throw uploadReconciliationError(new Error('PHOTO_UPLOAD_RECONCILIATION_REQUIRED'));
+  }
   const read = await call(fs.readFile.bind(fs), { filePath, position: 0, length: file.size });
   const length = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, 'byteLength')?.get?.call(read?.data);
   if (length !== file.size) throw new Error('PHOTO_READ_LENGTH_INVALID');
