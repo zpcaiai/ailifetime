@@ -146,8 +146,14 @@ async function continuityFixture(t, held) {
     getRandomValues(input) { pause('entropy', () => input.success({ randomValues: randomFillSync(new Uint8Array(input.length)).buffer })); },
     downloadFile(input) {
       fetch(imageOrigin + new URL(input.url).pathname, { headers: input.header }).then(async response => {
-        fs.writeFileSync(input.filePath, Buffer.from(await response.arrayBuffer()));
-        pause('download', () => input.success({ statusCode: response.status, filePath: input.filePath }));
+        const downloaded = Buffer.from(await response.arrayBuffer());
+        const write = (failed = false) => {
+          fs.writeFileSync(input.filePath, downloaded);
+          if (failed) input.fail(new Error('synthetic native write failure'));
+          else pause('download', () => input.success({ statusCode: response.status, filePath: input.filePath }));
+        };
+        if (held === 'before-failed-write' && !released) pause('before-failed-write', () => write(true));
+        else pause('before-write', write);
       }).catch(input.fail);
     },
     getImageInfo(input) {
@@ -189,6 +195,43 @@ test('a download queued behind cold cleanup retains its requesting installed ses
   const operation = f.media.download(f.node), rejected = assert.rejects(operation, /MEDIA_REQUEST_CANCELLED/);
   const installed = f.reinstall(true); f.release(); assert.equal(await cleaning, true); await rejected;
   assert.equal(f.session.requireSession(), installed); assert.equal(f.downloads.length, 0); assert.deepEqual(f.ownedFiles(), []);
+});
+
+for (const stage of ['before-write', 'before-failed-write']) {
+  test(`cleanup keeps ownership until the native writer settles at ${stage}`, async t => {
+    const f = await continuityFixture(t, stage);
+    const foreign = join(f.directory, 'foreign.png'); fs.writeFileSync(foreign, bytes);
+    const operation = f.media.download(f.node);
+    const rejected = assert.rejects(operation, stage === 'before-write' ? /MEDIA_REQUEST_CANCELLED/ : /synthetic native write failure/);
+    await f.entered;
+    const clearedWhileWriting = await f.media.clearAll();
+    const blocked = clearedWhileWriting ? null : assert.rejects(f.media.download(f.node), /TIMELINE_PRIVATE_CLEANUP_FAILED/);
+    if (blocked) await blocked;
+    f.release(); await rejected;
+    assert.deepEqual(f.ownedFiles(), [], 'the late native write must be physically removed');
+    assert.equal(clearedWhileWriting, false);
+    assert.equal(f.downloads.length, 1);
+    assert.deepEqual(fs.readFileSync(foreign), bytes);
+    assert.equal(await f.media.clearAll(), true);
+    const next = await f.media.download(f.node);
+    assert.deepEqual(fs.readFileSync(next), bytes);
+    assert.equal(await f.media.remove(next), true);
+  });
+}
+
+test('a second lifecycle cleanup fences queued work without duplicating the pending unlink', async t => {
+  const f = await continuityFixture(t, 'cleanup');
+  const orphan = join(f.directory, 'ltm-timeline-1700000000000-' + 'a'.repeat(32)); fs.writeFileSync(orphan, bytes);
+  const first = f.media.clearAll(); await f.entered;
+  const operation = f.media.download(f.node), rejected = assert.rejects(operation, /MEDIA_REQUEST_CANCELLED/);
+  const second = f.media.clearAll();
+  f.release();
+  assert.deepEqual(await Promise.all([first, second]), [true, true]);
+  await rejected;
+  assert.equal(f.downloads.length, 0); assert.deepEqual(f.ownedFiles(), []);
+  const next = await f.media.download(f.node);
+  assert.deepEqual(fs.readFileSync(next), bytes);
+  assert.equal(await f.media.remove(next), true);
 });
 
 for (const stage of ['entropy', 'cleanup']) {

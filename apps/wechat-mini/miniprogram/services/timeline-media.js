@@ -3,6 +3,7 @@ const session = require("./session");
 const privacy = require("./privacy");
 const { createSha256 } = require("./sha256");
 const files = new Set();
+const pendingWrites = new Set();
 let epoch = 0;
 let cleanupBlocked = false;
 let recovered = false;
@@ -30,7 +31,8 @@ function recoverMarkedFiles() {
 }
 
 function remove(path) {
-  if (!files.has(path)) return Promise.resolve(false);
+  // An absent file can still be created by a native writer with a pending callback.
+  if (!files.has(path) || pendingWrites.has(path)) return Promise.resolve(false);
   return new Promise((resolve) => {
     const failed = () => { cleanupBlocked = true; resolve(false); };
     try {
@@ -56,8 +58,9 @@ function remove(path) {
   });
 }
 async function clearAll() {
+  epoch++;
   if (clearing) return clearing;
-  epoch++; recoverMarkedFiles();
+  recoverMarkedFiles();
   clearing = Promise.all([...files].map(remove)).then(() => { cleanupBlocked = files.size > 0; return !cleanupBlocked; });
   try { return await clearing; } finally { clearing = null; }
 }
@@ -103,9 +106,15 @@ async function download(node) {
   // private destination gives this module ownership of its entire lifecycle.
   const path = `${directory}/ltm-timeline-${Date.now()}-${Array.from(random, value => value.toString(16).padStart(2, "0")).join("")}`;
   files.add(path);
+  pendingWrites.add(path);
   try {
-    const result = await call(wx.downloadFile, { url: `${api.configuration().baseUrl}${node.downloadPath}`, filePath: path, timeout: 30000,
-      header: { Authorization: `Bearer ${activeSession.accessToken}`, "X-Purpose": "age_transformation" } });
+    let result;
+    try {
+      result = await call(wx.downloadFile, { url: `${api.configuration().baseUrl}${node.downloadPath}`, filePath: path, timeout: 30000,
+        header: { Authorization: `Bearer ${activeSession.accessToken}`, "X-Purpose": "age_transformation" } });
+    } finally {
+      pendingWrites.delete(path);
+    }
     assertCurrent(activeSession, generation);
     if ((result.filePath || result.tempFilePath) !== path) throw new Error("TIMELINE_DOWNLOAD_DESTINATION_MISMATCH");
     if (result.statusCode !== 200) {
