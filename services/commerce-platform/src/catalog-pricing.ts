@@ -316,6 +316,16 @@ interface FreeTierDailyUsage {
   deviceClaims: Record<string, number>;
 }
 
+function ownsFreeTierBucket(tenantId: string, bucket: string): boolean {
+  return /^(.+):[A-Z0-9][A-Z0-9_-]+:\d{4}-\d{2}-\d{2}$/u.exec(bucket)?.[1] === tenantId;
+}
+
+function removeEntries<T>(entries: Map<string, T>, belongsToTenant: (value: T, key: string) => boolean): void {
+  for (const [key, value] of entries) {
+    if (belongsToTenant(value, key)) entries.delete(key);
+  }
+}
+
 export interface CatalogPricingDurableState {
   readonly skus: readonly SkuVersion[];
   readonly prices: readonly PriceVersion[];
@@ -335,7 +345,8 @@ export class CatalogPricingService {
   readonly #changes = new Map<string, PriceChange>();
   readonly #paidOrderSnapshots = new Map<string, PaidOrderPricingSnapshot>();
   readonly #freeTierUsage = new Map<string, FreeTierDailyUsage>();
-  readonly #audit: CatalogAuditEntry[] = [];
+  readonly #audit: { readonly tenantId: string; readonly entry: CatalogAuditEntry }[] = [];
+  readonly #persistedCatalogs = new WeakMap<CommerceFinanceRepository, Map<string, string>>();
 
   constructor(readonly now: () => Date = () => new Date()) {}
 
@@ -405,8 +416,9 @@ export class CatalogPricingService {
         });
         this.#skus.set(key, next);
         updated.push(next);
-        this.#audit.push(
-          Object.freeze({
+        this.#audit.push({
+          tenantId: input.tenantId,
+          entry: Object.freeze({
             action: "sku.delist",
             actorId: input.actorId,
             reason: input.reason,
@@ -415,7 +427,7 @@ export class CatalogPricingService {
             afterSha256: sha256(stableJson(next)),
             occurredAt: delistedAt,
           }),
-        );
+        });
       }
     }
     if (updated.length === 0) {
@@ -872,8 +884,9 @@ export class CatalogPricingService {
     this.publishPrice(current.proposal);
     const next: PriceChange = Object.freeze({ ...current, state: "applied" as const });
     this.#changes.set(changeId, next);
-    this.#audit.push(
-      Object.freeze({
+    this.#audit.push({
+      tenantId: current.proposal.tenantId,
+      entry: Object.freeze({
         action: "price.apply",
         actorId,
         reason: current.reason,
@@ -882,19 +895,19 @@ export class CatalogPricingService {
         afterSha256: sha256(stableJson(current.proposal)),
         occurredAt: this.now().toISOString(),
       }),
-    );
+    });
     return next;
   }
 
   audit(): readonly CatalogAuditEntry[] {
-    return Object.freeze(structuredClone(this.#audit));
+    return Object.freeze(structuredClone(this.#audit.map(({ entry }) => entry)));
   }
 
   exportTenantState(tenantId: string): CatalogPricingDurableState {
     if (tenantId.trim() === "") throw new CommerceError("VALIDATION", "tenantId is required");
     const freeTierUsageByBucket: Record<string, FreeTierDailyUsage> = {};
     for (const [bucket, usage] of this.#freeTierUsage.entries()) {
-      if (bucket.startsWith(`${tenantId}:`)) {
+      if (ownsFreeTierBucket(tenantId, bucket)) {
         freeTierUsageByBucket[bucket] = structuredClone(usage);
       }
     }
@@ -906,64 +919,96 @@ export class CatalogPricingService {
       changes: [...this.#changes.values()].filter((item) => item.proposal.tenantId === tenantId),
       paidOrderSnapshots: [...this.#paidOrderSnapshots.values()].filter((item) => item.tenantId === tenantId),
       freeTierUsageByBucket,
-      audit: this.#audit,
+      audit: this.#audit.filter((event) => event.tenantId === tenantId).map(({ entry }) => entry),
     });
   }
 
   importTenantState(tenantId: string, snapshot: CatalogPricingDurableState | undefined): void {
     if (tenantId.trim() === "") throw new CommerceError("VALIDATION", "tenantId is required");
-    if (snapshot === undefined) return;
+    const next = structuredClone(snapshot);
+    const belongsToTenant = (item: { readonly tenantId: string }): boolean => item.tenantId === tenantId;
+    if (next !== undefined && (
+      !next.skus.every(belongsToTenant) ||
+      !next.prices.every(belongsToTenant) ||
+      !next.promotions.every(belongsToTenant) ||
+      !next.quotes.every(belongsToTenant) ||
+      !next.changes.every((item) => belongsToTenant(item.proposal)) ||
+      !next.paidOrderSnapshots.every(belongsToTenant) ||
+      !Object.keys(next.freeTierUsageByBucket).every((bucket) => ownsFreeTierBucket(tenantId, bucket))
+    )) {
+      throw new CommerceError("AUTHORIZATION", "cross-tenant catalog import forbidden");
+    }
+    removeEntries(this.#skus, belongsToTenant);
+    removeEntries(this.#prices, belongsToTenant);
+    removeEntries(this.#promotions, belongsToTenant);
+    removeEntries(this.#quotes, belongsToTenant);
+    removeEntries(this.#changes, (item) => belongsToTenant(item.proposal));
+    removeEntries(this.#paidOrderSnapshots, belongsToTenant);
+    removeEntries(this.#freeTierUsage, (_usage, bucket) => ownsFreeTierBucket(tenantId, bucket));
+    for (let index = this.#audit.length - 1; index >= 0; index--) {
+      if (this.#audit[index]?.tenantId === tenantId) this.#audit.splice(index, 1);
+    }
+    if (next === undefined) return;
 
-    for (const item of snapshot.skus) {
-      if (item.tenantId !== tenantId) throw new CommerceError("AUTHORIZATION", "cross-tenant SKU import forbidden");
-      this.#skus.set(`${item.tenantId}:${item.sku}:${item.version}`, Object.freeze(structuredClone(item)));
+    for (const item of next.skus) {
+      this.#skus.set(`${item.tenantId}:${item.sku}:${item.version}`, Object.freeze(item));
     }
-    for (const item of snapshot.prices) {
-      if (item.tenantId !== tenantId) throw new CommerceError("AUTHORIZATION", "cross-tenant price import forbidden");
-      this.#prices.set(this.#priceKey(item), Object.freeze(structuredClone(item)));
+    for (const item of next.prices) {
+      this.#prices.set(this.#priceKey(item), Object.freeze(item));
     }
-    for (const item of snapshot.promotions) {
-      if (item.tenantId !== tenantId) throw new CommerceError("AUTHORIZATION", "cross-tenant promotion import forbidden");
-      this.#promotions.set(item.id, Object.freeze(structuredClone(item)));
+    for (const item of next.promotions) {
+      this.#promotions.set(item.id, Object.freeze(item));
     }
-    for (const item of snapshot.quotes) {
-      if (item.tenantId !== tenantId) throw new CommerceError("AUTHORIZATION", "cross-tenant quote import forbidden");
-      this.#quotes.set(item.id, Object.freeze(structuredClone(item)));
+    for (const item of next.quotes) {
+      this.#quotes.set(item.id, Object.freeze(item));
     }
-    for (const item of snapshot.changes) {
-      if (item.proposal.tenantId !== tenantId) {
-        throw new CommerceError("AUTHORIZATION", "cross-tenant price change import forbidden");
-      }
-      this.#changes.set(item.id, Object.freeze(structuredClone(item)));
+    for (const item of next.changes) {
+      this.#changes.set(item.id, Object.freeze(item));
     }
-    for (const item of snapshot.paidOrderSnapshots) {
-      if (item.tenantId !== tenantId) {
-        throw new CommerceError("AUTHORIZATION", "cross-tenant paid order snapshot import forbidden");
-      }
-      this.#paidOrderSnapshots.set(`${item.tenantId}:${item.orderId}`, Object.freeze(structuredClone(item)));
+    for (const item of next.paidOrderSnapshots) {
+      this.#paidOrderSnapshots.set(`${item.tenantId}:${item.orderId}`, Object.freeze(item));
     }
-    for (const [bucket, usage] of Object.entries(snapshot.freeTierUsageByBucket)) {
-      if (!bucket.startsWith(`${tenantId}:`)) {
-        throw new CommerceError("AUTHORIZATION", "cross-tenant free-tier usage import forbidden");
-      }
-      this.#freeTierUsage.set(bucket, structuredClone(usage));
+    for (const [bucket, usage] of Object.entries(next.freeTierUsageByBucket)) {
+      this.#freeTierUsage.set(bucket, usage);
     }
-    this.#audit.length = 0;
-    for (const entry of snapshot.audit) {
-      this.#audit.push(Object.freeze(structuredClone(entry)));
+    for (const entry of next.audit) {
+      this.#audit.push({ tenantId, entry: Object.freeze(entry) });
     }
   }
 
   async persistToRepository(repository: CommerceFinanceRepository, tenantId: string): Promise<void> {
     const exported = this.exportTenantState(tenantId);
+    const persistedCatalogs = this.#repositoryVersions(repository);
+    const expectedDigest = persistedCatalogs.get(tenantId);
+    const nextDigest = sha256(stableJson(exported));
     await repository.transaction(tenantId, (state) => {
+      const persistedDigest = state.catalogState === undefined ? undefined : sha256(stableJson(state.catalogState));
+      if (persistedDigest !== expectedDigest && persistedDigest !== nextDigest) {
+        throw new CommerceError("CONFLICT", "catalog changed since it was loaded");
+      }
       state.catalogState = exported;
     });
+    persistedCatalogs.set(tenantId, nextDigest);
   }
 
   async hydrateFromRepository(repository: CommerceFinanceRepository, tenantId: string): Promise<void> {
     const loaded = await repository.read(tenantId, (state) => state.catalogState);
     this.importTenantState(tenantId, loaded);
+    const persistedCatalogs = this.#repositoryVersions(repository);
+    if (loaded === undefined) {
+      persistedCatalogs.delete(tenantId);
+    } else {
+      persistedCatalogs.set(tenantId, sha256(stableJson(loaded)));
+    }
+  }
+
+  #repositoryVersions(repository: CommerceFinanceRepository): Map<string, string> {
+    let versions = this.#persistedCatalogs.get(repository);
+    if (versions === undefined) {
+      versions = new Map();
+      this.#persistedCatalogs.set(repository, versions);
+    }
+    return versions;
   }
 
   #validatePriceCandidate(value: PriceVersion): void {
