@@ -879,6 +879,9 @@ export class ClientIntegrationBroker {
             }
           }
         }
+      }).catch((error: unknown) => {
+        if (!(error instanceof BrokerError) || error.code !== "VERSION_CONFLICT") throw error;
+        pending += 1;
       });
     }
     return { inspected: page.assets.length, expiredQueued, reconciled, pending, resurrectionDetected, ...(page.cursor === undefined ? {} : { cursor: page.cursor }) };

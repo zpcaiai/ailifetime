@@ -915,6 +915,84 @@ test("maintenance CAS-quarantines a resurrected tombstone and honors nextRetryAt
   assert.equal(objects.deleteVerifiedCalls, beforeQuarantine + 2);
 });
 
+test("B05 HTTP maintenance defers a leased asset and reconciles the rest of its page", async (context) => {
+  let clock = new Date(NOW);
+  const { broker, objects, store } = fixture(new FakeSafetyScanner(), { clock: () => new Date(clock) });
+  const bytes = await validJpeg();
+  const fileDigest = sha256(bytes);
+  const admin: Principal = { ...PRINCIPAL, actorId: "admin-1", roles: ["platform_admin"], purpose: "product_operation" };
+  for (const label of ["first", "second"]) {
+    const { uploadId } = await broker.createUpload(PRINCIPAL, {
+      fileSize: bytes.byteLength, fileDigest, digestAlgorithm: "sha256", contentType: "image/jpeg",
+      clientRequestId: `maintenance-busy-${label}`, idempotencyKey: `maintenance-busy-create-${label}`,
+    });
+    await broker.appendUpload(PRINCIPAL, {
+      uploadId, bytes, start: 0, end: bytes.byteLength - 1, total: bytes.byteLength,
+      idempotencyKey: `maintenance-busy-part-${label}`,
+    });
+    const { mediaReference } = await broker.completeUpload(PRINCIPAL, {
+      uploadId, fileDigest, digestAlgorithm: "sha256", idempotencyKey: `maintenance-busy-complete-${label}`,
+    });
+    objects.loseNextDeleteResponse = true;
+    await assert.rejects(broker.deleteMediaAsset(admin, mediaReference, "test pending recovery", `maintenance-busy-delete-${label}`),
+      { code: "DEPENDENCY_UNAVAILABLE" });
+  }
+  const [busy, reachable] = (await store.listAssets({ limit: 2 })).assets;
+  assert.ok(busy?.deletion?.nextRetryAt && reachable?.deletion?.nextRetryAt);
+  clock = new Date(Math.max(Date.parse(busy.deletion.nextRetryAt), Date.parse(reachable.deletion.nextRetryAt)) + 1);
+
+  const token = "broker-workload-token-maintenance-123456789";
+  const server = createBrokerHttpServer({ broker, workloadAuthenticator: new DigestBearerAuthenticator([sha256(token)]) });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  context.after(async () => {
+    server.closeAllConnections();
+    await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
+  });
+  const address = server.address();
+  assert.ok(address && typeof address !== "string");
+  const principal: Principal = { ...PRINCIPAL, actorId: "maintainer", roles: ["service_account"], purpose: "privacy_compliance" };
+  const maintain = (key: string) => fetch(`http://127.0.0.1:${address.port}/v1/media/lifecycle/maintenance`, {
+    method: "POST",
+    headers: {
+      authorization: `Bearer ${token}`, "content-type": "application/json", "idempotency-key": key, "x-request-id": key,
+    },
+    body: JSON.stringify({ principal, limit: 2 }),
+  });
+
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const held = store.withAssetLease(busy.mediaReference, async () => {
+    entered.resolve();
+    await release.promise;
+  });
+  const before = objects.deleteVerifiedCalls;
+  try {
+    await entered.promise;
+    const page = await maintain("maintenance-while-busy");
+    assert.equal(page.status, 200);
+    assert.deepEqual(await page.json(), { inspected: 2, expiredQueued: 0, reconciled: 1, pending: 1, resurrectionDetected: 0 });
+    assert.deepEqual(await store.getAsset(busy.mediaReference), busy);
+    assert.equal((await store.getAsset(reachable.mediaReference))?.state, "deleted");
+    assert.equal(objects.deleteVerifiedCalls - before, 2);
+  } finally {
+    release.resolve();
+    await held;
+  }
+  const recovery = await maintain("maintenance-after-release");
+  assert.equal(recovery.status, 200);
+  assert.deepEqual(await recovery.json(), { inspected: 2, expiredQueued: 0, reconciled: 1, pending: 0, resurrectionDetected: 0 });
+  const recovered = await store.getAsset(busy.mediaReference);
+  assert.equal(recovered?.state, "deleted");
+  assert.equal(recovered.deletion?.auditId, busy.deletion.auditId);
+  assert.equal(recovered.deletion?.targetReceipts?.length, 2);
+  assert.equal(objects.deleteVerifiedCalls - before, 4);
+
+  store.withAssetLease = async () => { throw dependency("test asset lease store is unavailable"); };
+  const unavailable = await maintain("maintenance-storage-unavailable");
+  assert.equal(unavailable.status, 503);
+});
+
 test("B05 S3 revalidation failure is recorded per asset and maintenance continues", async () => {
   let clock = new Date(NOW);
   const { broker, objects, store } = fixture(new FakeSafetyScanner(), { clock: () => new Date(clock) });
