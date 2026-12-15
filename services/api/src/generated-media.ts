@@ -12,6 +12,7 @@ export interface PrivateImageObjects {
 }
 const sha = (v: string | Uint8Array) => createHash("sha256").update(v).digest("hex");
 const fail = (message: string): never => { throw new DomainError("DEPENDENCY_UNAVAILABLE",message); };
+const cleanupLeaseSeconds = 120;
 /** Metadata/journal in PostgreSQL, bytes in a private object bucket. No public URLs.
  * Every original or derivative must have its own entry with the original completion time.
  */
@@ -63,12 +64,18 @@ export class PostgresGeneratedMedia implements GeneratedImageSink {
       WHERE state<>'deleted' AND next_attempt_at<=clock_timestamp() AND (lease_until IS NULL OR lease_until<=clock_timestamp())
       AND (expires_at<=clock_timestamp() OR (state='uploading' AND created_at<=clock_timestamp()-interval '1 hour') OR state='deleting')
       ORDER BY expires_at LIMIT $1 FOR UPDATE SKIP LOCKED)
-      UPDATE photo_service.media m SET state='deleting',fence=$2,lease_until=clock_timestamp()+interval '2 minutes',attempts=m.attempts+1
-      FROM due WHERE (m.tenant_id,m.actor_id,m.asset_id)=(due.tenant_id,due.actor_id,due.asset_id) RETURNING m.*`,[limit,fence])).rows;
+      UPDATE photo_service.media m SET state='deleting',fence=$2,lease_until=clock_timestamp()+($3::integer*interval '1 second'),attempts=m.attempts+1
+      FROM due WHERE (m.tenant_id,m.actor_id,m.asset_id)=(due.tenant_id,due.actor_id,due.asset_id) RETURNING m.*`,[limit,fence,cleanupLeaseSeconds])).rows;
     let deleted = 0;
     for (const row of rows) {
       const keys = [row.tenant_id,row.actor_id,row.asset_id,fence];
       try {
+        // Later rows can lose their claim while this worker processes earlier objects.
+        const current = await this.pool.query(`UPDATE photo_service.media
+          SET lease_until=clock_timestamp()+($5::integer*interval '1 second')
+          WHERE tenant_id=$1 AND actor_id=$2 AND asset_id=$3 AND fence=$4
+          AND state='deleting' AND lease_until>clock_timestamp()`,[...keys,cleanupLeaseSeconds]);
+        if (current.rowCount !== 1) continue;
         await this.objects.remove(row.object_key);
         if (await this.objects.exists(row.object_key)) fail("deleted object is still present");
         const saved = await this.pool.query("UPDATE photo_service.media SET state='deleted',deleted_at=clock_timestamp(),lease_until=NULL WHERE tenant_id=$1 AND actor_id=$2 AND asset_id=$3 AND fence=$4 AND state='deleting' AND lease_until>clock_timestamp()",keys);
