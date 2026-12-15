@@ -160,13 +160,36 @@ for (const resume of [false, true]) test(`stable upload with resume=${resume} re
   if (!resume) assert.deepEqual(f.calls.find(call => call.route.endsWith('/chunks')).bytes, photo);
   assertBound(f);
 });
-for (const scenario of ['cancel-cleanup', 'completion']) test(`capture page reports ${scenario} uncertainty without cancellation success text`, async t => {
+for (const scenario of ['creation', 'cancel-cleanup', 'completion']) test(`capture page fences ${scenario} uncertainty for the selected photo`, async t => {
   const f = await fixture(t), page = f.page();
-  if (scenario === 'cancel-cleanup') { f.state.read = 'cancel'; f.state.cancel = 'reject'; }
+  if (scenario === 'creation') f.state.create = 'reject';
+  else if (scenario === 'cancel-cleanup') { f.state.read = 'cancel'; f.state.cancel = 'reject'; }
   else f.state.complete = 'reject';
   await page.upload();
   assert.equal(page.data.error, pendingMessage); assert.equal(page.data.busy, false);
   assert.equal(page.completedUpload, null); assert.deepEqual(readFileSync(f.file.path), photo);
+  const attempted = routes(f);
+  const reads = f.reads;
+  assert.ok(attempted.length > 0);
+  await page.upload();
+  assert.deepEqual(routes(f), attempted);
+  assert.equal(f.reads, reads);
+  assert.equal(page.data.error, pendingMessage);
+  assert.equal(page.data.busy, false);
+});
+
+test('capture page can retry the selected photo after a confirmed abort', async t => {
+  const f = await fixture(t), page = f.page();
+  f.state.read = 'fail';
+  await page.upload();
+  assert.notEqual(page.data.error, pendingMessage);
+  await page.upload();
+  assert.deepEqual(routes(f), [
+    '/v1/uploads', '/v1/uploads/owned-upload/cancel',
+    '/v1/uploads', '/v1/uploads/owned-upload/cancel',
+  ]);
+  assert.notEqual(page.data.error, pendingMessage);
+  assert.equal(page.data.busy, false);
 });
 
 // Corrupt only the platform response boundary after the real HTTP cancel has

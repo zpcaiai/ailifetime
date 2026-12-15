@@ -41,6 +41,7 @@ Page({
   file: null,
   fileOwner: null,
   completedUpload: null,
+  uploadReconciliationRequired: false,
   cancellation: null,
   selection: null,
   onShow() {
@@ -92,6 +93,7 @@ Page({
       if (!this.current(epoch, owner)) return;
       if (this.file && this.file.path !== sanitizedPath && !this.clearLocal()) throw new Error("MEDIA_CLEANUP_FAILED");
       this.completedUpload = null;
+      this.uploadReconciliationRequired = false;
       this.file = file;
       this.fileOwner = owner;
       this.setData({ preview: sanitizedPath, details: `${this.file.width}×${this.file.height} · ${Math.ceil(this.file.size / 1024)} KB`, error: "" });
@@ -115,6 +117,7 @@ Page({
     if (!this.data.accepted) { this.setData({error: "请先确认照片使用授权。"}); return; }
     const owner = this.fileOwner;
     if (!this.context(owner)) { this.finish(this.epoch, owner, {}); return; }
+    if (this.uploadReconciliationRequired) { this.setData({error: UPLOAD_PENDING_MESSAGE}); return; }
     if (this.completedUpload && this.completedUpload.owner !== owner) {
       this.clearLocal();
       this.setData({accepted: false, error: "登录状态已变化，请重新选择照片。"});
@@ -134,9 +137,12 @@ Page({
       this.clearLocal();
       wx.navigateTo({ url: `/pages/editor/index?assetId=${encodeURIComponent(assetId)}` });
     } catch (error) {
-      if (this.current(epoch, owner)) this.setData({ error: error?.requiresReconciliation === true ? UPLOAD_PENDING_MESSAGE
-        : error?.message === "MEDIA_CLEANUP_FAILED" ? CLEANUP_MESSAGE
-        : cancellation.cancelled ? "上传已取消，可以重新上传。" : "上传未完成，请重试；不会开始生成照片。" });
+      if (this.current(epoch, owner)) {
+        this.uploadReconciliationRequired = error?.requiresReconciliation === true;
+        this.setData({ error: this.uploadReconciliationRequired ? UPLOAD_PENDING_MESSAGE
+          : error?.message === "MEDIA_CLEANUP_FAILED" ? CLEANUP_MESSAGE
+          : cancellation.cancelled ? "上传已取消，可以重新上传。" : "上传未完成，请重试；不会开始生成照片。" });
+      }
     } finally {
       if (this.cancellation === cancellation) this.cancellation = null;
       this.finish(epoch, owner, {busy: false});
@@ -158,6 +164,7 @@ Page({
     this.file = null;
     this.fileOwner = null;
     this.completedUpload = null;
+    this.uploadReconciliationRequired = false;
     this.setData({ preview: "", details: "", progress: 0 });
     const cleaned = !path || this.remove(path);
     if (!cleaned) this.setData({error: CLEANUP_MESSAGE});
