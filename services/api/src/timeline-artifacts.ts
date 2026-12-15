@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
-import { constants, closeSync, fsyncSync, lstatSync, linkSync, mkdirSync, openSync, readSync, realpathSync, unlinkSync, writeFileSync } from "node:fs";
+import { constants, closeSync, lstatSync, mkdirSync, openSync, readSync, realpathSync } from "node:fs";
+import { link, open, unlink } from "node:fs/promises";
 import { isAbsolute, join } from "node:path";
 import { DomainError, parseTimelineImageAsset, type ActorContext, type TimelineImageAsset } from "@ltm/core";
 
@@ -25,11 +26,22 @@ export class FileTimelineArtifactStore implements TimelineArtifactReader {
     const image = Buffer.from(bytes), { width, height } = imageDimensions(image, mimeType);
     const asset = parseTimelineImageAsset({ id, sha256: createHash("sha256").update(image).digest("hex"), mimeType, width, height, byteLength: image.byteLength });
     const target = this.path(asset), temporary = join(this.directory, `.incoming-${randomUUID()}`);
-    const fd = openSync(temporary, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | constants.O_NOFOLLOW, 0o600);
-    try { writeFileSync(fd, image); fsyncSync(fd); } finally { closeSync(fd); }
-    try { linkSync(temporary, target); }
-    catch (error) { if (!(error instanceof Error && "code" in error && error.code === "EEXIST")) throw error; }
-    finally { unlinkSync(temporary); }
+    const file = await open(temporary, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | constants.O_NOFOLLOW, 0o600);
+    try {
+      try {
+        await file.writeFile(image);
+        await file.sync();
+      } finally {
+        await file.close();
+      }
+      try {
+        await link(temporary, target);
+      } catch (error) {
+        if (!(error instanceof Error && "code" in error && error.code === "EEXIST")) throw error;
+      }
+    } finally {
+      await unlink(temporary);
+    }
     await this.read(asset);
     return asset;
   }
