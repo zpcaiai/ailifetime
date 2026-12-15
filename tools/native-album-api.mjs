@@ -2,17 +2,18 @@ import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { parseArgs } from 'node:util';
-import { crc32, deflateSync } from 'node:zlib';
+import { parseArgs, promisify } from 'node:util';
+import { crc32, deflate } from 'node:zlib';
 import { DomainError } from '../packages/core/dist/index.js';
 import { StaticTokenAuthenticator } from '../services/api/dist/auth.js';
 import { createApiServer } from '../services/api/dist/server.js';
 import { FileTimelineArtifactStore } from '../services/api/dist/timeline-artifacts.js';
 import { timelineFixture } from '../services/api/test/timeline-fixtures.mjs';
 
-const ASSET_WRITE_CONCURRENCY = 4;
+const ASSET_BATCH_SIZE = 4;
+const compressPixels = promisify(deflate);
 
-function syntheticPng(age, width = 512, height = 512) {
+async function syntheticPng(age, width = 512, height = 512) {
   if (!Number.isInteger(age) || age < 0 || age > 100 || width !== 512 || height !== 512) throw Error('NATIVE_IMAGE_SCOPE_INVALID');
   function chunk(type, data) {
     const body = Buffer.concat([Buffer.from(type), data]);
@@ -25,7 +26,8 @@ function syntheticPng(age, width = 512, height = 512) {
   for (let y = 0; y < height; y++) for (let x = 0; x < width; x++) {
     const p = y * stride + 1 + x * 3; pixels[p] = age * 11 % 256; pixels[p + 1] = x % 256; pixels[p + 2] = y % 256;
   }
-  return Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), chunk('IHDR', header), chunk('IDAT', deflateSync(pixels)), chunk('IEND', Buffer.alloc(0))]);
+  const compressed = await compressPixels(pixels);
+  return Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), chunk('IHDR', header), chunk('IDAT', compressed), chunk('IEND', Buffer.alloc(0))]);
 }
 
 // An explicitly synthetic transport/permission test dataset. No model is called,
@@ -43,10 +45,11 @@ export async function createNativeAlbumService({
     const store = new FileTimelineArtifactStore(join(directory, 'images'));
     const batch = [];
     const ages = Array.from({length:21}, (_, index) => index * 5);
-    for (let index = 0; index < ages.length; index += ASSET_WRITE_CONCURRENCY) {
-      const group = ages.slice(index, index + ASSET_WRITE_CONCURRENCY);
-      const writes = await Promise.allSettled(group.map(async age =>
-        store.put(`native-test-${age}`, syntheticPng(age, 512, 512), 'image/png')));
+    for (let index = 0; index < ages.length; index += ASSET_BATCH_SIZE) {
+      const group = ages.slice(index, index + ASSET_BATCH_SIZE);
+      const images = await Promise.all(group.map(age => syntheticPng(age)));
+      const writes = await Promise.allSettled(group.map(async (age, position) =>
+        store.put(`native-test-${age}`, images[position], 'image/png')));
       const failure = writes.find(write => write.status === 'rejected');
       if (failure) throw failure.reason;
       for (const [position, {value: asset}] of writes.entries()) {
@@ -59,7 +62,8 @@ export async function createNativeAlbumService({
       jobId:'single-root', sourceAssetId:'source', participantIds:['user'], targetAges:[37], currentAge:35,
       timelineProfile:'single-age-v1', seed:'native-album-test-only', promptPolicyVersion:'age-policy-v1', illustrativeLabel:true,
     }});
-    const single = await fixture.readyNode(await store.put('native-test-single', syntheticPng(37, 512, 512), 'image/png'), 37);
+    const singleImage = await syntheticPng(37);
+    const single = await fixture.readyNode(await store.put('native-test-single', singleImage, 'image/png'), 37);
     fixture.runtime.applyExternalBusinessEvent(fixture.service, fixture.callback('single-root', 'succeeded', manifest([single])));
     const expiresAtMs = identityClock() + lifetimeSeconds * 1000;
     const identity = {accessToken:randomBytes(32).toString('hex'), expiresAt:new Date(expiresAtMs).toISOString(),
