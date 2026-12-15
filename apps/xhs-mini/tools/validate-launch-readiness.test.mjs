@@ -429,6 +429,16 @@ async function verifyExperienceReadiness(options, origin, t) {
   assert.equal(report.readiness.apiOrigin, origin);
   assert.equal(report.readiness.httpStatus, 200);
   assert.deepEqual(requests, ["/health/ready", "/health/ready"]);
+
+  const page = join(options.xhsRoot, "dist/build/mp-xhs/pages/studio/index.xhsml");
+  const template = readFileSync(page);
+  rmSync(page);
+  try {
+    await assert.rejects(preflightXhsExperience(options, fetcher), { code: "COMPILED_XHS_PAGE_MISSING" });
+    assert.deepEqual(requests, ["/health/ready", "/health/ready"]);
+  } finally {
+    writeFileSync(page, template);
+  }
 }
 
 async function verifyCompiledIdentityRequest(dir, identityOrigin) {
