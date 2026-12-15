@@ -458,6 +458,38 @@ test("B05 S3 exact-object absence ignores in-prefix siblings with the real SDK",
   assert.deepEqual(requests.map((url) => url.searchParams.get("prefix")), [key, key]);
 });
 
+test("B05 S3 version inventory advances the key and version markers with the real SDK", async (context) => {
+  const key = "media/v1/fixture/draft.jpeg";
+  const { store, requests } = await s3InventoryServer(context, (url, page) => {
+    if (url.searchParams.has("list-type")) return currentInventory([]);
+    if (page === 1) {
+      return `<ListVersionsResult><IsTruncated>true</IsTruncated><NextKeyMarker>${key}</NextKeyMarker><NextVersionIdMarker>fixture-v2</NextVersionIdMarker><Version><Key>${key}</Key><VersionId>fixture-v2</VersionId></Version></ListVersionsResult>`;
+    }
+    return `<ListVersionsResult><IsTruncated>false</IsTruncated><DeleteMarker><Key>${key}</Key><VersionId>fixture-d1</VersionId></DeleteMarker></ListVersionsResult>`;
+  });
+  const result = await store.verifyAbsent({ objectKey: key, maximumObjects: 2 });
+  assert.equal(result.absent, false);
+  assert.equal(result.objectCount, 2);
+  assert.deepEqual(requests.map((url) => url.searchParams.get("key-marker")), [null, key, null]);
+  assert.deepEqual(requests.map((url) => url.searchParams.get("version-id-marker")), [null, "fixture-v2", null]);
+});
+
+test("B05 S3 version inventory rejects excess empty pages with the real SDK", async (context) => {
+  const prefix = "media/v1/fixture/";
+  const { store, requests } = await s3InventoryServer(context, (url, page) => {
+    if (url.searchParams.has("list-type")) return currentInventory([]);
+    return page <= 3
+      ? `<ListVersionsResult><IsTruncated>true</IsTruncated><NextKeyMarker>${prefix}page-${page}</NextKeyMarker></ListVersionsResult>`
+      : "<ListVersionsResult><IsTruncated>false</IsTruncated></ListVersionsResult>";
+  });
+  await assert.rejects(
+    store.verifyAbsent({ prefix, maximumObjects: 2 }),
+    (error: unknown) => error instanceof BrokerError && error.code === "DEPENDENCY_UNAVAILABLE",
+  );
+  assert.deepEqual(requests.map((url) => url.searchParams.get("key-marker")), [null, `${prefix}page-1`, `${prefix}page-2`]);
+  assert.equal(requests.every((url) => url.searchParams.has("versions")), true);
+});
+
 test("AWS verified deletion removes every exact version and delete marker only after Object Lock checks", async () => {
   class VersionedS3 {
     readonly commands: Array<{ readonly name: string; readonly input: Record<string, unknown> }> = [];

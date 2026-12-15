@@ -829,6 +829,7 @@ export class AwsS3MultipartObjectStore implements MultipartObjectStore {
       if (keyMarker !== undefined) {
         const paginationState = `${keyMarker}\n${versionIdMarker ?? ""}`;
         if (paginationStates.has(paginationState)) throw dependency("S3 version inventory pagination did not advance", false);
+        if (paginationStates.size >= maximum) throw dependency("S3 version inventory pagination exceeded its fail-closed bound", false);
         paginationStates.add(paginationState);
       }
     } while (keyMarker !== undefined);
