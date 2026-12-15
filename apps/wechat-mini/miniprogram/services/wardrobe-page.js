@@ -395,10 +395,22 @@ module.exports = (defaultCatalog = ROYAL_CATALOG, reference) => ({
     if (this.data.busy || !this.active) return;
     const item = this.data.seriesItems.find(row => row.itemId === event.currentTarget.dataset.item);
     if (!item?.canRetry) return;
-    const epoch = this.epoch;this.setData({busy: true,error: ""});
-    try { await purchases.retry(this.data.purchaseId,item.itemId,item.attempts+1); if (this.active && epoch === this.epoch) {this.setData({busy:false});await this.refresh();} }
-    catch (error) {if (this.active && epoch === this.epoch) await this.showError(error);}
-    finally {if (this.active && epoch === this.epoch) this.setData({busy:false});}
+    const epoch = this.epoch, owner = session.get(), purchaseId = this.data.purchaseId;
+    const itemId = item.itemId, attempt = item.attempts + 1;
+    const current = () => this.active && epoch === this.epoch && session.get() === owner &&
+      this.data.purchaseId === purchaseId && this.data.seriesItems.includes(item) &&
+      item.itemId === itemId && item.canRetry && item.attempts + 1 === attempt;
+    const checkOperation = () => {
+      if (!current()) throw new Error("PHOTO_BACKGROUND_RECOVERY_REQUIRED");
+    };
+    this.setData({ busy: true, error: "" });
+    try {
+      await purchases.retry(purchaseId, itemId, attempt, checkOperation);
+      if (!current()) return;
+      this.setData({ busy: false });
+      await this.refresh();
+    } catch (error) { if (current()) await this.showError(error); }
+    finally { if (this.active && epoch === this.epoch) this.setData({ busy: false }); }
   },
   async save() {
     if (this.data.busy || this.data.result?.status !== "ready") return;

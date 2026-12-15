@@ -81,7 +81,12 @@ async function create(input, key) {
   if (input.styleIds !== undefined && (!Array.isArray(input.styleIds) || JSON.stringify([...input.styleIds].sort()) !== JSON.stringify([...value.selectedStyleIds ?? []].sort()))) throw new Error("PHOTO_PURCHASE_SCOPE_CHANGED");
   return value;
 }
-async function get(id) { if (!validId(id)) throw new Error("PHOTO_PURCHASE_INVALID"); const value = validate(await call(`/v1/photo-purchases/${id}`)); if (value.purchaseId !== id) throw new Error("PHOTO_PURCHASE_SCOPE_CHANGED"); return value; }
+async function get(id, checkOperation) {
+  if (!validId(id)) throw new Error("PHOTO_PURCHASE_INVALID");
+  const value = validate(await call(`/v1/photo-purchases/${id}`, undefined, undefined, checkOperation));
+  if (value.purchaseId !== id) throw new Error("PHOTO_PURCHASE_SCOPE_CHANGED");
+  return value;
+}
 async function operation(value, action, checkOperation) {
   return validate(await call(`/v1/photo-purchases/${value.purchaseId}/${action}`, {}, undefined, checkOperation), value);
 }
@@ -129,9 +134,10 @@ async function execute(value, options = {}) {
     return await operation(purchase, "fulfill", current);
   } finally { active.delete(expected.purchaseId); }
 }
-async function retry(id, itemId, attempt) {
+async function retry(id, itemId, attempt, checkOperation) {
   if (!validId(id) || typeof itemId !== "string" || !/^[A-Za-z0-9._:-]{1,128}$/.test(itemId) || !Number.isInteger(attempt) || attempt < 1 || attempt > 3) throw new Error("PHOTO_RETRY_INVALID");
-  await call(`/v1/photo-purchases/${id}/items/${itemId}/retry`, { attempt }); return get(id);
+  await call(`/v1/photo-purchases/${id}/items/${itemId}/retry`, { attempt }, undefined, checkOperation);
+  return get(id, checkOperation);
 }
 function errorText(error) {
   const code = error && error.message || "";
