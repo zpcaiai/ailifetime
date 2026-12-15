@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { cpSync,existsSync,mkdirSync,readFileSync,writeFileSync,readdirSync } from 'node:fs';
+import { constants,cpSync,existsSync,mkdirSync,readFileSync,writeFileSync,readdirSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname,isAbsolute,join,relative,resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -102,7 +102,11 @@ export function prepareNativeAlbumPreview({sourceRoot=DEFAULT_SOURCE,output,apiB
   if(existsSync(join(sourceRoot,'miniprogram/pages/native-album-test')))throw Error('SOURCE_TEST_ENTRY_COLLISION');
   validateMiniProgram(sourceRoot);
   try{mkdirSync(output,{mode:0o700});}catch(error){if(error.code==='EEXIST')throw Error('OUTPUT_MUST_NOT_EXIST');throw error;}
-  cpSync(join(sourceRoot,'miniprogram'),join(output,'miniprogram'),{recursive:true,filter:path=>!path.endsWith('/ext.json')});
+  cpSync(join(sourceRoot,'miniprogram'),join(output,'miniprogram'),{
+    recursive:true,
+    mode:constants.COPYFILE_FICLONE,
+    filter:path=>!path.endsWith('/ext.json'),
+  });
   if(existsSync(join(output,'miniprogram/services/native-album-ext.js')))throw Error('SOURCE_CONFIG_MODULE_COLLISION');
   compilePreviewConfiguration(join(output,'miniprogram/services/api.js'));
   compactPreviewServices(join(output,'miniprogram/services'));
