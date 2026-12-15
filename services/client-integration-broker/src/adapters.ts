@@ -746,6 +746,7 @@ export class AwsS3MultipartObjectStore implements MultipartObjectStore {
     const prefix = objectPrefix(input.prefix);
     const maximum = safeInteger(input.maximumObjects, "maximumObjects", 1, 10_000);
     const keys: string[] = [];
+    const seenTokens = new Set<string>();
     let continuationToken: string | undefined;
     do {
       let output;
@@ -761,8 +762,14 @@ export class AwsS3MultipartObjectStore implements MultipartObjectStore {
         if (item.Key !== undefined) keys.push(objectKey(item.Key));
         if (keys.length > maximum) throw dependency("S3 object inventory exceeded its fail-closed bound", false);
       }
-      continuationToken = output.IsTruncated === true ? output.NextContinuationToken : undefined;
-      if (output.IsTruncated === true && continuationToken === undefined) throw dependency("S3 object inventory pagination is invalid", false);
+      if (output.IsTruncated !== true) break;
+      continuationToken = output.NextContinuationToken;
+      if (!continuationToken || seenTokens.has(continuationToken)) {
+        throw dependency("S3 object inventory pagination did not advance", false);
+      }
+      // Reserve one final request for the terminal page even at the object limit.
+      if (seenTokens.size >= maximum) throw dependency("S3 object inventory pagination exceeded its fail-closed bound", false);
+      seenTokens.add(continuationToken);
     } while (continuationToken !== undefined);
     return keys;
   }

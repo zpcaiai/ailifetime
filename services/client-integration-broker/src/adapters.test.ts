@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
+import { once } from "node:events";
 import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
-import type { S3Client } from "@aws-sdk/client-s3";
+import { S3Client } from "@aws-sdk/client-s3";
 import {
   AwsS3MultipartObjectStore,
   HttpsEnterpriseIdentityProvider,
@@ -328,6 +330,75 @@ test("AWS adapter binds KMS encryption, multipart checksums, and completion part
   assert.equal(replacement?.input.ServerSideEncryption, "aws:kms");
   assert.equal(replacement?.input.ChecksumSHA256, checksum);
   assert.match(String(replacement?.input.SSEKMSKeyId), /^arn:aws:kms:/);
+});
+
+async function s3InventoryServer(
+  context: TestContext,
+  inventory: (url: URL, requestNumber: number) => string | undefined,
+): Promise<{ readonly store: AwsS3MultipartObjectStore; readonly requests: readonly URL[] }> {
+  const requests: URL[] = [];
+  const server = createServer((request, response) => {
+    const url = new URL(request.url ?? "/", "http://127.0.0.1");
+    const body = request.method === "GET" ? inventory(url, requests.length + 1) : undefined;
+    requests.push(url);
+    response.writeHead(body === undefined ? 503 : 200, { "content-type": "application/xml" });
+    response.end(body ?? "<Error><Code>ServiceUnavailable</Code></Error>");
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const address = server.address();
+  assert.ok(address !== null && typeof address !== "string");
+  const region = "us-east-1";
+  const client = new S3Client({
+    region,
+    endpoint: `http://127.0.0.1:${address.port}`,
+    forcePathStyle: true,
+    maxAttempts: 1,
+    credentials: { accessKeyId: "fixture-access-key", secretAccessKey: "fixture-signing-key" },
+  });
+  context.after(async () => {
+    client.destroy();
+    await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
+  });
+  return { store: new AwsS3MultipartObjectStore("ltm-fixture-media", "fixture-kms-key", region, client, 1_000), requests };
+}
+
+function currentInventory(keys: readonly string[], token?: string): string {
+  return `<ListBucketResult><IsTruncated>${token !== undefined}</IsTruncated>${
+    keys.map((key) => `<Contents><Key>${key}</Key></Contents>`).join("")
+  }${token === undefined ? "" : `<NextContinuationToken>${token}</NextContinuationToken>`}</ListBucketResult>`;
+}
+
+test("B05 S3 current object inventory follows an advancing continuation with the real SDK", async (context) => {
+  const prefix = "media/v1/fixture/";
+  const key1 = `${prefix}first.jpeg`;
+  const key2 = `${prefix}second.jpeg`;
+  const { store, requests } = await s3InventoryServer(context, (_url, page) =>
+    page === 1 ? currentInventory([key1], "next-page") : currentInventory([key2]));
+  assert.deepEqual(await store.listObjectKeys({ prefix, maximumObjects: 2 }), [key1, key2]);
+  assert.deepEqual(requests.map((url) => url.searchParams.get("list-type")), ["2", "2"]);
+  assert.deepEqual(requests.map((url) => url.searchParams.get("prefix")), [prefix, prefix]);
+  assert.deepEqual(requests.map((url) => url.searchParams.get("continuation-token")), [null, "next-page"]);
+});
+
+test("B05 S3 current object inventory rejects a repeated continuation with the real SDK", async (context) => {
+  const { store, requests } = await s3InventoryServer(context, (_url, page) =>
+    page <= 2 ? currentInventory([], "unchanged-page") : currentInventory([]));
+  await assert.rejects(
+    store.listObjectKeys({ prefix: "media/v1/fixture/", maximumObjects: 4 }),
+    (error: unknown) => error instanceof BrokerError && error.code === "DEPENDENCY_UNAVAILABLE",
+  );
+  assert.deepEqual(requests.map((url) => url.searchParams.get("continuation-token")), [null, "unchanged-page"]);
+});
+
+test("B05 S3 current object inventory rejects excess empty pages with the real SDK", async (context) => {
+  const { store, requests } = await s3InventoryServer(context, (_url, page) =>
+    page <= 3 ? currentInventory([], `empty-page-${page}`) : currentInventory([]));
+  await assert.rejects(
+    store.listObjectKeys({ prefix: "media/v1/fixture/", maximumObjects: 2 }),
+    (error: unknown) => error instanceof BrokerError && error.code === "DEPENDENCY_UNAVAILABLE",
+  );
+  assert.deepEqual(requests.map((url) => url.searchParams.get("continuation-token")), [null, "empty-page-1", "empty-page-2"]);
 });
 
 test("AWS verified deletion removes every exact version and delete marker only after Object Lock checks", async () => {
