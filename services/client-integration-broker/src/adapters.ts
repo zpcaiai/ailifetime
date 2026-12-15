@@ -782,13 +782,13 @@ export class AwsS3MultipartObjectStore implements MultipartObjectStore {
     locator: { readonly objectKey?: string; readonly prefix?: string },
     maximum: number,
   ): Promise<{
-    readonly versions: readonly { readonly key: string; readonly versionId?: string }[];
-    readonly markers: readonly { readonly key: string; readonly versionId?: string }[];
+    readonly versions: readonly { readonly key: string; readonly versionId: string }[];
+    readonly markers: readonly { readonly key: string; readonly versionId: string }[];
     readonly currentKeys: readonly string[];
   }> {
     const prefix = locator.objectKey ?? locator.prefix ?? "";
-    const versions: Array<{ key: string; versionId?: string }> = [];
-    const markers: Array<{ key: string; versionId?: string }> = [];
+    const versions: Array<{ key: string; versionId: string }> = [];
+    const markers: Array<{ key: string; versionId: string }> = [];
     let observedEntries = 0;
     let keyMarker: string | undefined;
     let versionIdMarker: string | undefined;
@@ -809,12 +809,12 @@ export class AwsS3MultipartObjectStore implements MultipartObjectStore {
       for (const item of output.Versions ?? []) {
         const key = inventoryObjectKey(item.Key, prefix);
         if (locator.objectKey !== undefined && key !== locator.objectKey) continue;
-        versions.push({ key, ...(item.VersionId === undefined ? {} : { versionId: bounded(item.VersionId, "S3 version ID", 1_024) }) });
+        versions.push({ key, versionId: inventoryVersionId(item.VersionId) });
       }
       for (const item of output.DeleteMarkers ?? []) {
         const key = inventoryObjectKey(item.Key, prefix);
         if (locator.objectKey !== undefined && key !== locator.objectKey) continue;
-        markers.push({ key, ...(item.VersionId === undefined ? {} : { versionId: bounded(item.VersionId, "S3 version ID", 1_024) }) });
+        markers.push({ key, versionId: inventoryVersionId(item.VersionId) });
       }
       keyMarker = output.IsTruncated === true ? output.NextKeyMarker : undefined;
       versionIdMarker = output.IsTruncated === true ? output.NextVersionIdMarker : undefined;
@@ -1050,6 +1050,14 @@ function inventoryObjectKey(value: string | undefined, prefix: string): string {
     throw dependency("S3 inventory response is outside the requested prefix", false);
   }
   return objectKey(value);
+}
+
+function inventoryVersionId(value: string | undefined): string {
+  try {
+    return bounded(value, "S3 version ID", 1_024);
+  } catch {
+    throw dependency("S3 version inventory contains an invalid version ID", false);
+  }
 }
 
 function objectPrefix(value: string): string {

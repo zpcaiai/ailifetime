@@ -493,6 +493,66 @@ test("B05 S3 version inventory rejects excess empty pages with the real SDK", as
   assert.equal(requests.every((url) => url.searchParams.has("versions")), true);
 });
 
+test("B05 S3 version inventory rejects missing or empty version IDs before deletion", async (context) => {
+  const key = "media/v1/fixture/draft.jpeg";
+  for (const entryType of ["Version", "DeleteMarker"]) {
+    for (const [label, versionIdXml] of [["omitted", ""], ["empty", "<VersionId/>"]]) {
+      await context.test(`${entryType} ${label}`, async (caseContext) => {
+        const deleteRequests: URL[] = [];
+        const { store, requests } = await s3InventoryServer(caseContext, (url) => {
+          if (url.searchParams.has("versions")) {
+            return `<ListVersionsResult><IsTruncated>false</IsTruncated><${entryType}><Key>${key}</Key>${versionIdXml}</${entryType}></ListVersionsResult>`;
+          }
+          if (url.searchParams.has("list-type")) return currentInventory([]);
+          if (url.searchParams.has("legal-hold")) return "<LegalHold><Status>OFF</Status></LegalHold>";
+          if (url.searchParams.has("retention")) return "<Retention/>";
+          return undefined;
+        }, (url) => {
+          deleteRequests.push(url);
+          return "";
+        });
+        const deletion = store.deleteVerified({ objectKey: key, maximumObjects: 4 });
+        await assert.rejects(deletion, (error: unknown) => {
+          assert.deepEqual(deleteRequests.map((url) => url.searchParams.get("versionId")), []);
+          assert.equal(requests.length, 1);
+          return error instanceof BrokerError && error.code === "DEPENDENCY_UNAVAILABLE" &&
+            error.message === "S3 version inventory contains an invalid version ID" && !error.retryable;
+        });
+      });
+    }
+  }
+});
+
+test("B05 S3 exact-version deletion preserves the explicit null version ID", async (context) => {
+  const key = "media/v1/fixture/draft.jpeg";
+  const entries = new Map([["null", "Version"], ["marker-1", "DeleteMarker"]]);
+  const deleteIds: Array<string | null> = [];
+  const { store, requests } = await s3InventoryServer(context, (url) => {
+    if (url.searchParams.has("versions")) {
+      const xml = [...entries].map(([id, tag]) => `<${tag}><Key>${key}</Key><VersionId>${id}</VersionId></${tag}>`);
+      return `<ListVersionsResult><IsTruncated>false</IsTruncated>${xml.join("")}</ListVersionsResult>`;
+    }
+    if (url.searchParams.has("list-type")) return currentInventory([]);
+    if (url.searchParams.has("legal-hold")) return "<LegalHold><Status>OFF</Status></LegalHold>";
+    if (url.searchParams.has("retention")) return "<Retention/>";
+    return undefined;
+  }, (url) => {
+    const versionId = url.searchParams.get("versionId");
+    deleteIds.push(versionId);
+    if (versionId !== null) entries.delete(versionId);
+    return "";
+  });
+  const receipt = await store.deleteVerified({ objectKey: key, maximumObjects: 4 });
+  assert.equal(receipt.state, "deleted");
+  assert.equal(receipt.deletedVersions, 1);
+  assert.equal(receipt.deletedMarkers, 1);
+  assert.equal(receipt.verifiedAbsent, true);
+  assert.deepEqual(deleteIds, ["null", "marker-1"]);
+  assert.deepEqual(requests
+    .filter((url) => url.searchParams.has("legal-hold") || url.searchParams.has("retention"))
+    .map((url) => url.searchParams.get("versionId")), ["null", "null"]);
+});
+
 test("B05 S3 mixed inventory completes every Object Lock check before deleting", async (context) => {
   const prefix = "media/v1/fixture/";
   const versioned = `${prefix}versioned.jpeg`;
