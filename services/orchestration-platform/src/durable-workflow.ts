@@ -451,7 +451,23 @@ export class DurableWorkflowEngine {
       sourceResultSha256,
       compensationIdempotencyKey,
     });
-    if (activity.compensationIntentSha256 !== compensationIntentSha256) {
+    const isNonResurrectable = (
+      IRREVERSIBLE_NON_RESURRECTABLE_COMPENSATIONS as readonly string[]
+    ).includes(activityDefinition.compensationId);
+    if (activity.compensationIntentSha256 !== undefined) {
+      if (activity.compensationIntentSha256 !== compensationIntentSha256) {
+        throw new OrchestrationError("CONFLICT", "compensation intent differs from the saved workflow action");
+      }
+      if (activity.compensationReceiptSha256 !== undefined) {
+        if (!digest(activity.compensationReceiptSha256)) {
+          throw new OrchestrationError("DEPENDENCY_FAILED", "saved compensation receipt digest is invalid");
+        }
+        return this.#finishCompensation(current, index, activity);
+      }
+      if (!isNonResurrectable) {
+        throw new OrchestrationError("DEPENDENCY_FAILED", "compensation has an unknown result that requires reconciliation");
+      }
+    } else {
       const intendedCompensation = Object.freeze({
         ...current,
         activities: replace(current.activities, index, {
@@ -465,9 +481,6 @@ export class DurableWorkflowEngine {
       current = intendedCompensation;
       activity = current.activities[index] as ActivityState;
     }
-    const isNonResurrectable = (
-      IRREVERSIBLE_NON_RESURRECTABLE_COMPENSATIONS as readonly string[]
-    ).includes(activityDefinition.compensationId);
     const result = isNonResurrectable
       ? {
           succeeded: true,
@@ -486,25 +499,29 @@ export class DurableWorkflowEngine {
           resultSha256: sourceResultSha256,
           idempotencyKey: compensationIdempotencyKey,
         });
-    const latestForComp = await this.#load(current.id);
     if (!result.succeeded || !digest(result.receiptSha256)) {
-      const next = Object.freeze({ ...latestForComp, state: "failed" as const, updatedAt: this.now().toISOString() });
-      await this.repository.save(sha(latestForComp), next);
+      const next = Object.freeze({ ...current, state: "failed" as const, updatedAt: this.now().toISOString() });
+      await this.repository.save(sha(current), next);
       return next;
     }
-    const next = Object.freeze({
-      ...latestForComp,
-      currentIndex: Math.max(0, index - 1),
-      activities: replace(latestForComp.activities, index, {
-        ...(latestForComp.activities[index] as ActivityState),
-        state: "compensated",
-        compensationIntentSha256,
-        compensationIdempotencyKey,
-        compensationReceiptSha256: result.receiptSha256,
-      }),
+    const confirmedActivity = { ...activity, compensationReceiptSha256: result.receiptSha256 };
+    const confirmed = Object.freeze({
+      ...current,
+      activities: replace(current.activities, index, confirmedActivity),
       updatedAt: this.now().toISOString(),
     });
-    await this.repository.save(sha(latestForComp), next);
+    await this.repository.save(sha(current), confirmed);
+    return this.#finishCompensation(confirmed, index, confirmedActivity);
+  }
+
+  async #finishCompensation(current: WorkflowInstance, index: number, activity: ActivityState): Promise<WorkflowInstance> {
+    const next = Object.freeze({
+      ...current,
+      currentIndex: Math.max(0, index - 1),
+      activities: replace(current.activities, index, { ...activity, state: "compensated" }),
+      updatedAt: this.now().toISOString(),
+    });
+    await this.repository.save(sha(current), next);
     return next;
   }
 

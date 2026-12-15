@@ -173,10 +173,15 @@ test("B13 PostgreSQL 17 crash-after-external-call recovery, out-of-order inbox w
 
     let simulateWorkerCrashAfterExternalCall = true;
     let failConfirmedResultSave = false;
+    let failCompensationCompletionSave = false;
     const crashingRepoProxy: WorkflowRepository = {
       load: (id) => repoA.load(id),
       findByIdempotency: (defId, key) => repoA.findByIdempotency(defId, key),
       save: async (expectedSha, next: WorkflowInstance) => {
+        if (failCompensationCompletionSave && next.activities[0]?.state === "compensated") {
+          failCompensationCompletionSave = false;
+          throw new Error("SIMULATED_PG_COMPENSATION_COMPLETION_FAILURE");
+        }
         if (failConfirmedResultSave && next.activities[0]?.confirmedResultSha256 !== undefined) {
           failConfirmedResultSave = false;
           throw new Error("SIMULATED_PG_RESULT_CHECKPOINT_FAILURE");
@@ -190,6 +195,7 @@ test("B13 PostgreSQL 17 crash-after-external-call recovery, out-of-order inbox w
     };
 
     const externalSideEffects: string[] = [];
+    const compensationCalls: string[] = [];
     const rawRunner: WorkflowActivityRunner = {
       async run({ activityId, idempotencyKey, heartbeat }) {
         await heartbeat();
@@ -201,6 +207,7 @@ test("B13 PostgreSQL 17 crash-after-external-call recovery, out-of-order inbox w
         };
       },
       async compensate({ compensationId, idempotencyKey }) {
+        compensationCalls.push(idempotencyKey);
         return {
           succeeded: true,
           receiptSha256: digest(`pg-comp:${compensationId}:${idempotencyKey}`),
@@ -279,6 +286,27 @@ test("B13 PostgreSQL 17 crash-after-external-call recovery, out-of-order inbox w
     await assert.rejects(() => workerB.step(unknownId), /unknown result that requires reconciliation/);
     assert.equal(externalSideEffects.length, callCount);
     assert.equal((await repoA.load(unknownId))?.activities[0]?.state, "running");
+
+    const compensatedId = `wf-pg-compensation-${randomUUID()}`;
+    await workerA.start({
+      id: compensatedId,
+      tenantId: tenantA,
+      traceId: "trace-pg-compensation",
+      definitionId: paymentDef.id,
+      definitionVersion: paymentDef.version,
+      codeVersion: "git:pg-v1",
+      payload: { orderId: "ord-pg-compensation", amountMinor: 2990, currency: "CNY" },
+      idempotencyKey: "pg-crash-order-compensation",
+    });
+    await workerA.step(compensatedId);
+    await workerA.cancel(compensatedId);
+    assert.equal((await workerA.step(compensatedId)).state, "compensating");
+    failCompensationCompletionSave = true;
+    await assert.rejects(() => workerA.step(compensatedId), /SIMULATED_PG_COMPENSATION_COMPLETION_FAILURE/);
+    assert.equal(compensationCalls.length, 1);
+    const restoredCompensation = await workerB.step(compensatedId);
+    assert.equal(restoredCompensation.activities[0]?.state, "compensated");
+    assert.equal(compensationCalls.length, 1);
 
     // 2. Out-of-order & duplicate aggregate revision watermarks in PostgreSQL 17
     const journalA = new PostgresMessageJournalStore(sql, tenantA);
