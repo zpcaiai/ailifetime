@@ -10,6 +10,50 @@ import {
 
 const connectionString = process.env.LTM_TEST_POSTGRES_URL;
 
+test("B06 PostgreSQL guest upgrade transfers all visible draft pages with ownership intact", {
+  skip: connectionString === undefined ? "set LTM_TEST_POSTGRES_URL to a migrated disposable database" : false,
+}, async (context) => {
+  const tenantId = `tenant-b06-paged-${randomUUID()}`;
+  const runtime = await PostgresLifeTimeMachineRuntime.connect({
+    connectionString,
+    applicationName: "ltm-b06-paged-guest-upgrade",
+    allowLegacyConsentPolicy: true,
+  });
+  context.after(() => runtime.close());
+  const authority = new IdentitySessionAuthority(runtime);
+  const guest = await authority.createAnonymousGuestSession({
+    tenantId, deviceId: "pg-guest-device", idempotencyKey: "pg-b06-init",
+  });
+  const readActor = (accessToken, requestId) => authority.verifyAccessToken({
+    tenantId, accessToken, purpose: "age_transformation", surface: "consumer_ui", requestId,
+  });
+  const guestActor = await readActor(guest.accessToken, "pg-b06-drafts");
+  const other = { tenantId, actorId: "other-guest-owner", roles: ["consumer"], purpose: "age_transformation", requestId: "pg-b06-other" };
+  const ids = Array.from({ length: 101 }, (_, index) => `z-guest-${String(index).padStart(3, "0")}`);
+  for (const [actor, draftIds] of [[other, ["a-other-draft"]], [guestActor, ids]]) {
+    for (const id of draftIds) {
+      await runtime.createRecord(actor, {
+        collection: "timeline.drafts", id, data: { title: id },
+        processingPurpose: "age_transformation", idempotencyKey: `create:${id}`,
+      });
+    }
+  }
+  const upgraded = await authority.upgradeAnonymousGuestToConsumer({
+    tenantId,
+    guestAccessToken: guest.accessToken,
+    targetConsumerActorId: "pg-upgraded-owner",
+    password: "PgConsumerPassword!2026",
+    draftCollections: ["timeline.drafts"],
+    idempotencyKey: "pg-b06-upgrade",
+  });
+  assert.deepEqual(upgraded.migratedRecordIds, ids);
+  const consumer = await readActor(upgraded.accessToken, "pg-b06-verify");
+  const transferred = await runtime.listRecords(consumer, { collection: "timeline.drafts", limit: 200 });
+  assert.deepEqual(transferred.map(({ id }) => id), ids);
+  assert.ok(transferred.every((row) => row.ownerActorId === consumer.actorId && row.tenantId === tenantId));
+  assert.equal((await runtime.getRecord(other, "timeline.drafts", "a-other-draft")).ownerActorId, other.actorId);
+});
+
 test(
   "B03-R03/R04/R05 enforces dual application + PostgreSQL 17 FORCE RLS tenant_id/owner_id isolation and durable session rotation/revocation",
   {

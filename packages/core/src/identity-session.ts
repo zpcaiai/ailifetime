@@ -13,6 +13,7 @@ import type {
   JsonObject,
   LifeTimeMachineRuntimePort,
   PrivilegedAdminOperation,
+  RecordEnvelope,
   Role,
 } from "./types.js";
 
@@ -339,6 +340,26 @@ export class IdentitySessionAuthority {
       throw new DomainError("VERSION_CONFLICT", "Anonymous guest principal is no longer active");
     }
 
+    const purpose = input.draftPurpose ?? "age_transformation";
+    const guestDrafts: RecordEnvelope[] = [];
+    for (const collection of new Set(input.draftCollections ?? [])) {
+      let cursor: string | undefined;
+      do {
+        const page: readonly RecordEnvelope[] = await this.runtime.listRecords({ ...guestContext, purpose }, {
+          collection,
+          limit: 100,
+          ...(cursor === undefined ? {} : { cursor }),
+        });
+        for (const record of page) {
+          if (record.ownerActorId !== guestContext.actorId || record.tenantId !== tenantId) {
+            throw new DomainError("AUTH_FORBIDDEN", "Guest draft lookup returned a record outside the guest scope");
+          }
+          guestDrafts.push(record);
+        }
+        cursor = page.at(-1)?.id;
+      } while (cursor !== undefined);
+    }
+
     await this.registerPrincipal({
       tenantId,
       actorId: targetConsumerActorId,
@@ -350,27 +371,19 @@ export class IdentitySessionAuthority {
     });
 
     const migratedRecordIds: string[] = [];
-    const migrationSystem: ActorContext = {
-      ...system,
-      purpose: input.draftPurpose ?? "age_transformation",
-    };
-    for (const collection of input.draftCollections ?? []) {
-      const records = await this.runtime.listRecords(migrationSystem, { collection, limit: 100 });
-      for (const record of records) {
-        if (record.ownerActorId === guestContext.actorId && record.tenantId === tenantId) {
-          await this.runtime.updateRecord(migrationSystem, {
-            collection,
-            id: record.id,
-            expectedVersion: record.version,
-            data: { ...record.data, upgradedFromGuestActorId: guestContext.actorId },
-            ownerActorId: targetConsumerActorId,
-            participantIds: [...record.participantIds],
-            containsMinor: record.containsMinor,
-            idempotencyKey: `upgrade-migrate:${idempotencyKey}:${collection}:${record.id}`,
-          });
-          migratedRecordIds.push(record.id);
-        }
-      }
+    const migrationSystem = { ...system, purpose };
+    for (const record of guestDrafts) {
+      await this.runtime.updateRecord(migrationSystem, {
+        collection: record.collection,
+        id: record.id,
+        expectedVersion: record.version,
+        data: { ...record.data, upgradedFromGuestActorId: guestContext.actorId },
+        ownerActorId: targetConsumerActorId,
+        participantIds: [...record.participantIds],
+        containsMinor: record.containsMinor,
+        idempotencyKey: `upgrade-migrate:${idempotencyKey}:${record.collection}:${record.id}`,
+      });
+      migratedRecordIds.push(record.id);
     }
 
     await this.runtime.updateRecord(system, {

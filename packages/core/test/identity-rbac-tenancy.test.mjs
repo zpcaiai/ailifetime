@@ -348,6 +348,57 @@ test("B03-R01/R04 anonymous guest session upgrades atomically to consumer, migra
   });
 });
 
+test("B06 guest upgrade preserves drafts beyond the first page and keeps another consumer's drafts separate", async () => {
+  await withTempRuntime({ now: NOW }, async (runtime) => {
+    const authority = new IdentitySessionAuthority(runtime);
+    const tenantId = "tenant-guest-pagination";
+    const guest = await authority.createAnonymousGuestSession({
+      tenantId,
+      deviceId: "paged-device",
+      idempotencyKey: "guest-paged-init",
+    });
+    const guestActor = await authority.verifyAccessToken({
+      tenantId,
+      accessToken: guest.accessToken,
+      purpose: "age_transformation",
+      surface: "consumer_ui",
+      requestId: "guest-paged-save",
+    });
+    const otherActor = actor({ tenantId, actorId: "other-draft-owner" });
+    for (const [owner, prefix, count] of [[otherActor, "a-other", 100], [guestActor, "z-guest", 101]]) {
+      for (let index = 0; index < count; index += 1) {
+        const id = `${prefix}-${String(index).padStart(3, "0")}`;
+        runtime.createRecord(owner, {
+          collection: "timeline.drafts",
+          id,
+          data: { title: id },
+          processingPurpose: "age_transformation",
+          idempotencyKey: `create:${id}`,
+        });
+      }
+    }
+    const upgraded = await authority.upgradeAnonymousGuestToConsumer({
+      tenantId,
+      guestAccessToken: guest.accessToken,
+      targetConsumerActorId: "paged-consumer",
+      password: "StrongConsumerPassword!2026",
+      draftCollections: ["timeline.drafts"],
+      idempotencyKey: "guest-paged-upgrade",
+    });
+    const ids = Array.from({ length: 101 }, (_, index) => `z-guest-${String(index).padStart(3, "0")}`);
+    assert.deepEqual(upgraded.migratedRecordIds, ids);
+    const consumer = await authority.verifyAccessToken({
+      tenantId,
+      accessToken: upgraded.accessToken,
+      purpose: "age_transformation",
+      surface: "consumer_ui",
+      requestId: "guest-paged-read",
+    });
+    assert.deepEqual(runtime.listRecords(consumer, { collection: "timeline.drafts", limit: 200 }).map(({ id }) => id), ids);
+    assert.equal(runtime.listRecords(otherActor, { collection: "timeline.drafts", limit: 200 }).length, 100);
+  });
+});
+
 test("B03-R04/R05 supports password, passwordless OTP, SSO, refresh rotation with replay family revocation, device revocation, service credential rotation, and durable two-person approvals", async () => {
   const clockRef = { now: new Date("2026-12-13T12:00:00.000Z") };
   await withTempRuntime(clockRef, async (runtime) => {
