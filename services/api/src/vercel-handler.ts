@@ -16,6 +16,7 @@ import { configuredPhotoScoring } from "./photo-score-config.js";
 import { TimelinePhotoQualityService } from "./timeline-photo-quality.js";
 import { configuredSeedream } from "./seedream-config.js";
 import { drainExpiredMedia } from "./media-cleanup.js";
+import { canonicalPostgresEndpointHost } from "./staging-postgres-endpoint.js";
 
 function json(response: ServerResponse,status: number,body: unknown): void {
   response.statusCode=status;response.setHeader("content-type","application/json; charset=utf-8");response.setHeader("cache-control","private, no-store");response.end(JSON.stringify(body));
@@ -102,7 +103,8 @@ function verifyPreviewIsolation(env: NodeJS.ProcessEnv, configured: NodeJS.Proce
       database.searchParams.getAll("sslmode").join(",") !== "verify-full" ||
       [...database.searchParams].some(([key, value]) => key !== "sslmode" &&
         !(key === "channel_binding" && value === "require")) ||
-      (originalDatabase?.hostname === database.hostname && originalDatabaseName === databaseName) ||
+      (originalDatabase !== undefined && originalDatabaseName === databaseName &&
+        canonicalPostgresEndpointHost(originalDatabase.hostname) === canonicalPostgresEndpointHost(database.hostname)) ||
       storage.protocol !== "https:" || !storage.hostname || storage.username || storage.password ||
       storage.search || storage.hash || storage.pathname !== "/" ||
       (originalStorage?.origin === storage.origin && configured.LTM_PHOTO_S3_BUCKET === env.LTM_PHOTO_S3_BUCKET)) {
