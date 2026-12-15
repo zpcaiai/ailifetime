@@ -5,7 +5,8 @@ import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { crc32, deflateSync } from 'node:zlib';
 import { DomainError } from '../packages/core/dist/index.js';
-import { createApiServer, StaticTokenAuthenticator } from '../services/api/dist/index.js';
+import { StaticTokenAuthenticator } from '../services/api/dist/auth.js';
+import { createApiServer } from '../services/api/dist/server.js';
 import { FileTimelineArtifactStore } from '../services/api/dist/timeline-artifacts.js';
 import { timelineFixture } from '../services/api/test/timeline-fixtures.mjs';
 
