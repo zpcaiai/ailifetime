@@ -118,6 +118,66 @@ for (const backend of ["sqlite", "postgres"]) {
     assert.equal(migrated.data.title, "concurrent edit");
   });
 
+  test(`B06 ${backend} resumes after one draft has already moved`, options, async (context) => {
+    const { runtime, authority, tenantId } = await identityFixture(context, backend);
+    const guest = await authority.createAnonymousGuestSession({
+      tenantId, deviceId: "partial-device", idempotencyKey: "open-partial-guest",
+    });
+    const guestActor = await authority.verifyAccessToken({
+      tenantId, accessToken: guest.accessToken, purpose: "age_transformation", requestId: "load-partial-drafts",
+    });
+    for (const id of ["a-transferred", "b-concurrent-edit"]) {
+      await runtime.createRecord(guestActor, {
+        collection, id, data: { title: id }, processingPurpose: "age_transformation",
+        idempotencyKey: `create-partial:${id}`,
+      });
+    }
+    const updateRecord = runtime.updateRecord.bind(runtime);
+    runtime.updateRecord = async (actor, mutation) => {
+      if (mutation.collection === collection && mutation.id === "b-concurrent-edit") {
+        runtime.updateRecord = updateRecord;
+        await updateRecord(guestActor, {
+          collection, id: mutation.id, expectedVersion: mutation.expectedVersion, data: { title: "edited during transfer" },
+          idempotencyKey: "edit-second-draft",
+        });
+      }
+      return updateRecord(actor, mutation);
+    };
+    const request = {
+      tenantId, guestAccessToken: guest.accessToken, targetConsumerActorId: "consumer-partial-transfer",
+      password, draftCollections: [collection], idempotencyKey: "resume-partial-upgrade",
+    };
+    await assert.rejects(authority.upgradeAnonymousGuestToConsumer(request), domainError("VERSION_CONFLICT"));
+    const login = await authority.loginWithPassword({
+      tenantId, actorId: request.targetConsumerActorId, password, deviceId: "partial-device",
+      surface: "consumer_ui", idempotencyKey: "inspect-first-transfer",
+    });
+    const consumer = await authority.verifyAccessToken({
+      tenantId, accessToken: login.accessToken, purpose: "age_transformation", requestId: "read-first-transfer",
+    });
+    const first = await runtime.getRecord(consumer, collection, "a-transferred");
+    assert.equal(first.ownerActorId, request.targetConsumerActorId);
+    assert.equal((await runtime.getRecord(guestActor, collection, "b-concurrent-edit")).data.title, "edited during transfer");
+    for (const change of [
+      { targetConsumerActorId: "wrong-partial-target" },
+      { idempotencyKey: "wrong-partial-key" },
+      { draftCollections: [] },
+      { password: "DifferentFixturePassword!2026" },
+    ]) {
+      await assert.rejects(authority.upgradeAnonymousGuestToConsumer({ ...request, ...change }), domainError("IDEMPOTENCY_CONFLICT"));
+    }
+
+    await runtime.createRecord(guestActor, {
+      collection, id: "c-new-draft", data: { title: "created during recovery" }, processingPurpose: "age_transformation",
+      idempotencyKey: "create-during-partial-recovery",
+    });
+    const resumed = await new IdentitySessionAuthority(runtime).upgradeAnonymousGuestToConsumer(request);
+    assert.deepEqual(resumed.migratedRecordIds, ["a-transferred", "b-concurrent-edit", "c-new-draft"]);
+    assert.equal((await runtime.getRecord(consumer, collection, "a-transferred")).version, first.version);
+    assert.equal((await runtime.getRecord(consumer, collection, "b-concurrent-edit")).data.title, "edited during transfer");
+    assert.equal((await runtime.getRecord(consumer, collection, "c-new-draft")).data.title, "created during recovery");
+  });
+
   test(`B06 ${backend} completes guest session and upgrade with 200-character idempotency keys`, options, async (context) => {
     const { authority, tenantId } = await identityFixture(context, backend);
     const guest = await authority.createAnonymousGuestSession({

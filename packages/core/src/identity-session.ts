@@ -31,6 +31,16 @@ const FAMILY_TTL_MS = 24 * 60 * 60_000;
 const OTP_TTL_MS = 10 * 60_000;
 const DEFAULT_STEP_UP_TTL_MS = 10 * 60_000;
 
+interface GuestUpgradeDraft extends JsonObject {
+  readonly collection: string;
+  readonly id: string;
+}
+
+interface PendingGuestUpgrade extends JsonObject {
+  readonly fingerprint: string;
+  readonly drafts: GuestUpgradeDraft[];
+}
+
 interface StoredPrincipalData extends JsonObject {
   readonly actorId: string;
   readonly tenantId: string;
@@ -42,6 +52,7 @@ interface StoredPrincipalData extends JsonObject {
   readonly guardianVerified: boolean;
   readonly status: "active" | "disabled" | "upgraded";
   readonly upgradedToActorId: string | null;
+  readonly pendingGuestUpgrade?: PendingGuestUpgrade | null;
   readonly passwordSaltHex: string | null;
   readonly passwordScryptHex: string | null;
   readonly ssoIssuer: string | null;
@@ -154,6 +165,10 @@ function identityWriteKey(operation: string, ...parts: readonly string[]): strin
   if (legacyKey.length <= 200) return legacyKey;
   // The tuple keeps the operation and variable-length fields distinct.
   return `identity.derived.v1:${sha256Hex(JSON.stringify([operation, ...parts]))}`;
+}
+
+function guestUpgradeDraftKey(draft: { readonly collection: string; readonly id: string }): string {
+  return JSON.stringify([draft.collection, draft.id]);
 }
 
 function constantTimeHexEqual(leftHex: string, rightHex: string): boolean {
@@ -361,7 +376,7 @@ export class IdentitySessionAuthority {
     }
 
     const system = this.#authorityActor(tenantId, "upgrade-guest");
-    const guestPrincipalEnvelope = await this.runtime.getRecord<StoredPrincipalData>(
+    let guestPrincipalEnvelope = await this.runtime.getRecord<StoredPrincipalData>(
       system,
       PRINCIPALS_COLLECTION,
       guestContext.actorId,
@@ -371,8 +386,16 @@ export class IdentitySessionAuthority {
     }
 
     const purpose = input.draftPurpose ?? "age_transformation";
-    const guestDrafts: RecordEnvelope[] = [];
-    for (const collection of new Set(input.draftCollections ?? [])) {
+    const collections = [...new Set(input.draftCollections ?? [])];
+    const fingerprint = sha256Hex(JSON.stringify([guestContext.actorId, targetConsumerActorId, idempotencyKey, purpose, collections]));
+    const pending = guestPrincipalEnvelope.data.pendingGuestUpgrade;
+    if (pending != null && pending.fingerprint !== fingerprint) {
+      throw new DomainError("IDEMPOTENCY_CONFLICT", "Guest upgrade is already bound to a different request");
+    }
+
+    const references = new Map((pending?.drafts ?? []).map(draft => [guestUpgradeDraftKey(draft), draft]));
+    const guestDrafts = new Map<string, RecordEnvelope>();
+    for (const collection of collections) {
       let cursor: string | undefined;
       do {
         const page: RecordScanPage = await this.runtime.scanRecordPage({ ...guestContext, purpose }, {
@@ -384,7 +407,9 @@ export class IdentitySessionAuthority {
           if (record.ownerActorId !== guestContext.actorId || record.tenantId !== tenantId) {
             throw new DomainError("AUTH_FORBIDDEN", "Guest draft lookup returned a record outside the guest scope");
           }
-          guestDrafts.push(record);
+          const key = guestUpgradeDraftKey(record);
+          guestDrafts.set(key, record);
+          references.set(key, { collection, id: record.id });
         }
         cursor = page.nextCursor;
       } while (cursor !== undefined);
@@ -400,9 +425,31 @@ export class IdentitySessionAuthority {
       idempotencyKey: identityWriteKey("upgrade-consumer", idempotencyKey),
     });
 
+    // The guest can no longer enumerate a transferred draft. Persist the
+    // authorized references before moving any of them, but re-read draft data
+    // from the runtime on every attempt so a concurrent edit can survive.
+    if (pending == null || references.size !== pending.drafts.length) {
+      guestPrincipalEnvelope = (await this.runtime.updateRecord(system, {
+        collection: PRINCIPALS_COLLECTION,
+        id: guestContext.actorId,
+        expectedVersion: guestPrincipalEnvelope.version,
+        data: { ...guestPrincipalEnvelope.data, pendingGuestUpgrade: { fingerprint, drafts: [...references.values()] } },
+        idempotencyKey: identityWriteKey("upgrade-remember-drafts", fingerprint, String(guestPrincipalEnvelope.version)),
+      })).value;
+    }
+
     const migratedRecordIds: string[] = [];
     const migrationSystem = { ...system, purpose };
-    for (const record of guestDrafts) {
+    for (const [key, reference] of references) {
+      const record = guestDrafts.get(key);
+      if (record === undefined) {
+        const moved = await this.runtime.getRecord(migrationSystem, reference.collection, reference.id);
+        if (moved.ownerActorId !== targetConsumerActorId || moved.data.upgradedFromGuestActorId !== guestContext.actorId) {
+          throw new DomainError("VERSION_CONFLICT", "A pending guest draft no longer matches this transfer");
+        }
+        migratedRecordIds.push(reference.id);
+        continue;
+      }
       await this.runtime.updateRecord(migrationSystem, {
         collection: record.collection,
         id: record.id,
@@ -424,6 +471,7 @@ export class IdentitySessionAuthority {
         ...guestPrincipalEnvelope.data,
         status: "upgraded",
         upgradedToActorId: targetConsumerActorId,
+        pendingGuestUpgrade: null,
       },
       ownerActorId: guestContext.actorId,
       idempotencyKey: identityWriteKey("upgrade-retire-guest", idempotencyKey),
