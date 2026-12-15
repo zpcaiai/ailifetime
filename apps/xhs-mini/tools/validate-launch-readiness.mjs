@@ -204,11 +204,47 @@ function sameExperienceArtifact(before, after) {
   return before.root === after.root && before.directoryBinding === after.directoryBinding && before.sha256 === after.sha256;
 }
 
+function validateCompiledXhsPages(snapshot) {
+  const app = capturedJson(snapshot, "app.json");
+  if (!Array.isArray(app?.pages) || app.pages.length === 0 ||
+      app.pages.some(page => typeof page !== "string" || page.length === 0)) {
+    fail("COMPILED_XHS_PAGES_INVALID", "dist/build/mp-xhs/app.json must declare a nonempty page list");
+  }
+  for (const page of app.pages) {
+    for (const ext of [".js", ".json", ".xhsml", ".css"]) {
+      if (!snapshot.fileNames.has(`${page}${ext}`)) {
+        fail("COMPILED_XHS_PAGE_MISSING", `${page}${ext}`);
+      }
+    }
+  }
+  return app;
+}
+
+function validateCompiledBundleContract(bundleLabel, snapshot) {
+  const combined = ["services/api.js", "utils/xhs-platform.js", "pages/studio/index.js"]
+    .map(name => capturedFile(snapshot, name).toString("utf8")).join("\n");
+  for (const requiredToken of [
+    "life_0_100",
+    "personal_intro",
+    "PRODUCTION_API_ORIGIN_INVALID",
+    "/v1/timecapsule/cards/render-export",
+  ]) {
+    if (!combined.includes(requiredToken)) {
+      fail("BUNDLE_CONTRACT_TOKEN_MISSING", `${bundleLabel} missing required token: ${requiredToken}`);
+    }
+  }
+  if (combined.includes("native_payment_accepted_pending_server_verification")) {
+    fail("UNVERIFIED_NATIVE_PAYMENT_CLAIM", `${bundleLabel} contains a local cashier acceptance receipt`);
+  }
+}
+
 export async function preflightXhsExperience(options = {}, fetcher = globalThis.fetch) {
   const root = options.xhsRoot ?? XHS_MINI_ROOT;
   const capture = () => compiledArtifactSnapshot(root, "mp-xhs", { experience: true });
   const before = capture();
   const candidate = validateXhsReleaseArtifact(capturedJson(before, "project.config.json"), options, before);
+  validateCompiledXhsPages(before);
+  validateCompiledBundleContract("mp-xhs", before);
   if (!sameExperienceArtifact(before, capture())) {
     fail("EXPERIENCE_ARTIFACT_CHANGED", "the compiled artifact changed during configuration validation");
   }
@@ -277,39 +313,14 @@ export function validateDualMiniProgramLaunchReadiness(options = {}) {
   }
   // 4. Validate compiled mp-xhs bundle (dist/build/mp-xhs)
   const mpXhs = compiledArtifactSnapshot(xhsRoot, "mp-xhs");
-  const mpXhsApp = capturedJson(mpXhs, "app.json");
+  const mpXhsApp = validateCompiledXhsPages(mpXhs);
   const mpXhsProject = capturedJson(mpXhs, "project.config.json");
   if (mpXhsProject.setting?.urlCheck !== true || mpXhsProject.setting?.minified !== true) {
     fail("COMPILED_XHS_SETTING_INVALID", "dist/build/mp-xhs/project.config.json must enforce urlCheck and minified");
   }
-  for (const page of mpXhsApp.pages || []) {
-    for (const ext of [".js", ".json", ".xhsml", ".css"]) {
-      if (!mpXhs.fileNames.has(`${page}${ext}`)) {
-        fail("COMPILED_XHS_PAGE_MISSING", `${page}${ext}`);
-      }
-    }
-  }
   // 5. Verify required integration references in the compiled bundles.
-  for (const [bundleLabel, snapshot] of [
-    ["mp-weixin", mpWeixin],
-    ["mp-xhs", mpXhs],
-  ]) {
-    const combined = ["services/api.js", "utils/xhs-platform.js", "pages/studio/index.js"]
-      .map(name => capturedFile(snapshot, name).toString("utf8")).join("\n");
-    for (const requiredToken of [
-      "life_0_100",
-      "personal_intro",
-      "PRODUCTION_API_ORIGIN_INVALID",
-      "/v1/timecapsule/cards/render-export",
-    ]) {
-      if (!combined.includes(requiredToken)) {
-        fail("BUNDLE_CONTRACT_TOKEN_MISSING", `${bundleLabel} missing required token: ${requiredToken}`);
-      }
-    }
-    if (combined.includes("native_payment_accepted_pending_server_verification")) {
-      fail("UNVERIFIED_NATIVE_PAYMENT_CLAIM", `${bundleLabel} contains a local cashier acceptance receipt`);
-    }
-  }
+  validateCompiledBundleContract("mp-weixin", mpWeixin);
+  validateCompiledBundleContract("mp-xhs", mpXhs);
 
   // 6. Release admission is stricter than local artifact validation.
   if (release) {

@@ -13,7 +13,7 @@ function fixture(t) {
   const root = mkdtempSync(join(tmpdir(), 'xhs-artifact-fence-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const dir = join(root, 'dist/build/mp-xhs');
-  for (const path of ['services', 'pages/studio']) mkdirSync(join(dir, path), { recursive: true });
+  for (const path of ['services', 'utils', 'pages/studio']) mkdirSync(join(dir, path), { recursive: true });
   const appId = '0123456789abcdef01234567', apiOrigin = 'https://api.product.cn', identityOrigin = 'https://identity.product.cn';
   const api = `const apiOrigin=${JSON.stringify(apiOrigin)}; const identityOrigin=${JSON.stringify(identityOrigin)};`;
   writeFileSync(join(dir, 'services/api.js'), api);
@@ -21,7 +21,10 @@ function fixture(t) {
   writeFileSync(join(dir, 'release-build.json'), JSON.stringify({ version: 1, platform: 'mp-xhs', appId, apiOrigin, identityOrigin,
     apiSha256: createHash('sha256').update(api).digest('hex') }));
   writeFileSync(join(dir, 'app.json'), JSON.stringify({ pages: ['pages/studio/index'] }));
-  writeFileSync(join(dir, 'pages/studio/index.js'), 'const stage = "before";');
+  writeFileSync(join(dir, 'utils/xhs-platform.js'), 'const supportedProducts = ["life_0_100", "personal_intro"];');
+  writeFileSync(join(dir, 'pages/studio/index.js'), 'const exportPath = "/v1/timecapsule/cards/render-export"; const invalidConfig = "PRODUCTION_API_ORIGIN_INVALID";');
+  writeFileSync(join(dir, 'pages/studio/index.json'), '{}');
+  writeFileSync(join(dir, 'pages/studio/index.xhsml'), '<view>合成测试</view>');
   writeFileSync(join(dir, 'pages/studio/index.css'), '.stage { color: red; }');
   return { root, dir, options: { xhsRoot: root, xhsAppId: appId, productionApiOrigin: apiOrigin, xhsIdentityOrigin: identityOrigin } };
 }
@@ -56,6 +59,27 @@ test('XHS experience gate refuses a readiness body from an earlier probe', async
   await assert.rejects(preflightXhsExperience(f.options, live.fetcher), { message: 'EXPERIENCE_API_NOT_READY' });
   assert.equal(live.calls(), 1);
 });
+
+for (const [label, corrupt, code] of [
+  ['missing app manifest', dir => rmSync(join(dir, 'app.json')), 'FILE_MISSING'],
+  ['empty page inventory', dir => writeFileSync(join(dir, 'app.json'), '{"pages":[]}'), 'COMPILED_XHS_PAGES_INVALID'],
+  ['invalid page inventory', dir => writeFileSync(join(dir, 'app.json'), '{"pages":[null]}'), 'COMPILED_XHS_PAGES_INVALID'],
+  ['page template replaced by a directory', dir => {
+    const template = join(dir, 'pages/studio/index.xhsml');
+    rmSync(template);
+    mkdirSync(template);
+  }, 'COMPILED_XHS_PAGE_MISSING'],
+  ['missing integration reference', dir => writeFileSync(join(dir, 'utils/xhs-platform.js'), 'const products = [];'), 'BUNDLE_CONTRACT_TOKEN_MISSING'],
+  ['forbidden local payment assertion', dir => writeFileSync(join(dir, 'utils/xhs-platform.js'),
+    'const products = ["life_0_100", "personal_intro"]; const rejectedStatus = "native_payment_accepted_pending_server_verification";'), 'UNVERIFIED_NATIVE_PAYMENT_CLAIM'],
+]) {
+  test(`XHS experience blocks an incomplete compiled package: ${label}`, async t => {
+    const f = fixture(t), live = await readiness(t, () => {});
+    corrupt(f.dir);
+    await assert.rejects(preflightXhsExperience(f.options, live.fetcher), { code });
+    assert.equal(live.calls(), 0);
+  });
+}
 
 for (const kind of ['page-bytes', 'style-bytes', 'added-file', 'deleted-file', 'renamed-file']) {
   test(`XHS readiness rejects ${kind} drift outside the unchanged API module`, async t => {
