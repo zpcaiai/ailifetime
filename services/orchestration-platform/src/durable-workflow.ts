@@ -30,6 +30,7 @@ export interface ActivityState {
   readonly attemptFenceToken?: string;
   readonly recoveredFromCrashCount?: number;
   readonly resultSha256?: string;
+  readonly confirmedResultSha256?: string;
   readonly compensationIntentSha256?: string;
   readonly compensationIdempotencyKey?: string;
   readonly compensationReceiptSha256?: string;
@@ -50,9 +51,8 @@ export interface DeterministicDecisionContext {
 }
 
 /**
- * Deduplicating wrapper ensuring external activity and compensation side effects
- * execute at most once per deterministic idempotencyKey, even when a worker
- * crashes after the external call succeeds but before workflow state is saved.
+ * Reuses successful activity and compensation receipts within one worker.
+ * Workflow recovery uses the confirmed result saved by the workflow engine.
  */
 export class IdempotentActivityExecutor implements WorkflowActivityRunner {
   readonly #activityReceipts = new Map<
@@ -242,7 +242,9 @@ export class DurableWorkflowEngine {
     let current = await this.#load(id);
     const definition = this.#definition(current.definitionId, current.definitionVersion);
     if (!(["running", "compensating"] as const).includes(current.state as "running" | "compensating")) return current;
-    if (current.cancelRequested && current.state === "running") return this.#beginCompensation(current, "cancelled");
+    if (current.cancelRequested && current.state === "running" && current.activities[current.currentIndex]?.state !== "running") {
+      return this.#beginCompensation(current, "cancelled");
+    }
     if (current.state === "compensating") return this.#compensate(current, definition);
     const activityDefinition = definition.activities[current.currentIndex];
     if (activityDefinition === undefined) {
@@ -262,55 +264,15 @@ export class DurableWorkflowEngine {
       if (!leaseExpired) {
         return current;
       }
-      if (activity.attempts >= activityDefinition.maxAttempts) {
-        const exhausted = Object.freeze({
-          ...current,
-          state: "compensating" as const,
-          compensationReason: "failed" as const,
-          activities: replace(current.activities, current.currentIndex, {
-            ...activity,
-            state: "failed",
-            resultSha256: activity.resultSha256 ?? sha("WORKER_CRASH_LEASE_EXHAUSTED"),
-            errorCode: "WORKER_CRASH_LEASE_EXHAUSTED",
-          }),
-          updatedAt: this.now().toISOString(),
-        });
-        await this.repository.save(sha(current), exhausted);
-        return exhausted;
+      const confirmedResultSha256 = activity.confirmedResultSha256;
+      if (confirmedResultSha256 === undefined || !digest(confirmedResultSha256)) {
+        throw new OrchestrationError("DEPENDENCY_FAILED", "expired activity has an unknown result that requires reconciliation");
       }
-      const recoveredAttempt = activity.attempts + 1;
-      const recoveredAt = this.now().toISOString();
-      const stableIdempotencyKey =
-        activity.idempotencyKey ?? sha(`${current.id}:${activity.id}:${current.inputSha256}`);
-      const attemptFenceToken = sha(
-        `${current.id}:${activity.id}:attempt:${recoveredAttempt}:${recoveredAt}:${current.inputSha256}`,
-      );
-      const intentSha256 = sha({
-        workflowId: current.id,
-        activityId: activity.id,
-        attempt: recoveredAttempt,
-        inputSha256: current.inputSha256,
-        idempotencyKey: stableIdempotencyKey,
-        attemptFenceToken,
-      });
-      const recovered = Object.freeze({
-        ...current,
-        activities: replace(current.activities, current.currentIndex, {
-          ...activity,
-          state: "running",
-          attempts: recoveredAttempt,
-          startedAt: recoveredAt,
-          heartbeatAt: recoveredAt,
-          intentSha256,
-          idempotencyKey: stableIdempotencyKey,
-          attemptFenceToken,
-          recoveredFromCrashCount: (activity.recoveredFromCrashCount ?? 0) + 1,
-        }),
-        updatedAt: recoveredAt,
-      });
-      await this.repository.save(sha(current), recovered);
-      current = recovered;
-      activity = current.activities[current.currentIndex] as ActivityState;
+      return this.#completeActivity(current, {
+        ...activity,
+        attempts: activity.attempts + 1,
+        recoveredFromCrashCount: (activity.recoveredFromCrashCount ?? 0) + 1,
+      }, confirmedResultSha256);
     } else if (activity.state === "pending") {
       const attempt = activity.attempts + 1;
       const startedAt = this.now().toISOString();
@@ -396,12 +358,14 @@ export class DurableWorkflowEngine {
     const nonRetryable = result.errorCode !== undefined && activityDefinition.nonRetryableErrorCodes.includes(result.errorCode);
     let next: WorkflowInstance;
     if (result.succeeded && !timedOut) {
-      next = Object.freeze({
+      const confirmedActivity = { ...latestActivity, heartbeatAt, confirmedResultSha256: result.resultSha256 };
+      const confirmed = Object.freeze({
         ...latest,
-        currentIndex: latest.currentIndex + 1,
-        activities: replace(latest.activities, latest.currentIndex, { ...latestActivity, state: "completed", resultSha256: result.resultSha256, heartbeatAt }),
+        activities: replace(latest.activities, latest.currentIndex, confirmedActivity),
         updatedAt: this.now().toISOString(),
       });
+      await this.repository.save(sha(latest), confirmed);
+      return this.#completeActivity(confirmed, confirmedActivity, result.resultSha256);
     } else if (result.retryable && !nonRetryable && latestActivity.attempts < activityDefinition.maxAttempts) {
       const backoff = activityDefinition.initialBackoffMs * 2 ** (latestActivity.attempts - 1);
       next = Object.freeze({
@@ -426,6 +390,17 @@ export class DurableWorkflowEngine {
       });
     }
     await this.repository.save(sha(latest), next);
+    return next;
+  }
+
+  async #completeActivity(current: WorkflowInstance, activity: ActivityState, resultSha256: string): Promise<WorkflowInstance> {
+    const next = Object.freeze({
+      ...current,
+      currentIndex: current.currentIndex + 1,
+      activities: replace(current.activities, current.currentIndex, { ...activity, state: "completed", resultSha256 }),
+      updatedAt: this.now().toISOString(),
+    });
+    await this.repository.save(sha(current), next);
     return next;
   }
 

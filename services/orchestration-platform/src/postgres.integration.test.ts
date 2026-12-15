@@ -172,10 +172,15 @@ test("B13 PostgreSQL 17 crash-after-external-call recovery, out-of-order inbox w
     assert.ok(paymentDef);
 
     let simulateWorkerCrashAfterExternalCall = true;
+    let failConfirmedResultSave = false;
     const crashingRepoProxy: WorkflowRepository = {
       load: (id) => repoA.load(id),
       findByIdempotency: (defId, key) => repoA.findByIdempotency(defId, key),
       save: async (expectedSha, next: WorkflowInstance) => {
+        if (failConfirmedResultSave && next.activities[0]?.confirmedResultSha256 !== undefined) {
+          failConfirmedResultSave = false;
+          throw new Error("SIMULATED_PG_RESULT_CHECKPOINT_FAILURE");
+        }
         if (simulateWorkerCrashAfterExternalCall && next.activities[0]?.state === "completed") {
           simulateWorkerCrashAfterExternalCall = false;
           throw new Error("SIMULATED_PG_WORKER_CRASH_AFTER_EXTERNAL_CALL");
@@ -233,7 +238,7 @@ test("B13 PostgreSQL 17 crash-after-external-call recovery, out-of-order inbox w
 
     // Advance virtual clock beyond heartbeatMs so recovery Worker B takes over stale running activity
     clock.advance(60_000);
-    const workerB = new DurableWorkflowEngine(repoA, idempotentRunner, clock.now);
+    const workerB = new DurableWorkflowEngine(repoA, new IdempotentActivityExecutor(rawRunner), clock.now);
     workerB.register(paymentDef);
 
     const afterStep1 = await workerB.step(wfId);
@@ -252,6 +257,28 @@ test("B13 PostgreSQL 17 crash-after-external-call recovery, out-of-order inbox w
     }
     assert.equal(currentWf.state, "completed");
     assert.equal(externalSideEffects.length, paymentDef.activities.length);
+
+    const unknownId = `wf-pg-unknown-${randomUUID()}`;
+    await workerA.start({
+      id: unknownId,
+      tenantId: tenantA,
+      traceId: "trace-pg-unknown",
+      definitionId: paymentDef.id,
+      definitionVersion: paymentDef.version,
+      codeVersion: "git:pg-v1",
+      payload: { orderId: "ord-pg-unknown", amountMinor: 2990, currency: "CNY" },
+      idempotencyKey: "pg-crash-order-unknown",
+    });
+    failConfirmedResultSave = true;
+    await assert.rejects(() => workerA.step(unknownId), /SIMULATED_PG_RESULT_CHECKPOINT_FAILURE/);
+    const callCount = paymentDef.activities.length + 1;
+    assert.equal(externalSideEffects.length, callCount);
+    clock.advance(60_000);
+    await assert.rejects(() => workerB.step(unknownId), /unknown result that requires reconciliation/);
+    await workerB.cancel(unknownId);
+    await assert.rejects(() => workerB.step(unknownId), /unknown result that requires reconciliation/);
+    assert.equal(externalSideEffects.length, callCount);
+    assert.equal((await repoA.load(unknownId))?.activities[0]?.state, "running");
 
     // 2. Out-of-order & duplicate aggregate revision watermarks in PostgreSQL 17
     const journalA = new PostgresMessageJournalStore(sql, tenantA);
