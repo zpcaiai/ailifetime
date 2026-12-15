@@ -825,6 +825,12 @@ test("maintenance CAS-quarantines a resurrected tombstone and honors nextRetryAt
   assert.equal(quarantined?.deletion?.alert?.code, "TARGET_PENDING");
   assert.ok(Date.parse(quarantined?.deletion?.nextRetryAt ?? "") > clock.getTime());
 
+  await assert.rejects(
+    broker.deleteMediaAsset(admin, completed.mediaReference, "initial deletion", "resurrection-delete-key"),
+    (error: unknown) => error instanceof BrokerError && error.code === "DELETION_PENDING" && error.retryable,
+  );
+  assert.equal(objects.deleteVerifiedCalls, beforeQuarantine + 1);
+
   await broker.runMediaLifecycleMaintenance(maintenance, { limit: 100 });
   assert.equal(objects.deleteVerifiedCalls, beforeQuarantine + 1);
   assert.equal(store.assets.get(completed.mediaReference)?.state, "deletion_pending");
@@ -855,18 +861,23 @@ test("maintenance CAS-quarantines a resurrected tombstone and honors nextRetryAt
   });
   const address = server.address();
   assert.ok(address && typeof address !== "string");
-  const response = await fetch(`http://127.0.0.1:${address.port}/v1/media/assets/${completed.mediaReference}/delete`, {
+  const deletionResponse = (key: string) => fetch(`http://127.0.0.1:${address.port}/v1/media/assets/${completed.mediaReference}/delete`, {
     method: "POST",
     headers: {
       authorization: `Bearer ${token}`, "content-type": "application/json",
-      "idempotency-key": "verify-recovered-receipts", "x-request-id": "verify-recovered-receipts-request",
+      "idempotency-key": key, "x-request-id": `request-${key}`,
     },
     body: JSON.stringify({ principal: admin, reason: "initial deletion" }),
   });
+  const response = await deletionResponse("verify-recovered-receipts");
   assert.equal(response.status, 200);
   const projection = await response.json() as typeof initial;
   assert.deepEqual(projection.targetReceipts, recovered.deletion.targetReceipts);
   assert.deepEqual(projection.deletionTargets, initial.deletionTargets);
+  const replay = await deletionResponse("resurrection-delete-key");
+  assert.equal(replay.status, 200);
+  assert.deepEqual(await replay.json(), projection);
+  assert.equal(objects.deleteVerifiedCalls, beforeQuarantine + 2);
 });
 
 test("B05 S3 revalidation failure is recorded per asset and maintenance continues", async () => {

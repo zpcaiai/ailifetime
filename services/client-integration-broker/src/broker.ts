@@ -559,7 +559,7 @@ export class ClientIntegrationBroker {
     const reason = bounded(reasonValue, "deletion reason", 500);
     const binding = principalFingerprint(principal);
     const key = idempotencyKey(idempotencyKeyValue);
-    const result = await this.dependencies.idempotency.execute(
+    await this.dependencies.idempotency.execute(
       this.#uploadOperation("media-asset.delete", binding),
       key,
       fingerprint({ tenantId: principal.tenantId, actorId: principal.actorId, mediaReference, reason }),
@@ -571,7 +571,14 @@ export class ClientIntegrationBroker {
       }),
       { completedTtlMs: 7 * 24 * 60 * 60_000 },
     );
-    return result as unknown as MediaDeletionProjection;
+    // Maintenance can reopen a completed deletion when a target reappears.
+    // Deduplicate the mutation above, then project the current tombstone.
+    const current = await this.#requiredTenantAsset(mediaReference, principal.tenantId);
+    this.#assertDeletionAuthority(principal, current);
+    if (current.state === "deletion_pending") {
+      throw new BrokerError("DELETION_PENDING", "media deletion is pending current target verification", 409, true);
+    }
+    return this.#deletedProjection(current);
   }
 
   mediaLifecycleAuthority(): {
