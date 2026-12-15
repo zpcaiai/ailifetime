@@ -38,7 +38,7 @@ async function fixture(t) {
   const original = join(directory, 'original.jpg'), clean = join(directory, 'compressed.jpg');
   const bytes = Buffer.from([255,216,255,224,1,2,255,217]); fs.writeFileSync(original, bytes);
   const rows = [], hooks = {}, props = { active: true }, state = { stage: '', release: null, entered: null, ready: null,
-    picks: 0, compressions: 0, reads: 0, saves: 0, keys: 0 };
+    picks: 0, compressions: 0, reads: 0, saves: 0, keys: 0, paid: false };
   function hold(stage, send) {
     if (!stage || state.stage !== stage) { send(); return; }
     state.stage = ''; state.release = send; state.entered();
@@ -47,19 +47,24 @@ async function fixture(t) {
   const server = createServer(async (req, res) => {
     const chunks = []; for await (const c of req) chunks.push(c);
     const row = { path: req.url, method: req.method, purpose: req.headers['x-purpose'],
-      authorization: req.headers.authorization, body: Buffer.concat(chunks) }; rows.push(row);
+      authorization: req.headers.authorization, key: req.headers['idempotency-key'], body: Buffer.concat(chunks) }; rows.push(row);
     assert.equal(row.purpose, 'age_transformation'); assert.equal(row.authorization, 'Bearer synthetic-consumer');
+    const orderPath = '/v1/photo-purchases/' + purchaseId;
+    const order = state.paid ? { ...quote, state: 'processing', paymentState: 'paid',
+      items: [{ ...quote.items[0], status: 'pending' }] } : quote;
     const response = req.url === '/v1/session' ? { session: { authenticationState: 'server_verified',
       purpose: 'age_transformation', roles: ['consumer'], actorId: 'synthetic-consumer' } }
       : req.url === '/v1/uploads' ? { uploadId: 'synthetic-upload', nextOffset: 0, chunkBytes: 5242880 }
       : req.url.endsWith('/chunks') ? { nextOffset: bytes.length }
       : req.url.endsWith('/complete') ? { uploadId: 'synthetic-upload', assetId: 'synthetic-asset', state: 'available' }
       : req.url === '/v1/capabilities/B07' ? { data: { state: 'persisted' } }
-      : req.url.startsWith('/v1/photo-purchases') ? { data: quote } : { data: {} };
+      : req.url === orderPath || req.url === orderPath + '/fulfill' ? { data: order }
+      : req.url === '/v1/photo-purchases' ? { data: quote } : { data: {} };
     const stage = req.url === '/v1/session' ? 'session' : req.url === '/v1/uploads' ? 'create'
       : req.url.endsWith('/chunks') ? 'chunk' : req.url.endsWith('/complete') ? 'complete'
       : req.url === '/v1/commands' ? 'grant' : req.url === '/v1/capabilities/B07' ? 'intake'
-      : req.url === '/v1/capabilities/B08' ? 'draft' : req.url === '/v1/photo-purchases' ? 'purchase' : '';
+      : req.url === '/v1/capabilities/B08' ? 'draft' : req.url === '/v1/photo-purchases' ? 'purchase'
+      : req.url === orderPath ? 'order-preflight' : '';
     hold(stage, () => { res.setHeader('content-type', 'application/json'); res.end(JSON.stringify(response)); });
   });
   server.listen(0, '127.0.0.1'); await once(server, 'listening');
@@ -101,8 +106,15 @@ async function fixture(t) {
   const ui = component.default.setup(props, { expose() {} }); hooks.mount();
   function consent(value) { ui.acceptConsent({ detail: { value: value ? ['self'] : [] } }); }
   async function uploaded() { consent(true); await ui.uploadPhoto(); assert.equal(ui.asset.value?.assetId, 'synthetic-asset'); ui.currentAge.value = '30'; ui.targetAge.value = '62'; }
+  async function paidOrder() {
+    await uploaded();
+    await ui.quote();
+    state.paid = true;
+    await ui.refresh();
+    assert.equal(ui.purchase.value?.paymentState, 'paid');
+  }
   async function idle() { const until = performance.now() + 5000; while (ui.busy.value && performance.now() < until) await new Promise(resolve => setImmediate(resolve)); assert.equal(ui.busy.value, false); }
-  return { ui, rows, hooks, props, state, original, clean, bytes, consent, uploaded, arm, idle,
+  return { ui, rows, hooks, props, state, original, clean, bytes, consent, uploaded, paidOrder, arm, idle,
     hide() { props.active = false; hooks.watch(false); }, show() { props.active = true; hooks.watch(true); } };
 }
 
@@ -148,6 +160,45 @@ test('XHS hiding a pending quote still recovers the same accepted order without 
   assert.equal(f.ui.purchase.value.purchaseId, purchaseId);
   assert.equal(f.rows.filter(r => r.path === '/v1/photo-purchases' && r.method === 'POST').length, 1);
   assert.equal(f.rows.filter(r => r.path === '/v1/photo-purchases/' + purchaseId).length, 1);
+});
+for (const transition of ['hide', 'consent withdrawal', 'unmount']) {
+  test(`XHS fulfillment waits for a current view after order preflight during ${transition}`, async t => {
+    const f = await fixture(t);
+    await f.paidOrder();
+    f.arm('order-preflight');
+    const pending = f.ui.fulfill();
+    await f.state.ready;
+    const before = f.rows.length;
+    assert.equal(f.rows.at(-1).path, '/v1/photo-purchases/' + purchaseId);
+    assert.equal(f.rows.at(-1).method, 'GET');
+    if (transition === 'hide') f.hide();
+    else if (transition === 'consent withdrawal') f.consent(false);
+    else f.hooks.unmount();
+    f.state.release();
+    await pending;
+    assert.equal(f.rows.length, before, 'a stale order preflight must not dispatch fulfillment');
+    assert.equal(f.ui.purchase.value, null);
+    assert.equal(f.ui.busy.value, false);
+    assert.equal(f.state.saves, 0);
+  });
+}
+test('XHS fulfillment dispatches exactly once for a current paid order after preflight', async t => {
+  const f = await fixture(t);
+  await f.paidOrder();
+  const before = f.rows.length;
+  f.arm('order-preflight');
+  const pending = f.ui.fulfill();
+  await f.state.ready;
+  await f.ui.fulfill();
+  f.state.release();
+  await pending;
+  assert.deepEqual(f.rows.slice(before).map(({ method, path }) => [method, path]), [
+    ['GET', '/v1/photo-purchases/' + purchaseId],
+    ['POST', '/v1/photo-purchases/' + purchaseId + '/fulfill'],
+  ]);
+  assert.equal(f.rows.at(-1).key, purchaseId + '-fulfill');
+  assert.equal(f.ui.purchase.value.purchaseId, purchaseId);
+  assert.equal(f.ui.purchase.value.state, 'processing');
 });
 test('XHS a queued cancellation after quote completion clears every order recovery reference', async t => {
   const f = await fixture(t); await f.uploaded(); await f.ui.quote();

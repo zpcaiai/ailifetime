@@ -183,9 +183,12 @@ export async function refreshXhsPhotoPurchase(request: PhotoRequest, purchaseId:
   return purchase(await request(`/v1/photo-purchases/${purchaseId}`, { method: 'GET' }), purchaseId, expectedQuote);
 }
 
-export async function fulfillXhsPhotoPurchase(request: PhotoRequest, purchaseId: string, expectedQuote?: PhotoQuote): Promise<PhotoPurchase> {
+export async function fulfillXhsPhotoPurchase(
+  request: PhotoRequest, purchaseId: string, expectedQuote?: PhotoQuote, isCurrent?: () => boolean,
+): Promise<PhotoPurchase> {
   const current = await refreshXhsPhotoPurchase(request, purchaseId, expectedQuote);
   if (current.paymentState !== 'paid') throw new Error('PHOTO_PAYMENT_NOT_CONFIRMED');
+  if (isCurrent?.() === false) throw new Error('PHOTO_OPERATION_CANCELLED');
   return purchase(await request(`/v1/photo-purchases/${purchaseId}/fulfill`, {
     body: {}, headers: { 'Idempotency-Key': `${purchaseId}-fulfill` },
   }), purchaseId, current);

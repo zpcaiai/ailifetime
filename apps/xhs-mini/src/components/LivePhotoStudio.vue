@@ -245,7 +245,7 @@ async function fulfill() {
   if (!id || !request || purchase.value?.paymentState !== 'paid') return;
   await run(async (isCurrent) => {
     if (!isCurrent()) return;
-    const result = await fulfillXhsPhotoPurchase(request, id, purchaseQuote);
+    const result = await fulfillXhsPhotoPurchase(request, id, purchaseQuote, isCurrent);
     if (isCurrent()) purchase.value = result;
   }, '生成状态待确认，请先刷新订单。');
 }
