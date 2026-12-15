@@ -1,4 +1,5 @@
 import { CommerceError } from "./common.js";
+import type { CatalogPricingDurableState } from "./catalog-pricing.js";
 import type { DeliveryAsset, Order, OrderRemedy } from "./orders-delivery.js";
 import type { JournalEntry, PaymentEffect, PaymentIntent, PaymentOutboxEvent, WebhookInboxEntry } from "./payments-ledger.js";
 
@@ -16,6 +17,7 @@ export interface CommerceFinanceState {
   readonly orders: Record<string, Order>;
   readonly deliveryAssets: Record<string, DeliveryAsset>;
   readonly orderRemedies: OrderRemedy[];
+  catalogState?: CatalogPricingDurableState;
 }
 
 export interface CommerceFinanceRepository {
