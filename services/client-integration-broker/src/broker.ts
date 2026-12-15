@@ -896,6 +896,7 @@ export class ClientIntegrationBroker {
     if (!normalizedRoles.some((role) => role === "platform_admin" || role === "service_account" || role === "privacy_officer")) throw notFound("orphan scan was not found");
     const maximumObjects = safeInteger(maximumObjectsValue, "orphan scan maximumObjects", 1, 10_000);
     const known = new Set<string>();
+    const seenCursors = new Set<string>();
     let cursor: string | undefined;
     do {
       const page = await this.dependencies.assets.listAssets({ limit: Math.min(1_000, maximumObjects), ...(cursor === undefined ? {} : { cursor }) });
@@ -906,6 +907,10 @@ export class ClientIntegrationBroker {
       }
       cursor = page.cursor;
       if (known.size > maximumObjects) throw dependency("asset inventory exceeds the orphan scan bound", false);
+      if (cursor !== undefined) {
+        if (seenCursors.has(cursor)) throw dependency("asset inventory pagination did not advance", false);
+        seenCursors.add(cursor);
+      }
     } while (cursor !== undefined);
     const prefix = this.#tenantObjectPrefix(principal.tenantId);
     const keys = await this.dependencies.objects.listObjectKeys({ prefix, maximumObjects });

@@ -1601,6 +1601,66 @@ test("B05 orphan inventory only reports unregistered objects under the requestin
   assert.equal(rejected.orphanObjectKeys, undefined);
 });
 
+test("B05 HTTP orphan scan requires unique registry continuations before reading object inventory", async (context) => {
+  const { broker, objects, store } = fixture();
+  const token = "broker-workload-token-orphan-paging-123456789";
+  const server = createBrokerHttpServer({ broker, workloadAuthenticator: new DigestBearerAuthenticator([sha256(token)]) });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  context.after(async () => {
+    server.closeAllConnections();
+    await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
+  });
+  const address = server.address();
+  assert.ok(address && typeof address !== "string");
+  const principal: Principal = { ...PRINCIPAL, actorId: "maintainer", roles: ["service_account"], purpose: "privacy_compliance" };
+  for (const cyclic of [true, false] as const) {
+    await context.test(cyclic ? "repeated cursor" : "distinct nonmonotone cursor", async () => {
+      const continuations = cyclic ? ["11", "7", "11", undefined] : ["11", "7", undefined];
+      const registryReads: Array<string | undefined> = [];
+      const objectReads: string[] = [];
+      store.listAssets = async ({ cursor }) => {
+        registryReads.push(cursor);
+        const next = continuations[registryReads.length - 1];
+        return { assets: [], ...(next === undefined ? {} : { cursor: next }) };
+      };
+      objects.listObjectKeys = async ({ prefix }) => {
+        const key = `${prefix}unregistered.jpeg`;
+        objectReads.push(key);
+        return [key];
+      };
+      const key = cyclic ? "orphan-repeated-cursor" : "orphan-distinct-cursors";
+      const response = await fetch(`http://127.0.0.1:${address.port}/v1/media/lifecycle/orphan-scan`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${token}`, "content-type": "application/json", "idempotency-key": key, "x-request-id": key,
+        },
+        body: JSON.stringify({ principal, maximumObjects: 10 }),
+      });
+      const body = await response.json() as {
+        error?: { code: string; message: string; retryable: boolean };
+        orphanObjectKeys?: string[];
+        evidenceSha256?: string;
+      };
+      assert.deepEqual(registryReads, [undefined, "11", "7"]);
+      if (cyclic) {
+        assert.equal(response.status, 503);
+        assert.deepEqual(body.error, {
+          code: "DEPENDENCY_UNAVAILABLE", message: "asset inventory pagination did not advance", retryable: false,
+        });
+        assert.deepEqual(objectReads, []);
+        assert.equal(body.orphanObjectKeys, undefined);
+        assert.equal(body.evidenceSha256, undefined);
+      } else {
+        assert.equal(response.status, 200);
+        assert.equal(objectReads.length, 1);
+        assert.deepEqual(body.orphanObjectKeys, objectReads);
+        assert.match(body.evidenceSha256 ?? "", /^[a-f0-9]{64}$/u);
+      }
+    });
+  }
+});
+
 test("HTTP wire contract enforces workload bearer digest and never authenticates a client locally", async (context) => {
   const { broker, identity } = fixture();
   const token = "broker-workload-token-value-123456789";
