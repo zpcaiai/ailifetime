@@ -139,6 +139,24 @@ test('real SQL cleanup drains21 photos, preserves failed deletion for retry and 
    assert.deepEqual(await media.cleanup(2),{claimed:2,deleted:2,retrying:0});
    assert.deepEqual(lease,{fence:waiting.fence,renewed:true});
   });
+  await t.test('a late storage failure leaves an expired claim immediately retryable',async()=>{
+   const id='late-failure-0';
+   await create(1,'late-failure-');
+   let previousFence;
+   afterRemove=async()=>{
+    afterRemove=undefined;
+    previousFence=await expireLease(id);
+    throw Error('synthetic acknowledgement failure after lease expiry');
+   };
+   const old=await media.cleanup(1);
+   const pending=(await pool.query(
+    "SELECT state,fence,lease_until<=clock_timestamp() AS expired,next_attempt_at<=clock_timestamp() AS due FROM photo_service.media WHERE tenant_id=$1 AND actor_id=$2 AND asset_id=$3",
+    [owner.tenantId,owner.actorId,id])).rows[0];
+   const next=await new PostgresGeneratedMedia(pool,objects).cleanup(1);
+   assert.deepEqual(old,{claimed:1,deleted:0,retrying:1});
+   assert.deepEqual(pending,{state:'deleting',fence:previousFence,expired:true,due:true});
+   assert.deepEqual(next,{claimed:1,deleted:1,retrying:0});
+  });
  }finally{
   await pool.query('DELETE FROM photo_service.media WHERE tenant_id=$1',[owner.tenantId]);await lock.query("SELECT pg_advisory_unlock(hashtextextended('ltm-photo-test:retention',0))");lock.release();await pool.end();await rm(directory,{recursive:true,force:true});
  }

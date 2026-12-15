@@ -81,7 +81,7 @@ export class PostgresGeneratedMedia implements GeneratedImageSink {
         const saved = await this.pool.query("UPDATE photo_service.media SET state='deleted',deleted_at=clock_timestamp(),lease_until=NULL WHERE tenant_id=$1 AND actor_id=$2 AND asset_id=$3 AND fence=$4 AND state='deleting' AND lease_until>clock_timestamp()",keys);
         if (saved.rowCount === 1) deleted++;
       } catch {
-        await this.pool.query("UPDATE photo_service.media SET lease_until=NULL,next_attempt_at=clock_timestamp()+($5::integer*interval '1 second') WHERE tenant_id=$1 AND actor_id=$2 AND asset_id=$3 AND fence=$4 AND state='deleting'",[...keys,Math.min(3600,30*2**Math.min(row.attempts,7))]);
+        await this.pool.query("UPDATE photo_service.media SET lease_until=NULL,next_attempt_at=clock_timestamp()+($5::integer*interval '1 second') WHERE tenant_id=$1 AND actor_id=$2 AND asset_id=$3 AND fence=$4 AND state='deleting' AND lease_until>clock_timestamp()",[...keys,Math.min(3600,30*2**Math.min(row.attempts,7))]);
       }
     }
     // A claim without a confirmed fenced update remains unconfirmed for this attempt.
