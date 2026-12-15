@@ -836,6 +836,61 @@ test("maintenance CAS-quarantines a resurrected tombstone and honors nextRetryAt
   assert.equal(store.assets.get(completed.mediaReference)?.deletion?.targetReceipts?.length, 2);
 });
 
+test("B05 S3 revalidation failure is recorded per asset and maintenance continues", async () => {
+  let clock = new Date(NOW);
+  const { broker, objects, store } = fixture(new FakeSafetyScanner(), { clock: () => new Date(clock) });
+  const bytes = await validJpeg();
+  const fileDigest = sha256(bytes);
+  const admin: Principal = { ...PRINCIPAL, actorId: "admin-1", roles: ["platform_admin"], purpose: "product_operation" };
+  for (const label of ["first", "second"]) {
+    const { uploadId } = await broker.createUpload(PRINCIPAL, {
+      fileSize: bytes.byteLength, fileDigest, digestAlgorithm: "sha256", contentType: "image/jpeg",
+      clientRequestId: `verify-storage-${label}`, idempotencyKey: `verify-storage-create-${label}`,
+    });
+    await broker.appendUpload(PRINCIPAL, {
+      uploadId, bytes, start: 0, end: bytes.byteLength - 1, total: bytes.byteLength,
+      idempotencyKey: `verify-storage-append-${label}`,
+    });
+    const { mediaReference } = await broker.completeUpload(PRINCIPAL, {
+      uploadId, fileDigest, digestAlgorithm: "sha256", idempotencyKey: `verify-storage-complete-${label}`,
+    });
+    await broker.deleteMediaAsset(admin, mediaReference, "delete test object", `verify-storage-delete-${label}`);
+  }
+  const [unavailable, reachable] = (await store.listAssets({ limit: 100 })).assets;
+  assert.ok(unavailable && reachable);
+  const verifyAbsent = objects.verifyAbsent.bind(objects);
+  const checks: string[] = [];
+  objects.verifyAbsent = async (input) => {
+    if (input.objectKey !== undefined) checks.push(input.objectKey);
+    if (input.objectKey === unavailable.objectKey) throw dependency("temporary inventory read failure");
+    return verifyAbsent(input);
+  };
+  const service: Principal = { ...PRINCIPAL, actorId: "maintenance-actor", roles: ["service_account"], purpose: "privacy_compliance" };
+  const result = await broker.runMediaLifecycleMaintenance(service, { limit: 100 });
+  assert.equal(result.inspected, 2);
+  assert.equal(result.pending, 1);
+  assert.equal(result.resurrectionDetected, 0);
+  assert.deepEqual(checks, [unavailable.objectKey, reachable.objectKey]);
+  const quarantined = await store.getAsset(unavailable.mediaReference);
+  assert.equal(quarantined?.state, "deletion_pending");
+  assert.equal(quarantined.deletion?.alert?.code, "TARGET_PENDING");
+  assert.equal(quarantined.deletion?.attempts?.at(-1)?.outcome, "pending");
+  assert.equal(quarantined.deletion?.targetReceipts?.length, 1);
+  const retryAt = Date.parse(quarantined.deletion?.nextRetryAt ?? "");
+  assert.ok(retryAt > clock.getTime());
+  assert.equal((await store.getAsset(reachable.mediaReference))?.state, "deleted");
+  const deletes = objects.deleteVerifiedCalls;
+  await broker.runMediaLifecycleMaintenance(service, { limit: 100 });
+  assert.equal(objects.deleteVerifiedCalls, deletes);
+
+  objects.verifyAbsent = verifyAbsent;
+  clock = new Date(retryAt + 1);
+  const recovered = await broker.runMediaLifecycleMaintenance(service, { limit: 100 });
+  assert.equal(recovered.reconciled, 1);
+  assert.equal(objects.deleteVerifiedCalls, deletes + 1);
+  assert.equal((await store.getAsset(unavailable.mediaReference))?.state, "deleted");
+});
+
 test("remote backup revalidation failure durably reopens the tombstone and retries only after its deadline", async (context) => {
   const directory = mkdtempSync(join(tmpdir(), "ltm-remote-revalidation-"));
   context.after(() => rmSync(directory, { recursive: true, force: true }));

@@ -778,9 +778,8 @@ export class ClientIntegrationBroker {
           const deletedAt = deletion.deletedAt;
           if (deletedAt === undefined) throw dependency("media deletion tombstone is incomplete", false);
           for (const target of lifecycle.deletionTargets) {
-            const absent = await this.#lifecycle.verifyTargetAbsent(this.dependencies.objects, target);
-            if (target.kind === "https") {
-              try {
+            try {
+              if (target.kind === "https") {
                 const refreshedReceipt = await this.#lifecycle.executeDeletion(this.dependencies.objects, {
                   deletionRequestId: deletion.deletionRequestId,
                   tenantId: asset.tenantId,
@@ -808,56 +807,10 @@ export class ClientIntegrationBroker {
                 asset = refreshed;
                 deletion = refreshedDeletion;
                 reconciled += 1;
-              } catch (error) {
-                if (error instanceof BrokerError && error.code === "VERSION_CONFLICT") throw error;
-                const now = this.#clock().toISOString();
-                const attempts = deletion.attempts ?? [];
-                const attemptNumber = Math.max(0, ...attempts
-                  .filter((attempt) => attempt.targetId === target.targetId)
-                  .map((attempt) => attempt.attempt)) + 1;
-                const evidenceSha256 = sha256(JSON.stringify({
-                  targetId: target.targetId,
-                  attemptNumber,
-                  error: error instanceof BrokerError ? error.code : "unknown",
-                }));
-                const failedAttempt: MediaDeletionAttempt = {
-                  targetId: target.targetId,
-                  attempt: attemptNumber,
-                  attemptedAt: now,
-                  outcome: "pending",
-                  errorCode: error instanceof BrokerError ? error.code : "DEPENDENCY_UNAVAILABLE",
-                  evidenceSha256,
-                };
-                const quarantined: MediaAssetRecord = {
-                  ...asset,
-                  state: "deletion_pending",
-                  version: asset.version + 1,
-                  updatedAt: now,
-                  deletion: {
-                    ...this.#deletionBase(deletion),
-                    targetReceipts: deletion.targetReceipts?.filter((receipt) => receipt.targetId !== target.targetId) ?? [],
-                    attempts: [...attempts, failedAttempt].slice(-1_024),
-                    nextRetryAt: new Date(this.#clock().getTime() + Math.min(
-                      24 * 60 * 60_000,
-                      30_000 * 2 ** Math.min(attemptNumber - 1, 10),
-                    )).toISOString(),
-                    alert: {
-                      code: "TARGET_PENDING",
-                      targetId: target.targetId,
-                      raisedAt: now,
-                      detailSha256: evidenceSha256,
-                    },
-                  },
-                };
-                if (!await this.dependencies.assets.compareAndSwapAsset(asset.mediaReference, asset.version, quarantined)) {
-                  throw conflict("media asset changed during remote deletion quarantine");
-                }
-                asset = quarantined;
-                deletion = quarantined.deletion ?? deletion;
-                pending += 1;
-                break;
+                continue;
               }
-            } else if (!absent.absent) {
+              const absent = await this.#lifecycle.verifyTargetAbsent(this.dependencies.objects, target);
+              if (absent.absent) continue;
               resurrectionDetected += 1;
               const receiptSet = deletion.targetReceipts?.filter((receipt) => receipt.targetId !== target.targetId) ?? [];
               const now = this.#clock().toISOString();
@@ -875,6 +828,46 @@ export class ClientIntegrationBroker {
               if (!await this.dependencies.assets.compareAndSwapAsset(asset.mediaReference, asset.version, pendingAsset)) throw conflict("media asset changed during resurrection quarantine");
               try { await this.#orchestrateDeletion(pendingAsset, principal.actorId, deletion.reason); reconciled += 1; }
               catch { pending += 1; }
+              break;
+            } catch (error) {
+              if (error instanceof BrokerError && error.code === "VERSION_CONFLICT") throw error;
+              const observedAt = this.#clock();
+              const now = observedAt.toISOString();
+              const previous = this.#deletionBase(deletion);
+              const attempts = previous.attempts ?? [];
+              const attemptNumber = Math.max(0, ...attempts
+                .filter((attempt) => attempt.targetId === target.targetId)
+                .map((attempt) => attempt.attempt)) + 1;
+              const errorCode = error instanceof BrokerError ? error.code : "DEPENDENCY_UNAVAILABLE";
+              const evidenceSha256 = sha256(JSON.stringify({ targetId: target.targetId, attemptNumber, error: errorCode }));
+              const failedAttempt: MediaDeletionAttempt = {
+                targetId: target.targetId,
+                attempt: attemptNumber,
+                attemptedAt: now,
+                outcome: "pending",
+                errorCode,
+                evidenceSha256,
+              };
+              const quarantined: MediaAssetRecord = {
+                ...asset,
+                state: "deletion_pending",
+                version: asset.version + 1,
+                updatedAt: now,
+                deletion: {
+                  ...previous,
+                  targetReceipts: previous.targetReceipts?.filter((receipt) => receipt.targetId !== target.targetId) ?? [],
+                  attempts: [...attempts, failedAttempt].slice(-1_024),
+                  nextRetryAt: new Date(observedAt.getTime() + Math.min(
+                    24 * 60 * 60_000,
+                    30_000 * 2 ** Math.min(attemptNumber - 1, 10),
+                  )).toISOString(),
+                  alert: { code: "TARGET_PENDING", targetId: target.targetId, raisedAt: now, detailSha256: evidenceSha256 },
+                },
+              };
+              if (!await this.dependencies.assets.compareAndSwapAsset(asset.mediaReference, asset.version, quarantined)) {
+                throw conflict("media asset changed during deletion quarantine");
+              }
+              pending += 1;
               break;
             }
           }
