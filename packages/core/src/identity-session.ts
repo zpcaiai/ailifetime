@@ -149,6 +149,13 @@ function sha256Hex(value: string): string {
   return createHash("sha256").update(value, "utf8").digest("hex");
 }
 
+function identityWriteKey(operation: string, ...parts: readonly string[]): string {
+  const legacyKey = [operation, ...parts].join(":");
+  if (legacyKey.length <= 200) return legacyKey;
+  // The tuple keeps the operation and variable-length fields distinct.
+  return `identity.derived.v1:${sha256Hex(JSON.stringify([operation, ...parts]))}`;
+}
+
 function constantTimeHexEqual(leftHex: string, rightHex: string): boolean {
   const left = Buffer.from(leftHex, "hex");
   const right = Buffer.from(rightHex, "hex");
@@ -266,7 +273,7 @@ export class IdentitySessionAuthority {
       data,
       processingPurpose: "identity_security",
       ownerActorId: actorId,
-      idempotencyKey: `principal.register:${idempotencyKey}`,
+      idempotencyKey: identityWriteKey("principal.register", idempotencyKey),
     };
     try {
       await this.runtime.createRecord(system, registration);
@@ -315,7 +322,7 @@ export class IdentitySessionAuthority {
       identityKind: "anonymous_guest",
       roles: ["consumer"],
       allowedPurposes: ["age_transformation", "account_upgrade"],
-      idempotencyKey: `guest:${idempotencyKey}`,
+      idempotencyKey: identityWriteKey("guest", idempotencyKey),
     });
     return this.#issueSessionFamily({
       tenantId,
@@ -323,7 +330,7 @@ export class IdentitySessionAuthority {
       deviceId,
       surface: "consumer_ui",
       authMethod: "anonymous_guest",
-      idempotencyKey: `guest-session:${idempotencyKey}`,
+      idempotencyKey: identityWriteKey("guest-session", idempotencyKey),
     });
   }
 
@@ -390,7 +397,7 @@ export class IdentitySessionAuthority {
       roles: ["consumer"],
       allowedPurposes: ["*"],
       password: input.password,
-      idempotencyKey: `upgrade-consumer:${idempotencyKey}`,
+      idempotencyKey: identityWriteKey("upgrade-consumer", idempotencyKey),
     });
 
     const migratedRecordIds: string[] = [];
@@ -404,7 +411,7 @@ export class IdentitySessionAuthority {
         ownerActorId: targetConsumerActorId,
         participantIds: [...record.participantIds],
         containsMinor: record.containsMinor,
-        idempotencyKey: `upgrade-migrate:${idempotencyKey}:${record.collection}:${record.id}`,
+        idempotencyKey: identityWriteKey("upgrade-migrate", idempotencyKey, record.collection, record.id),
       });
       migratedRecordIds.push(record.id);
     }
@@ -419,14 +426,14 @@ export class IdentitySessionAuthority {
         upgradedToActorId: targetConsumerActorId,
       },
       ownerActorId: guestContext.actorId,
-      idempotencyKey: `upgrade-retire-guest:${idempotencyKey}`,
+      idempotencyKey: identityWriteKey("upgrade-retire-guest", idempotencyKey),
     });
 
     await this.revokeSessionToken({
       tenantId,
       token: input.guestAccessToken,
       reason: "upgraded_to_consumer",
-      idempotencyKey: `upgrade-revoke-guest:${idempotencyKey}`,
+      idempotencyKey: identityWriteKey("upgrade-revoke-guest", idempotencyKey),
     });
 
     const upgradedSession = await this.#issueSessionFamily({
@@ -435,7 +442,7 @@ export class IdentitySessionAuthority {
       deviceId: guestContext.deviceId ?? "upgraded-device",
       surface: "consumer_ui",
       authMethod: "guest_upgrade",
-      idempotencyKey: `upgrade-session:${idempotencyKey}`,
+      idempotencyKey: identityWriteKey("upgrade-session", idempotencyKey),
     });
     await this.runtime.appendAudit(system, {
       action: "identity.guest.upgraded_to_consumer",
@@ -814,7 +821,7 @@ export class IdentitySessionAuthority {
           revokeReason: reason,
         },
         ownerActorId: familyEnvelope.data.actorId,
-        idempotencyKey: `session.revoke:${idempotencyKey}`,
+        idempotencyKey: identityWriteKey("session.revoke", idempotencyKey),
       });
       await this.runtime.appendAudit(system, {
         action: "identity.session.revoked",
@@ -1260,10 +1267,10 @@ export class IdentitySessionAuthority {
       data: family,
       processingPurpose: "identity_security",
       ownerActorId: principal.actorId,
-      idempotencyKey: `session.create:${input.idempotencyKey}`,
+      idempotencyKey: identityWriteKey("session.create", input.idempotencyKey),
     });
-    await this.#indexToken(system, accessSha, "access", principal.actorId, familyId, sessionId, `init-at:${input.idempotencyKey}`);
-    await this.#indexToken(system, refreshSha, "refresh", principal.actorId, familyId, sessionId, `init-rt:${input.idempotencyKey}`);
+    await this.#indexToken(system, accessSha, "access", principal.actorId, familyId, sessionId, identityWriteKey("init-at", input.idempotencyKey));
+    await this.#indexToken(system, refreshSha, "refresh", principal.actorId, familyId, sessionId, identityWriteKey("init-rt", input.idempotencyKey));
     await this.runtime.appendAudit(system, {
       action: "identity.session.created",
       resourceType: SESSION_FAMILIES_COLLECTION,
@@ -1301,7 +1308,7 @@ export class IdentitySessionAuthority {
       data: entry,
       processingPurpose: "identity_security",
       ownerActorId: actorId,
-      idempotencyKey: `token.index:${idempotencyKey}`,
+      idempotencyKey: identityWriteKey("token.index", idempotencyKey),
     });
   }
 

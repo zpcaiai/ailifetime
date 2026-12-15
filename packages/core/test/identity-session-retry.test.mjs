@@ -117,4 +117,51 @@ for (const backend of ["sqlite", "postgres"]) {
     assert.equal(migrated.ownerActorId, request.targetConsumerActorId);
     assert.equal(migrated.data.title, "concurrent edit");
   });
+
+  test(`B06 ${backend} completes guest session and upgrade with 200-character idempotency keys`, options, async (context) => {
+    const { authority, tenantId } = await identityFixture(context, backend);
+    const guest = await authority.createAnonymousGuestSession({
+      tenantId, deviceId: "fixture-guest-device", idempotencyKey: "g".repeat(200),
+    });
+    const upgraded = await authority.upgradeAnonymousGuestToConsumer({
+      tenantId, guestAccessToken: guest.accessToken, targetConsumerActorId: "consumer-long-key",
+      password, idempotencyKey: "u".repeat(200),
+    });
+    const consumer = await authority.verifyAccessToken({
+      tenantId, accessToken: upgraded.accessToken, purpose: "age_transformation", requestId: "long-key-consumer",
+    });
+    assert.equal(consumer.actorId, "consumer-long-key");
+    await assert.rejects(authority.verifyAccessToken({
+      tenantId, accessToken: guest.accessToken, purpose: "age_transformation", requestId: "long-key-guest-retired",
+    }), domainError("AUTH_UNAUTHENTICATED"));
+  });
+
+  test(`B06 ${backend} migrates 128-character draft IDs with a long derived key`, options, async (context) => {
+    const { runtime, authority, tenantId } = await identityFixture(context, backend);
+    const guest = await authority.createAnonymousGuestSession({
+      tenantId, deviceId: "fixture-guest-device", idempotencyKey: "open-guest",
+    });
+    const guestActor = await authority.verifyAccessToken({
+      tenantId, accessToken: guest.accessToken, purpose: "age_transformation", requestId: "long-id-guest",
+    });
+    const ids = ["a".repeat(128), "b".repeat(128)];
+    for (const id of ids) {
+      await runtime.createRecord(guestActor, {
+        collection, id, data: { title: id[0] }, processingPurpose: "age_transformation", idempotencyKey: `long-draft:${id}`,
+      });
+    }
+    const upgraded = await authority.upgradeAnonymousGuestToConsumer({
+      tenantId, guestAccessToken: guest.accessToken, targetConsumerActorId: "consumer-long-draft",
+      password, draftCollections: [collection], idempotencyKey: "u".repeat(64),
+    });
+    assert.deepEqual(upgraded.migratedRecordIds, ids);
+    const consumer = await authority.verifyAccessToken({
+      tenantId, accessToken: upgraded.accessToken, purpose: "age_transformation", requestId: "long-id-consumer",
+    });
+    for (const id of ids) {
+      const migrated = await runtime.getRecord(consumer, collection, id);
+      assert.equal(migrated.ownerActorId, consumer.actorId);
+      assert.equal(migrated.data.title, id[0]);
+    }
+  });
 }
