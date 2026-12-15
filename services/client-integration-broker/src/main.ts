@@ -3,7 +3,7 @@ import { createServer } from "node:https";
 import type { RedisBrokerStore } from "./adapters.js";
 import { ClientIntegrationBroker } from "./broker.js";
 import { loadBrokerConfiguration } from "./config.js";
-import { DigestBearerAuthenticator, RotatingSecretFile } from "./contracts.js";
+import { dependency, DigestBearerAuthenticator, RotatingSecretFile } from "./contracts.js";
 import {
   MediaDownloadAuthorizer,
   loadSignedMediaLifecycleRegistry,
@@ -123,19 +123,26 @@ async function run(): Promise<void> {
     maintenanceRunning = true;
     try {
       for (const tenantId of configuration.mediaLifecycleMaintenanceTenantIds) {
-        let cursor: string | undefined;
-        do {
-          const result = await broker.runMediaLifecycleMaintenance({
-            actorId: "media-lifecycle-maintainer",
-            tenantId,
-            roles: ["service_account"],
-            purpose: "product_operation",
-          }, { limit: 500, ...(cursor === undefined ? {} : { cursor }) });
-          cursor = result.cursor;
-        } while (cursor !== undefined);
+        try {
+          const seenCursors = new Set<string>();
+          let cursor: string | undefined;
+          do {
+            const result = await broker.runMediaLifecycleMaintenance({
+              actorId: "media-lifecycle-maintainer",
+              tenantId,
+              roles: ["service_account"],
+              purpose: "product_operation",
+            }, { limit: 500, ...(cursor === undefined ? {} : { cursor }) });
+            cursor = result.cursor;
+            if (cursor !== undefined) {
+              if (seenCursors.has(cursor)) throw dependency("media maintenance pagination did not advance", false);
+              seenCursors.add(cursor);
+            }
+          } while (cursor !== undefined);
+        } catch {
+          process.stderr.write(`${JSON.stringify({ timestamp: new Date().toISOString(), level: "error", event: "media_lifecycle.maintenance_failed" })}\n`);
+        }
       }
-    } catch {
-      process.stderr.write(`${JSON.stringify({ timestamp: new Date().toISOString(), level: "error", event: "media_lifecycle.maintenance_failed" })}\n`);
     } finally { maintenanceRunning = false; }
   };
   if (configuration.mediaLifecycleMaintenanceTenantIds.length > 0) {
