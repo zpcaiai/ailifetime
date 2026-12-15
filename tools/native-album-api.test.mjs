@@ -8,9 +8,14 @@ import { createNativeAlbumService } from './native-album-api.mjs';
 
 test('real isolated SQLite/API delivers one and21 integrity-bound test images with expiring authentication', {timeout:15000}, async () => {
   const parent = mkdtempSync(join(tmpdir(), 'ltm-native-album-'));
+  const issuedAt = Date.parse('2030-01-01T00:00:00Z');
+  let identityTime = issuedAt;
   let service;
   try {
-    service = await createNativeAlbumService({ directory: join(parent, 'service'), syntheticTestImages: true, lifetimeSeconds: 3 });
+    service = await createNativeAlbumService({
+      directory: join(parent, 'service'), syntheticTestImages: true, lifetimeSeconds: 3, identityClock: () => identityTime,
+    });
+    assert.equal(Date.parse(service.identity.expiresAt), issuedAt + 3000);
     const address = await service.listen(0);
     const base = `http://127.0.0.1:${address.port}`;
     const headers = {authorization: `Bearer ${service.identity.accessToken}`, 'x-purpose': 'age_transformation'};
@@ -42,7 +47,9 @@ test('real isolated SQLite/API delivers one and21 integrity-bound test images wi
     assert.equal(statSync(join(parent, 'service/identity.json')).mode & 0o077, 0);
     assert.equal(statSync(join(parent, 'service/runtime.sqlite')).size > 0, true);
     assert.equal(JSON.parse(readFileSync(join(parent, 'service/manifest.json'))).nativeAcceptance, 'NOT_RUN');
-    await new Promise(resolve => setTimeout(resolve, Math.max(1, Date.parse(service.identity.expiresAt) - Date.now() + 20)));
+    identityTime = issuedAt + 2999;
+    assert.equal((await fetch(base + '/native-album/config', {headers})).status, 200);
+    identityTime = issuedAt + 3000;
     assert.equal((await fetch(base + '/native-album/config', {headers})).status, 401);
     assert.equal((await fetch(base + '/v1/timelines/root', {headers})).status, 401);
   } finally { if (service) await service.close(); rmSync(parent, {recursive:true, force:true}); }

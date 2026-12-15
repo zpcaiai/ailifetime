@@ -27,7 +27,9 @@ function syntheticPng(age, width = 512, height = 512) {
 
 // An explicitly synthetic transport/permission test dataset. No model is called,
 // and sandbox fixture quality records are not production or image-quality proof.
-export async function createNativeAlbumService({directory, syntheticTestImages, lifetimeSeconds = 1800} = {}) {
+export async function createNativeAlbumService({
+  directory, syntheticTestImages, lifetimeSeconds = 1800, identityClock = Date.now,
+} = {}) {
   if (syntheticTestImages !== true) throw Error('EXPLICIT_SYNTHETIC_TEST_IMAGES_REQUIRED');
   if (typeof directory !== 'string' || !isAbsolute(directory)) throw Error('ABSOLUTE_OUTPUT_REQUIRED');
   if (!Number.isInteger(lifetimeSeconds) || lifetimeSeconds < 1 || lifetimeSeconds > 3600) throw Error('LIFETIME_MUST_BE_1_TO_3600_SECONDS');
@@ -46,12 +48,13 @@ export async function createNativeAlbumService({directory, syntheticTestImages, 
     }});
     const single = await fixture.readyNode(await store.put('native-test-single', syntheticPng(37, 512, 512), 'image/png'), 37);
     fixture.runtime.applyExternalBusinessEvent(fixture.service, fixture.callback('single-root', 'succeeded', manifest([single])));
-    const identity = {accessToken:randomBytes(32).toString('hex'), expiresAt:new Date(Date.now() + lifetimeSeconds * 1000).toISOString(),
+    const expiresAtMs = identityClock() + lifetimeSeconds * 1000;
+    const identity = {accessToken:randomBytes(32).toString('hex'), expiresAt:new Date(expiresAtMs).toISOString(),
       actorId:fixture.actor.actorId, tenantId:fixture.actor.tenantId, roles:['consumer'], purpose:'age_transformation'};
     const delegate = new StaticTokenAuthenticator([{tokenSha256:createHash('sha256').update(identity.accessToken).digest('hex'),
       actorId:identity.actorId, tenantId:identity.tenantId, roles:identity.roles, allowedPurposes:[identity.purpose]}]);
     const authenticator = { authenticate(request) {
-      if (Date.now() >= Date.parse(identity.expiresAt)) throw new DomainError('AUTH_UNAUTHENTICATED', 'Test identity expired');
+      if (!(identityClock() < expiresAtMs)) throw new DomainError('AUTH_UNAUTHENTICATED', 'Test identity expired');
       return delegate.authenticate(request);
     }};
     writeFileSync(join(directory, 'identity.json'), JSON.stringify(identity, null, 2) + '\n', {flag:'wx',mode:0o600});
