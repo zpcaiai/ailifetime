@@ -65,7 +65,7 @@ export class PostgresGeneratedMedia implements GeneratedImageSink {
       ORDER BY expires_at LIMIT $1 FOR UPDATE SKIP LOCKED)
       UPDATE photo_service.media m SET state='deleting',fence=$2,lease_until=clock_timestamp()+interval '2 minutes',attempts=m.attempts+1
       FROM due WHERE (m.tenant_id,m.actor_id,m.asset_id)=(due.tenant_id,due.actor_id,due.asset_id) RETURNING m.*`,[limit,fence])).rows;
-    let deleted = 0, retrying = 0;
+    let deleted = 0;
     for (const row of rows) {
       const keys = [row.tenant_id,row.actor_id,row.asset_id,fence];
       try {
@@ -74,10 +74,10 @@ export class PostgresGeneratedMedia implements GeneratedImageSink {
         const saved = await this.pool.query("UPDATE photo_service.media SET state='deleted',deleted_at=clock_timestamp(),lease_until=NULL WHERE tenant_id=$1 AND actor_id=$2 AND asset_id=$3 AND fence=$4 AND state='deleting' AND lease_until>clock_timestamp()",keys);
         if (saved.rowCount === 1) deleted++;
       } catch {
-        retrying++;
         await this.pool.query("UPDATE photo_service.media SET lease_until=NULL,next_attempt_at=clock_timestamp()+($5::integer*interval '1 second') WHERE tenant_id=$1 AND actor_id=$2 AND asset_id=$3 AND fence=$4 AND state='deleting'",[...keys,Math.min(3600,30*2**Math.min(row.attempts,7))]);
       }
     }
-    return { claimed: rows.length, deleted, retrying };
+    // A claim without a confirmed fenced update remains unconfirmed for this attempt.
+    return { claimed: rows.length, deleted, retrying: rows.length - deleted };
   }
 }
