@@ -149,6 +149,13 @@ export interface ListRecordsInput {
   readonly includeDeleted?: boolean;
 }
 
+/** A bounded internal scan page after applying the caller's record visibility rules. */
+export interface RecordScanPage<T extends JsonObject = JsonObject> {
+  readonly records: readonly RecordEnvelope<T>[];
+  /** Internal position of the last scanned row. Keep it out of customer responses. */
+  readonly nextCursor?: string;
+}
+
 export interface IdempotentResult<T> {
   readonly value: T;
   readonly replayed: boolean;
@@ -894,6 +901,10 @@ export interface LifeTimeMachineRuntimePort {
     context: ActorContext,
     input: ListRecordsInput,
   ): MaybePromise<readonly RecordEnvelope<T>[]>;
+  scanRecordPage<T extends JsonObject>(
+    context: ActorContext,
+    input: ListRecordsInput,
+  ): MaybePromise<RecordScanPage<T>>;
   updateRecord<T extends JsonObject>(
     context: ActorContext,
     input: UpdateRecordInput<T>,

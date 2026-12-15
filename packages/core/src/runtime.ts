@@ -96,6 +96,7 @@ import type {
   LedgerTransaction,
   ListShareGrantCommandBindingsInput,
   ListRecordsInput,
+  RecordScanPage,
   OutboxEvent,
   OutboxPublisher,
   OutboxStatus,
@@ -1651,6 +1652,10 @@ export class LifeTimeMachineRuntime {
   }
 
   listRecords<T extends JsonObject>(context: ActorContext, input: ListRecordsInput): readonly RecordEnvelope<T>[] {
+    return this.scanRecordPage<T>(context, input).records;
+  }
+
+  scanRecordPage<T extends JsonObject>(context: ActorContext, input: ListRecordsInput): RecordScanPage<T> {
     const collection = token(input.collection, "collection", COLLECTION);
     this.#assertGenericRecordCollection(collection);
     const limit = positiveLimit(input.limit, 50, 200);
@@ -1672,7 +1677,7 @@ export class LifeTimeMachineRuntime {
     const rows = this.#database
       .prepare(`SELECT * FROM records WHERE ${conditions.join(" AND ")} ORDER BY id LIMIT ?`)
       .all(...parameters) as unknown as RecordRow[];
-    return rows
+    const records = rows
       .map((row) => recordFromRow<T>(row))
       .filter((record) => {
         this.#assertRecordProcessingPurpose(context, record, "list");
@@ -1683,6 +1688,8 @@ export class LifeTimeMachineRuntime {
           deriveRecordConsentRequirementScope(record.collection, record.id, record.data, "read"),
         );
       });
+    const nextCursor = rows.length === limit ? rows.at(-1)?.id : undefined;
+    return { records, ...(nextCursor === undefined ? {} : { nextCursor }) };
   }
 
   updateRecord<T extends JsonObject>(

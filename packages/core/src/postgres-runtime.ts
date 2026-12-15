@@ -103,6 +103,7 @@ import type {
   LifeTimeMachineRuntimePort,
   ListShareGrantCommandBindingsInput,
   ListRecordsInput,
+  RecordScanPage,
   OutboxEvent,
   OutboxPublisher,
   OutboxStatus,
@@ -1490,6 +1491,13 @@ export class PostgresLifeTimeMachineRuntime implements LifeTimeMachineRuntimePor
     context: ActorContext,
     input: ListRecordsInput,
   ): Promise<readonly RecordEnvelope<T>[]> {
+    return (await this.scanRecordPage<T>(context, input)).records;
+  }
+
+  async scanRecordPage<T extends JsonObject>(
+    context: ActorContext,
+    input: ListRecordsInput,
+  ): Promise<RecordScanPage<T>> {
     const collection = token(input.collection, "collection", COLLECTION);
     this.#assertGenericRecordCollection(collection);
     const limit = positiveLimit(input.limit, 50, 200);
@@ -1523,7 +1531,8 @@ export class PostgresLifeTimeMachineRuntime implements LifeTimeMachineRuntimePor
           deriveRecordConsentRequirementScope(record.collection, record.id, record.data, "read"),
         )) visible.push(record);
       }
-      return visible;
+      const nextCursor = records.length === limit ? records.at(-1)?.id : undefined;
+      return { records: visible, ...(nextCursor === undefined ? {} : { nextCursor }) };
     });
   }
 
