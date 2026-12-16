@@ -217,24 +217,34 @@ Page({
     let state;
     try { state = this.batchFor(commandId); }
     catch (error) { await media.clearAll(); if (epoch !== this.timelineEpoch) return; this.batchState = null; this.setData({delivery: null, selectedNode: null, previewPath: "", batchSaved: 0, batchTotal: 0, timelineMessage: timelineError(error)}); return; }
+    const actor = session.get();
+    const sameSession = () => session.get() === actor;
+    const countSaved = () => nodes.filter(node => state.completed.has(batchKey(node))).length;
     const signal = {cancelled: false}; this.batchSignal = signal;
     if (this.timelineTimer) clearTimeout(this.timelineTimer); this.timelineTimer = null;
-    this.setData({timelineBusy: true, batchSaving: true, batchTotal: nodes.length, batchSaved: nodes.filter(n => state.completed.has(batchKey(n))).length, albumPermissionDenied: false, timelineMessage: "正在逐张保存原图；本次页面内已保存的照片会跳过。"});
+    this.setData({timelineBusy: true, batchSaving: true, batchTotal: nodes.length, batchSaved: countSaved(), albumPermissionDenied: false, timelineMessage: "正在逐张保存原图；本次页面内已保存的照片会跳过。"});
     try {
       for (const node of nodes) {
         if (signal.cancelled || epoch !== this.timelineEpoch) break;
-        const actor = session.requireSession();
-        if (JSON.stringify([actor.tenantId, actor.actorId]) !== state.owner) throw new Error("AUTHENTICATION_REQUIRED");
+        if (!sameSession()) throw new Error("AUTHENTICATION_REQUIRED");
         const key = batchKey(node); if (state.completed.has(key)) continue;
-        await media.save(node, signal);
-        state.completed.add(key);
+        let albumSaved = false;
+        try {
+          await media.save(node, signal, () => { albumSaved = true; });
+          albumSaved = true;
+        } finally {
+          if (albumSaved && epoch === this.timelineEpoch && sameSession()) {
+            state.completed.add(key);
+            this.setData({batchSaved: countSaved()});
+          }
+        }
         if (epoch !== this.timelineEpoch) return;
-        this.setData({batchSaved: nodes.filter(n => state.completed.has(batchKey(n))).length});
+        if (!sameSession()) throw new Error("AUTHENTICATION_REQUIRED");
       }
       if (epoch === this.timelineEpoch) this.setData({timelineMessage: signal.cancelled ? "已停止后续保存。可继续保存剩余照片；已交给系统的本张可能完成。" : "本次就绪的原图已保存。之后生成的照片可刷新后补存。"});
     } catch (error) {
       if (epoch !== this.timelineEpoch) return;
-      if (authorizationFailure(error)) {
+      if (!sameSession() || authorizationFailure(error)) {
         await media.clearAll(); if (epoch !== this.timelineEpoch) return;
         this.batchState = null; this.setData({delivery: null, selectedNode: null, previewPath: "", batchSaved: 0, batchTotal: 0});
       }
@@ -547,6 +557,7 @@ function authorizationFailure(error) { return /CONSENT|AUTH|PRIVACY|TIMELINE_DOW
 function timelineError(error) {
   const code = errorCode(error);
   if (code === "ALBUM_PERMISSION_REQUIRED") return "请在微信设置中允许保存到相册，然后重试。";
+  if (code === "TIMELINE_PRIVATE_CLEANUP_FAILED") return "本地照片清理未完成，请刷新后再继续。";
   if (authorizationFailure(error) || /PURPOSE/.test(code)) return "授权已失效，请重新登录或确认本次照片授权。";
   if (/DIGEST|SIZE|DIMENSIONS/.test(code)) return "图片校验未通过，请刷新后重新下载。";
   if (/VERSION_CONFLICT/.test(code)) return "任务状态已变化，请刷新；正在处理的任务不会重复提交。";

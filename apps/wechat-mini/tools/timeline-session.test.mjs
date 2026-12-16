@@ -291,6 +291,91 @@ test('library leaves the valid age saveable when another node has a mismatched o
   assert.deepEqual(f.ownedFiles(), []);
 });
 
+function addBatchAge(f) {
+  const second = { ...f.node, targetAge: 25, downloadPath: '/v1/timelines/root/nodes/25/image' };
+  f.state.nodes.push(second);
+  return second;
+}
+
+test('library batch skips an original confirmed after the user stops the batch', async t => {
+  const f = await continuityFixture(t, 'album'), second = addBatchAge(f);
+  const observed = trackLibrarySaves(f);
+  const page = await openLibrary(f);
+  const saving = page.saveAll();
+  await f.entered;
+  page.cancelBatch();
+  f.release();
+  await saving;
+  assert.deepEqual(fs.readFileSync(join(f.album, 'saved.png')), bytes);
+  assert.equal(page.data.batchSaved, 1);
+  assert.equal(observed.album, 1);
+  await page.saveAll();
+  assert.equal(page.data.batchSaved, 2);
+  assert.equal(observed.album, 2);
+  assert.deepEqual(f.downloads.map(row => row.path), [f.node.downloadPath, f.node.downloadPath, second.downloadPath]);
+});
+
+test('library batch preserves a confirmed write through private cleanup failure', async t => {
+  const f = await continuityFixture(t, 'unused'), second = addBatchAge(f);
+  const page = await openLibrary(f);
+  const unlink = f.filesystem.unlink, save = f.wx.saveImageToPhotosAlbum;
+  let firstSavePath;
+  f.wx.saveImageToPhotosAlbum = input => { firstSavePath ??= input.filePath; save(input); };
+  const observed = trackLibrarySaves(f);
+  f.filesystem.unlink = input => input.filePath === firstSavePath ? input.fail() : unlink(input);
+  await page.saveAll();
+  assert.deepEqual(fs.readFileSync(join(f.album, 'saved.png')), bytes);
+  assert.ok(fs.existsSync(firstSavePath));
+  assert.equal(page.data.batchSaved, 1);
+  assert.equal(observed.album, 1);
+  f.filesystem.unlink = unlink;
+  await page.saveAll();
+  assert.equal(page.data.batchSaved, 2);
+  assert.equal(observed.album, 2);
+  assert.deepEqual(f.downloads.map(row => row.path), [f.node.downloadPath, f.node.downloadPath, second.downloadPath]);
+  assert.deepEqual(f.ownedFiles(), []);
+});
+
+test('library batch refuses to carry a confirmed receipt across session replacement during cleanup', async t => {
+  const f = await continuityFixture(t, 'unused');
+  addBatchAge(f);
+  const page = await openLibrary(f);
+  const unlink = f.filesystem.unlink, save = f.wx.saveImageToPhotosAlbum;
+  let firstSavePath, release, markCleanup;
+  const cleanupStarted = new Promise(resolve => { markCleanup = resolve; });
+  f.wx.saveImageToPhotosAlbum = input => { firstSavePath ??= input.filePath; save(input); };
+  const observed = trackLibrarySaves(f);
+  f.filesystem.unlink = input => {
+    if (input.filePath === firstSavePath && !release) { release = () => unlink(input); markCleanup(); }
+    else unlink(input);
+  };
+  const saving = page.saveAll();
+  await cleanupStarted;
+  const installed = f.reinstall(true);
+  release();
+  await saving;
+  assert.equal(f.session.requireSession(), installed);
+  assert.equal(observed.album, 1);
+  assert.equal(page.data.batchSaved, 0);
+  assert.equal(page.data.delivery, null);
+  assert.deepEqual(f.ownedFiles(), []);
+});
+
+test('library batch retries the original if the platform rejects the album write', async t => {
+  const f = await continuityFixture(t, 'unused'), second = addBatchAge(f);
+  const page = await openLibrary(f), save = f.wx.saveImageToPhotosAlbum;
+  f.wx.saveImageToPhotosAlbum = input => input.fail({ errMsg: 'native album save failed' });
+  await page.saveAll();
+  assert.equal(page.data.batchSaved, 0);
+  assert.equal(fs.existsSync(join(f.album, 'saved.png')), false);
+  f.wx.saveImageToPhotosAlbum = save;
+  const observed = trackLibrarySaves(f);
+  await page.saveAll();
+  assert.equal(page.data.batchSaved, 2);
+  assert.equal(observed.album, 2);
+  assert.deepEqual(f.downloads.map(row => row.path), [f.node.downloadPath, f.node.downloadPath, f.node.downloadPath, second.downloadPath]);
+});
+
 for (const stage of ['entropy', 'download', 'stat', 'read', 'info', 'privacy', 'album', 'settings']) {
   test(`private media cancels the old installed session at ${stage} even when replacement claims match`, async t => {
     const f = await continuityFixture(t, stage), old = f.session.requireSession();
