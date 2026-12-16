@@ -150,13 +150,17 @@ Page({
           new Set(view.nodes.map(node => node.targetAge)).size !== view.nodes.length ||
           view.nodes.some(node => !Number.isInteger(node.targetAge) || node.targetAge < 0 || node.targetAge > 100 || !["pending","ready","failed","review","retrying","reconciliation_required"].includes(node.status) || (node.status === "ready" && (!node.asset || !/^[a-f0-9]{64}$/.test(node.asset.sha256) || !Number.isInteger(node.asset.width) || node.asset.width < 1 || !Number.isInteger(node.asset.height) || node.asset.height < 1)))) throw new Error("TIMELINE_PROJECTION_INVALID");
       const selectedNode = view.nodes.find(node => node.targetAge === this.data.selectedAge) || view.nodes[0];
-      const keepPreview = selectedNode && selectedNode.status === "ready" && selectedNode.asset && this.data.selectedNode && this.data.selectedNode.asset && selectedNode.asset.sha256 === this.data.selectedNode.asset.sha256;
+      const previewAvailable = view.mediaAvailable !== false && view.reconciliationState !== "reconciliation_required" &&
+        selectedNode.status === "ready" && selectedNode.downloadPath === `/v1/timelines/${commandId}/nodes/${selectedNode.targetAge}/image`;
+      const previous = this.data.selectedNode;
+      const keepPreview = this.data.previewPath && previewAvailable && previous?.downloadPath === selectedNode.downloadPath &&
+        previous.asset?.sha256 === selectedNode.asset.sha256;
       if (!keepPreview && this.data.previewPath) await media.remove(this.data.previewPath);
       if (epoch !== this.timelineEpoch) return;
       this.setData({ delivery: view, selectedAge: selectedNode.targetAge, selectedNode, previewPath: keepPreview ? this.data.previewPath : "" });
       const ready = view.nodes.filter(node => node.status === "ready" && node.downloadPath), batch = this.batchFor(commandId, true);
       this.setData({batchTotal: ready.length, batchSaved: ready.filter(node => batch.completed.has(batchKey(node))).length});
-      if (!keepPreview && selectedNode.status === "ready" && selectedNode.downloadPath) {
+      if (!keepPreview && previewAvailable) {
         const path = await media.download(selectedNode);
         if (epoch !== this.timelineEpoch) { await media.remove(path); return; }
         this.setData({ previewPath: path });
