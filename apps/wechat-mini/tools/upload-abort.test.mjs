@@ -3,7 +3,7 @@ import test from 'node:test';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
 import { createHash, randomFillSync } from 'node:crypto';
-import { mkdtempSync, writeFileSync, readFileSync, rmSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdtempSync, writeFileSync, readFileSync, statSync, unlinkSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { runInNewContext } from 'node:vm';
@@ -23,12 +23,21 @@ function load(relative, environment) {
 async function fixture(t) {
   const dir = mkdtempSync(join(tmpdir(), 'wechat-abort-')), path = join(dir, 'synthetic.jpg');
   writeFileSync(path, photo);
-  const calls = [], state = { read: 'ok', chunk: 'ok', cancel: 'ok', complete: 'ok', create: 'ok', resume: false };
+  const calls = [], navigations = [], copies = [];
+  const state = { read: 'ok', chunk: 'ok', cancel: 'ok', complete: 'ok', create: 'ok', resume: false, selected: path };
   const signal = { cancelled: false }, app = { globalData: {} };
   const file = { path, size: photo.length, digest: createHash('sha256').update(photo).digest('hex'), digestAlgorithm: 'sha256' };
+  let pause;
   const server = createServer(async (req, res) => {
     const parts = []; for await (const part of req) parts.push(part);
-    calls.push({ route: req.url, token: req.headers.authorization, purpose: req.headers['x-purpose'], bytes: Buffer.concat(parts) });
+    const body = Buffer.concat(parts);
+    calls.push({ route: req.url, token: req.headers.authorization, purpose: req.headers['x-purpose'], bytes: body });
+    if (pause && req.url.endsWith(pause.suffix)) {
+      const held = pause;
+      pause = undefined;
+      held.enter();
+      await held.resume;
+    }
     if (req.url.endsWith('/cancel') && state.cancel === 'network') { req.socket.destroy(); return; }
     const failure = req.url === '/v1/uploads' && state.create === 'reject' ? 'SYNTHETIC_CREATE_FAILED'
       : req.url.endsWith('/chunks') && state.chunk === 'reject' ? 'SYNTHETIC_CHUNK_FAILED'
@@ -38,7 +47,7 @@ async function fixture(t) {
     if (failure) { res.statusCode = 503; res.end(JSON.stringify({ error: { code: failure } })); return; }
     const value = req.url === '/v1/uploads'
       ? { uploadId: state.create === 'invalid' ? '../foreign' : 'owned-upload', nextOffset: state.resume ? file.size : 0, chunkBytes: 5 * 1024 * 1024 }
-      : req.url.endsWith('/chunks') ? { nextOffset: state.chunk === 'offset' ? file.size - 1 : file.size }
+      : req.url.endsWith('/chunks') ? { nextOffset: state.chunk === 'offset' ? body.length - 1 : body.length }
       : req.url.endsWith('/complete') ? { uploadId: 'owned-upload', assetId: 'synthetic-asset', state: state.complete === 'invalid' ? 'scanning' : 'available' }
       : { cancelled: true, requestId: 'synthetic-request' };
     res.end(JSON.stringify(value));
@@ -51,17 +60,29 @@ async function fixture(t) {
     getExtConfigSync: () => ({ apiBaseUrl: 'http://127.0.0.1:' + server.address().port }),
     getAccountInfoSync: () => ({ miniProgram: { envVersion: 'develop' } }),
     getRandomValues: input => queueMicrotask(() => input.success({ randomValues: randomFillSync(new Uint8Array(input.length)).buffer })), removeStorageSync() {},
+    chooseMedia: input => input.success({ tempFiles: [{ tempFilePath: state.selected }] }),
+    getImageInfo: input => input.success({ type: 'jpeg', width: 512, height: 512 }),
+    compressImage(input) {
+      const copy = join(dir, `private-${copies.length}.jpg`);
+      copyFileSync(input.src, copy);
+      copies.push(copy);
+      input.success({ tempFilePath: copy });
+    },
     getFileSystemManager() {
       if (state.read === 'filesystem') throw new Error('MEDIA_FILESYSTEM_FAILED');
-      return { readFile(input) {
-        reads++;
-        if (state.read === 'fail') { input.fail(); return; }
-        let bytes = readFileSync(input.filePath).subarray(input.position, input.position + input.length);
-        if (state.read === 'length') bytes = bytes.subarray(1);
-        if (state.read === 'cancel') { signal.cancelled = true; activePage?.cancel(); }
-        if (state.read === 'switch') session.set({ ...owner, actorId: 'replacement' });
-        input.success({ data: Uint8Array.from(bytes).buffer });
-      } };
+      return {
+        unlinkSync,
+        stat: input => input.success({ stats: statSync(input.path) }),
+        readFile(input) {
+          reads++;
+          if (state.read === 'fail') { input.fail(); return; }
+          let bytes = readFileSync(input.filePath).subarray(input.position, input.position + input.length);
+          if (state.read === 'length') bytes = bytes.subarray(1);
+          if (state.read === 'cancel') { signal.cancelled = true; activePage?.cancel(); }
+          if (state.read === 'switch') session.set({ ...owner, actorId: 'replacement' });
+          input.success({ data: Uint8Array.from(bytes).buffer });
+        },
+      };
     },
     request(input) {
       fetch(input.url, { method: input.method, headers: input.header,
@@ -80,17 +101,40 @@ async function fixture(t) {
   const api = load('services/api.js', { wx, require: () => session });
   const sha = load('services/sha256.js', {});
   const upload = load('services/upload.js', { wx, require: name => name === './api' ? api : sha });
-  return { state, signal, calls, file, upload, wx, session, get reads() { return reads; },
+  return { state, signal, calls, file, upload, wx, session, navigations, get reads() { return reads; },
     async run(progress = () => {}) { return upload.resumableUpload(file, progress, signal); },
-    page() {
+    page({ throughPicker = false } = {}) {
       let page;
-      load('pages/capture/index.js', { wx: { ...wx, navigateTo() { assert.fail('a failed upload must not navigate'); } }, Page: value => { page = value; },
+      load('pages/capture/index.js', { wx: { ...wx, navigateTo(input) {
+        assert.ok(throughPicker, 'a failed upload must not navigate');
+        navigations.push(input.url);
+      } }, Page: value => { page = value; },
         require: name => name.endsWith('/session') ? session : name.endsWith('/privacy') ? { requireAuthorization: async () => {} } : upload });
       page.setData = value => Object.assign(page.data, value); page.onShow();
-      page.data.accepted = true; page.file = file;
-      page.fileOwner = { ...session.get(), isCurrent: session.captureContinuity() };
+      page.data.accepted = true;
+      if (!throughPicker) {
+        page.file = file;
+        page.fileOwner = { ...session.get(), isCurrent: session.captureContinuity() };
+      }
       activePage = page;
       return page;
+    },
+    hold(suffix) {
+      let enter, release;
+      const ready = new Promise(resolve => { enter = resolve; });
+      const resume = new Promise(resolve => { release = resolve; });
+      pause = { suffix, enter, resume };
+      return { ready, release };
+    },
+    selectDifferentPhoto() {
+      const alternate = join(dir, 'alternate.jpg');
+      const jpegBytes = jpeg.encode({ data: Buffer.alloc(512 * 512 * 4, 63), width: 512, height: 512 }, 80).data;
+      writeFileSync(alternate, jpegBytes);
+      state.selected = alternate;
+    },
+    assertLocalCleanup() {
+      assert.deepEqual(readFileSync(path), photo);
+      assert.ok(copies.every(copy => !existsSync(copy)));
     },
   };
 }
@@ -223,4 +267,99 @@ test('strict true cancellation confirmation retains the recoverable original err
   const f = await fixture(t); overrideAbortReply(f, { cancelled: true, requestId: 'synthetic-confirmed' }); f.state.read = 'fail';
   await assert.rejects(f.run(), error => { assert.equal(error.message, 'MEDIA_READ_FAILED'); assert.notEqual(error.requiresReconciliation, true); return true; });
   assert.deepEqual(routes(f), ['/v1/uploads', '/v1/uploads/owned-upload/cancel']); assertBound(f);
+});
+
+for (const transition of ['hide', 'revoke', 'remount']) {
+  test(`capture session retains unresolved photo across ${transition}`, async t => {
+    const f = await fixture(t);
+    let page = f.page({ throughPicker: true });
+    await page.choose();
+    assert.equal(page.file.digest, f.file.digest);
+    f.state.create = 'reject';
+    await page.upload();
+    assert.equal(page.data.error, pendingMessage);
+
+    if (transition === 'hide') { page.onHide(); page.onShow(); }
+    else if (transition === 'revoke') page.consentChanged({ detail: { value: [] } });
+    else { page.onUnload(); page = f.page({ throughPicker: true }); }
+    f.assertLocalCleanup();
+    page.consentChanged({ detail: { value: ['accepted'] } });
+    f.state.create = 'ok';
+    await page.choose();
+    const reads = f.reads;
+    await page.upload();
+    assert.deepEqual(routes(f), ['/v1/uploads']);
+    assert.equal(f.reads, reads);
+    assert.equal(page.data.error, pendingMessage);
+    assert.deepEqual(f.navigations, []);
+    page.onUnload();
+    f.assertLocalCleanup();
+  });
+}
+
+for (const replace of [false, true]) {
+  test(`capture session isolates late completion across remount with replacement=${replace}`, async t => {
+    const f = await fixture(t);
+    const first = f.page({ throughPicker: true });
+    await first.choose();
+    const held = f.hold('/complete');
+    const pending = first.upload();
+    await held.ready;
+    let reopened;
+    try {
+      first.onUnload();
+      if (replace) f.session.set(f.session.get());
+      reopened = f.page({ throughPicker: true });
+      await reopened.choose();
+      if (!replace) {
+        const reads = f.reads;
+        await reopened.upload();
+        assert.equal(f.reads, reads);
+        assert.equal(reopened.data.error, pendingMessage);
+        assert.deepEqual(f.navigations, []);
+      }
+    } finally {
+      held.release();
+      await pending;
+    }
+    assert.equal(first.file, null);
+    await reopened.upload();
+    assert.equal(routes(f).filter(route => route === '/v1/uploads').length, replace ? 2 : 1);
+    assert.equal(f.navigations.length, replace ? 1 : 0);
+    if (!replace) {
+      assert.equal(reopened.data.error, pendingMessage);
+      f.selectDifferentPhoto();
+      await reopened.choose();
+      await reopened.upload();
+      assert.equal(routes(f).filter(route => route === '/v1/uploads').length, 2);
+      assert.equal(f.navigations.length, 1);
+    }
+    f.assertLocalCleanup();
+  });
+}
+
+test('capture session releases an in-flight digest after a late confirmed abort', async t => {
+  const f = await fixture(t);
+  const first = f.page({ throughPicker: true });
+  await first.choose();
+  const held = f.hold('/chunks');
+  const pending = first.upload();
+  await held.ready;
+  let reopened;
+  try {
+    first.onUnload();
+    reopened = f.page({ throughPicker: true });
+    await reopened.choose();
+    await reopened.upload();
+    assert.equal(reopened.data.error, pendingMessage);
+    assert.deepEqual(f.navigations, []);
+  } finally {
+    held.release();
+    await pending;
+  }
+  assert.deepEqual(routes(f), ['/v1/uploads', '/v1/uploads/owned-upload/chunks', '/v1/uploads/owned-upload/cancel']);
+  await reopened.upload();
+  assert.equal(routes(f).filter(route => route === '/v1/uploads').length, 2);
+  assert.equal(f.navigations.length, 1);
+  f.assertLocalCleanup();
 });

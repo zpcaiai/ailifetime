@@ -41,7 +41,6 @@ Page({
   file: null,
   fileOwner: null,
   completedUpload: null,
-  uploadReconciliationRequired: false,
   cancellation: null,
   selection: null,
   onShow() {
@@ -93,7 +92,6 @@ Page({
       if (!this.current(epoch, owner)) return;
       if (this.file && this.file.path !== sanitizedPath && !this.clearLocal()) throw new Error("MEDIA_CLEANUP_FAILED");
       this.completedUpload = null;
-      this.uploadReconciliationRequired = false;
       this.file = file;
       this.fileOwner = owner;
       this.setData({ preview: sanitizedPath, details: `${this.file.width}×${this.file.height} · ${Math.ceil(this.file.size / 1024)} KB`, error: "" });
@@ -117,30 +115,36 @@ Page({
     if (!this.data.accepted) { this.setData({error: "请先确认照片使用授权。"}); return; }
     const owner = this.fileOwner;
     if (!this.context(owner)) { this.finish(this.epoch, owner, {}); return; }
-    if (this.uploadReconciliationRequired) { this.setData({error: UPLOAD_PENDING_MESSAGE}); return; }
     if (this.completedUpload && this.completedUpload.owner !== owner) {
       this.clearLocal();
       this.setData({accepted: false, error: "登录状态已变化，请重新选择照片。"});
       return;
     }
     if (!this.cleanupReady()) return;
+    const file = this.file, pendingDigests = session.pendingPhotoUploadDigests();
+    if (!pendingDigests) { this.finish(this.epoch, owner, {}); return; }
+    if (!this.completedUpload && pendingDigests.has(file.digest)) { this.setData({error: UPLOAD_PENDING_MESSAGE}); return; }
     const epoch = ++this.epoch, cancellation = { cancelled: false };
     this.cancellation = cancellation;
     this.setData({ busy: true, progress: 0, error: "" });
+    let receivedCompletion = Boolean(this.completedUpload);
     try {
-      const result = this.completedUpload || await upload.resumableUpload(this.file, (progress) => { if (this.current(epoch, owner) && !cancellation.cancelled) this.setData({ progress }); }, cancellation);
+      pendingDigests.add(file.digest);
+      const result = this.completedUpload || await upload.resumableUpload(file, (progress) => { if (this.current(epoch, owner) && !cancellation.cancelled) this.setData({ progress }); }, cancellation);
+      receivedCompletion = true;
       if (!this.current(epoch, owner) || cancellation.cancelled) return;
       if (!result || typeof result.assetId !== "string") throw new Error("UPLOAD_COMPLETION_INVALID");
       const assetId = result.assetId;
       this.completedUpload = { assetId, owner };
-      if (!this.remove(this.file.path)) throw new Error("MEDIA_CLEANUP_FAILED");
+      if (!this.remove(file.path)) throw new Error("MEDIA_CLEANUP_FAILED");
       this.clearLocal();
       wx.navigateTo({ url: `/pages/editor/index?assetId=${encodeURIComponent(assetId)}` });
+      pendingDigests.delete(file.digest);
     } catch (error) {
+      if (!receivedCompletion && error?.requiresReconciliation !== true) pendingDigests.delete(file.digest);
       if (this.current(epoch, owner)) {
-        this.uploadReconciliationRequired = error?.requiresReconciliation === true;
-        this.setData({ error: this.uploadReconciliationRequired ? UPLOAD_PENDING_MESSAGE
-          : error?.message === "MEDIA_CLEANUP_FAILED" ? CLEANUP_MESSAGE
+        this.setData({ error: error?.message === "MEDIA_CLEANUP_FAILED" ? CLEANUP_MESSAGE
+          : pendingDigests.has(file.digest) ? UPLOAD_PENDING_MESSAGE
           : cancellation.cancelled ? "上传已取消，可以重新上传。" : "上传未完成，请重试；不会开始生成照片。" });
       }
     } finally {
@@ -164,7 +168,6 @@ Page({
     this.file = null;
     this.fileOwner = null;
     this.completedUpload = null;
-    this.uploadReconciliationRequired = false;
     this.setData({ preview: "", details: "", progress: 0 });
     const cleaned = !path || this.remove(path);
     if (!cleaned) this.setData({error: CLEANUP_MESSAGE});

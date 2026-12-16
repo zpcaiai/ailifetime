@@ -97,4 +97,9 @@ function captureContinuity() {
   return () => generation === expectedGeneration && get() === expectedSession;
 }
 
-module.exports = { set, bindServerProjection, get, requireSession, clear, captureContinuity, trackPrivateUrl, clearPrivateUrls };
+function pendingPhotoUploadDigests() {
+  if (!get()) return null;
+  return generation.pendingPhotoUploads ??= new Set();
+}
+
+module.exports = { set, bindServerProjection, get, requireSession, clear, captureContinuity, pendingPhotoUploadDigests, trackPrivateUrl, clearPrivateUrls };
