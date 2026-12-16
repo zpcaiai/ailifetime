@@ -269,6 +269,54 @@ test("Redis media asset registry is non-expiring and preserves a durable deletio
   assert.equal(redis.values.has(assetKey), true);
 });
 
+test("B05 Redis cursor rejects an out-of-range request without contacting Redis", async () => {
+  const redis = new FakeRedis();
+  const store = new RedisBrokerStore(redis as never);
+  const requested: string[] = [];
+  redis.scan = async (cursor) => {
+    requested.push(cursor);
+    return { cursor: "0", keys: [] };
+  };
+  for (const cursor of ["18446744073709551616", "99999999999999999999999999999999", "-1", "1\n"]) {
+    await assert.rejects(store.listAssets({ limit: 1, cursor }), { code: "VALIDATION_FAILED", status: 400 });
+  }
+  assert.deepEqual(requested, []);
+});
+
+test("B05 Redis cursor preserves full unsigned range and accepts zero-padded requests", async () => {
+  const redis = new FakeRedis();
+  const store = new RedisBrokerStore(redis as never);
+  const maximum = "18446744073709551615";
+  const requested: string[] = [];
+  redis.scan = async (cursor) => {
+    requested.push(cursor);
+    return { cursor: cursor === "0" ? maximum : "0", keys: [] };
+  };
+  const first = await store.listAssets({ limit: 1, cursor: "0000" });
+  assert.deepEqual(first, { assets: [], cursor: maximum });
+  assert.deepEqual(await store.listAssets({ limit: 1, cursor: first.cursor }), { assets: [] });
+  assert.deepEqual(requested, ["0", maximum]);
+});
+
+test("B05 Redis cursor rejects malformed provider cursors before reading or buffering assets", async () => {
+  const redis = new FakeRedis();
+  const prefix = "ltm:test:scan-cursor-response";
+  const store = new RedisBrokerStore(redis as never, prefix);
+  for (const id of ["first", "second"]) await store.createAvailableAsset(availableMediaAsset(`media-${id}`));
+  const keys = [...redis.values.keys()];
+  const reads: string[] = [];
+  const get = redis.get.bind(redis);
+  redis.get = async (key) => { reads.push(key); return get(key); };
+  for (const cursor of ["18446744073709551616", "00", "3\n", "-1"]) {
+    redis.scan = async () => ({ cursor, keys });
+    await assert.rejects(store.listAssets({ limit: 1 }), {
+      code: "DEPENDENCY_UNAVAILABLE", message: "Redis media asset inventory response is invalid", retryable: false,
+    });
+    assert.deepEqual(reads, []);
+    assert.deepEqual([...redis.values.keys()], keys);
+  }
+});
+
 test("B05 Redis asset inventory resumes an oversized SCAN reply within the page limit", async () => {
   const redis = new FakeRedis();
   const prefix = "ltm:test:scan-continuation";

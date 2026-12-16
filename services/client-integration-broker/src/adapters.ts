@@ -55,6 +55,13 @@ const UPLOAD_LEASE_RENEWAL_MS = 20_000;
 const ASSET_SCAN_CONTINUATION_TTL_MS = 60 * 60_000;
 const MAX_ASSET_SCAN_KEYS = 10_000;
 const MAX_ASSET_SCAN_CONTINUATION_BYTES = 2 * 1024 * 1024;
+const MAX_REDIS_SCAN_CURSOR = 18_446_744_073_709_551_615n;
+
+function normalizeRedisScanCursor(value: unknown): string | undefined {
+  if (typeof value !== "string" || !/^\d{1,32}$/.test(value)) return undefined;
+  const cursor = BigInt(value);
+  return cursor <= MAX_REDIS_SCAN_CURSOR ? cursor.toString() : undefined;
+}
 
 interface RedisAssetScanPage {
   readonly cursor: string;
@@ -285,12 +292,14 @@ export class RedisBrokerStore implements IdempotencyStore, UploadStateStore, Med
     const limit = safeInteger(input.limit, "asset inventory limit", 1, 1_000);
     const cursor = input.cursor ?? "0";
     const continuation = /^p([A-Za-z0-9_-]{22})\.([1-9]\d{0,3})$/.exec(cursor);
-    if (continuation === null && !/^\d{1,32}$/.test(cursor)) throw validation("asset inventory cursor is invalid");
+    const scanCursor = continuation === null ? normalizeRedisScanCursor(cursor) : "0";
+    if (scanCursor === undefined) throw validation("asset inventory cursor is invalid");
     const continuationId = continuation?.[1];
     const offset = Number(continuation?.[2] ?? "0");
     const keyPrefix = this.#assetKeyPrefix();
-    const result = await this.#assetScanPage(cursor, limit, continuationId);
-    if (typeof result?.cursor !== "string" || !/^\d{1,32}$/.test(result.cursor) ||
+    const result = await this.#assetScanPage(scanCursor, limit, continuationId);
+    const nextScanCursor = normalizeRedisScanCursor(result?.cursor);
+    if (nextScanCursor === undefined || nextScanCursor !== result.cursor ||
         !Array.isArray(result.keys) || result.keys.length > MAX_ASSET_SCAN_KEYS) {
       throw dependency("Redis media asset inventory response is invalid", false);
     }
