@@ -150,15 +150,16 @@ Page({
           new Set(view.nodes.map(node => node.targetAge)).size !== view.nodes.length ||
           view.nodes.some(node => !Number.isInteger(node.targetAge) || node.targetAge < 0 || node.targetAge > 100 || !["pending","ready","failed","review","retrying","reconciliation_required"].includes(node.status) || (node.status === "ready" && (!node.asset || !/^[a-f0-9]{64}$/.test(node.asset.sha256) || !Number.isInteger(node.asset.width) || node.asset.width < 1 || !Number.isInteger(node.asset.height) || node.asset.height < 1)))) throw new Error("TIMELINE_PROJECTION_INVALID");
       const selectedNode = view.nodes.find(node => node.targetAge === this.data.selectedAge) || view.nodes[0];
-      const previewAvailable = view.mediaAvailable !== false && view.reconciliationState !== "reconciliation_required" &&
-        selectedNode.status === "ready" && selectedNode.downloadPath === `/v1/timelines/${commandId}/nodes/${selectedNode.targetAge}/image`;
+      const previewAvailable = canReadOriginal(view, commandId, selectedNode);
       const previous = this.data.selectedNode;
       const keepPreview = this.data.previewPath && previewAvailable && previous?.downloadPath === selectedNode.downloadPath &&
         previous.asset?.sha256 === selectedNode.asset.sha256;
       if (!keepPreview && this.data.previewPath) await media.remove(this.data.previewPath);
       if (epoch !== this.timelineEpoch) return;
-      this.setData({ delivery: view, selectedAge: selectedNode.targetAge, selectedNode, previewPath: keepPreview ? this.data.previewPath : "" });
-      const ready = view.nodes.filter(node => node.status === "ready" && node.downloadPath), batch = this.batchFor(commandId, true);
+      this.setData({ delivery: view, selectedAge: selectedNode.targetAge,
+        selectedNode: previewAvailable ? selectedNode : { ...selectedNode, downloadPath: null },
+        previewPath: keepPreview ? this.data.previewPath : "" });
+      const ready = view.nodes.filter(node => canReadOriginal(view, commandId, node)), batch = this.batchFor(commandId, true);
       this.setData({batchTotal: ready.length, batchSaved: ready.filter(node => batch.completed.has(batchKey(node))).length});
       if (!keepPreview && previewAvailable) {
         const path = await media.download(selectedNode);
@@ -188,10 +189,11 @@ Page({
     await this.refreshTimeline();
   },
   async saveOriginal() {
-    if (this.data.timelineBusy || !this.data.selectedNode || this.data.selectedNode.status !== "ready") return;
+    const { delivery, activeCommandId, selectedNode, timelineBusy } = this.data;
+    if (timelineBusy || !canReadOriginal(delivery, activeCommandId, selectedNode)) return;
     const epoch = this.timelineEpoch;
     this.setData({ timelineBusy: true, timelineMessage: "", albumPermissionDenied: false });
-    try { await media.save(this.data.selectedNode); if (epoch === this.timelineEpoch) this.setData({ timelineMessage: "原图已保存到相册" }); }
+    try { await media.save(selectedNode); if (epoch === this.timelineEpoch) this.setData({ timelineMessage: "原图已保存到相册" }); }
     catch (error) {
       if (epoch !== this.timelineEpoch) return;
       if (authorizationFailure(error)) { await media.clearAll(); if (epoch !== this.timelineEpoch) return; this.batchState = null; this.setData({ delivery: null, selectedNode: null, previewPath: "", batchSaved: 0, batchTotal: 0 }); }
@@ -209,7 +211,8 @@ Page({
   async saveAll() {
     if (this.data.timelineBusy || !this.data.delivery || !this.data.activeCommandId) return;
     const epoch = this.timelineEpoch, commandId = this.data.activeCommandId;
-    const nodes = this.data.delivery.nodes.filter(node => node.status === "ready" && node.downloadPath);
+    const view = this.data.delivery;
+    const nodes = view.nodes.filter(node => canReadOriginal(view, commandId, node));
     if (!nodes.length) return;
     let state;
     try { state = this.batchFor(commandId); }
@@ -534,6 +537,11 @@ Page({
 });
 
 function errorCode(error) { return error && typeof error.message === "string" ? error.message : ""; }
+function canReadOriginal(view, commandId, node) {
+  return view && view.commandId === commandId && view.mediaAvailable !== false &&
+    view.reconciliationState !== "reconciliation_required" && node?.status === "ready" &&
+    node.downloadPath === `/v1/timelines/${commandId}/nodes/${node.targetAge}/image`;
+}
 function batchKey(node) { return JSON.stringify([node.targetAge,node.asset?.id || node.nodeId,node.asset?.sha256]); }
 function authorizationFailure(error) { return /CONSENT|AUTH|PRIVACY|TIMELINE_DOWNLOAD_HTTP_(401|403|409)/.test(errorCode(error)); }
 function timelineError(error) {
