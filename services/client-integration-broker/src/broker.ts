@@ -564,10 +564,9 @@ export class ClientIntegrationBroker {
       key,
       fingerprint({ tenantId: principal.tenantId, actorId: principal.actorId, mediaReference, reason }),
       async () => this.dependencies.assets.withAssetLease(mediaReference, async () => {
-        let asset = await this.#requiredTenantAsset(mediaReference, principal.tenantId);
-        asset = await this.#ensureLifecycleBinding(asset);
-        this.#assertDeletionAuthority(principal, asset);
-        return this.#orchestrateDeletion(asset, principal.actorId, reason) as unknown as JsonValue;
+        const asset = await this.#requiredTenantAsset(mediaReference, principal.tenantId);
+        const bound = await this.#ensureLifecycleBinding(asset, (candidate) => this.#assertDeletionAuthority(principal, candidate));
+        return this.#orchestrateDeletion(bound, principal.actorId, reason) as unknown as JsonValue;
       }),
       { completedTtlMs: 7 * 24 * 60 * 60_000 },
     );
@@ -1094,7 +1093,20 @@ export class ClientIntegrationBroker {
     return asset;
   }
 
-  async #ensureLifecycleBinding(asset: MediaAssetRecord): Promise<MediaAssetRecord> {
+  async #ensureLifecycleBinding(
+    asset: MediaAssetRecord,
+    authorize?: (candidate: MediaAssetRecord) => void,
+  ): Promise<MediaAssetRecord> {
+    const bound = this.#prepareLifecycleBinding(asset);
+    authorize?.(bound);
+    if (bound === asset) return asset;
+    if (!await this.dependencies.assets.compareAndSwapAsset(asset.mediaReference, asset.version, bound)) {
+      throw conflict("media asset changed while binding the lifecycle policy");
+    }
+    return bound;
+  }
+
+  #prepareLifecycleBinding(asset: MediaAssetRecord): MediaAssetRecord {
     if (asset.schemaVersion === "ltm.media-asset.v2" && asset.lifecycle !== undefined) return asset;
     const lifecycle = this.#lifecycle.bindAsset({ objectKey: asset.objectKey, createdAt: asset.createdAt, now: this.#clock() });
     const now = this.#clock().toISOString();
@@ -1110,7 +1122,7 @@ export class ClientIntegrationBroker {
       targetReceipts: [] as readonly MediaDeletionTargetReceipt[],
       attempts: [] as readonly MediaDeletionAttempt[],
     };
-    const upgraded: MediaAssetRecord = {
+    return {
       ...asset,
       schemaVersion: "ltm.media-asset.v2",
       lifecycle,
@@ -1119,10 +1131,6 @@ export class ClientIntegrationBroker {
       updatedAt: now,
       ...(upgradedDeletion === undefined ? {} : { deletion: upgradedDeletion }),
     };
-    if (!await this.dependencies.assets.compareAndSwapAsset(asset.mediaReference, asset.version, upgraded)) {
-      throw conflict("media asset changed while binding the lifecycle policy");
-    }
-    return upgraded;
   }
 
   #assertDeletionAuthority(principal: Principal, asset: MediaAssetRecord): void {

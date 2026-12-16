@@ -761,6 +761,83 @@ test("durable asset registry survives upload-state expiry and deletion removes t
   );
 });
 
+test("B05 HTTP deletion authorizes before persisting the legacy lifecycle binding", async (context) => {
+  const { broker, objects, store } = fixture();
+  const bytes = await validJpeg();
+  const fileDigest = sha256(bytes);
+  const { uploadId } = await broker.createUpload(PRINCIPAL, {
+    fileSize: bytes.byteLength, fileDigest, digestAlgorithm: "sha256", contentType: "image/jpeg",
+    clientRequestId: "legacy-delete-create", idempotencyKey: "legacy-delete-create-key",
+  });
+  await broker.appendUpload(PRINCIPAL, {
+    uploadId, bytes, start: 0, end: bytes.byteLength - 1, total: bytes.byteLength,
+    idempotencyKey: "legacy-delete-part-key",
+  });
+  const { mediaReference } = await broker.completeUpload(PRINCIPAL, {
+    uploadId, fileDigest, digestAlgorithm: "sha256", idempotencyKey: "legacy-delete-complete-key",
+  });
+  const original = await store.getAsset(mediaReference);
+  assert.ok(original);
+  const legacy = { ...original, schemaVersion: "ltm.media-asset.v1" as const };
+  delete legacy.lifecycle;
+  validateMediaAssetRecord(legacy);
+  store.assets.set(mediaReference, legacy);
+  const originalState = structuredClone(legacy);
+
+  const token = "broker-workload-token-legacy-deletion-12345";
+  const server = createBrokerHttpServer({ broker, workloadAuthenticator: new DigestBearerAuthenticator([sha256(token)]) });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  context.after(async () => {
+    server.closeAllConnections();
+    await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
+  });
+  const address = server.address();
+  assert.ok(address && typeof address !== "string");
+  const deletion = (principal: Principal, key: string) => fetch(
+    `http://127.0.0.1:${address.port}/v1/media/assets/${mediaReference}/delete`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${token}`, "content-type": "application/json",
+        "idempotency-key": key, "x-request-id": `request-${key}`,
+      },
+      body: JSON.stringify({ principal, reason: "legacy asset erasure" }),
+    },
+  );
+  const owner: Principal = { ...PRINCIPAL, purpose: "data_deletion" };
+  for (const [principal, key] of [
+    [{ ...owner, actorId: "another-owner" }, "legacy-other-owner"],
+    [PRINCIPAL, "legacy-owner-upload-purpose"],
+  ] as const) {
+    const rejected = await deletion(principal, key);
+    assert.equal(rejected.status, 404);
+    await rejected.json();
+    assert.deepEqual(await store.getAsset(mediaReference), originalState);
+    assert.equal(objects.deleteVerifiedCalls, 0);
+    assert.equal(objects.objects.has(legacy.objectKey), true);
+  }
+
+  const compareAndSwap = store.compareAndSwapAsset.bind(store);
+  store.compareAndSwapAsset = async () => false;
+  const concurrent = await deletion(owner, "legacy-owner-deletion");
+  assert.equal(concurrent.status, 409);
+  await concurrent.json();
+  assert.deepEqual(await store.getAsset(mediaReference), originalState);
+  assert.equal(objects.deleteVerifiedCalls, 0);
+  store.compareAndSwapAsset = compareAndSwap;
+
+  const accepted = await deletion(owner, "legacy-owner-deletion");
+  assert.equal(accepted.status, 200);
+  const receipt = await accepted.json() as { state: string; targetReceipts: unknown[] };
+  assert.equal(receipt.state, "deleted");
+  assert.equal(receipt.targetReceipts.length, 2);
+  assert.equal(objects.deleteVerifiedCalls, 2);
+  assert.equal(objects.objects.has(legacy.objectKey), false);
+  const tombstone = await store.getAsset(mediaReference);
+  assert.equal(tombstone?.schemaVersion, "ltm.media-asset.v2");
+  assert.equal(tombstone?.state, "deleted");
+});
+
 test("media deletion resumes from its durable pending record after an S3 response is lost", async () => {
   const { broker, store, objects } = fixture();
   const bytes = await validJpeg();
