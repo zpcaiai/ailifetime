@@ -69,14 +69,12 @@ let historyCursors = new Set<string>();
 let purchaseId: string | null = null;
 let purchaseQuote: PhotoQuote | undefined;
 let purchaseRequest: PhotoRequest | null = null;
-let uploadScope: { isCurrent: () => boolean; pendingDigests: Set<string> } | undefined;
 let pageVersion = 0;
 let consentVersion = 0;
 let disposed = false;
 
 function clearMedia() {
   pageVersion++;
-  if (uploadScope && !uploadScope.isCurrent()) uploadScope = undefined;
   accepted.value = false;
   asset.value = null;
   quoteInput.value = null;
@@ -109,7 +107,6 @@ watch(() => props.active, (active) => {
 onMounted(reconcileLocalPhotos);
 onBeforeUnmount(() => {
   disposed = true;
-  uploadScope = undefined;
   purchaseId = null;
   purchaseQuote = undefined;
   purchaseRequest = null;
@@ -136,14 +133,20 @@ function acceptConsent(event: { detail: { value: string[] } }) {
   message.value = '已停止本次照片操作。已提交的请求可从历史订单查询；撤回服务端授权请前往隐私中心。';
 }
 
-async function connectedRequest(isCurrent: () => boolean): Promise<{ request: PhotoRequest; actorId: string }> {
+async function connectedRequest(
+  isCurrent: () => boolean,
+  capturePendingDigests?: Parameters<typeof photoRequestForCurrentSession>[0],
+): Promise<{ request: PhotoRequest; actorId: string }> {
   const check = () => { if (!isCurrent()) throw new Error('PHOTO_OPERATION_CANCELLED'); };
-  check();
-  try {
-    const request = photoRequestForCurrentSession();
+  const connect = async () => {
+    const request = photoRequestForCurrentSession(capturePendingDigests);
     const actorId = await verifiedPhotoActor(request);
     check();
     return { request, actorId };
+  };
+  check();
+  try {
+    return await connect();
   } catch (error) {
     check();
     if (!(error instanceof Error) ||
@@ -154,10 +157,7 @@ async function connectedRequest(isCurrent: () => boolean): Promise<{ request: Ph
     checkLogin();
     if (session?.platform !== 'mp-xhs') throw new Error('MINI_PROGRAM_LOGIN_REQUIRED');
     setAccessToken(session.access_token);
-    const request = photoRequestForCurrentSession();
-    const actorId = await verifiedPhotoActor(request);
-    check();
-    return { request, actorId };
+    return connect();
   }
 }
 
@@ -193,14 +193,12 @@ async function run(operation: (isCurrent: () => boolean) => Promise<void>, failu
 async function uploadPhoto() {
   if (!accepted.value || asset.value) return;
   await run(async (isCurrent) => {
-    const connection = await connectedRequest(isCurrent);
+    let pendingDigestsForSession: (() => Set<string>) | undefined;
+    const connection = await connectedRequest(isCurrent, getPendingDigests => {
+      pendingDigestsForSession = getPendingDigests;
+    });
     const uploaded = await chooseAndUploadXhsPhoto(
-      connection.request, createIdempotencyKey('xhs-upload'), isCurrent, () => {
-        if (!uploadScope?.isCurrent()) {
-          uploadScope = { isCurrent: captureSessionContinuity(), pendingDigests: new Set() };
-        }
-        return uploadScope.pendingDigests;
-      },
+      connection.request, createIdempotencyKey('xhs-upload'), isCurrent, pendingDigestsForSession,
     );
     if (isCurrent()) asset.value = { ...connection, ...uploaded };
   }, '暂时无法上传。请确认登录，并选择 4 MiB 以内、至少 512×512 的本人 JPEG 照片。');
