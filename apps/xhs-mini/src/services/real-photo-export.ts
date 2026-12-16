@@ -23,6 +23,7 @@ interface ExportPlatform {
 declare const xhs: Partial<ExportPlatform> | undefined;
 const OWNER = 'ltm.private-photo-export.v1\n';
 let exporting = false;
+const unacknowledgedAlbumWrites = new WeakMap<PhotoRequest, Set<string>>();
 
 function platform() {
   if (typeof xhs === 'undefined' || !xhs?.saveImageToPhotosAlbum || !xhs.getFileSystemManager ||
@@ -128,6 +129,10 @@ async function save(request: PhotoRequest, quote: Pick<PhotoPurchase, 'purchaseI
   live(isCurrent);
   const image = current.result;
   if (!image) throw new Error('PHOTO_RESULT_NOT_READY');
+  const receiptKey = JSON.stringify([current.purchaseId, image.downloadPath, image.sha256, image.byteLength, image.mimeType]);
+  const confirmedWrites = unacknowledgedAlbumWrites.get(request) ?? new Set<string>();
+  if (confirmedWrites.delete(receiptKey)) return;
+
   const bytes = await request(image.downloadPath, { method: 'GET', responseType: 'arraybuffer' });
   live(isCurrent);
   let byteLength: number;
@@ -156,6 +161,9 @@ async function save(request: PhotoRequest, quote: Pick<PhotoPurchase, 'purchaseI
         fresh.result.byteLength !== image.byteLength || fresh.result.mimeType !== image.mimeType) throw new Error('PHOTO_RESULT_CHANGED');
     requireOwnership(fs, directory);
     await call(native.save, { filePath }, 'PHOTO_ALBUM_SAVE_FAILED');
+    // Keep the native acknowledgement while cleanup or the visible result is pending.
+    confirmedWrites.add(receiptKey);
+    unacknowledgedAlbumWrites.set(request, confirmedWrites);
     live(isCurrent);
   } finally {
     try {
@@ -163,4 +171,5 @@ async function save(request: PhotoRequest, quote: Pick<PhotoPurchase, 'purchaseI
       clean(fs, directory);
     } catch (cause) { throw new Error('PHOTO_EXPORT_CLEANUP_FAILED', { cause }); }
   }
+  confirmedWrites.delete(receiptKey);
 }

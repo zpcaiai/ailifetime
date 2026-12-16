@@ -19,6 +19,7 @@ const OWNER = 'ltm.private-photo-export.v1\n';
 async function fixture(t, extension = 'jpg') {
   const root = fs.mkdtempSync(join(tmpdir(), 'xhs-export-cleanup-')), bytes = Buffer.from([255,216,255,224,1,2,255,217]);
   const rows = [], attempts = [], saved = [], state = { target: '', mode: 'ok' };
+  let exportedBytes = bytes;
   const foreign = join(root, 'ltm-export-foreign'); fs.mkdirSync(foreign); fs.writeFileSync(join(foreign, '.owner'), 'foreign-owner'); fs.writeFileSync(join(foreign, 'result.jpg'), 'foreign-photo');
   const original = join(root, 'original.jpg'); fs.writeFileSync(original, bytes);
   const purchaseId = 'photo-' + '2'.repeat(64), commandId = purchaseId + ':age', downloadPath = `/v1/timelines/${encodeURIComponent(commandId)}/nodes/62/image`;
@@ -29,7 +30,7 @@ async function fixture(t, extension = 'jpg') {
         mimeType: extension === 'jpg' ? 'image/jpeg' : 'image/png', width: 600, height: 600 } }] } };
   const server = createServer((req, res) => {
     rows.push(req.url); assert.equal(req.method, 'GET');
-    if (req.url === downloadPath) { res.end(bytes); return; }
+    if (req.url === downloadPath) { res.end(exportedBytes); return; }
     assert.equal(req.url, '/v1/photo-purchases/' + purchaseId); res.setHeader('content-type', 'application/json'); res.end(JSON.stringify(order));
   });
   server.listen(0, '127.0.0.1'); await once(server, 'listening');
@@ -49,11 +50,21 @@ async function fixture(t, extension = 'jpg') {
   runInNewContext(exporterCode, { exports: exporter, Error, ArrayBuffer, Uint8Array, setTimeout, clearTimeout,
     require(name) { assert.equal(name, './real-photo-generation'); return generation; },
     xhs: { env: { USER_DATA_PATH: root }, getFileSystemManager: () => filesystem,
-      saveImageToPhotosAlbum(i) { assert.deepEqual(fs.readFileSync(i.filePath), bytes); saved.push(i.filePath); i.success({}); } } });
+      saveImageToPhotosAlbum(i) {
+        assert.deepEqual(fs.readFileSync(i.filePath), exportedBytes);
+        saved.push(i.filePath);
+        state.beforeAlbumAcknowledged?.();
+        i.success({});
+      } } });
   const request = async (path, options) => { const r = await fetch('http://127.0.0.1:' + server.address().port + path); return options.responseType === 'arraybuffer' ? r.arrayBuffer() : r.json(); };
   function owned(key = 'owned') { const path = join(root, 'ltm-export-' + key); fs.mkdirSync(path); fs.writeFileSync(join(path, '.owner'), OWNER); fs.writeFileSync(join(path, 'result.' + extension), bytes); return path; }
   function untouched() { assert.equal(fs.readFileSync(join(foreign, '.owner'), 'utf8'), 'foreign-owner'); assert.equal(fs.readFileSync(join(foreign, 'result.jpg'), 'utf8'), 'foreign-photo'); assert.deepEqual(fs.readFileSync(original), bytes); }
-  return { root, state, exporter, rows, attempts, saved, owned, untouched, request, quote: { purchaseId, amountMinor: 590 }, extension };
+  function replaceResult() {
+    exportedBytes = Buffer.from(bytes);
+    exportedBytes[4] ^= 1;
+    order.data.items[0].asset.sha256 = createHash('sha256').update(exportedBytes).digest('hex');
+  }
+  return { root, state, exporter, rows, attempts, saved, owned, untouched, request, replaceResult, quote: { purchaseId, amountMinor: 590 }, extension };
 }
 for (const extension of ['jpg', 'png']) for (const mode of ['false', 'noop', 'throw']) {
   test(`XHS ${extension} ${mode} unlink retains marker and blocks new export until physical recovery`, async t => {
@@ -138,6 +149,65 @@ for (const response of ['wrong length', 'shadowed length', 'lookalike', 'wrong d
     f.untouched();
   });
 }
+
+test('XHS recovers a confirmed album write after cleaning its private copy', async t => {
+  const f = await fixture(t);
+  f.state.target = 'image';
+  f.state.mode = 'throw';
+  await assert.rejects(f.exporter.saveXhsPhotoResult(f.request, f.quote, 'initial', () => true),
+    { message: 'PHOTO_EXPORT_CLEANUP_FAILED' });
+  assert.equal(f.saved.length, 1);
+  f.state.mode = 'ok';
+  const requests = f.rows.length;
+  await f.exporter.saveXhsPhotoResult(f.request, f.quote, 'retry', () => true);
+  assert.deepEqual(f.rows.slice(requests), ['/v1/photo-purchases/' + f.quote.purchaseId]);
+  assert.equal(f.saved.length, 1);
+  assert.equal(fs.existsSync(join(f.root, 'ltm-export-initial')), false);
+  await f.exporter.saveXhsPhotoResult(f.request, f.quote, 'explicit-save', () => true);
+  assert.equal(f.saved.length, 2);
+  f.untouched();
+});
+
+test('XHS recovers an album acknowledgement received after the page stopped', async t => {
+  const f = await fixture(t);
+  let current = true;
+  f.state.beforeAlbumAcknowledged = () => { current = false; };
+  await assert.rejects(f.exporter.saveXhsPhotoResult(f.request, f.quote, 'interrupted', () => current),
+    { message: 'PHOTO_EXPORT_CANCELLED' });
+  assert.equal(f.saved.length, 1);
+  assert.equal(fs.existsSync(join(f.root, 'ltm-export-interrupted')), false);
+  await f.exporter.saveXhsPhotoResult(f.request, f.quote, 'retry', () => true);
+  assert.equal(f.saved.length, 1);
+  f.untouched();
+});
+
+test('XHS never consumes a pending album acknowledgement under another authenticated request', async t => {
+  const f = await fixture(t);
+  f.state.target = 'image';
+  f.state.mode = 'throw';
+  await assert.rejects(f.exporter.saveXhsPhotoResult(f.request, f.quote, 'initial', () => true),
+    { message: 'PHOTO_EXPORT_CLEANUP_FAILED' });
+  f.state.mode = 'ok';
+  const anotherRequest = (path, options) => f.request(path, options);
+  await f.exporter.saveXhsPhotoResult(anotherRequest, f.quote, 'another-request', () => true);
+  assert.equal(f.saved.length, 2);
+  await f.exporter.saveXhsPhotoResult(f.request, f.quote, 'retry', () => true);
+  assert.equal(f.saved.length, 2);
+  f.untouched();
+});
+
+test('XHS can save a replacement result with the same purchase id', async t => {
+  const f = await fixture(t);
+  f.state.target = 'image';
+  f.state.mode = 'throw';
+  await assert.rejects(f.exporter.saveXhsPhotoResult(f.request, f.quote, 'initial', () => true),
+    { message: 'PHOTO_EXPORT_CLEANUP_FAILED' });
+  f.state.mode = 'ok';
+  f.replaceResult();
+  await f.exporter.saveXhsPhotoResult(f.request, f.quote, 'replacement', () => true);
+  assert.equal(f.saved.length, 2);
+  f.untouched();
+});
 
 test('XHS unknown owned contents block cleanup without deleting any file', async t => {
   const f = await fixture(t), path = f.owned(); fs.writeFileSync(join(path, 'unrelated.txt'), 'preserve');
