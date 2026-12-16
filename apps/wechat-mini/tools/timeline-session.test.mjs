@@ -234,6 +234,63 @@ test('library drops the cached preview while delivery awaits reconciliation', as
   assert.equal(f.downloads.length, 1);
 });
 
+function trackLibrarySaves(f) {
+  const observed = { privacy: 0, album: 0 };
+  const { requirePrivacyAuthorize, saveImageToPhotosAlbum } = f.wx;
+  f.wx.requirePrivacyAuthorize = input => { observed.privacy++; requirePrivacyAuthorize(input); };
+  f.wx.saveImageToPhotosAlbum = input => { observed.album++; saveImageToPhotosAlbum(input); };
+  return observed;
+}
+
+for (const blockage of [{ mediaAvailable: false }, { reconciliationState: 'reconciliation_required' }]) {
+  test(`library blocks original saves for ${Object.keys(blockage)[0]} and resumes after refresh`, async t => {
+    const f = await continuityFixture(t, 'unused');
+    const second = { ...f.node, targetAge: 25, downloadPath: '/v1/timelines/root/nodes/25/image' };
+    f.state.nodes.push(second);
+    Object.assign(f.state, blockage);
+    const observed = trackLibrarySaves(f);
+    const page = await openLibrary(f);
+    await page.saveOriginal();
+    await page.saveAll();
+    assert.deepEqual(observed, { privacy: 0, album: 0 });
+    assert.equal(f.downloads.length, 0);
+    assert.equal(f.calls.length, 1);
+    assert.equal(page.data.selectedNode.downloadPath, null);
+    assert.equal(page.data.batchTotal, 0);
+    assert.deepEqual(f.ownedFiles(), []);
+
+    Object.assign(f.state, { mediaAvailable: true, reconciliationState: 'clear' });
+    await page.refreshTimeline();
+    assert.equal(page.data.selectedNode.downloadPath, f.node.downloadPath);
+    assert.equal(page.data.batchTotal, 2);
+    await page.saveAll();
+    assert.deepEqual(observed, { privacy: 2, album: 2 });
+    assert.equal(page.data.batchSaved, 2);
+    assert.deepEqual(f.downloads.map(row => row.path), [f.node.downloadPath, f.node.downloadPath, second.downloadPath]);
+    assert.deepEqual(fs.readFileSync(join(f.album, 'saved.png')), bytes);
+    assert.deepEqual(f.ownedFiles(), [page.data.previewPath.split('/').at(-1)]);
+  });
+}
+
+test('library leaves the valid age saveable when another node has a mismatched original path', async t => {
+  const f = await continuityFixture(t, 'unused');
+  const otherAge = { ...f.node, targetAge: 25, downloadPath: '/v1/timelines/root/nodes/25/image' };
+  f.state.nodes = [{ ...f.node, downloadPath: otherAge.downloadPath }, otherAge];
+  const observed = trackLibrarySaves(f);
+  const page = await openLibrary(f);
+  await page.saveOriginal();
+  assert.deepEqual(observed, { privacy: 0, album: 0 });
+  assert.equal(f.downloads.length, 0);
+  assert.equal(page.data.selectedNode.downloadPath, null);
+  assert.equal(page.data.batchTotal, 1);
+  await page.saveAll();
+  assert.deepEqual(observed, { privacy: 1, album: 1 });
+  assert.deepEqual(f.downloads.map(row => row.path), [otherAge.downloadPath]);
+  assert.equal(page.data.batchSaved, 1);
+  assert.deepEqual(fs.readFileSync(join(f.album, 'saved.png')), bytes);
+  assert.deepEqual(f.ownedFiles(), []);
+});
+
 for (const stage of ['entropy', 'download', 'stat', 'read', 'info', 'privacy', 'album', 'settings']) {
   test(`private media cancels the old installed session at ${stage} even when replacement claims match`, async t => {
     const f = await continuityFixture(t, stage), old = f.session.requireSession();
