@@ -465,10 +465,11 @@ test("editor overrides a product-operation session with age transformation and r
 test("generation job polling uses the same age-transformation purpose as the created command", async () => {
   let page;
   const calls = [];
+  const installedSession = { actorId: "synthetic-job-owner", tenantId: "synthetic-tenant", accessToken: "synthetic-token" };
   runInNewContext(readFileSync(new URL("../miniprogram/pages/job/index.js", import.meta.url), "utf8"), {
     Page: (definition) => { page = definition; },
     require: () => ({
-      requireSession: () => ({ actorId: "synthetic-job-owner", tenantId: "synthetic-tenant", accessToken: "synthetic-token" }),
+      requireSession: () => installedSession,
       requestForPurpose: async (path, purpose, options) => {
         calls.push({ path, purpose, options });
         return { data: { commandState: "succeeded", state: "pending", reconciliationState: "clear" } };
@@ -709,9 +710,10 @@ function loadJobPage(request) {
   let page;
   let timerId = 0;
   const timers = new Map();
+  const installedSession = { actorId: "synthetic-job-owner", tenantId: "synthetic-tenant", accessToken: "synthetic-token" };
   runInNewContext(readFileSync(new URL("../miniprogram/pages/job/index.js", import.meta.url), "utf8"), {
     Page: (definition) => { page = definition; },
-    require: () => ({ requestForPurpose: request, requireSession: () => ({ actorId: "synthetic-job-owner", tenantId: "synthetic-tenant", accessToken: "synthetic-token" }) }),
+    require: () => ({ requestForPurpose: request, requireSession: () => installedSession }),
     wx: { switchTab() {} },
     setTimeout: (callback) => { timers.set(++timerId, callback); return timerId; },
     clearTimeout: (id) => timers.delete(id),

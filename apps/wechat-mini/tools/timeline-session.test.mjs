@@ -376,6 +376,88 @@ test('library batch retries the original if the platform rejects the album write
   assert.deepEqual(f.downloads.map(row => row.path), [f.node.downloadPath, f.node.downloadPath, f.node.downloadPath, second.downloadPath]);
 });
 
+function jobFor(f) {
+  const page = f.page('job');
+  page.setData({ commandId: 'root' });
+  return page;
+}
+
+for (const interruption of ['stopping', 'hiding', 'cleanup failure']) {
+  test(`job batch resumes without duplicating the first confirmed photo after ${interruption}`, async t => {
+    const failCleanup = interruption === 'cleanup failure';
+    const f = await continuityFixture(t, failCleanup ? 'unused' : 'album');
+    const second = addBatchAge(f);
+    const page = jobFor(f);
+    const unlink = f.filesystem.unlink, save = f.wx.saveImageToPhotosAlbum;
+    let firstSavePath;
+    f.wx.saveImageToPhotosAlbum = input => { firstSavePath ??= input.filePath; save(input); };
+    const observed = trackLibrarySaves(f);
+    if (failCleanup) f.filesystem.unlink = input => input.filePath === firstSavePath ? input.fail() : unlink(input);
+
+    const saving = page.saveAll();
+    if (!failCleanup) {
+      await f.entered;
+      if (interruption === 'hiding') { page.onHide(); page.onShow(); }
+      else page.cancelSave();
+      f.release();
+    }
+    await saving;
+    assert.equal(observed.album, 1);
+    assert.equal(page.data.savedCount, interruption === 'hiding' ? 0 : 1);
+    assert.deepEqual(fs.readFileSync(join(f.album, 'saved.png')), bytes);
+    assert.equal(fs.existsSync(firstSavePath), failCleanup);
+    f.filesystem.unlink = unlink;
+    await page.saveAll();
+    assert.equal(page.data.savedCount, 2);
+    assert.equal(observed.album, 2);
+    assert.deepEqual(f.downloads.map(row => row.path), [f.node.downloadPath, second.downloadPath]);
+    assert.deepEqual(f.ownedFiles(), []);
+  });
+}
+
+test('job batch clears the old receipt when an identical session is reinstalled during cleanup', async t => {
+  const f = await continuityFixture(t, 'unused');
+  addBatchAge(f);
+  const page = jobFor(f);
+  const unlink = f.filesystem.unlink;
+  let release, markCleanup;
+  const cleanup = new Promise(resolve => { markCleanup = resolve; });
+  f.filesystem.unlink = input => {
+    if (release) unlink(input);
+    else { release = () => unlink(input); markCleanup(); }
+  };
+  const observed = trackLibrarySaves(f);
+  const saving = page.saveAll();
+  await cleanup;
+  const oldSession = f.session.requireSession(), installed = f.reinstall(true);
+  assert.notEqual(oldSession, installed);
+  assert.deepEqual(oldSession, installed);
+  release();
+  await saving;
+  assert.equal(f.session.requireSession(), installed);
+  assert.equal(observed.album, 1);
+  assert.equal(page.data.savedCount, 0);
+  assert.equal(page.data.commandId, '');
+  assert.equal(page.savedState, null);
+  assert.deepEqual(f.ownedFiles(), []);
+});
+
+test('job batch retries an original without a native album confirmation', async t => {
+  const f = await continuityFixture(t, 'unused'), second = addBatchAge(f);
+  const page = jobFor(f);
+  const save = f.wx.saveImageToPhotosAlbum;
+  f.wx.saveImageToPhotosAlbum = input => input.fail({ errMsg: 'native album save failed' });
+  await page.saveAll();
+  assert.equal(page.data.savedCount, 0);
+  assert.equal(fs.existsSync(join(f.album, 'saved.png')), false);
+  f.wx.saveImageToPhotosAlbum = save;
+  const observed = trackLibrarySaves(f);
+  await page.saveAll();
+  assert.equal(page.data.savedCount, 2);
+  assert.equal(observed.album, 2);
+  assert.deepEqual(f.downloads.map(row => row.path), [f.node.downloadPath, f.node.downloadPath, second.downloadPath]);
+});
+
 for (const stage of ['entropy', 'download', 'stat', 'read', 'info', 'privacy', 'album', 'settings']) {
   test(`private media cancels the old installed session at ${stage} even when replacement claims match`, async t => {
     const f = await continuityFixture(t, stage), old = f.session.requireSession();

@@ -15,12 +15,12 @@ Page({
   owner: null,
   bindOwner() {
     let owner;
-    try { owner = albumOwner(require("../../services/session")); } catch { this.invalidateOwner(); return null; }
+    try { owner = require("../../services/session").requireSession(); } catch { this.invalidateOwner(); return null; }
     if (this.owner && this.owner !== owner) { this.invalidateOwner(); return null; }
     this.owner = owner; return owner;
   },
   ownerCurrent(owner) {
-    try { return this.owner === owner && albumOwner(require("../../services/session")) === owner; } catch { return false; }
+    try { return this.owner === owner && require("../../services/session").requireSession() === owner; } catch { return false; }
   },
   current(owner, epoch) {
     if (!this.active || this.epoch !== epoch) return false;
@@ -79,7 +79,7 @@ Page({
   async saveAll() {
     if (!this.active || !this.data.commandId || this.saveRun || this.refreshRun) return;
     const owner = this.bindOwner(); if (!owner) return;
-    const session = require("../../services/session"), media = require("../../services/timeline-media");
+    const media = require("../../services/timeline-media");
     const commandId = this.data.commandId, epoch = ++this.epoch;
     const signal = { cancelled: false }; this.saveRun = signal;
     const current = () => this.saveRun === signal && this.current(owner, epoch);
@@ -98,12 +98,19 @@ Page({
       if (!nodes.length) { this.setData({ saveMessage: "照片尚未就绪，请稍后刷新再保存。" }); return; }
       for (const node of nodes) {
         if (!current() || signal.cancelled) break;
-        if (albumOwner(session) !== owner) throw new Error("AUTHENTICATION_REQUIRED");
         const key = albumKey(node); if (completed.has(key)) continue;
-        await media.save(node, signal);
-        if (this.ownerCurrent(owner) && this.savedState?.completed === completed) completed.add(key);
+        let albumSaved = false;
+        try {
+          await media.save(node, signal, () => { albumSaved = true; });
+          albumSaved = true;
+        } finally {
+          if (albumSaved && this.ownerCurrent(owner) && this.savedState?.completed === completed) {
+            completed.add(key);
+            if (current()) this.setData({ savedCount: count() });
+          }
+        }
         if (!current()) return;
-        this.setData({ savedCount: count(), saveMessage: `已保存 ${count()} / ${nodes.length} 张到手机相册` });
+        this.setData({ saveMessage: `已保存 ${count()} / ${nodes.length} 张到手机相册` });
       }
       if (current()) this.setData({ saveMessage: signal.cancelled ? `已停止后续保存，已保存 ${count()} / ${nodes.length} 张；可继续保存剩余照片。` : `已保存 ${count()} / ${nodes.length} 张到手机相册。尚未生成的照片可稍后补存。` });
     } catch (error) {
@@ -139,10 +146,6 @@ Page({
   library() { wx.switchTab({ url: "/pages/library/index" }); },
 });
 
-function albumOwner(session) {
-  const actor = session.requireSession();
-  return JSON.stringify([actor.tenantId, actor.actorId, actor.accessToken]);
-}
 function albumKey(node) { return JSON.stringify([node.targetAge, node.asset.sha256]); }
 function albumNodes(view, commandId) {
   if (!view || view.commandId !== commandId || view.reconciliationState === "reconciliation_required" ||
