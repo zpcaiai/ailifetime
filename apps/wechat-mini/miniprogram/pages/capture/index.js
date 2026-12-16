@@ -3,6 +3,7 @@ const upload = require("../../services/upload");
 const privacy = require("../../services/privacy");
 const CLEANUP_MESSAGE = "临时照片尚未清理完成，请重试；完成清理前不能继续选择或上传。";
 const UPLOAD_PENDING_MESSAGE = "上传状态尚未确认，请先核对作品或联系客服，暂勿重复上传。";
+const EDITOR_RETRY_MESSAGE = "照片已上传。未能打开编辑页，请重试打开。";
 const PRIVACY_RESELECT_MESSAGE = "隐私授权已确认，请确认照片使用授权后再次选择照片。";
 // These references cover this script runtime only, not crash recovery.
 const ownedCopies = new Set();
@@ -36,17 +37,20 @@ const MEDIA_MESSAGES = Object.freeze({
 });
 
 Page({
-  data: { accepted: false, preview: "", details: "", busy: false, choosing: false, progress: 0, error: "" },
+  data: { accepted: false, preview: "", details: "", busy: false, choosing: false, progress: 0, error: "",
+    openingEditor: false, editorReady: false },
   epoch: 0, active: false,
   file: null,
   fileOwner: null,
   completedUpload: null,
+  editorReceipt: null,
   cancellation: null,
   selection: null,
   onShow() {
     this.active = true;
     if (this.data.error === PRIVACY_RESELECT_MESSAGE) this.setData({error: ""});
-    if (this.file && !this.context(this.fileOwner)) this.finish(this.epoch, this.fileOwner, {});
+    const owner = this.fileOwner || this.editorReceipt?.owner;
+    if (owner && !this.context(owner)) this.finish(this.epoch, owner, {});
     if (!session.get()) wx.navigateTo({ url: "/pages/auth/index" });
     this.showPrivacyResult();
   },
@@ -64,7 +68,7 @@ Page({
     this.setData({error: PRIVACY_RESELECT_MESSAGE});
   },
   async choose() {
-    if (this.data.busy || this.data.choosing || !this.active) return;
+    if (this.data.busy || this.data.choosing || this.data.openingEditor || !this.active) return;
     if (!this.data.accepted) { this.setData({error: "请先确认照片使用授权。"}); return; }
     const current = session.get();
     if (!current) { this.clearLocal(); this.setData({accepted: false, error: "请先登录后再选择照片。"}); return; }
@@ -92,9 +96,10 @@ Page({
       if (!this.current(epoch, owner)) return;
       if (this.file && this.file.path !== sanitizedPath && !this.clearLocal()) throw new Error("MEDIA_CLEANUP_FAILED");
       this.completedUpload = null;
+      this.editorReceipt = null;
       this.file = file;
       this.fileOwner = owner;
-      this.setData({ preview: sanitizedPath, details: `${this.file.width}×${this.file.height} · ${Math.ceil(this.file.size / 1024)} KB`, error: "" });
+      this.setData({ preview: sanitizedPath, details: `${this.file.width}×${this.file.height} · ${Math.ceil(this.file.size / 1024)} KB`, error: "", editorReady: false });
     } catch (error) {
       if (this.current(epoch, owner)) {
         const code = error && typeof error.message === "string" ? error.message : "";
@@ -138,8 +143,8 @@ Page({
       this.completedUpload = { assetId, owner };
       if (!this.remove(file.path)) throw new Error("MEDIA_CLEANUP_FAILED");
       this.clearLocal();
-      wx.navigateTo({ url: `/pages/editor/index?assetId=${encodeURIComponent(assetId)}` });
-      pendingDigests.delete(file.digest);
+      this.editorReceipt = { assetId, owner, digest: file.digest, pendingDigests };
+      this.openEditor();
     } catch (error) {
       if (!receivedCompletion && error?.requiresReconciliation !== true) pendingDigests.delete(file.digest);
       if (this.current(epoch, owner)) {
@@ -150,6 +155,33 @@ Page({
     } finally {
       if (this.cancellation === cancellation) this.cancellation = null;
       this.finish(epoch, owner, {busy: false});
+    }
+  },
+  openEditor() {
+    const receipt = this.editorReceipt;
+    if (!receipt || this.data.openingEditor || this.data.choosing) return;
+    const epoch = this.epoch;
+    if (!this.current(epoch, receipt.owner)) { this.finish(epoch, receipt.owner, {}); return; }
+    this.setData({ openingEditor: true, editorReady: false, error: "" });
+    let settled = false;
+    const settle = (opened) => {
+      if (settled) return;
+      settled = true;
+      // A successful native transition can hide this page before acknowledging the route.
+      if (opened) receipt.pendingDigests.delete(receipt.digest);
+      if (this.editorReceipt !== receipt) return;
+      if (!this.current(epoch, receipt.owner)) { this.finish(epoch, receipt.owner, {}); return; }
+      if (opened) this.editorReceipt = null;
+      this.setData({ openingEditor: false, editorReady: !opened, error: opened ? "" : EDITOR_RETRY_MESSAGE });
+    };
+    try {
+      wx.navigateTo({
+        url: `/pages/editor/index?assetId=${encodeURIComponent(receipt.assetId)}`,
+        success: () => settle(true),
+        fail: () => settle(false),
+      });
+    } catch {
+      settle(false);
     }
   },
   cancel() { if (this.cancellation) this.cancellation.cancelled = true; },
@@ -168,7 +200,8 @@ Page({
     this.file = null;
     this.fileOwner = null;
     this.completedUpload = null;
-    this.setData({ preview: "", details: "", progress: 0 });
+    this.editorReceipt = null;
+    this.setData({ preview: "", details: "", progress: 0, editorReady: false, openingEditor: false });
     const cleaned = !path || this.remove(path);
     if (!cleaned) this.setData({error: CLEANUP_MESSAGE});
     return cleaned;
