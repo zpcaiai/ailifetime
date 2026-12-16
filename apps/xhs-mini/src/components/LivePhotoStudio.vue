@@ -76,7 +76,7 @@ let disposed = false;
 
 function clearMedia() {
   pageVersion++;
-  uploadScope = undefined;
+  if (uploadScope && !uploadScope.isCurrent()) uploadScope = undefined;
   accepted.value = false;
   asset.value = null;
   quoteInput.value = null;
@@ -109,6 +109,7 @@ watch(() => props.active, (active) => {
 onMounted(reconcileLocalPhotos);
 onBeforeUnmount(() => {
   disposed = true;
+  uploadScope = undefined;
   purchaseId = null;
   purchaseQuote = undefined;
   purchaseRequest = null;

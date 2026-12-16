@@ -674,6 +674,7 @@ async function uploadOutcomeFixture(t) {
     changedSession: false, selected: original, reads: 0 };
   let sessionVersion = 0;
   let requestedKeys = 0;
+  let completionPause;
   native.chooseImage = ({ success }) => success({ tempFilePaths: [state.selected] });
   native.compressImage = ({ src, success }) => {
     const copy = src + '.compressed.jpg';
@@ -689,6 +690,12 @@ async function uploadOutcomeFixture(t) {
     const body = Buffer.concat(parts); rows.push({ path: req.url, body, key: req.headers['idempotency-key'] });
     if (req.url.endsWith('/cancel') && state.cancel === 'network') { req.socket.destroy(); return; }
     const stage = req.url === '/v1/uploads' ? 'create' : req.url.split('/').at(-1) === 'chunks' ? 'chunk' : req.url.split('/').at(-1);
+    if (stage === 'complete' && completionPause) {
+      const { entered, resume } = completionPause;
+      completionPause = undefined;
+      entered();
+      await resume;
+    }
     res.setHeader('content-type', 'application/json');
     if (state[stage] === 'reject') { res.statusCode = 503; res.end(JSON.stringify({ error: stage })); return; }
     const data = stage === 'create' ? state.create === 'null' ? null : {
@@ -743,6 +750,13 @@ async function uploadOutcomeFixture(t) {
   const ui = component.default.setup(props, { expose() {} }); hooks.mount();
   return { state, rows, ui, props, hooks, bytes, original,
     run: () => upload.chooseAndUploadXhsPhoto(request, 'owned-operation', () => state.current),
+    holdCompletion() {
+      let entered, release;
+      const ready = new Promise(resolve => { entered = resolve; });
+      const resume = new Promise(resolve => { release = resolve; });
+      completionPause = { entered, resume };
+      return { ready, release };
+    },
     selectDifferentPhoto() {
       const path = join(directory, 'alternate.jpg');
       writeFileSync(path, jpeg.encode({ data: Buffer.alloc(512 * 512 * 4, 63), width: 512, height: 512 }, 80).data);
@@ -949,6 +963,69 @@ test('XHS confirmed abort allows the same photo to retry', async t => {
   const creates = f.rows.filter(row => row.path === '/v1/uploads');
   assert.equal(creates.length, 2);
   assert.notEqual(creates[0].key, creates[1].key);
+  assert.equal(f.ui.asset.value?.assetId, 'synthetic-asset');
+  f.assertLocalCleanup();
+});
+
+test('XHS retains an unresolved upload when completion arrives while the studio is hidden', async t => {
+  const f = await uploadOutcomeFixture(t), held = f.holdCompletion();
+  f.ui.acceptConsent({ detail: { value: ['self'] } });
+  const pending = f.ui.uploadPhoto();
+  await held.ready;
+  try {
+    f.props.active = false;
+    f.hooks.watch(false);
+  } finally { held.release(); }
+  await pending;
+  assert.deepEqual(f.rows.map(row => row.path), [
+    '/v1/uploads', '/v1/uploads/owned-upload/chunks', '/v1/uploads/owned-upload/complete',
+  ]);
+  assert.equal(f.ui.asset.value, null);
+  f.assertLocalCleanup();
+
+  f.props.active = true;
+  f.hooks.watch(true);
+  f.ui.acceptConsent({ detail: { value: ['self'] } });
+  const reads = f.state.reads;
+  await f.ui.uploadPhoto();
+  assert.equal(f.rows.length, 3);
+  assert.equal(f.state.reads, reads);
+  assert.equal(f.ui.asset.value, null);
+  assert.match(f.ui.message.value, /上传状态尚未确认/);
+  f.assertLocalCleanup();
+
+  f.selectDifferentPhoto();
+  await f.ui.uploadPhoto();
+  assert.equal(f.rows.filter(row => row.path === '/v1/uploads').length, 2);
+  assert.equal(f.ui.asset.value?.assetId, 'synthetic-asset');
+  assert.deepEqual(readFileSync(f.original), f.bytes);
+  assert.equal(existsSync(f.state.selected + '.compressed.jpg'), false);
+});
+
+test('XHS consent reset keeps an unresolved upload fenced until the login session changes', async t => {
+  const f = await uploadOutcomeFixture(t);
+  f.ui.acceptConsent({ detail: { value: ['self'] } });
+  f.state.create = 'reject';
+  await f.ui.uploadPhoto();
+  f.ui.acceptConsent({ detail: { value: [] } });
+  assert.equal(f.ui.accepted.value, false);
+  f.ui.acceptConsent({ detail: { value: ['self'] } });
+  f.state.create = 'ok';
+  const reads = f.state.reads;
+  await f.ui.uploadPhoto();
+  assert.deepEqual(f.rows.map(row => row.path), ['/v1/uploads']);
+  assert.equal(f.state.reads, reads);
+  assert.match(f.ui.message.value, /上传状态尚未确认/);
+  f.assertLocalCleanup();
+
+  f.reinstallSession();
+  f.props.active = false;
+  f.hooks.watch(false);
+  f.props.active = true;
+  f.hooks.watch(true);
+  f.ui.acceptConsent({ detail: { value: ['self'] } });
+  await f.ui.uploadPhoto();
+  assert.equal(f.rows.filter(row => row.path === '/v1/uploads').length, 2);
   assert.equal(f.ui.asset.value?.assetId, 'synthetic-asset');
   f.assertLocalCleanup();
 });
