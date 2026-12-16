@@ -415,6 +415,52 @@ for (const interruption of ['stopping', 'hiding', 'cleanup failure']) {
   });
 }
 
+test('job batch resumes without duplicating an album write acknowledged after app cleanup', async t => {
+  const f = await continuityFixture(t, 'album');
+  const second = addBatchAge(f);
+  const page = jobFor(f);
+  const observed = trackLibrarySaves(f);
+  const saving = page.saveAll();
+  await f.entered;
+
+  page.onHide();
+  assert.equal(await f.media.clearAll(), true);
+  assert.deepEqual(f.ownedFiles(), []);
+  assert.deepEqual(fs.readFileSync(join(f.album, 'saved.png')), bytes);
+  page.onShow();
+  f.release();
+  await saving;
+
+  assert.equal(observed.album, 1);
+  assert.equal(page.data.savedCount, 0);
+  await page.saveAll();
+  assert.equal(page.data.savedCount, 2);
+  assert.equal(observed.album, 2);
+  assert.deepEqual(f.downloads.map(row => row.path), [f.node.downloadPath, second.downloadPath]);
+  assert.deepEqual(f.ownedFiles(), []);
+});
+
+test('private media never confirms an old album write to a reinstalled login after app cleanup', async t => {
+  const f = await continuityFixture(t, 'album');
+  let receipts = 0;
+  const saving = f.media.save(f.node, { cancelled: false }, () => { receipts++; });
+  const cancelled = assert.rejects(saving, { message: 'MEDIA_REQUEST_CANCELLED' });
+  await f.entered;
+
+  assert.equal(await f.media.clearAll(), true);
+  const oldSession = f.session.requireSession();
+  const installed = f.reinstall(true);
+  assert.notEqual(installed, oldSession);
+  assert.deepEqual(installed, oldSession);
+  f.release();
+  await cancelled;
+
+  assert.equal(receipts, 0);
+  assert.equal(f.session.requireSession(), installed);
+  assert.deepEqual(fs.readFileSync(join(f.album, 'saved.png')), bytes);
+  assert.deepEqual(f.ownedFiles(), []);
+});
+
 test('job batch clears the old receipt when an identical session is reinstalled during cleanup', async t => {
   const f = await continuityFixture(t, 'unused');
   addBatchAge(f);

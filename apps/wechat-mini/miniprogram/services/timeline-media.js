@@ -172,8 +172,9 @@ async function save(node, signal = {cancelled: false}, onAlbumSaved) {
     assertCurrent(activeSession, generation);
     if (signal.cancelled) throw new Error("MEDIA_REQUEST_CANCELLED");
     await call(wx.saveImageToPhotosAlbum, { filePath: path });
+    // Record the confirmed native write for its login before fencing the old media task.
+    if (onAlbumSaved && session.requireSession() === activeSession) onAlbumSaved();
     assertCurrent(activeSession, generation);
-    onAlbumSaved?.();
     if (signal.cancelled) throw new Error("MEDIA_REQUEST_CANCELLED");
   } catch (error) {
     if (/auth|permission|denied/i.test(String(error && error.errMsg))) throw new Error("ALBUM_PERMISSION_REQUIRED");
