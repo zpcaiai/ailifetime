@@ -122,14 +122,16 @@ async function continuityFixture(t, held) {
   };
   const node = { status: 'ready', commandId: 'root', targetAge: 0, downloadPath: '/v1/timelines/root/nodes/0/image', asset: {
     id: 'synthetic-image', mimeType: 'image/png', sha256: createHash('sha256').update(bytes).digest('hex'), byteLength: bytes.length, width: 1, height: 1 } };
+  const state = { mediaAvailable: true, reconciliationState: 'clear', imageStatus: 200, nodes: [node] };
   const f = await nativeJourney(t, row => {
     assert.equal(row.path, '/v1/timelines/root'); assert.equal(row.method, 'GET');
-    return { body: { data: { commandId: 'root', mediaAvailable: true, reconciliationState: 'clear', expectedCount: 1, nodes: [node] } } };
+    return { body: { data: { commandId: 'root', mediaAvailable: state.mediaAvailable, reconciliationState: state.reconciliationState,
+      expectedCount: state.nodes.length, nodes: state.nodes } } };
   });
   const downloads = [], album = join(f.directory, 'synthetic-album'); fs.mkdirSync(album);
   const server = createServer((req, res) => {
     downloads.push({ path: req.url, token: req.headers.authorization, purpose: req.headers['x-purpose'] });
-    res.writeHead(200, { 'Content-Type': 'image/png' }); res.end(bytes);
+    res.writeHead(state.imageStatus, { 'Content-Type': 'image/png' }); res.end(bytes);
   });
   server.listen(0, '127.0.0.1'); await once(server, 'listening');
   t.after(async () => { server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); });
@@ -165,9 +167,72 @@ async function continuityFixture(t, held) {
     openSetting(input) { pause('settings', () => input.success({ authSetting: { 'scope.writePhotosAlbum': true } })); },
   });
   const media = f.load('services/timeline-media.js');
-  return { ...f, media, node, downloads, album, entered, release() { assert.equal(typeof release, 'function'); released = true; release(); },
+  return { ...f, media, node, state, downloads, album, entered, release() { assert.equal(typeof release, 'function'); released = true; release(); },
     ownedFiles: () => fs.readdirSync(f.directory).filter(name => name.startsWith('ltm-timeline-')) };
 }
+
+async function openLibrary(f) {
+  const page = f.page('library');
+  await page.openTimeline({ currentTarget: { dataset: { id: 'root' } } });
+  return page;
+}
+
+test('library selects another ready age by replacing the physical preview', async t => {
+  const f = await continuityFixture(t, 'unused');
+  const selected = { ...f.node, targetAge: 25, downloadPath: '/v1/timelines/root/nodes/25/image' };
+  f.state.nodes.push(selected);
+  const page = await openLibrary(f), old = page.data.previewPath;
+  assert.deepEqual(fs.readFileSync(old), bytes);
+  await page.selectAge({ currentTarget: { dataset: { age: 25 } } });
+  assert.equal(page.data.selectedAge, 25);
+  assert.equal(fs.existsSync(old), false);
+  assert.deepEqual(f.downloads.map(row => row.path), [f.node.downloadPath, selected.downloadPath]);
+  assert.deepEqual(fs.readFileSync(page.data.previewPath), bytes);
+});
+
+test('library retries an empty preview after a native HTTP failure and reuses the recovered file', async t => {
+  const f = await continuityFixture(t, 'unused');
+  f.state.imageStatus = 503;
+  const page = await openLibrary(f);
+  assert.equal(page.data.previewPath, '');
+  assert.deepEqual(f.ownedFiles(), []);
+  f.state.imageStatus = 200;
+  await page.refreshTimeline();
+  const recovered = page.data.previewPath;
+  assert.equal(f.downloads.length, 2);
+  assert.deepEqual(fs.readFileSync(recovered), bytes);
+  await page.refreshTimeline();
+  assert.equal(page.data.previewPath, recovered);
+  assert.equal(f.downloads.length, 2);
+});
+
+test('library clears a cached original when storage is unavailable and downloads again after recovery', async t => {
+  const f = await continuityFixture(t, 'unused');
+  const page = await openLibrary(f), old = page.data.previewPath;
+  assert.deepEqual(fs.readFileSync(old), bytes);
+  f.state.mediaAvailable = false;
+  f.state.nodes = [{ ...f.node, downloadPath: null }];
+  await page.refreshTimeline();
+  assert.equal(page.data.previewPath, '');
+  assert.equal(fs.existsSync(old), false);
+  assert.equal(f.downloads.length, 1);
+  f.state.mediaAvailable = true;
+  f.state.nodes = [f.node];
+  await page.refreshTimeline();
+  assert.equal(f.downloads.length, 2);
+  assert.deepEqual(fs.readFileSync(page.data.previewPath), bytes);
+});
+
+test('library drops the cached preview while delivery awaits reconciliation', async t => {
+  const f = await continuityFixture(t, 'unused');
+  const page = await openLibrary(f), old = page.data.previewPath;
+  assert.deepEqual(fs.readFileSync(old), bytes);
+  f.state.reconciliationState = 'reconciliation_required';
+  await page.refreshTimeline();
+  assert.equal(page.data.previewPath, '');
+  assert.equal(fs.existsSync(old), false);
+  assert.equal(f.downloads.length, 1);
+});
 
 for (const stage of ['entropy', 'download', 'stat', 'read', 'info', 'privacy', 'album', 'settings']) {
   test(`private media cancels the old installed session at ${stage} even when replacement claims match`, async t => {
