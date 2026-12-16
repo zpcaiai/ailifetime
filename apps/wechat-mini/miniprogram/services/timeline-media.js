@@ -153,7 +153,7 @@ async function download(node) {
     throw error;
   }
 }
-async function save(node, signal = {cancelled: false}) {
+async function save(node, signal = {cancelled: false}, onAlbumSaved) {
   const selected = node && { ...node, asset: node.asset && { ...node.asset } };
   const activeSession = session.requireSession();
   let generation = epoch;
@@ -173,6 +173,7 @@ async function save(node, signal = {cancelled: false}) {
     if (signal.cancelled) throw new Error("MEDIA_REQUEST_CANCELLED");
     await call(wx.saveImageToPhotosAlbum, { filePath: path });
     assertCurrent(activeSession, generation);
+    onAlbumSaved?.();
     if (signal.cancelled) throw new Error("MEDIA_REQUEST_CANCELLED");
   } catch (error) {
     if (/auth|permission|denied/i.test(String(error && error.errMsg))) throw new Error("ALBUM_PERMISSION_REQUIRED");
