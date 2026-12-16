@@ -663,6 +663,15 @@ test('XHS order recovery and fulfillment retain the quoted amount and order', as
 
 // Real owned HTTP/file operations with native boundary adapters. These cases
 // qualify the shipped TS/Vue code; they do not claim official-device acceptance.
+const apiSource = readFileSync(new URL('../src/services/api.ts', import.meta.url), 'utf8');
+const apiTree = ts.createSourceFile('api.ts', apiSource, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
+const sessionFunctions = new Set(['setAccessToken', 'captureSessionContinuity', 'photoRequestForCurrentSession']);
+const sessionDeclarations = apiTree.statements.filter(node => sessionFunctions.has(node.name?.text));
+assert.equal(sessionDeclarations.length, sessionFunctions.size);
+const sessionApiCode = ts.transpileModule(sessionDeclarations.map(node => node.getText(apiTree)).join('\n'), {
+  compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+}).outputText;
+
 async function uploadOutcomeFixture(t) {
   const directory = mkdtempSync(join(tmpdir(), 'xhs-upload-outcome-'));
   const original = join(directory, 'synthetic.jpg');
@@ -672,7 +681,6 @@ async function uploadOutcomeFixture(t) {
   const native = platform(original), rows = [], hooks = {}, props = { active: true };
   const state = { create: 'ok', chunk: 'ok', complete: 'ok', cancel: 'ok', hidden: '', current: true,
     changedSession: false, selected: original, reads: 0 };
-  let sessionVersion = 0;
   let requestedKeys = 0;
   let completionPause;
   native.chooseImage = ({ success }) => success({ tempFilePaths: [state.selected] });
@@ -724,20 +732,26 @@ async function uploadOutcomeFixture(t) {
   };
   const upload = {};
   runInNewContext(program, { exports: upload, xhs: native, Error, ArrayBuffer, Uint8Array });
+  const sessionApi = {};
+  runInNewContext(sessionApiCode, { exports: sessionApi, Error, currentAccessToken: null, currentSessionGeneration: {},
+    requestForCapturedMiniSession: () => request });
+  sessionApi.setAccessToken('synthetic-consumer');
   const generation = loadGeneration();
   const ports = {
     vue: { defineComponent: c => c, ref: value => ({ value }), watch: (_, handler) => { hooks.watch = handler; },
       onMounted: handler => { hooks.mount = handler; }, onBeforeUnmount: handler => { hooks.unmount = handler; } },
     '../services/api': {
-      photoRequestForCurrentSession: () => request,
+      ...sessionApi,
       createIdempotencyKey: prefix => `${prefix}-outcome-${++requestedKeys}`,
-      captureSessionContinuity() {
-        const captured = sessionVersion;
-        return () => captured === sessionVersion && !state.changedSession;
-      },
     },
     '../services/real-photo-upload': upload,
-    '../services/real-photo-generation': { ...generation, verifiedPhotoActor: async () => 'synthetic-consumer' },
+    '../services/real-photo-generation': {
+      ...generation,
+      async verifiedPhotoActor() {
+        state.onActorVerified?.();
+        return 'synthetic-consumer';
+      },
+    },
     '../services/real-photo-export': { reconcileXhsPhotoExports() {} },
     '../utils/xhs-platform': {},
   };
@@ -747,9 +761,15 @@ async function uploadOutcomeFixture(t) {
     { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText;
   const component = {};
   runInNewContext(compiled, { exports: component, Error, require(path) { assert.ok(ports[path], path); return ports[path]; } });
-  const ui = component.default.setup(props, { expose() {} }); hooks.mount();
+  const mountStudio = () => {
+    const studio = component.default.setup(props, { expose() {} });
+    hooks.mount();
+    return studio;
+  };
+  const ui = mountStudio();
   return { state, rows, ui, props, hooks, bytes, original,
     run: () => upload.chooseAndUploadXhsPhoto(request, 'owned-operation', () => state.current),
+    remountStudio() { hooks.unmount(); return mountStudio(); },
     holdCompletion() {
       let entered, release;
       const ready = new Promise(resolve => { entered = resolve; });
@@ -762,7 +782,7 @@ async function uploadOutcomeFixture(t) {
       writeFileSync(path, jpeg.encode({ data: Buffer.alloc(512 * 512 * 4, 63), width: 512, height: 512 }, 80).data);
       state.selected = path;
     },
-    reinstallSession() { sessionVersion++; },
+    reinstallSession() { sessionApi.setAccessToken('synthetic-consumer'); },
     assertLocalCleanup() { assert.deepEqual(readdirSync(directory), ['synthetic.jpg']); assert.deepEqual(readFileSync(original), bytes); },
   };
 }
@@ -1042,3 +1062,73 @@ test('XHS unresolved upload digests do not cross a replaced login session', asyn
   assert.equal(f.ui.asset.value?.assetId, 'synthetic-asset');
   f.assertLocalCleanup();
 });
+
+test('XHS studio remount keeps a prior unresolved upload fenced in the same installed session', async t => {
+  const f = await uploadOutcomeFixture(t);
+  f.ui.acceptConsent({ detail: { value: ['self'] } });
+  f.state.create = 'reject';
+  await f.ui.uploadPhoto();
+  assert.match(f.ui.message.value, /上传状态尚未确认/);
+  f.assertLocalCleanup();
+
+  const reopened = f.remountStudio();
+  assert.equal(reopened.accepted.value, false);
+  reopened.acceptConsent({ detail: { value: ['self'] } });
+  f.state.create = 'ok';
+  const reads = f.state.reads;
+  await reopened.uploadPhoto();
+  assert.deepEqual(f.rows.map(row => row.path), ['/v1/uploads']);
+  assert.equal(f.state.reads, reads);
+  assert.equal(reopened.asset.value, null);
+  assert.match(reopened.message.value, /上传状态尚未确认/);
+  f.assertLocalCleanup();
+});
+
+test('XHS rejects a replaced session before reading the selected photo', async t => {
+  const f = await uploadOutcomeFixture(t);
+  f.ui.acceptConsent({ detail: { value: ['self'] } });
+  f.state.onActorVerified = f.reinstallSession;
+  await f.ui.uploadPhoto();
+  assert.deepEqual(f.rows, []);
+  assert.equal(f.state.reads, 0);
+  assert.equal(f.ui.asset.value, null);
+  assert.equal(f.ui.accepted.value, false);
+  assert.match(f.ui.message.value, /登录或授权已变化/);
+  f.assertLocalCleanup();
+});
+
+for (const replaceSession of [false, true]) {
+  test(`XHS studio remount handles late completion with session replacement=${replaceSession}`, async t => {
+    const f = await uploadOutcomeFixture(t);
+    const held = f.holdCompletion();
+    f.ui.acceptConsent({ detail: { value: ['self'] } });
+    const pending = f.ui.uploadPhoto();
+    await held.ready;
+    let reopened;
+    try {
+      reopened = f.remountStudio();
+      if (replaceSession) f.reinstallSession();
+    } finally {
+      held.release();
+    }
+    await pending;
+    assert.equal(f.ui.asset.value, null);
+    f.assertLocalCleanup();
+    const reads = f.state.reads;
+
+    reopened.acceptConsent({ detail: { value: ['self'] } });
+    await reopened.uploadPhoto();
+    const creates = f.rows.filter(row => row.path === '/v1/uploads');
+    if (replaceSession) {
+      assert.equal(creates.length, 2);
+      assert.notEqual(creates[0].key, creates[1].key);
+      assert.equal(reopened.asset.value?.assetId, 'synthetic-asset');
+    } else {
+      assert.equal(creates.length, 1);
+      assert.equal(f.state.reads, reads);
+      assert.equal(reopened.asset.value, null);
+      assert.match(reopened.message.value, /上传状态尚未确认/);
+    }
+    f.assertLocalCleanup();
+  });
+}

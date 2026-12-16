@@ -92,7 +92,7 @@ const ephemeralPreviewRegistry = new Set<string>();
 const sandboxShares = new Map<string, Share>();
 const sandboxOrders = new Map<string, Order>();
 let currentAccessToken: string | null = null;
-let currentSessionGeneration: object = {};
+let currentSessionGeneration: { pendingPhotoUploadDigests?: Set<string> } = {};
 let latestShareId = 'shr_xhs_latest';
 let latestOrderId = 'ord_xhs_latest';
 let preferredTemplateId = 'tpl_xhs_silver_halide_0_100';
@@ -3012,8 +3012,18 @@ async function requestLive<T>(req: HttpTransportRequest, baseUrl = DEFAULT_API_B
   });
 }
 
-export function photoRequestForCurrentSession(): PhotoRequest {
-  return requestForCapturedMiniSession('age_transformation');
+export function photoRequestForCurrentSession(
+  capturePendingDigests?: (getPendingDigests: () => Set<string>) => void,
+): PhotoRequest {
+  const request = requestForCapturedMiniSession('age_transformation');
+  if (capturePendingDigests) {
+    const generation = currentSessionGeneration;
+    capturePendingDigests(() => {
+      if (generation !== currentSessionGeneration) throw new Error('MINI_PROGRAM_SESSION_CHANGED');
+      return generation.pendingPhotoUploadDigests ??= new Set<string>();
+    });
+  }
+  return request;
 }
 
 export function privacyRequestForCurrentSession(): PhotoRequest {
