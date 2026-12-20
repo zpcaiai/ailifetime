@@ -44,7 +44,7 @@ import {
   developmentMediaLifecycleRegistry,
   type MediaDownloadAuthorizer,
 } from "./media-lifecycle.js";
-import { analyzeJpegPreflightMetrics, type JpegPreflightMetrics } from "./media-security.js";
+import type { JpegPreflightMetrics } from "./media-security.js";
 
 const MAX_FILE_BYTES = 25 * 1024 * 1024;
 const PART_BYTES = 5 * 1024 * 1024;
@@ -592,6 +592,7 @@ export class ClientIntegrationBroker {
             if (stored.sha256 !== asset.canonicalSha256 || stored.bytes.byteLength !== asset.byteLength) {
               throw dependency("canonical media object digest no longer matches its durable binding", false);
             }
+            const { analyzeJpegPreflightMetrics } = await import("./media-security.js");
             const metrics = analyzeJpegPreflightMetrics(stored.bytes);
             if (metrics.width !== asset.width || metrics.height !== asset.height) {
               throw dependency("canonical media pixel dimensions no longer match durable asset metadata", false);
