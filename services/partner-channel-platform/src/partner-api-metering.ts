@@ -1,7 +1,1372 @@
+import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { PartnerError, digest, sha256, stableJson, strictUtc } from "./common.js";
 import type { PartnerSettlementRepository, PartnerSettlementState } from "./repository.js";
 
 export const PARTNER_API_SURFACES = Object.freeze(["customer_session", "consent", "upload", "generation", "order", "delivery", "deletion"] as const);
+export type PartnerApiSurface = (typeof PARTNER_API_SURFACES)[number];
+export const CURRENT_PARTNER_API_VERSION = "2026-08-28";
+export const PARTNER_HMAC_CLOCK_SKEW_MS = 300_000;
+export const PARTNER_RATE_LIMIT_PER_MINUTE = 100;
+export const PARTNER_MIN_DEPRECATION_DAYS = 180;
+
+export interface CanonicalPartnerSignInput {
+  readonly apiVersion: string;
+  readonly clientId: string;
+  readonly tenantId: string;
+  readonly subjectType: "human" | "service_account";
+  readonly sandbox: boolean;
+  readonly method: string;
+  readonly path: string;
+  readonly occurredAt: string;
+  readonly nonce: string;
+  readonly idempotencyKey: string;
+  readonly bodySha256: string;
+}
+
+export function buildCanonicalPartnerRequestString(input: CanonicalPartnerSignInput): string {
+  return [
+    "ltm-partner-hmac-v1",
+    input.apiVersion,
+    input.clientId,
+    input.tenantId,
+    input.subjectType,
+    input.sandbox ? "sandbox" : "production",
+    input.method.toUpperCase(),
+    input.path,
+    input.occurredAt,
+    input.nonce,
+    input.idempotencyKey,
+    input.bodySha256,
+  ].join("\n");
+}
+
+export function signCanonicalPartnerRequestHmac(signingSecret: string, input: CanonicalPartnerSignInput): string {
+  if (signingSecret.trim().length < 24) {
+    throw new PartnerError("VALIDATION", "partner signing secret is invalid");
+  }
+  return createHmac("sha256", signingSecret)
+    .update(buildCanonicalPartnerRequestString(input), "utf8")
+    .digest("hex");
+}
+
+export function buildCanonicalPartnerWebhookString(input: {
+  readonly eventId: string;
+  readonly timestamp: string;
+  readonly deliveryNonce: string;
+  readonly rawBodySha256: string;
+}): string {
+  return [
+    "ltm-partner-webhook-v1",
+    input.eventId,
+    input.timestamp,
+    input.deliveryNonce,
+    input.rawBodySha256,
+  ].join("\n");
+}
+
+export function signCanonicalPartnerWebhookHmac(
+  webhookSecret: string,
+  input: {
+    readonly eventId: string;
+    readonly timestamp: string;
+    readonly deliveryNonce: string;
+    readonly rawBodySha256: string;
+  },
+): string {
+  if (webhookSecret.trim().length < 24) {
+    throw new PartnerError("VALIDATION", "webhook signing secret is invalid");
+  }
+  const mac = createHmac("sha256", webhookSecret)
+    .update(buildCanonicalPartnerWebhookString(input), "utf8")
+    .digest("hex");
+  return `v1=${mac}`;
+}
+
+export function verifyCanonicalPartnerWebhookHmac(input: {
+  readonly webhookSecret: string;
+  readonly eventId: string;
+  readonly timestamp: string;
+  readonly deliveryNonce: string;
+  readonly rawBody: string;
+  readonly signatureHeader: string;
+  readonly now: Date;
+  readonly seenReplayKeys?: Set<string>;
+  readonly maxSkewMs?: number;
+}): boolean {
+  if (!strictUtc(input.timestamp)) return false;
+  const maxSkew = input.maxSkewMs ?? PARTNER_HMAC_CLOCK_SKEW_MS;
+  if (Math.abs(Date.parse(input.timestamp) - input.now.getTime()) > maxSkew) {
+    return false;
+  }
+  const rawBodySha256 = sha256(input.rawBody);
+  const expected = signCanonicalPartnerWebhookHmac(input.webhookSecret, {
+    eventId: input.eventId,
+    timestamp: input.timestamp,
+    deliveryNonce: input.deliveryNonce,
+    rawBodySha256,
+  });
+  const a = Buffer.from(expected, "utf8");
+  const b = Buffer.from(input.signatureHeader, "utf8");
+  if (a.byteLength !== b.byteLength || !timingSafeEqual(a, b)) {
+    return false;
+  }
+  const replayKey = `${input.eventId}:${input.deliveryNonce}`;
+  if (input.seenReplayKeys !== undefined) {
+    if (input.seenReplayKeys.has(replayKey)) return false;
+    input.seenReplayKeys.add(replayKey);
+  }
+  return true;
+}
+
+export interface DurablePartnerApiClientRecord {
+  readonly clientId: string;
+  readonly tenantId: string;
+  readonly partnerId: string;
+  readonly subjectType: "human" | "service_account";
+  readonly scopes: readonly string[];
+  readonly sandboxOnly: boolean;
+  readonly revoked: boolean;
+  readonly keyVersion: number;
+  readonly secretSaltHex: string;
+  readonly secretVerifierSha256: string;
+  readonly contractSupportUntil?: string;
+  readonly createdAt: string;
+  readonly rotatedAt?: string;
+}
+
+export interface DurablePartnerConsentRef {
+  readonly consentReferenceId: string;
+  readonly tenantId: string;
+  readonly partnerId: string;
+  readonly participantId: string;
+  readonly purpose: string;
+  readonly coreConsentId: string;
+  readonly verifiedAt: string;
+  readonly sandbox: boolean;
+}
+
+export interface DurablePartnerResourceRecord {
+  readonly id: string;
+  readonly surface: PartnerApiSurface;
+  readonly tenantId: string;
+  readonly partnerId: string;
+  readonly sandbox: boolean;
+  readonly consentReferenceId?: string;
+  readonly externalReference?: string;
+  readonly status: string;
+  readonly payload: Readonly<Record<string, unknown>>;
+  readonly traceId: string;
+  readonly createdAt: string;
+}
+
+export interface DurablePartnerWebhookEndpoint {
+  readonly endpointId: string;
+  readonly tenantId: string;
+  readonly partnerId: string;
+  readonly targetUrl: string;
+  readonly subscribedEvents: readonly string[];
+  readonly active: boolean;
+  readonly secretVersion: number;
+  readonly secretSaltHex: string;
+  readonly secretVerifierSha256: string;
+  readonly createdAt: string;
+}
+
+export interface DurablePartnerWebhookEvent {
+  readonly eventId: string;
+  readonly endpointId: string;
+  readonly tenantId: string;
+  readonly partnerId: string;
+  readonly eventType: string;
+  readonly occurredAt: string;
+  readonly payload: Readonly<Record<string, string | number | boolean>>;
+  readonly payloadSha256: string;
+  readonly attempt: number;
+  readonly nextAttemptAt: string;
+  readonly state: "pending" | "delivered" | "dead_letter";
+  readonly lastHttpStatus?: number;
+  readonly lastError?: string;
+  readonly receiptSha256?: string;
+  readonly replayCount: number;
+}
+
+export interface PartnerSsoGroupBinding {
+  readonly roles: readonly string[];
+  readonly orgNodeId: string;
+}
+
+export interface PartnerSsoConfiguration {
+  readonly tenantId: string;
+  readonly partnerId: string;
+  readonly protocol: "OIDC" | "SAML2";
+  readonly issuer: string;
+  readonly groupBindings: Readonly<Record<string, PartnerSsoGroupBinding>>;
+  readonly updatedAt: string;
+}
+
+export interface PartnerApiDeprecationNotice {
+  readonly apiVersion: string;
+  readonly deprecatedAt: string;
+  readonly sunsetAt: string;
+  readonly replacementVersion: string;
+  readonly changelogEntry: string;
+  readonly announcedBy: string;
+}
+
+export interface PartnerDeveloperIdempotencyEntry {
+  readonly requestSha256: string;
+  readonly response: Readonly<Record<string, unknown>>;
+  readonly recordedAt: string;
+}
+
+export interface PartnerDeveloperPlatformDurableState {
+  readonly schemaVersion: 1;
+  readonly clients: Record<string, DurablePartnerApiClientRecord>;
+  readonly usedNonces: Record<string, string>;
+  readonly rateWindows: Record<string, readonly number[]>;
+  readonly idempotencyLedger: Record<string, PartnerDeveloperIdempotencyEntry>;
+  readonly consentReferences: Record<string, DurablePartnerConsentRef>;
+  readonly customerSessions: Record<string, DurablePartnerResourceRecord>;
+  readonly uploads: Record<string, DurablePartnerResourceRecord>;
+  readonly generations: Record<string, DurablePartnerResourceRecord>;
+  readonly orders: Record<string, DurablePartnerResourceRecord>;
+  readonly orderExternalRefs: Record<string, string>;
+  readonly deliveries: Record<string, DurablePartnerResourceRecord>;
+  readonly deletions: Record<string, DurablePartnerResourceRecord>;
+  readonly webhookEndpoints: Record<string, DurablePartnerWebhookEndpoint>;
+  readonly webhookEvents: Record<string, DurablePartnerWebhookEvent>;
+  ssoConfig?: PartnerSsoConfiguration;
+  readonly deprecations: Record<string, PartnerApiDeprecationNotice>;
+}
+
+export function emptyPartnerDeveloperPlatformState(): PartnerDeveloperPlatformDurableState {
+  return {
+    schemaVersion: 1,
+    clients: {},
+    usedNonces: {},
+    rateWindows: {},
+    idempotencyLedger: {},
+    consentReferences: {},
+    customerSessions: {},
+    uploads: {},
+    generations: {},
+    orders: {},
+    orderExternalRefs: {},
+    deliveries: {},
+    deletions: {},
+    webhookEndpoints: {},
+    webhookEvents: {},
+    deprecations: {},
+  };
+}
+
+const CONTROLLED_PARTNER_SSO_ROLES = new Set([
+  "partner_admin",
+  "partner_employee",
+  "studio_operator",
+  "store_operator",
+  "partner_webhook_replay",
+  "partner_support_viewer",
+]);
+
+const FORBIDDEN_WEBHOOK_PHOTO_KEY_RE =
+  /(?:raw[_-]?photo|original[_-]?image|image[_-]?bytes|photo[_-]?bytes|photo[_-]?base64|image[_-]?base64|pixel[_-]?data|jpeg[_-]?bytes|png[_-]?bytes|media[_-]?blob)/iu;
+
+function assertPhotoFreeWebhookPayload(payload: Readonly<Record<string, unknown>>): Readonly<Record<string, string | number | boolean>> {
+  const keys = Object.keys(payload);
+  if (keys.length === 0 || keys.length > 24) {
+    throw new PartnerError("VALIDATION", "webhook payload must contain 1..24 identifier fields");
+  }
+  const clean: Record<string, string | number | boolean> = {};
+  for (const key of keys) {
+    if (FORBIDDEN_WEBHOOK_PHOTO_KEY_RE.test(key)) {
+      throw new PartnerError("VALIDATION", `WEBHOOK_RAW_MEDIA_FORBIDDEN: field '${key}' is prohibited; webhook payloads must only carry identifiers`);
+    }
+    const val = payload[key];
+    if (typeof val !== "string" && typeof val !== "number" && typeof val !== "boolean") {
+      throw new PartnerError("VALIDATION", `webhook payload field '${key}' must be a scalar identifier, number, or boolean`);
+    }
+    if (typeof val === "string") {
+      if (val.length > 512 || /^data:image\//iu.test(val) || /base64,/iu.test(val)) {
+        throw new PartnerError("VALIDATION", `WEBHOOK_RAW_MEDIA_FORBIDDEN: field '${key}' contains embedded media or oversized content`);
+      }
+    }
+    clean[key] = val;
+  }
+  return Object.freeze(clean);
+}
+
+function assertClientDidNotSelfClaimConsent(payload: Readonly<Record<string, unknown>>): void {
+  for (const forbidden of ["consentGranted", "consentVerified", "hasParticipantConsent", "bypassConsent", "clientDeclaredConsent"]) {
+    if (forbidden in payload) {
+      throw new PartnerError(
+        "AUTHORIZATION",
+        `UNVERIFIED_CLIENT_CONSENT_ASSERTION_FORBIDDEN: '${forbidden}' is rejected; supply a verifiable consentReferenceId`,
+      );
+    }
+  }
+}
+
+export interface WebhookHttpDispatcherResult {
+  readonly statusCode: number;
+  readonly receiptSha256?: string;
+}
+
+export class PartnerDeveloperPlatformService {
+  readonly #repository: PartnerSettlementRepository;
+  readonly #now: () => Date;
+  readonly #pepper: string;
+
+  constructor(options: {
+    readonly repository: PartnerSettlementRepository;
+    readonly credentialPepper: string;
+    readonly now?: () => Date;
+  }) {
+    if (typeof options.credentialPepper !== "string" || options.credentialPepper.trim().length < 24) {
+      throw new PartnerError(
+        "DEPENDENCY",
+        "CREDENTIAL_PEPPER_UNCONFIGURED: partnerCredentialPepper (>= 24 chars) is required for HMAC secret derivation",
+      );
+    }
+    this.#repository = options.repository;
+    this.#pepper = options.credentialPepper;
+    this.#now = options.now ?? (() => new Date());
+  }
+
+  #deriveClientSecret(tenantId: string, clientId: string, keyVersion: number, saltHex: string): string {
+    const mac = createHmac("sha256", this.#pepper)
+      .update(`b33-partner-client:${tenantId}:${clientId}:v${keyVersion}:${saltHex}`, "utf8")
+      .digest("hex");
+    return `ltm_psec_${mac}`;
+  }
+
+  #deriveWebhookSecret(tenantId: string, endpointId: string, secretVersion: number, saltHex: string): string {
+    const mac = createHmac("sha256", this.#pepper)
+      .update(`b33-partner-webhook:${tenantId}:${endpointId}:v${secretVersion}:${saltHex}`, "utf8")
+      .digest("hex");
+    return `ltm_whsec_${mac}`;
+  }
+
+  #ensureState(state: PartnerSettlementState): PartnerDeveloperPlatformDurableState {
+    if (state.developerPlatformControlPlane === undefined) {
+      state.developerPlatformControlPlane = emptyPartnerDeveloperPlatformState();
+    }
+    return state.developerPlatformControlPlane;
+  }
+
+  async registerApiClient(input: {
+    readonly partnerId: string;
+    readonly tenantId: string;
+    readonly clientId: string;
+    readonly subjectType: "human" | "service_account";
+    readonly scopes: readonly string[];
+    readonly sandboxOnly: boolean;
+    readonly contractSupportUntil?: string;
+    readonly idempotencyKey: string;
+  }): Promise<{
+    readonly client: Omit<DurablePartnerApiClientRecord, "secretSaltHex" | "secretVerifierSha256">;
+    readonly clientSecret?: string;
+    readonly replayed: boolean;
+  }> {
+    if (input.clientId.trim() === "" || input.tenantId.trim() === "" || input.partnerId.trim() === "") {
+      throw new PartnerError("VALIDATION", "clientId, tenantId, and partnerId are required");
+    }
+    if (input.scopes.length === 0 || new Set(input.scopes).size !== input.scopes.length) {
+      throw new PartnerError("VALIDATION", "scopes must be non-empty and unique");
+    }
+    if (input.contractSupportUntil !== undefined && !strictUtc(input.contractSupportUntil)) {
+      throw new PartnerError("VALIDATION", "contractSupportUntil must be canonical UTC");
+    }
+    if (input.idempotencyKey.trim().length < 8) {
+      throw new PartnerError("VALIDATION", "idempotencyKey must be at least 8 characters");
+    }
+
+    return this.#repository.transaction(input.partnerId, (state) => {
+      const cp = this.#ensureState(state);
+      const idemKey = `register-client:${input.idempotencyKey}`;
+      const { idempotencyKey: _ignored, ...payloadForHash } = input;
+      const reqSha = sha256(stableJson(payloadForHash));
+      const prior = cp.idempotencyLedger[idemKey];
+      if (prior !== undefined) {
+        if (prior.requestSha256 !== reqSha) {
+          throw new PartnerError("CONFLICT", "IDEMPOTENCY_KEY_PAYLOAD_MISMATCH: client registration idempotency key reused");
+        }
+        return {
+          client: prior.response.client as Omit<DurablePartnerApiClientRecord, "secretSaltHex" | "secretVerifierSha256">,
+          replayed: true,
+        };
+      }
+      if (cp.clients[input.clientId] !== undefined) {
+        throw new PartnerError("CONFLICT", `Partner API client '${input.clientId}' already exists`);
+      }
+
+      const saltHex = randomBytes(32).toString("hex");
+      const keyVersion = 1;
+      const clientSecret = this.#deriveClientSecret(input.tenantId, input.clientId, keyVersion, saltHex);
+      const secretVerifierSha256 = sha256(`${this.#pepper}:verifier:${clientSecret}`);
+      const createdAt = this.#now().toISOString();
+
+      const record: DurablePartnerApiClientRecord = Object.freeze({
+        clientId: input.clientId,
+        tenantId: input.tenantId,
+        partnerId: input.partnerId,
+        subjectType: input.subjectType,
+        scopes: Object.freeze([...input.scopes]),
+        sandboxOnly: input.sandboxOnly,
+        revoked: false,
+        keyVersion,
+        secretSaltHex: saltHex,
+        secretVerifierSha256,
+        ...(input.contractSupportUntil !== undefined ? { contractSupportUntil: input.contractSupportUntil } : {}),
+        createdAt,
+      });
+      cp.clients[input.clientId] = record;
+
+      const publicProjection: Omit<DurablePartnerApiClientRecord, "secretSaltHex" | "secretVerifierSha256"> = Object.freeze({
+        clientId: record.clientId,
+        tenantId: record.tenantId,
+        partnerId: record.partnerId,
+        subjectType: record.subjectType,
+        scopes: record.scopes,
+        sandboxOnly: record.sandboxOnly,
+        revoked: record.revoked,
+        keyVersion: record.keyVersion,
+        ...(record.contractSupportUntil !== undefined ? { contractSupportUntil: record.contractSupportUntil } : {}),
+        createdAt: record.createdAt,
+      });
+
+      // Secret-free idempotency ledger: NEVER persist clientSecret!
+      cp.idempotencyLedger[idemKey] = Object.freeze({
+        requestSha256: reqSha,
+        response: Object.freeze({ client: publicProjection }),
+        recordedAt: createdAt,
+      });
+
+      return {
+        client: publicProjection,
+        clientSecret,
+        replayed: false,
+      };
+    });
+  }
+
+  async executeSignedSurfaceOperation(input: {
+    readonly partnerId: string;
+    readonly apiVersion: string;
+    readonly surface: PartnerApiSurface;
+    readonly request: PartnerApiRequest;
+    readonly payload: Readonly<Record<string, unknown>>;
+    readonly verifyExternalConsentReference?: (ref: {
+      readonly participantId: string;
+      readonly coreConsentId: string;
+      readonly purpose: string;
+    }) => Promise<boolean>;
+  }): Promise<{
+    readonly status: number;
+    readonly replayed: boolean;
+    readonly traceId: string;
+    readonly sandbox: boolean;
+    readonly record: DurablePartnerResourceRecord | DurablePartnerConsentRef;
+  }> {
+    if (input.apiVersion !== CURRENT_PARTNER_API_VERSION) {
+      throw new PartnerError("VALIDATION", `Unsupported partner API version '${input.apiVersion}'`);
+    }
+    const requiredScope = `${input.surface}:write`;
+    assertClientDidNotSelfClaimConsent(input.payload);
+
+    // Pre-verify external B04 consent outside the DB lock if surface === "consent"
+    if (input.surface === "consent") {
+      const participantId = typeof input.payload.participantId === "string" ? input.payload.participantId.trim() : "";
+      const coreConsentId = typeof input.payload.coreConsentId === "string" ? input.payload.coreConsentId.trim() : "";
+      const purpose = typeof input.payload.purpose === "string" ? input.payload.purpose.trim() : "age_transformation";
+      if (participantId === "" || coreConsentId === "") {
+        throw new PartnerError(
+          "AUTHORIZATION",
+          "CONSENT_REFERENCE_REQUIRED: partner consent registration requires participantId and verifiable coreConsentId",
+        );
+      }
+      if (input.verifyExternalConsentReference !== undefined) {
+        const valid = await input.verifyExternalConsentReference({ participantId, coreConsentId, purpose });
+        if (!valid) {
+          throw new PartnerError(
+            "AUTHORIZATION",
+            `UNVERIFIED_CONSENT_REFERENCE: coreConsentId '${coreConsentId}' is missing, withdrawn, or mismatched`,
+          );
+        }
+      }
+    }
+
+    return this.#repository.transaction(input.partnerId, (state) => {
+      const cp = this.#ensureState(state);
+      const req = input.request;
+      const client = cp.clients[req.clientId];
+      const nowMs = this.#now().getTime();
+      const nowIso = new Date(nowMs).toISOString();
+
+      if (
+        client === undefined ||
+        client.revoked ||
+        client.partnerId !== input.partnerId ||
+        client.tenantId !== req.tenantId ||
+        client.subjectType !== req.subjectType
+      ) {
+        throw new PartnerError("AUTHORIZATION", "PARTNER_CLIENT_UNAUTHORIZED: invalid, revoked, or cross-tenant client");
+      }
+      if (state.tenancyControlPlane?.offboarding?.keysRevoked === true) {
+        throw new PartnerError("AUTHORIZATION", "PARTNER_TENANT_OFFBOARDING: partner API keys have been revoked");
+      }
+      if (!client.scopes.includes(requiredScope) && !client.scopes.includes("partner:all")) {
+        throw new PartnerError("AUTHORIZATION", `PARTNER_SCOPE_DENIED: missing scope '${requiredScope}'`);
+      }
+      if (client.sandboxOnly && !req.sandbox) {
+        throw new PartnerError("AUTHORIZATION", "SANDBOX_ONLY_CLIENT: sandbox credential cannot target production");
+      }
+      if (!strictUtc(req.occurredAt) || Math.abs(Date.parse(req.occurredAt) - nowMs) > PARTNER_HMAC_CLOCK_SKEW_MS) {
+        throw new PartnerError("AUTHORIZATION", "SIGNATURE_CLOCK_SKEW_EXCEEDED: request timestamp outside 300s window");
+      }
+      if (req.idempotencyKey.trim().length < 8 || req.nonce.trim().length < 8) {
+        throw new PartnerError("VALIDATION", "idempotencyKey and nonce must be at least 8 characters");
+      }
+
+      const computedBodySha256 = sha256(stableJson(input.payload));
+      if (req.bodySha256 !== computedBodySha256) {
+        throw new PartnerError("AUTHORIZATION", "BODY_DIGEST_MISMATCH: bodySha256 does not match payload");
+      }
+
+      const expectedSecret = this.#deriveClientSecret(
+        client.tenantId,
+        client.clientId,
+        client.keyVersion,
+        client.secretSaltHex,
+      );
+      const expectedSig = signCanonicalPartnerRequestHmac(expectedSecret, {
+        apiVersion: input.apiVersion,
+        clientId: req.clientId,
+        tenantId: req.tenantId,
+        subjectType: req.subjectType,
+        sandbox: req.sandbox,
+        method: req.method,
+        path: req.path,
+        occurredAt: req.occurredAt,
+        nonce: req.nonce,
+        idempotencyKey: req.idempotencyKey,
+        bodySha256: req.bodySha256,
+      });
+      const sigA = Buffer.from(expectedSig, "utf8");
+      const sigB = Buffer.from(req.signature, "utf8");
+      if (sigA.byteLength !== sigB.byteLength || !timingSafeEqual(sigA, sigB)) {
+        throw new PartnerError("AUTHORIZATION", "INVALID_PARTNER_SIGNATURE: HMAC-SHA256 verification failed");
+      }
+
+      // Rate limit check (100 requests / 60s per client)
+      const recentHits = (cp.rateWindows[req.clientId] ?? []).filter((ts) => ts > nowMs - 60_000);
+      if (recentHits.length >= PARTNER_RATE_LIMIT_PER_MINUTE) {
+        throw new PartnerError("RATE_LIMIT", "PARTNER_RATE_LIMIT_EXCEEDED: exceeded 100 requests per minute");
+      }
+      cp.rateWindows[req.clientId] = [...recentHits, nowMs];
+
+      // Nonce anti-replay check (distinct network requests must never reuse a nonce)
+      const nonceScope = `${req.clientId}:${req.nonce}`;
+      if (cp.usedNonces[nonceScope] !== undefined) {
+        throw new PartnerError("CONFLICT", "PARTNER_NONCE_REPLAYED: request nonce was already consumed");
+      }
+      cp.usedNonces[nonceScope] = nowIso;
+
+      // Request-fingerprint idempotency check (scoped by tenant + environment + surface + idempotencyKey)
+      const idemScope = `surface:${req.tenantId}:${req.sandbox ? "sbx" : "prd"}:${input.surface}:${req.idempotencyKey}`;
+      const priorIdem = cp.idempotencyLedger[idemScope];
+      if (priorIdem !== undefined) {
+        if (priorIdem.requestSha256 !== computedBodySha256) {
+          throw new PartnerError(
+            "CONFLICT",
+            "IDEMPOTENCY_KEY_PAYLOAD_MISMATCH: partner idempotency key reused with mutated payload",
+          );
+        }
+        return {
+          status: 200,
+          replayed: true,
+          traceId: String(priorIdem.response.traceId),
+          sandbox: req.sandbox,
+          record: priorIdem.response.record as DurablePartnerResourceRecord | DurablePartnerConsentRef,
+        };
+      }
+
+      const traceId = sha256(`${req.clientId}:${req.nonce}:${req.idempotencyKey}:${nowIso}`);
+
+      // Execute surface-specific domain contract
+      let createdRecord: DurablePartnerResourceRecord | DurablePartnerConsentRef;
+
+      if (input.surface === "customer_session") {
+        const sessionId = typeof input.payload.sessionId === "string" && input.payload.sessionId.trim() !== ""
+          ? input.payload.sessionId.trim()
+          : `psess_${traceId.slice(0, 20)}`;
+        const customerExternalId = typeof input.payload.customerExternalId === "string" ? input.payload.customerExternalId.trim() : "";
+        const channel = typeof input.payload.channel === "string" ? input.payload.channel.trim() : "partner_embedded";
+        if (customerExternalId === "") {
+          throw new PartnerError("VALIDATION", "customerExternalId is required for customer_session");
+        }
+        createdRecord = Object.freeze({
+          id: sessionId,
+          surface: "customer_session",
+          tenantId: req.tenantId,
+          partnerId: input.partnerId,
+          sandbox: req.sandbox,
+          status: "active",
+          payload: Object.freeze({
+            customerExternalId,
+            channel,
+            illustrativeAiDisclosureRequired: true,
+          }),
+          traceId,
+          createdAt: nowIso,
+        });
+        cp.customerSessions[sessionId] = createdRecord;
+      } else if (input.surface === "consent") {
+        const participantId = String(input.payload.participantId).trim();
+        const coreConsentId = String(input.payload.coreConsentId).trim();
+        const purpose = typeof input.payload.purpose === "string" ? input.payload.purpose.trim() : "age_transformation";
+        const consentRefId = typeof input.payload.consentReferenceId === "string" && input.payload.consentReferenceId.trim() !== ""
+          ? input.payload.consentReferenceId.trim()
+          : `pcref_${sha256(`${req.tenantId}:${coreConsentId}:${req.sandbox}`).slice(0, 24)}`;
+        createdRecord = Object.freeze({
+          consentReferenceId: consentRefId,
+          tenantId: req.tenantId,
+          partnerId: input.partnerId,
+          participantId,
+          purpose,
+          coreConsentId,
+          verifiedAt: nowIso,
+          sandbox: req.sandbox,
+        });
+        cp.consentReferences[consentRefId] = createdRecord;
+      } else {
+        // upload, generation, order, delivery, deletion require verified consentReferenceId (except deletion which accepts resourceId + reason + optional consentReferenceId)
+        const requireConsentRef = (): DurablePartnerConsentRef => {
+          const refId = typeof input.payload.consentReferenceId === "string" ? input.payload.consentReferenceId.trim() : "";
+          if (refId === "") {
+            throw new PartnerError(
+              "AUTHORIZATION",
+              `CONSENT_REFERENCE_REQUIRED: surface '${input.surface}' requires a server-verified consentReferenceId`,
+            );
+          }
+          const found = cp.consentReferences[refId];
+          if (found === undefined || found.tenantId !== req.tenantId || found.sandbox !== req.sandbox) {
+            throw new PartnerError(
+              "AUTHORIZATION",
+              `UNVERIFIED_CONSENT_REFERENCE: consentReferenceId '${refId}' does not exist in this tenant/environment`,
+            );
+          }
+          return found;
+        };
+
+        if (input.surface === "upload") {
+          const cref = requireConsentRef();
+          const uploadId = typeof input.payload.uploadId === "string" && input.payload.uploadId.trim() !== ""
+            ? input.payload.uploadId.trim()
+            : `pupl_${traceId.slice(0, 20)}`;
+          const contentSha256 = typeof input.payload.contentSha256 === "string" ? input.payload.contentSha256 : "";
+          const byteLength = Number(input.payload.byteLength ?? 0);
+          if (!digest(contentSha256) || !Number.isSafeInteger(byteLength) || byteLength <= 0 || byteLength > 25 * 1024 * 1024) {
+            throw new PartnerError("VALIDATION", "upload requires valid contentSha256 and byteLength (1..26214400)");
+          }
+          createdRecord = Object.freeze({
+            id: uploadId,
+            surface: "upload",
+            tenantId: req.tenantId,
+            partnerId: input.partnerId,
+            sandbox: req.sandbox,
+            consentReferenceId: cref.consentReferenceId,
+            status: "accepted",
+            payload: Object.freeze({
+              participantId: cref.participantId,
+              contentSha256,
+              byteLength,
+              mimeType: "image/jpeg",
+            }),
+            traceId,
+            createdAt: nowIso,
+          });
+          cp.uploads[uploadId] = createdRecord;
+        } else if (input.surface === "generation") {
+          const cref = requireConsentRef();
+          const uploadId = typeof input.payload.uploadId === "string" ? input.payload.uploadId.trim() : "";
+          const upload = cp.uploads[uploadId];
+          if (upload === undefined || upload.sandbox !== req.sandbox) {
+            throw new PartnerError("NOT_FOUND", `Referenced partner upload '${uploadId}' does not exist`);
+          }
+          const targetAges = Array.isArray(input.payload.targetAges) ? input.payload.targetAges : [];
+          if (targetAges.length === 0 || targetAges.some((a) => !Number.isInteger(a) || Number(a) < 0 || Number(a) > 100)) {
+            throw new PartnerError("VALIDATION", "generation requires non-empty integer targetAges in 0..100");
+          }
+          const generationId = typeof input.payload.generationId === "string" && input.payload.generationId.trim() !== ""
+            ? input.payload.generationId.trim()
+            : `pgen_${traceId.slice(0, 20)}`;
+          createdRecord = Object.freeze({
+            id: generationId,
+            surface: "generation",
+            tenantId: req.tenantId,
+            partnerId: input.partnerId,
+            sandbox: req.sandbox,
+            consentReferenceId: cref.consentReferenceId,
+            status: "queued",
+            payload: Object.freeze({
+              uploadId,
+              targetAges: [...targetAges],
+              templateId: typeof input.payload.templateId === "string" ? input.payload.templateId : "partner-classic-v1",
+              aiLabel: "AI 示意性年龄变换 / 艺术化模拟",
+            }),
+            traceId,
+            createdAt: nowIso,
+          });
+          cp.generations[generationId] = createdRecord;
+        } else if (input.surface === "order") {
+          const cref = requireConsentRef();
+          const externalOrderReference =
+            typeof input.payload.externalOrderReference === "string" ? input.payload.externalOrderReference.trim() : "";
+          const sku = typeof input.payload.sku === "string" ? input.payload.sku.trim() : "";
+          const amountMinor = Number(input.payload.amountMinor ?? -1);
+          const currency = typeof input.payload.currency === "string" ? input.payload.currency.trim() : "CNY";
+          if (externalOrderReference === "" || sku === "" || !Number.isSafeInteger(amountMinor) || amountMinor < 0) {
+            throw new PartnerError("VALIDATION", "order requires externalOrderReference, sku, and non-negative amountMinor");
+          }
+          // Negative Case #3 (伙伴重复创建订单): prevent duplicate orders for the same externalOrderReference across distinct idempotency keys
+          const extKey = `${req.sandbox ? "sbx" : "prd"}:${externalOrderReference}`;
+          if (cp.orderExternalRefs[extKey] !== undefined) {
+            throw new PartnerError(
+              "CONFLICT",
+              `DUPLICATE_PARTNER_ORDER: externalOrderReference '${externalOrderReference}' already created order '${cp.orderExternalRefs[extKey]}'`,
+            );
+          }
+          const orderId = typeof input.payload.orderId === "string" && input.payload.orderId.trim() !== ""
+            ? input.payload.orderId.trim()
+            : `pord_${traceId.slice(0, 20)}`;
+          if (cp.orders[orderId] !== undefined) {
+            throw new PartnerError("CONFLICT", `DUPLICATE_PARTNER_ORDER: orderId '${orderId}' already exists`);
+          }
+          createdRecord = Object.freeze({
+            id: orderId,
+            surface: "order",
+            tenantId: req.tenantId,
+            partnerId: input.partnerId,
+            sandbox: req.sandbox,
+            consentReferenceId: cref.consentReferenceId,
+            externalReference: externalOrderReference,
+            status: "confirmed",
+            payload: Object.freeze({
+              externalOrderReference,
+              sku,
+              amountMinor,
+              currency,
+              generationId: typeof input.payload.generationId === "string" ? input.payload.generationId : null,
+            }),
+            traceId,
+            createdAt: nowIso,
+          });
+          cp.orders[orderId] = createdRecord;
+          cp.orderExternalRefs[extKey] = orderId;
+        } else if (input.surface === "delivery") {
+          const cref = requireConsentRef();
+          const orderId = typeof input.payload.orderId === "string" ? input.payload.orderId.trim() : "";
+          const order = cp.orders[orderId];
+          if (order === undefined || order.sandbox !== req.sandbox) {
+            throw new PartnerError("NOT_FOUND", `Referenced partner order '${orderId}' does not exist`);
+          }
+          const deliveryId = typeof input.payload.deliveryId === "string" && input.payload.deliveryId.trim() !== ""
+            ? input.payload.deliveryId.trim()
+            : `pdlv_${traceId.slice(0, 20)}`;
+          createdRecord = Object.freeze({
+            id: deliveryId,
+            surface: "delivery",
+            tenantId: req.tenantId,
+            partnerId: input.partnerId,
+            sandbox: req.sandbox,
+            consentReferenceId: cref.consentReferenceId,
+            status: "ready_for_pickup",
+            payload: Object.freeze({
+              orderId,
+              channel: typeof input.payload.channel === "string" ? input.payload.channel : "partner_portal",
+              aiProvenanceEmbedded: true,
+            }),
+            traceId,
+            createdAt: nowIso,
+          });
+          cp.deliveries[deliveryId] = createdRecord;
+        } else {
+          // deletion
+          const targetResourceId =
+            typeof input.payload.targetResourceId === "string" ? input.payload.targetResourceId.trim() : "";
+          const reason = typeof input.payload.reason === "string" ? input.payload.reason.trim() : "";
+          if (targetResourceId === "" || reason === "") {
+            throw new PartnerError("VALIDATION", "deletion requires targetResourceId and reason");
+          }
+          const deletionId = typeof input.payload.deletionId === "string" && input.payload.deletionId.trim() !== ""
+            ? input.payload.deletionId.trim()
+            : `pdel_${traceId.slice(0, 20)}`;
+          createdRecord = Object.freeze({
+            id: deletionId,
+            surface: "deletion",
+            tenantId: req.tenantId,
+            partnerId: input.partnerId,
+            sandbox: req.sandbox,
+            status: "propagation_scheduled",
+            payload: Object.freeze({
+              targetResourceId,
+              reason,
+            }),
+            traceId,
+            createdAt: nowIso,
+          });
+          cp.deletions[deletionId] = createdRecord;
+        }
+      }
+
+      cp.idempotencyLedger[idemScope] = Object.freeze({
+        requestSha256: computedBodySha256,
+        response: Object.freeze({
+          traceId,
+          record: createdRecord as unknown as Record<string, unknown>,
+        }),
+        recordedAt: nowIso,
+      });
+
+      return {
+        status: 201,
+        replayed: false,
+        traceId,
+        sandbox: req.sandbox,
+        record: createdRecord,
+      };
+    });
+  }
+
+  async registerWebhookEndpoint(input: {
+    readonly partnerId: string;
+    readonly tenantId: string;
+    readonly endpointId: string;
+    readonly targetUrl: string;
+    readonly subscribedEvents: readonly string[];
+    readonly allowLoopbackHttp?: boolean;
+    readonly idempotencyKey: string;
+  }): Promise<{
+    readonly endpoint: Omit<DurablePartnerWebhookEndpoint, "secretSaltHex" | "secretVerifierSha256">;
+    readonly signingSecret?: string;
+    readonly replayed: boolean;
+  }> {
+    let parsedUrl: URL;
+    try {
+      parsedUrl = new URL(input.targetUrl);
+    } catch {
+      throw new PartnerError("VALIDATION", "targetUrl must be a valid URL");
+    }
+    const isLoopback = parsedUrl.hostname === "127.0.0.1" || parsedUrl.hostname === "localhost" || parsedUrl.hostname === "::1";
+    if (parsedUrl.protocol !== "https:" && !(input.allowLoopbackHttp === true && parsedUrl.protocol === "http:" && isLoopback)) {
+      throw new PartnerError("VALIDATION", "webhook targetUrl must use HTTPS (or loopback HTTP in local test mode)");
+    }
+    if (input.subscribedEvents.length === 0 || new Set(input.subscribedEvents).size !== input.subscribedEvents.length) {
+      throw new PartnerError("VALIDATION", "subscribedEvents must be non-empty and unique");
+    }
+    if (input.idempotencyKey.trim().length < 8) {
+      throw new PartnerError("VALIDATION", "idempotencyKey must be at least 8 characters");
+    }
+
+    return this.#repository.transaction(input.partnerId, (state) => {
+      const cp = this.#ensureState(state);
+      const idemKey = `register-webhook:${input.idempotencyKey}`;
+      const { idempotencyKey: _ignored, ...payloadForHash } = input;
+      const reqSha = sha256(stableJson(payloadForHash));
+      const prior = cp.idempotencyLedger[idemKey];
+      if (prior !== undefined) {
+        if (prior.requestSha256 !== reqSha) {
+          throw new PartnerError("CONFLICT", "IDEMPOTENCY_KEY_PAYLOAD_MISMATCH: webhook registration idempotency key reused");
+        }
+        return {
+          endpoint: prior.response.endpoint as Omit<DurablePartnerWebhookEndpoint, "secretSaltHex" | "secretVerifierSha256">,
+          replayed: true,
+        };
+      }
+      if (cp.webhookEndpoints[input.endpointId] !== undefined) {
+        throw new PartnerError("CONFLICT", `Webhook endpoint '${input.endpointId}' already exists`);
+      }
+
+      const saltHex = randomBytes(32).toString("hex");
+      const secretVersion = 1;
+      const signingSecret = this.#deriveWebhookSecret(input.tenantId, input.endpointId, secretVersion, saltHex);
+      const secretVerifierSha256 = sha256(`${this.#pepper}:whverifier:${signingSecret}`);
+      const createdAt = this.#now().toISOString();
+
+      const record: DurablePartnerWebhookEndpoint = Object.freeze({
+        endpointId: input.endpointId,
+        tenantId: input.tenantId,
+        partnerId: input.partnerId,
+        targetUrl: input.targetUrl,
+        subscribedEvents: Object.freeze([...input.subscribedEvents]),
+        active: true,
+        secretVersion,
+        secretSaltHex: saltHex,
+        secretVerifierSha256,
+        createdAt,
+      });
+      cp.webhookEndpoints[input.endpointId] = record;
+
+      const publicEndpoint: Omit<DurablePartnerWebhookEndpoint, "secretSaltHex" | "secretVerifierSha256"> = Object.freeze({
+        endpointId: record.endpointId,
+        tenantId: record.tenantId,
+        partnerId: record.partnerId,
+        targetUrl: record.targetUrl,
+        subscribedEvents: record.subscribedEvents,
+        active: record.active,
+        secretVersion: record.secretVersion,
+        createdAt: record.createdAt,
+      });
+
+      cp.idempotencyLedger[idemKey] = Object.freeze({
+        requestSha256: reqSha,
+        response: Object.freeze({ endpoint: publicEndpoint }),
+        recordedAt: createdAt,
+      });
+
+      return {
+        endpoint: publicEndpoint,
+        signingSecret,
+        replayed: false,
+      };
+    });
+  }
+
+  async enqueueWebhookEvent(input: {
+    readonly partnerId: string;
+    readonly tenantId: string;
+    readonly endpointId: string;
+    readonly eventId: string;
+    readonly eventType: string;
+    readonly payload: Readonly<Record<string, unknown>>;
+    readonly idempotencyKey: string;
+  }): Promise<DurablePartnerWebhookEvent> {
+    const cleanPayload = assertPhotoFreeWebhookPayload(input.payload);
+    return this.#repository.transaction(input.partnerId, (state) => {
+      const cp = this.#ensureState(state);
+      const endpoint = cp.webhookEndpoints[input.endpointId];
+      if (endpoint === undefined || !endpoint.active || endpoint.tenantId !== input.tenantId) {
+        throw new PartnerError("NOT_FOUND", `Active webhook endpoint '${input.endpointId}' does not exist`);
+      }
+      if (!endpoint.subscribedEvents.includes(input.eventType) && !endpoint.subscribedEvents.includes("*")) {
+        throw new PartnerError("VALIDATION", `Endpoint '${input.endpointId}' is not subscribed to '${input.eventType}'`);
+      }
+      const existing = cp.webhookEvents[input.eventId];
+      const rawEnvelopeSha = sha256(stableJson({ eventId: input.eventId, eventType: input.eventType, payload: cleanPayload }));
+      if (existing !== undefined) {
+        if (existing.payloadSha256 !== rawEnvelopeSha) {
+          throw new PartnerError("CONFLICT", `Webhook eventId '${input.eventId}' was reused with different payload`);
+        }
+        return existing;
+      }
+      const nowIso = this.#now().toISOString();
+      const event: DurablePartnerWebhookEvent = Object.freeze({
+        eventId: input.eventId,
+        endpointId: input.endpointId,
+        tenantId: input.tenantId,
+        partnerId: input.partnerId,
+        eventType: input.eventType,
+        occurredAt: nowIso,
+        payload: cleanPayload,
+        payloadSha256: rawEnvelopeSha,
+        attempt: 0,
+        nextAttemptAt: nowIso,
+        state: "pending",
+        replayCount: 0,
+      });
+      cp.webhookEvents[input.eventId] = event;
+      return event;
+    });
+  }
+
+  async deliverWebhookAttempt(input: {
+    readonly partnerId: string;
+    readonly eventId: string;
+    readonly now?: Date;
+    readonly dispatcher: (delivery: {
+      readonly targetUrl: string;
+      readonly rawBody: string;
+      readonly headers: Readonly<Record<string, string>>;
+    }) => Promise<WebhookHttpDispatcherResult>;
+  }): Promise<DurablePartnerWebhookEvent> {
+    const attemptTime = input.now ?? this.#now();
+    const prepared = await this.#repository.read(input.partnerId, (state) => {
+      const cp = state.developerPlatformControlPlane;
+      const current = cp?.webhookEvents[input.eventId];
+      if (current === undefined) {
+        throw new PartnerError("NOT_FOUND", `Webhook event '${input.eventId}' does not exist`);
+      }
+      const endpoint = cp?.webhookEndpoints[current.endpointId];
+      if (endpoint === undefined || !endpoint.active) {
+        throw new PartnerError("AUTHORIZATION", "Webhook endpoint is inactive");
+      }
+      return { current, endpoint };
+    });
+
+    if (prepared.current.state === "delivered") {
+      return prepared.current;
+    }
+    if (prepared.current.state === "dead_letter") {
+      throw new PartnerError("CONFLICT", "Webhook event is in dead_letter; invoke self-service replay first");
+    }
+    if (prepared.current.nextAttemptAt > attemptTime.toISOString()) {
+      throw new PartnerError("CONFLICT", "Webhook retry backoff window has not elapsed yet");
+    }
+
+    const secret = this.#deriveWebhookSecret(
+      prepared.endpoint.tenantId,
+      prepared.endpoint.endpointId,
+      prepared.endpoint.secretVersion,
+      prepared.endpoint.secretSaltHex,
+    );
+    const timestamp = attemptTime.toISOString();
+    const deliveryNonce = `${prepared.current.eventId}-a${prepared.current.attempt + 1}-r${prepared.current.replayCount}`;
+    const rawBody = stableJson({
+      eventId: prepared.current.eventId,
+      eventType: prepared.current.eventType,
+      tenantId: prepared.current.tenantId,
+      partnerId: prepared.current.partnerId,
+      occurredAt: prepared.current.occurredAt,
+      data: prepared.current.payload,
+    });
+    const signature = signCanonicalPartnerWebhookHmac(secret, {
+      eventId: prepared.current.eventId,
+      timestamp,
+      deliveryNonce,
+      rawBodySha256: sha256(rawBody),
+    });
+
+    let dispatchResult: WebhookHttpDispatcherResult;
+    try {
+      dispatchResult = await input.dispatcher({
+        targetUrl: prepared.endpoint.targetUrl,
+        rawBody,
+        headers: Object.freeze({
+          "content-type": "application/json",
+          "x-ltm-webhook-id": prepared.current.eventId,
+          "x-ltm-webhook-timestamp": timestamp,
+          "x-ltm-webhook-nonce": deliveryNonce,
+          "x-ltm-webhook-signature": signature,
+        }),
+      });
+    } catch (err) {
+      dispatchResult = {
+        statusCode: 503,
+      };
+      void err;
+    }
+
+    return this.#repository.transaction(input.partnerId, (state) => {
+      const cp = this.#ensureState(state);
+      const current = cp.webhookEvents[input.eventId];
+      if (current === undefined) throw new PartnerError("NOT_FOUND", "Webhook event not found");
+      if (current.state === "delivered") return current;
+
+      const attempt = current.attempt + 1;
+      const accepted = dispatchResult.statusCode >= 200 && dispatchResult.statusCode < 300;
+      let updated: DurablePartnerWebhookEvent;
+      if (accepted) {
+        const receipt = dispatchResult.receiptSha256 ?? sha256(`${current.eventId}:${timestamp}:${dispatchResult.statusCode}`);
+        updated = Object.freeze({
+          ...current,
+          attempt,
+          state: "delivered",
+          lastHttpStatus: dispatchResult.statusCode,
+          receiptSha256: receipt,
+        });
+      } else if (attempt < 5 && (dispatchResult.statusCode >= 500 || dispatchResult.statusCode === 429)) {
+        const backoffMs = 1_000 * 2 ** (attempt - 1);
+        updated = Object.freeze({
+          ...current,
+          attempt,
+          state: "pending",
+          lastHttpStatus: dispatchResult.statusCode,
+          lastError: `HTTP_${dispatchResult.statusCode}`,
+          nextAttemptAt: new Date(attemptTime.getTime() + backoffMs).toISOString(),
+        });
+      } else {
+        updated = Object.freeze({
+          ...current,
+          attempt,
+          state: "dead_letter",
+          lastHttpStatus: dispatchResult.statusCode,
+          lastError: `DEAD_LETTER_HTTP_${dispatchResult.statusCode}`,
+        });
+      }
+      cp.webhookEvents[input.eventId] = updated;
+      return updated;
+    });
+  }
+
+  async replayDeadLetterWebhook(input: {
+    readonly partnerId: string;
+    readonly tenantId: string;
+    readonly eventId: string;
+    readonly actorRoles: readonly string[];
+    readonly idempotencyKey: string;
+  }): Promise<DurablePartnerWebhookEvent> {
+    const canReplay = input.actorRoles.some((r) =>
+      ["partner_admin", "partner_webhook_replay", "platform_admin"].includes(r),
+    );
+    if (!canReplay) {
+      throw new PartnerError("AUTHORIZATION", "Webhook self-service replay requires partner_admin or partner_webhook_replay role");
+    }
+
+    return this.#repository.transaction(input.partnerId, (state) => {
+      const cp = this.#ensureState(state);
+      if (state.tenancyControlPlane?.offboarding?.keysRevoked === true) {
+        throw new PartnerError("AUTHORIZATION", "Cannot replay webhooks after partner offboarding key revocation");
+      }
+      const current = cp.webhookEvents[input.eventId];
+      if (current === undefined || current.tenantId !== input.tenantId) {
+        throw new PartnerError("NOT_FOUND", `Webhook event '${input.eventId}' does not exist`);
+      }
+      const endpoint = cp.webhookEndpoints[current.endpointId];
+      if (endpoint === undefined || !endpoint.active) {
+        throw new PartnerError("AUTHORIZATION", "Webhook endpoint is no longer active");
+      }
+      if (current.state !== "dead_letter") {
+        throw new PartnerError("CONFLICT", `Only dead_letter webhooks can be replayed (current: '${current.state}')`);
+      }
+      const nowIso = this.#now().toISOString();
+      const reset: DurablePartnerWebhookEvent = Object.freeze({
+        ...current,
+        state: "pending",
+        attempt: 0,
+        nextAttemptAt: nowIso,
+        replayCount: current.replayCount + 1,
+      });
+      cp.webhookEvents[input.eventId] = reset;
+      return reset;
+    });
+  }
+
+  async configureSso(input: {
+    readonly partnerId: string;
+    readonly tenantId: string;
+    readonly protocol: "OIDC" | "SAML2";
+    readonly issuer: string;
+    readonly groupBindings: Readonly<Record<string, PartnerSsoGroupBinding>>;
+    readonly idempotencyKey: string;
+  }): Promise<PartnerSsoConfiguration> {
+    const groups = Object.keys(input.groupBindings);
+    if (groups.length === 0 || input.issuer.trim() === "") {
+      throw new PartnerError("VALIDATION", "SSO issuer and non-empty groupBindings are required");
+    }
+    return this.#repository.transaction(input.partnerId, (state) => {
+      const cp = this.#ensureState(state);
+      const tenancyNodes = state.tenancyControlPlane?.nodes ?? [];
+
+      for (const [groupName, binding] of Object.entries(input.groupBindings)) {
+        if (groupName.trim() === "" || binding.orgNodeId.trim() === "" || binding.roles.length === 0) {
+          throw new PartnerError("VALIDATION", `Invalid SSO group binding for '${groupName}'`);
+        }
+        for (const role of binding.roles) {
+          if (!CONTROLLED_PARTNER_SSO_ROLES.has(role)) {
+            throw new PartnerError(
+              "AUTHORIZATION",
+              `OVERPRIVILEGED_SSO_ROLE_FORBIDDEN: role '${role}' cannot be granted via partner SSO`,
+            );
+          }
+        }
+        if (tenancyNodes.length > 0) {
+          const matchedNode = tenancyNodes.find(
+            (n) => n.id === binding.orgNodeId && n.tenantId === input.tenantId && n.active,
+          );
+          if (matchedNode === undefined || matchedNode.kind === "service_account") {
+            throw new PartnerError(
+              "AUTHORIZATION",
+              `SSO_ORG_NODE_INVALID: orgNodeId '${binding.orgNodeId}' is missing, inactive, or a service_account node`,
+            );
+          }
+        }
+      }
+
+      const config: PartnerSsoConfiguration = Object.freeze({
+        tenantId: input.tenantId,
+        partnerId: input.partnerId,
+        protocol: input.protocol,
+        issuer: input.issuer,
+        groupBindings: structuredClone(input.groupBindings),
+        updatedAt: this.#now().toISOString(),
+      });
+      cp.ssoConfig = config;
+      return config;
+    });
+  }
+
+  async establishSsoSession(input: {
+    readonly partnerId: string;
+    readonly tenantId: string;
+    readonly subjectId: string;
+    readonly principalType: "human" | "service_account";
+    readonly groups: readonly string[];
+  }): Promise<{
+    readonly sessionId: string;
+    readonly principalType: "human";
+    readonly tenantId: string;
+    readonly partnerId: string;
+    readonly subjectId: string;
+    readonly roles: readonly string[];
+    readonly orgNodeIds: readonly string[];
+    readonly issuedAt: string;
+  }> {
+    if (input.principalType !== "human") {
+      throw new PartnerError(
+        "AUTHORIZATION",
+        "SERVICE_ACCOUNT_SSO_FORBIDDEN: service accounts and human SSO sessions are strictly separated",
+      );
+    }
+    if (input.groups.length === 0 || input.subjectId.trim() === "") {
+      throw new PartnerError("AUTHORIZATION", "SSO assertion requires subjectId and at least one mapped group");
+    }
+
+    return this.#repository.read(input.partnerId, (state) => {
+      const sso = state.developerPlatformControlPlane?.ssoConfig;
+      if (sso === undefined || sso.tenantId !== input.tenantId) {
+        throw new PartnerError("NOT_FOUND", "Partner SSO configuration does not exist for this tenant");
+      }
+      const unmapped = input.groups.filter((g) => sso.groupBindings[g] === undefined);
+      if (unmapped.length > 0) {
+        throw new PartnerError(
+          "AUTHORIZATION",
+          `UNMAPPED_SSO_GROUP_REJECTED: unmapped IdP groups fail closed (${unmapped.join(", ")})`,
+        );
+      }
+      const roles = [...new Set(input.groups.flatMap((g) => sso.groupBindings[g]!.roles))];
+      const orgNodeIds = [...new Set(input.groups.map((g) => sso.groupBindings[g]!.orgNodeId))];
+      const issuedAt = this.#now().toISOString();
+      return Object.freeze({
+        sessionId: `psso_${sha256(`${input.tenantId}:${input.subjectId}:${issuedAt}`).slice(0, 24)}`,
+        principalType: "human",
+        tenantId: input.tenantId,
+        partnerId: input.partnerId,
+        subjectId: input.subjectId,
+        roles: Object.freeze(roles),
+        orgNodeIds: Object.freeze(orgNodeIds),
+        issuedAt,
+      });
+    });
+  }
+
+  async scheduleApiVersionDeprecation(input: {
+    readonly partnerId: string;
+    readonly apiVersion: string;
+    readonly sunsetAt: string;
+    readonly replacementVersion: string;
+    readonly changelogEntry: string;
+    readonly announcedBy: string;
+  }): Promise<PartnerApiDeprecationNotice> {
+    if (!strictUtc(input.sunsetAt)) {
+      throw new PartnerError("VALIDATION", "sunsetAt must be canonical UTC");
+    }
+    const nowMs = this.#now().getTime();
+    const minSunsetMs = nowMs + PARTNER_MIN_DEPRECATION_DAYS * 24 * 3600_000;
+    if (Date.parse(input.sunsetAt) < minSunsetMs) {
+      throw new PartnerError(
+        "VALIDATION",
+        `DEPRECATION_WINDOW_TOO_SHORT: sunsetAt must allow at least ${PARTNER_MIN_DEPRECATION_DAYS} days migration window`,
+      );
+    }
+
+    return this.#repository.transaction(input.partnerId, (state) => {
+      const cp = this.#ensureState(state);
+
+      // Deterministic constraint #3: 弃用不能破坏在合同支持期内的伙伴
+      const activeClientSupportTerms = Object.values(cp.clients)
+        .filter((c) => !c.revoked && c.contractSupportUntil !== undefined)
+        .map((c) => c.contractSupportUntil!);
+      const activeRateContractTerms = Object.values(state.contracts)
+        .filter((c) => c.effectiveUntil !== undefined)
+        .map((c) => c.effectiveUntil!);
+      const maxProtectedUntil = [...activeClientSupportTerms, ...activeRateContractTerms]
+        .sort()
+        .at(-1);
+
+      if (maxProtectedUntil !== undefined && input.sunsetAt < maxProtectedUntil) {
+        throw new PartnerError(
+          "CONFLICT",
+          `CONTRACT_SUPPORT_PERIOD_PROTECTED: cannot sunset API version '${input.apiVersion}' at ${input.sunsetAt} while active partner contract support runs until ${maxProtectedUntil}`,
+        );
+      }
+
+      const notice: PartnerApiDeprecationNotice = Object.freeze({
+        apiVersion: input.apiVersion,
+        deprecatedAt: new Date(nowMs).toISOString(),
+        sunsetAt: input.sunsetAt,
+        replacementVersion: input.replacementVersion,
+        changelogEntry: input.changelogEntry,
+        announcedBy: input.announcedBy,
+      });
+      cp.deprecations[input.apiVersion] = notice;
+      return notice;
+    });
+  }
+
+  async getDeveloperPortalBundle(partnerId: string): Promise<Readonly<Record<string, unknown>>> {
+    return this.#repository.read(partnerId, (state) => {
+      const cp = state.developerPlatformControlPlane;
+      const basePath = `/v1/partners/platform/v${CURRENT_PARTNER_API_VERSION}`;
+      const paths: Record<string, unknown> = {
+        [`${basePath}/customer-sessions`]: { post: { operationId: "createPartnerCustomerSession", summary: "Create partner customer session" } },
+        [`${basePath}/consents`]: { post: { operationId: "bindVerifiedPartnerConsent", summary: "Bind verified B04 consent reference" } },
+        [`${basePath}/uploads`]: { post: { operationId: "registerPartnerUpload", summary: "Register partner photo upload with consent reference" } },
+        [`${basePath}/generations`]: { post: { operationId: "createPartnerGeneration", summary: "Queue illustrative age generation" } },
+        [`${basePath}/orders`]: { post: { operationId: "createPartnerOrder", summary: "Create idempotent partner order" } },
+        [`${basePath}/deliveries`]: { post: { operationId: "createPartnerDelivery", summary: "Create partner order delivery manifest" } },
+        [`${basePath}/deletions`]: { post: { operationId: "requestPartnerDeletion", summary: "Request partner media/data deletion propagation" } },
+      };
+
+      const httpFile = PARTNER_API_SURFACES.map(
+        (surface) =>
+          `### ${surface}\nPOST https://api.ailifetime.example${basePath}/${surface === "delivery" ? "deliveries" : `${surface.replace("_", "-")}s`} HTTP/1.1\nContent-Type: application/json\nIdempotency-Key: idem-${surface}-0001\nX-Partner-Client-Id: {{clientId}}\nX-Partner-Signature: {{hmacSha256}}`,
+      ).join("\n\n");
+
+      return Object.freeze({
+        apiVersion: CURRENT_PARTNER_API_VERSION,
+        minimumDeprecationDays: PARTNER_MIN_DEPRECATION_DAYS,
+        sdkLanguages: ["TypeScript", "Java", "Python"],
+        surfaces: [...PARTNER_API_SURFACES],
+        openapi: {
+          openapi: "3.1.0",
+          info: {
+            title: "AI Life Time Machine Partner Developer Platform API",
+            version: CURRENT_PARTNER_API_VERSION,
+          },
+          paths,
+        },
+        postmanCollection: {
+          info: {
+            name: "AI Life Time Machine Partner API v2026-08-28",
+            schema: "https://schema.getpostman.com/json/collection/v2.1.0/collection.json",
+          },
+          item: PARTNER_API_SURFACES.map((surface) => ({
+            name: surface,
+            request: {
+              method: "POST",
+              url: `{{baseUrl}}${basePath}/${surface === "delivery" ? "deliveries" : `${surface.replace("_", "-")}s`}`,
+            },
+          })),
+        },
+        httpExamples: httpFile,
+        changelog: [
+          {
+            version: CURRENT_PARTNER_API_VERSION,
+            releasedAt: "2026-08-28T00:00:00.000Z",
+            changes: [
+              "Published 7 signed idempotent partner surfaces (customer_session, consent, upload, generation, order, delivery, deletion).",
+              "Added photo-free HMAC-SHA256 webhooks with 5-attempt exponential backoff, dead-letter queue, and self-service replay.",
+              "Added org-bound OIDC/SAML2 employee SSO with strict human vs. service_account separation.",
+            ],
+          },
+        ],
+        deprecations: Object.values(cp?.deprecations ?? {}),
+        contractTestSuiteVersion: "b33-polyglot-contract-v1",
+      });
+    });
+  }
+}
 export interface PartnerApiRequest { readonly clientId: string; readonly tenantId: string; readonly subjectType: "human" | "service_account"; readonly method: "POST" | "PUT" | "DELETE"; readonly path: string; readonly occurredAt: string; readonly nonce: string; readonly idempotencyKey: string; readonly bodySha256: string; readonly signature: string; readonly sandbox: boolean; }
 export interface PartnerRequestSignatureVerifier { verify(clientId: string, canonicalRequest: string, signature: string): Promise<boolean>; }
 export class PartnerApiSecurity {
