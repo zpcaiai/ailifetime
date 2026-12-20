@@ -53,6 +53,10 @@ import {
   type AcquisitionExperienceKind,
 } from "./guest-acquisition.js";
 import { PhotoIntakePreflightService } from "./photo-intake-preflight.js";
+import {
+  handlePartnerOnboardingRequest,
+  syncB32CapabilityToDurableOnboarding,
+} from "./partner-onboarding-api.js";
 import { TimelineDeliveryService } from "./timeline-delivery.js";
 import type { TimelinePhotoQualityService } from "./timeline-photo-quality.js";
 import {PhotoQualityGovernance,qualityHuman} from "./photo-quality-governance.js";
@@ -120,6 +124,8 @@ export interface ApiServerOptions {
   readonly consumerGuestTenantId?: string;
   /** HMAC signing secret (>= 24 chars) for B06 acquisition share/deep links. */
   readonly acquisitionShareLinkSecret?: string;
+  /** Pepper (>= 24 chars) for peppered SHA-256 hashing of one-time B32 partner environment credentials. */
+  readonly partnerCredentialPepper?: string;
   readonly logger?: (entry: ApiLogEntry) => void;
 }
 
@@ -939,6 +945,21 @@ async function handleRequest(
             : object(secured.input, "B31 input");
         await syncB31CapabilityToDurablePartner(partnerRepo, effectiveContext, b31Output, options.clock);
       }
+      if (batchId === "B32" && (options.domainRuntime !== undefined || options.partnerRepository !== undefined)) {
+        const effectiveContext = secured.authorizedContext ?? context;
+        const partnerRepo = resolvePartnerRepository(options, fallbackPartnerRepository, effectiveContext.tenantId);
+        const b32Output =
+          controlledData !== null && typeof controlledData === "object" && !Array.isArray(controlledData) && "output" in controlledData
+            ? object((controlledData as Record<string, unknown>).output, "B32 output")
+            : object(secured.input, "B32 input");
+        await syncB32CapabilityToDurableOnboarding(
+          partnerRepo,
+          effectiveContext,
+          b32Output,
+          options.clock,
+          options.partnerCredentialPepper,
+        );
+      }
       sendJson(response, 200, { data: controlledData, meta: { requestId, batchId } });
       return;
     }
@@ -1049,6 +1070,28 @@ async function handleRequest(
         resolveRepository: (tenantId: string) =>
           resolvePartnerRepository(options, fallbackPartnerRepository, tenantId),
         ...(options.clock === undefined ? {} : { now: options.clock }),
+      });
+      if (handled !== undefined) {
+        response.setHeader("cache-control", "private, no-store");
+        sendJson(response, handled.status, { data: handled.data, meta: { requestId } });
+        return;
+      }
+    }
+
+    if (path.startsWith("/v1/partners/onboarding")) {
+      const partnerContext = await authenticate(options, request, requestId, "partner_control");
+      const idempotencyKey = method === "POST" ? requireIdempotencyKey(request) : undefined;
+      const handled = await handlePartnerOnboardingRequest({
+        method,
+        path,
+        context: partnerContext,
+        ...(idempotencyKey === undefined ? {} : { idempotencyKey }),
+        readBody: () => readJsonBody(request, bodyLimit),
+        repository: resolvePartnerRepository(options, fallbackPartnerRepository, partnerContext.tenantId),
+        ...(options.clock === undefined ? {} : { now: options.clock }),
+        ...(options.partnerCredentialPepper === undefined
+          ? {}
+          : { partnerCredentialPepper: options.partnerCredentialPepper }),
       });
       if (handled !== undefined) {
         response.setHeader("cache-control", "private, no-store");
