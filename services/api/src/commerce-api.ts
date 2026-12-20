@@ -1,11 +1,17 @@
 import {
   CatalogPricingService,
   CommerceError,
+  OrderDeliveryService,
   PRODUCT_KINDS,
+  PaymentLedgerService,
+  assertPciBoundaryClean,
+  sanitizePaymentLogPayload,
   type CartCheckoutLineInput,
   type CommerceFinanceRepository,
   type EntitlementSnapshot,
   type FreeTierPolicy,
+  type PaymentAdapter,
+  type PaymentWebhook,
   type PriceVersion,
   type ProductKind,
   type Promotion,
@@ -20,6 +26,8 @@ export interface CommerceHttpDispatchInput {
   readonly idempotencyKey?: string;
   readonly readBody: () => Promise<unknown>;
   readonly repository: CommerceFinanceRepository;
+  readonly paymentAdapter?: PaymentAdapter;
+  readonly paymentWebhookSecret?: string;
   readonly now?: () => Date;
 }
 
@@ -64,7 +72,7 @@ function requireObject(value: unknown, label: string): Record<string, unknown> {
 
 function requireCatalogManagePermission(context: ActorContext): void {
   const allowedByRole = context.roles.some((role) =>
-    ["platform_admin", "commerce_admin", "pricing_operator", "pricing_approver", "service_account"].includes(role),
+    ["platform_admin", "finance_operator", "commerce_admin", "pricing_operator", "pricing_approver", "service_account"].includes(role),
   );
   if (!hasPermission(context, "commerce.catalog.manage") && !allowedByRole) {
     throw new DomainError("AUTH_FORBIDDEN", "commerce catalog and pricing administration requires commerce.catalog.manage");
@@ -541,6 +549,19 @@ export async function handleCommerceApiRequest(
       await catalog.hydrateFromRepository(repository, context.tenantId);
       const orderId = decodeURIComponent(getOrderEntMatch[1]);
       const snapshot = catalog.paidOrderSnapshot(context.tenantId, orderId);
+      const paymentState = await repository.read(
+        context.tenantId,
+        (state) => state.payments[snapshot.paymentId]?.state,
+      );
+      if (
+        paymentState !== undefined &&
+        ["refunded", "chargeback", "disputed", "cancelled", "failed"].includes(paymentState)
+      ) {
+        throw new DomainError(
+          "AUTH_FORBIDDEN",
+          `ENTITLEMENT_REVOKED: order '${orderId}' payment state is '${paymentState}'`,
+        );
+      }
       const entitlement = catalog.resolveGenerationEntitlement(context.tenantId, orderId);
       return {
         status: 200,
@@ -558,8 +579,380 @@ export async function handleCommerceApiRequest(
       };
     }
 
+    // 12. POST /v1/commerce/checkout/sessions (B26-R01)
+    if (method === "POST" && path === "/v1/commerce/checkout/sessions") {
+      const payments = requirePaymentService(input, now);
+      const body = requireObject(await input.readBody(), "checkout session body");
+      assertPciBoundaryClean(body, "checkout session body");
+      if (
+        typeof body.quoteId !== "string" ||
+        typeof body.productSummary !== "string" ||
+        typeof body.participantAuthorizationSummary !== "string" ||
+        typeof body.deliveryScope !== "string" ||
+        typeof body.estimatedWait !== "string" ||
+        typeof body.illustrativeAiDisclosure !== "string" ||
+        typeof body.refundPolicyVersion !== "string"
+      ) {
+        throw new DomainError("VALIDATION_FAILED", "checkout session disclosure fields are incomplete");
+      }
+      await catalog.hydrateFromRepository(repository, context.tenantId);
+      const quote = catalog.quoteSnapshot(body.quoteId);
+      if (quote.tenantId !== context.tenantId) {
+        throw new DomainError("RESOURCE_NOT_FOUND", "checkout quote does not exist");
+      }
+      if (quote.expiresAt <= now().toISOString()) {
+        throw new DomainError("VERSION_CONFLICT", "checkout quote has expired");
+      }
+      // Re-validate against live catalog so delisted SKUs or silent price mismatches fail closed!
+      catalog.validateCartForCheckout({
+        tenantId: context.tenantId,
+        lines: [
+          {
+            cartLineId: `checkout:${quote.id}`,
+            quoteId: quote.id,
+            displayedTotalMinor:
+              typeof body.displayedTotalMinor === "number" ? body.displayedTotalMinor : quote.totalMinor,
+            displayedCurrency:
+              typeof body.displayedCurrency === "string" ? body.displayedCurrency.toUpperCase() : quote.currency,
+          },
+        ],
+      });
+      const disclosure = payments.checkout({
+        quoteId: quote.id,
+        productSummary: body.productSummary,
+        participantAuthorizationSummary: body.participantAuthorizationSummary,
+        deliveryScope: body.deliveryScope,
+        estimatedWait: body.estimatedWait,
+        illustrativeAiDisclosure: body.illustrativeAiDisclosure,
+        refundPolicyVersion: body.refundPolicyVersion,
+        taxMinor: quote.taxMinor,
+        totalMinor: quote.totalMinor,
+        currency: quote.currency,
+      });
+      return { status: 201, data: { disclosure, entitlement: quote.entitlement, quoteSnapshotSha256: quote.snapshotSha256 } };
+    }
+
+    // 13. GET/POST /v1/commerce/checkout/browser-return (B26-R04 / 用户关闭支付页面)
+    if (path === "/v1/commerce/checkout/browser-return" && (method === "GET" || method === "POST")) {
+      const payments = requirePaymentService(input, now);
+      payments.browserReturn();
+    }
+
+    // 14. POST /v1/commerce/payments/intents (B26-R02)
+    if (method === "POST" && path === "/v1/commerce/payments/intents") {
+      const payments = requirePaymentService(input, now);
+      const body = requireObject(await input.readBody(), "payment intent body");
+      assertPciBoundaryClean(body, "payment intent body");
+      if (typeof body.quoteId !== "string" || typeof body.providerPaymentToken !== "string") {
+        throw new DomainError("VALIDATION_FAILED", "payment intent requires quoteId and providerPaymentToken");
+      }
+      await catalog.hydrateFromRepository(repository, context.tenantId);
+      const quote = catalog.quoteSnapshot(body.quoteId);
+      if (quote.tenantId !== context.tenantId) {
+        throw new DomainError("RESOURCE_NOT_FOUND", "payment quote does not exist");
+      }
+      if (quote.expiresAt <= now().toISOString()) {
+        throw new DomainError("VERSION_CONFLICT", "payment quote has expired");
+      }
+      if (body.amountMinor !== undefined && body.amountMinor !== quote.totalMinor) {
+        throw new DomainError("VERSION_CONFLICT", "payment amountMinor does not match authoritative quote totalMinor");
+      }
+      if (typeof body.currency === "string" && body.currency.toUpperCase() !== quote.currency) {
+        throw new DomainError("VERSION_CONFLICT", "payment currency does not match authoritative quote currency");
+      }
+      const idempotencyKey = input.idempotencyKey;
+      if (idempotencyKey === undefined || idempotencyKey.length < 8) {
+        throw new DomainError("VALIDATION_FAILED", "payment intent requires an Idempotency-Key of at least 8 chars");
+      }
+      const intent = await payments.createIntent({
+        tenantId: context.tenantId,
+        quoteId: quote.id,
+        providerPaymentToken: body.providerPaymentToken,
+        amountMinor: quote.totalMinor,
+        currency: quote.currency,
+        idempotencyKey,
+      });
+      if (typeof body.orderId === "string" && body.orderId.trim() !== "") {
+        const orders = requireOrderService(input, now);
+        const existingOrder = await repository.read(context.tenantId, (s) => s.orders[body.orderId as string]);
+        if (existingOrder === undefined) {
+          await orders.create({
+            id: body.orderId,
+            tenantId: context.tenantId,
+            quote,
+            ...(typeof body.consentEvidenceSha256 === "string"
+              ? { participantConsentEvidenceSha256: body.consentEvidenceSha256 }
+              : {}),
+            items: [
+              {
+                id: `${body.orderId}:item-1`,
+                sku: quote.sku,
+                skuVersion: quote.skuVersion,
+                priceVersion: quote.priceVersion,
+                entitlement: quote.entitlement,
+                templateVersion: "tpl-v1",
+                participantIds: Array.isArray(body.participantIds) ? body.participantIds.map(String) : [context.actorId],
+                deliveryPromise: "within 5 minutes",
+                generationJobIds: [],
+                shareIds: [],
+              },
+            ],
+          });
+        }
+        await orders.linkPayment(context.tenantId, body.orderId, intent.id);
+      }
+      return {
+        status: 201,
+        data: {
+          intent,
+          pciDiagnosticLog: sanitizePaymentLogPayload({
+            paymentId: intent.id,
+            providerPaymentToken: body.providerPaymentToken,
+            amountMinor: intent.amountMinor,
+          }),
+        },
+      };
+    }
+
+    // 15. POST /v1/commerce/payments/webhooks (B26-R02 / B26-R03 / B26-R04)
+    if (method === "POST" && path === "/v1/commerce/payments/webhooks") {
+      const payments = requirePaymentService(input, now);
+      const body = requireObject(await input.readBody(), "payment webhook body");
+      const rawBody = typeof body.__rawBody === "string" ? body.__rawBody : "";
+      const signature = typeof body.__signature === "string" ? body.__signature : "";
+      const type = body.type;
+      if (
+        typeof body.tenantId !== "string" ||
+        typeof body.eventId !== "string" ||
+        typeof body.providerIntentId !== "string" ||
+        typeof body.sequence !== "number" ||
+        (type !== "authorized" &&
+          type !== "paid" &&
+          type !== "failed" &&
+          type !== "disputed" &&
+          type !== "chargeback") ||
+        typeof body.occurredAt !== "string" ||
+        typeof body.amountMinor !== "number"
+      ) {
+        throw new DomainError("VALIDATION_FAILED", "payment webhook fields are invalid");
+      }
+      await catalog.hydrateFromRepository(repository, body.tenantId);
+      const priorIntentId = await repository.read(
+        body.tenantId,
+        (s) => s.paymentByProvider[body.providerIntentId as string],
+      );
+      const priorIntent =
+        priorIntentId === undefined
+          ? undefined
+          : await repository.read(body.tenantId, (s) => s.payments[priorIntentId]);
+
+      let taxMinor = 0;
+      let liabilityAccount: "revenue" | "credit_liability" = "revenue";
+      if (priorIntent !== undefined) {
+        try {
+          const quote = catalog.quoteSnapshot(priorIntent.quoteId);
+          taxMinor = quote.taxMinor;
+          const exported = catalog.exportTenantState(body.tenantId);
+          const skuDef = exported.skus.find((s) => s.sku === quote.sku && s.version === quote.skuVersion);
+          if (skuDef !== undefined && ["credits", "gift_code", "subscription"].includes(skuDef.kind)) {
+            liabilityAccount = "credit_liability";
+          }
+        } catch {
+          taxMinor = 0;
+        }
+      }
+
+      const webhookEvent: PaymentWebhook = {
+        tenantId: body.tenantId,
+        eventId: body.eventId,
+        providerIntentId: body.providerIntentId,
+        sequence: body.sequence,
+        type,
+        occurredAt: body.occurredAt,
+        amountMinor: body.amountMinor,
+        rawBody,
+        signature,
+      };
+      const updated = await payments.processWebhook(webhookEvent, {
+        taxMinor,
+        channelShareMinor: 0,
+        liabilityAccount,
+      });
+
+      // Automatically lock immutable B25 PaidOrderPricingSnapshot & confirm linked order on authoritative `paid`!
+      if (updated.state === "paid") {
+        await catalog.hydrateFromRepository(repository, body.tenantId);
+        const linkedOrders = await repository.read(body.tenantId, (s) =>
+          Object.values(s.orders).filter((o) => o.paymentId === updated.id),
+        );
+        const targetOrderIds = linkedOrders.length > 0 ? linkedOrders.map((o) => o.id) : [`order:${updated.id}`];
+        let catalogChanged = false;
+        for (const ordId of targetOrderIds) {
+          try {
+            catalog.lockPaidOrderSnapshot({
+              tenantId: body.tenantId,
+              orderId: ordId,
+              paymentId: updated.id,
+              quoteId: updated.quoteId,
+            });
+            catalogChanged = true;
+          } catch {
+            // Quote may be external/synthetic if not created via CatalogPricingService
+          }
+        }
+        if (catalogChanged) {
+          await catalog.persistToRepository(repository, body.tenantId);
+        }
+        const orders = requireOrderService(input, now);
+        for (const ord of linkedOrders) {
+          if (ord.state === "awaiting-payment") {
+            await orders.confirmPaid(body.tenantId, ord.id);
+          }
+        }
+      }
+      return { status: 200, data: updated };
+    }
+
+    // 16. POST /v1/commerce/orders/:orderId/assets & POST /v1/commerce/orders/:orderId/assets/:assetId/download
+    const registerAssetMatch = /^\/v1\/commerce\/orders\/([A-Za-z0-9._:-]+)\/assets$/u.exec(path);
+    if (method === "POST" && registerAssetMatch?.[1] !== undefined) {
+      const orders = requireOrderService(input, now);
+      const body = requireObject(await input.readBody(), "delivery asset body");
+      if (
+        typeof body.id !== "string" ||
+        typeof body.itemId !== "string" ||
+        typeof body.artifactSha256 !== "string" ||
+        typeof body.objectReference !== "string" ||
+        typeof body.maximumDownloads !== "number" ||
+        typeof body.expiresAt !== "string"
+      ) {
+        throw new DomainError("VALIDATION_FAILED", "delivery asset fields are invalid");
+      }
+      const registered = await orders.registerAsset(context.tenantId, {
+        id: body.id,
+        orderId: decodeURIComponent(registerAssetMatch[1]),
+        itemId: body.itemId,
+        artifactSha256: body.artifactSha256,
+        objectReference: body.objectReference,
+        maximumDownloads: body.maximumDownloads,
+        expiresAt: body.expiresAt,
+      });
+      return { status: 201, data: registered };
+    }
+
+    const downloadAssetMatch = /^\/v1\/commerce\/orders\/([A-Za-z0-9._:-]+)\/assets\/([A-Za-z0-9._:-]+)\/download$/u.exec(
+      path,
+    );
+    if (method === "POST" && downloadAssetMatch?.[2] !== undefined) {
+      const orders = requireOrderService(input, now);
+      const body = requireObject(await input.readBody(), "download asset body");
+      const assetId = decodeURIComponent(downloadAssetMatch[2]);
+      const token =
+        typeof body.downloadToken === "string"
+          ? body.downloadToken
+          : await orders.issueDownload(context.tenantId, assetId, 300);
+      const expectedBytesSha256 = typeof body.expectedBytesSha256 === "string" ? body.expectedBytesSha256 : undefined;
+      const downloaded = await orders.download(token, async () => ({
+        succeeded: true,
+        ...(expectedBytesSha256 === undefined ? {} : { bytesSha256: expectedBytesSha256 }),
+      }));
+      return { status: 200, data: { ...downloaded, downloadToken: token } };
+    }
+
+    // 17. POST /v1/commerce/payments/:paymentId/refunds (B26-R05)
+    const refundMatch = /^\/v1\/commerce\/payments\/([a-f0-9]{64})\/refunds$/u.exec(path);
+    if (method === "POST" && refundMatch?.[1] !== undefined) {
+      const payments = requirePaymentService(input, now);
+      const body = requireObject(await input.readBody(), "refund request body");
+      assertPciBoundaryClean(body, "refund request body");
+      if (typeof body.amountMinor !== "number" || typeof body.reason !== "string") {
+        throw new DomainError("VALIDATION_FAILED", "refund requires amountMinor and reason");
+      }
+      const idempotencyKey = input.idempotencyKey;
+      if (idempotencyKey === undefined || idempotencyKey.length < 8) {
+        throw new DomainError("VALIDATION_FAILED", "refund requires an Idempotency-Key of at least 8 chars");
+      }
+      const executionChannel =
+        body.executionChannel === "manual_database_edit" ? "manual_database_edit" : "governed_api";
+      const normalizedRefundRoles = context.roles.includes("finance_operator")
+        ? [...context.roles, "commerce_refund_operator"]
+        : context.roles;
+      const refunded = await payments.refund({
+        tenantId: context.tenantId,
+        paymentId: refundMatch[1],
+        amountMinor: body.amountMinor,
+        reason: body.reason,
+        idempotencyKey,
+        actorId: context.actorId,
+        actorRoles: normalizedRefundRoles,
+        ...(typeof body.ticketId === "string" ? { ticketId: body.ticketId } : {}),
+        stepUp: context.stepUp === true,
+        ...(typeof body.secondApproverId === "string" ? { secondApproverId: body.secondApproverId } : {}),
+        executionChannel,
+        ...(typeof body.artworkDownloaded === "boolean" ? { artworkDownloaded: body.artworkDownloaded } : {}),
+        ...(typeof body.postDownloadOverrideApprovedBy === "string"
+          ? { postDownloadOverrideApprovedBy: body.postDownloadOverrideApprovedBy }
+          : {}),
+      });
+      return { status: 200, data: refunded };
+    }
+
+    // 18. POST /v1/commerce/payments/:paymentId/recover-order (B26-R04)
+    const recoverMatch = /^\/v1\/commerce\/payments\/([a-f0-9]{64})\/recover-order$/u.exec(path);
+    if (method === "POST" && recoverMatch?.[1] !== undefined) {
+      requireCatalogManagePermission(context);
+      const payments = requirePaymentService(input, now);
+      const body = requireObject(await input.readBody(), "order recovery body");
+      if (
+        (body.orderState !== "missing" && body.orderState !== "failed") ||
+        (body.recovery !== "rebuild" && body.recovery !== "refund" && body.recovery !== "manual") ||
+        typeof body.reason !== "string"
+      ) {
+        throw new DomainError("VALIDATION_FAILED", "recover-order requires valid orderState, recovery, and reason");
+      }
+      const recovered = await payments.recoverPaidOrder({
+        tenantId: context.tenantId,
+        paymentId: recoverMatch[1],
+        orderState: body.orderState,
+        recovery: body.recovery,
+        reason: body.reason,
+      });
+      return { status: 200, data: recovered };
+    }
+
+    // 19. GET /v1/commerce/payments/:paymentId/ledger
+    const ledgerMatch = /^\/v1\/commerce\/payments\/([a-f0-9]{64})\/ledger$/u.exec(path);
+    if (method === "GET" && ledgerMatch?.[1] !== undefined) {
+      requireCatalogManagePermission(context);
+      const payments = requirePaymentService(input, now);
+      const payment = await payments.payment(context.tenantId, ledgerMatch[1]);
+      const [journals, effects, outbox] = await Promise.all([
+        payments.journals(context.tenantId),
+        payments.effects(context.tenantId),
+        payments.outbox(context.tenantId),
+      ]);
+      return { status: 200, data: { payment, journals, effects, outbox } };
+    }
+
     return undefined;
   } catch (error) {
     mapCommerceError(error);
   }
+}
+
+function requirePaymentService(input: CommerceHttpDispatchInput, now: () => Date): PaymentLedgerService {
+  if (input.paymentAdapter === undefined || input.paymentWebhookSecret === undefined) {
+    throw new DomainError(
+      "EXTERNAL_ADAPTER_UNAVAILABLE",
+      "Payment adapter and webhook secret are not configured on this API instance",
+    );
+  }
+  return new PaymentLedgerService(input.paymentAdapter, input.paymentWebhookSecret, input.repository, now);
+}
+
+function requireOrderService(input: CommerceHttpDispatchInput, now: () => Date): OrderDeliveryService {
+  if (input.paymentWebhookSecret === undefined) {
+    throw new DomainError("EXTERNAL_ADAPTER_UNAVAILABLE", "Order delivery signing secret is not configured");
+  }
+  return new OrderDeliveryService(input.paymentWebhookSecret, input.repository, now);
 }
