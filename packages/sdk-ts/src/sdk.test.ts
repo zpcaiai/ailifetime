@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash, createHmac } from "node:crypto";
 import { createServer, type IncomingMessage } from "node:http";
 import test from "node:test";
 import { gzipSync } from "node:zlib";
@@ -6,6 +7,13 @@ import {
   LifeTimeMachineApiError,
   LifeTimeMachineClient,
   LifeTimeMachineTransportError,
+  PARTNER_API_SURFACES,
+  PARTNER_API_VERSION,
+  PartnerPlatformClient,
+  partnerSurfacePath,
+  signPartnerApiRequest,
+  stablePartnerJson,
+  verifyPartnerWebhookSignature,
 } from "./index.js";
 
 const session = { accessToken: "synthetic-access-token", purpose: "product_operation" } as const;
@@ -483,6 +491,276 @@ test("execute, command, and query reject non-plain and prototype-pollution input
   assert.equal(attempts, 0);
 });
 
+test("B33 partner SDK canonical HMAC-SHA256 request signing, webhook verification, and 7-surface contract", async () => {
+  const fixedSecret = "ltm_psec_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+  const fixedTime = "2026-12-20T12:00:00.000Z";
+  const fixedVector = signPartnerApiRequest({
+    clientId: "client-polyglot-1",
+    clientSecret: fixedSecret,
+    partnerId: "partner-studio-1",
+    tenantId: "tenant-studio-1",
+    subjectType: "service_account",
+    sandbox: true,
+    apiVersion: PARTNER_API_VERSION,
+    method: "POST",
+    path: "/v1/partners/platform/v2026-08-28/orders",
+    payload: {
+      sku: "studio-lifespan-album",
+      amountMinor: 19900,
+      externalOrderReference: "POS-9001",
+      consentReferenceId: "pcref-001",
+      currency: "CNY",
+    },
+    idempotencyKey: "idem-polyglot-order-0001",
+    occurredAt: fixedTime,
+    nonce: "nonce-polyglot-0001",
+  });
+
+  assert.equal(
+    fixedVector.serializedBody,
+    '{"amountMinor":19900,"consentReferenceId":"pcref-001","currency":"CNY","externalOrderReference":"POS-9001","sku":"studio-lifespan-album"}',
+  );
+  assert.equal(fixedVector.headers["x-partner-signature"], fixedVector.signature);
+  assert.equal(fixedVector.headers["x-partner-body-sha256"], fixedVector.bodySha256);
+  assert.equal(fixedVector.headers["x-partner-sandbox"], "true");
+
+  // Reject self-claimed consent booleans client-side before networking
+  assert.throws(
+    () =>
+      signPartnerApiRequest({
+        clientId: "client-polyglot-1",
+        clientSecret: fixedSecret,
+        partnerId: "partner-studio-1",
+        tenantId: "tenant-studio-1",
+        method: "POST",
+        path: partnerSurfacePath("upload"),
+        payload: { consentGranted: true, contentSha256: "a".repeat(64), byteLength: 1024 },
+        idempotencyKey: "idem-bad-consent-001",
+        occurredAt: fixedTime,
+        nonce: "nonce-bad-consent-001",
+      }),
+    /UNVERIFIED_CLIENT_CONSENT_ASSERTION_FORBIDDEN/,
+  );
+
+  // Webhook HMAC verification + 300s timestamp window + anti-replay
+  const whSecret = "ltm_whsec_fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+  const whBody = stablePartnerJson({
+    eventId: "whevt-001",
+    eventType: "partner.order.confirmed",
+    orderId: "pord-001",
+  });
+  const whCanonical = [
+    "ltm-partner-webhook-v1",
+    "whevt-001",
+    fixedTime,
+    "whnonce-001",
+    createHash("sha256").update(whBody, "utf8").digest("hex"),
+  ].join("\n");
+  const whSig = `v1=${createHmac("sha256", whSecret).update(whCanonical, "utf8").digest("hex")}`;
+  const seenReplays = new Set<string>();
+
+  assert.equal(
+    verifyPartnerWebhookSignature({
+      webhookSecret: whSecret,
+      eventId: "whevt-001",
+      timestamp: fixedTime,
+      deliveryNonce: "whnonce-001",
+      rawBody: whBody,
+      signatureHeader: whSig,
+      now: new Date("2026-12-20T12:02:00.000Z"),
+      seenReplayKeys: seenReplays,
+    }),
+    true,
+  );
+  // Duplicate replay with same eventId + deliveryNonce fails closed
+  assert.equal(
+    verifyPartnerWebhookSignature({
+      webhookSecret: whSecret,
+      eventId: "whevt-001",
+      timestamp: fixedTime,
+      deliveryNonce: "whnonce-001",
+      rawBody: whBody,
+      signatureHeader: whSig,
+      now: new Date("2026-12-20T12:02:00.000Z"),
+      seenReplayKeys: seenReplays,
+    }),
+    false,
+  );
+  // Clock skew > 300s fails closed
+  assert.equal(
+    verifyPartnerWebhookSignature({
+      webhookSecret: whSecret,
+      eventId: "whevt-002",
+      timestamp: fixedTime,
+      deliveryNonce: "whnonce-002",
+      rawBody: whBody,
+      signatureHeader: whSig,
+      now: new Date("2026-12-20T12:10:00.000Z"),
+    }),
+    false,
+  );
+  // Tampered body fails closed
+  assert.equal(
+    verifyPartnerWebhookSignature({
+      webhookSecret: whSecret,
+      eventId: "whevt-001",
+      timestamp: fixedTime,
+      deliveryNonce: "whnonce-fresh",
+      rawBody: `${whBody} `,
+      signatureHeader: whSig,
+      now: new Date(fixedTime),
+    }),
+    false,
+  );
+
+  // Live HTTP server verifying HMAC signature across all 7 partner surfaces + retry nonce rotation
+  const seenNonces = new Set<string>();
+  const calledSurfaces: string[] = [];
+  let orderAttempt = 0;
+
+  const server = createServer(async (req, res) => {
+    const chunks: Buffer[] = [];
+    for await (const chunk of req) chunks.push(Buffer.from(chunk));
+    const rawBody = Buffer.concat(chunks).toString("utf8");
+
+    const clientId = String(req.headers["x-partner-client-id"] ?? "");
+    const tenantId = String(req.headers["x-partner-tenant-id"] ?? "");
+    const subjectType = String(req.headers["x-partner-subject-type"] ?? "");
+    const sandbox = req.headers["x-partner-sandbox"] === "true";
+    const apiVersion = String(req.headers["x-partner-api-version"] ?? "");
+    const timestamp = String(req.headers["x-partner-timestamp"] ?? "");
+    const nonce = String(req.headers["x-partner-nonce"] ?? "");
+    const bodySha = String(req.headers["x-partner-body-sha256"] ?? "");
+    const sig = String(req.headers["x-partner-signature"] ?? "");
+    const idem = String(req.headers["idempotency-key"] ?? "");
+
+    assert.equal(seenNonces.has(nonce), false, "every HTTP attempt must carry a fresh nonce");
+    seenNonces.add(nonce);
+
+    const computedSha = createHash("sha256").update(rawBody, "utf8").digest("hex");
+    assert.equal(bodySha, computedSha);
+    const canonical = [
+      "ltm-partner-hmac-v1",
+      apiVersion,
+      clientId,
+      tenantId,
+      subjectType,
+      sandbox ? "sandbox" : "production",
+      "POST",
+      req.url ?? "",
+      timestamp,
+      nonce,
+      idem,
+      bodySha,
+    ].join("\n");
+    const expectedSig = createHmac("sha256", fixedSecret).update(canonical, "utf8").digest("hex");
+    assert.equal(sig, expectedSig);
+
+    const surfaceEntry = PARTNER_API_SURFACES.find((s) => partnerSurfacePath(s) === req.url);
+    assert.ok(surfaceEntry, `unexpected partner URL ${req.url}`);
+
+    if (surfaceEntry === "order" && orderAttempt === 0) {
+      orderAttempt += 1;
+      res.writeHead(503, { "content-type": "application/json", "x-request-id": "req-order-transient" });
+      res.end(
+        JSON.stringify({
+          error: { code: "UPSTREAM_BUSY", message: "retryable upstream busy", retryable: true, details: {} },
+          requestId: "req-order-transient",
+        }),
+      );
+      return;
+    }
+
+    calledSurfaces.push(surfaceEntry);
+    const reqId = `req-${surfaceEntry}`;
+    res.writeHead(201, { "content-type": "application/json", "x-request-id": reqId });
+    res.end(
+      JSON.stringify({
+        data: {
+          replayed: false,
+          traceId: `trace-${surfaceEntry}`,
+          sandbox: true,
+          record: { id: `rec-${surfaceEntry}`, consentReferenceId: "pcref-001" },
+        },
+        meta: {
+          requestId: reqId,
+          apiVersion: PARTNER_API_VERSION,
+          surface: surfaceEntry,
+        },
+      }),
+    );
+  });
+
+  const baseUrl = await listen(server);
+  try {
+    const partnerClient = new PartnerPlatformClient({
+      baseUrl,
+      partnerId: "partner-studio-1",
+      tenantId: "tenant-studio-1",
+      clientId: "client-polyglot-1",
+      clientSecret: fixedSecret,
+      maxRetries: 1,
+      maxRetryDelayMs: 1,
+      now: () => new Date(fixedTime),
+    });
+
+    const cRes = await partnerClient.bindConsent(
+      { participantId: "part-1", coreConsentId: "b04-consent-1", consentReferenceId: "pcref-001" },
+      "idem-p-consent-01",
+    );
+    assert.equal(cRes.record.consentReferenceId, "pcref-001");
+
+    await partnerClient.createCustomerSession(
+      { consentReferenceId: "pcref-001", customerExternalId: "cust-001", channel: "studio_kiosk" },
+      "idem-p-session-01",
+    );
+    await partnerClient.registerUpload(
+      { consentReferenceId: "pcref-001", contentSha256: "b".repeat(64), byteLength: 16_384 },
+      "idem-p-upload-01",
+    );
+    await partnerClient.createGeneration(
+      { consentReferenceId: "pcref-001", uploadId: "rec-upload", targetAges: [10, 35, 75] },
+      "idem-p-gen-01",
+    );
+    await partnerClient.createOrder(
+      {
+        consentReferenceId: "pcref-001",
+        externalOrderReference: "POS-9001",
+        sku: "studio-lifespan-album",
+        amountMinor: 19_900,
+      },
+      "idem-p-order-01",
+    );
+    await partnerClient.createDelivery(
+      { consentReferenceId: "pcref-001", orderId: "rec-order" },
+      "idem-p-delivery-01",
+    );
+    await partnerClient.requestDeletion(
+      { consentReferenceId: "pcref-001", targetResourceId: "rec-upload", reason: "customer_requested_erasure" },
+      "idem-p-deletion-01",
+    );
+
+    assert.deepEqual(calledSurfaces, [
+      "consent",
+      "customer_session",
+      "upload",
+      "generation",
+      "order",
+      "delivery",
+      "deletion",
+    ]);
+    assert.equal(seenNonces.size, 8, "7 surfaces + 1 transient order retry must use 8 unique nonces");
+
+    // Missing consentReferenceId rejected client-side before networking
+    await assert.rejects(
+      () => partnerClient.invokeSurface("order", { externalOrderReference: "POS-X", sku: "s", amountMinor: 1 }, "idem-no-cref-01"),
+      /CONSENT_REFERENCE_REQUIRED/,
+    );
+  } finally {
+    await close(server);
+  }
+});
+
 async function requestBody(request: IncomingMessage): Promise<unknown> {
   const chunks: Buffer[] = [];
   for await (const chunk of request) chunks.push(Buffer.from(chunk));
@@ -500,5 +778,6 @@ async function listen(server: ReturnType<typeof createServer>): Promise<string> 
 }
 
 async function close(server: ReturnType<typeof createServer>): Promise<void> {
+  server.closeAllConnections?.();
   await new Promise<void>((resolve, reject) => server.close((error) => error === undefined ? resolve() : reject(error)));
 }
