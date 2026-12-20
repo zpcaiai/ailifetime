@@ -2,6 +2,7 @@ import { CommerceError, sha256 } from "./common.js";
 import type { CatalogPricingDurableState } from "./catalog-pricing.js";
 import type { DeliveryAsset, Order, OrderRemedy } from "./orders-delivery.js";
 import type { JournalEntry, PaymentEffect, PaymentIntent, PaymentOutboxEvent, WebhookInboxEntry } from "./payments-ledger.js";
+import type { SubscriptionCreditGiftDurableState } from "./subscription-credit-gift.js";
 
 export interface CommerceFinanceState {
   readonly schemaVersion: 1;
@@ -18,6 +19,7 @@ export interface CommerceFinanceState {
   readonly deliveryAssets: Record<string, DeliveryAsset>;
   readonly orderRemedies: OrderRemedy[];
   catalogState?: CatalogPricingDurableState;
+  subscriptionCreditGiftState?: SubscriptionCreditGiftDurableState;
 }
 
 export interface CommerceFinanceRepository {
@@ -141,6 +143,14 @@ async function projectAppendOnlyRows(client: CommerceSqlClient, tenantId: string
   }
   for (const event of after.outbox.slice(before.outbox.length)) {
     await client.query("INSERT INTO ltm.outbox (tenant_id, id, aggregate_type, aggregate_id, event_type, payload) VALUES ($1, $2, $3, $4, $5, $6::jsonb)", [tenantId, event.id, event.aggregateType, event.aggregateId, event.type, JSON.stringify(event.payload)]);
+  }
+  const beforeSubOutboxLen = before.subscriptionCreditGiftState?.outboxEvents.length ?? 0;
+  const afterSubOutbox = after.subscriptionCreditGiftState?.outboxEvents ?? [];
+  for (const event of afterSubOutbox.slice(beforeSubOutboxLen)) {
+    await client.query(
+      "INSERT INTO ltm.outbox (tenant_id, id, aggregate_type, aggregate_id, event_type, payload) VALUES ($1, $2, $3, $4, $5, $6::jsonb) ON CONFLICT (tenant_id, id) DO NOTHING",
+      [tenantId, event.id, event.aggregateType, event.aggregateId, event.type, JSON.stringify(event.payload)],
+    );
   }
 }
 
