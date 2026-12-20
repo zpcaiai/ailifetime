@@ -202,11 +202,32 @@ function consentRecord(input: JsonObject): JsonObject {
   };
 }
 
+function assertNoRawImagePayloadInMetadata(value: unknown): void {
+  if (typeof value === "string") {
+    if (/^data:image\//iu.test(value.trim()) || /\xff\xd8\xff/u.test(value)) {
+      throw new DomainError("VALIDATION_FAILED", "raw media bytes or data URIs must never enter application logs or metadata");
+    }
+    return;
+  }
+  if (value === null || typeof value !== "object") return;
+  if (Array.isArray(value)) {
+    for (const item of value) assertNoRawImagePayloadInMetadata(item);
+    return;
+  }
+  for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
+    if (/^(?:rawImage|imageBytes|rawPhoto|jpegBase64|photoBase64)$/iu.test(key)) {
+      throw new DomainError("VALIDATION_FAILED", `raw media field '${key}' is forbidden in lifecycle records and logs`);
+    }
+    assertNoRawImagePayloadInMetadata(entry);
+  }
+}
+
 function mediaLifecycle(input: JsonObject): JsonObject {
+  assertNoRawImagePayloadInMetadata(input);
   const assetId = requiredString(input, "assetId");
   const classification = assertKnownState(
     requiredString(input, "classification"),
-    ["raw", "intermediate", "derived", "share", "print", "backup"] as const,
+    ["raw", "intermediate", "embedding", "derived", "share", "print", "backup"] as const,
     "classification",
   );
   const retentionDays = requiredNumber(input, "retentionDays", 0);
@@ -215,7 +236,23 @@ function mediaLifecycle(input: JsonObject): JsonObject {
   if (!Number.isInteger(retentionDays) || !encrypted || deletionTargets.includes("unknown")) {
     throw new DomainError("VALIDATION_FAILED", "media lifecycle requires encryption and a known integer retention policy");
   }
-  return { assetId, classification, retentionDays, encrypted, deletionTargets, lifecycleState: "scheduled" };
+  if (input.publicBucket === true || input.permanentUrl === true) {
+    throw new DomainError("VALIDATION_FAILED", "public buckets and permanent media URLs are strictly prohibited");
+  }
+  const signedUrlTtlSeconds =
+    input.signedUrlTtlSeconds === undefined ? undefined : requiredNumber(input, "signedUrlTtlSeconds", 1);
+  if (signedUrlTtlSeconds !== undefined && (!Number.isSafeInteger(signedUrlTtlSeconds) || signedUrlTtlSeconds > 900)) {
+    throw new DomainError("VALIDATION_FAILED", "signed media download URL TTL must be an integer between 1 and 900 seconds");
+  }
+  return {
+    assetId,
+    classification,
+    retentionDays,
+    encrypted,
+    deletionTargets,
+    ...(signedUrlTtlSeconds === undefined ? {} : { signedUrlTtlSeconds }),
+    lifecycleState: "scheduled",
+  };
 }
 
 function providerRoute(input: JsonObject): JsonObject {

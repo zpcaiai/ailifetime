@@ -77,7 +77,81 @@ export interface ResumableUploadPort {
     readonly reason: string;
     readonly idempotencyKey: string;
   }): Promise<MediaDeletionProjection>;
+  issueDownloadAuthorization?(context: ActorContext, input: {
+    readonly assetId: string;
+    readonly audience: string;
+    readonly purpose: string;
+    readonly ttlSeconds: number;
+    readonly idempotencyKey: string;
+  }): Promise<MediaDownloadAuthorizationProjection>;
+  readAuthorizedMedia?(context: ActorContext, input: {
+    readonly token: string;
+  }): Promise<AuthorizedMediaStreamProjection>;
+  placeLegalHold?(context: ActorContext, input: {
+    readonly assetId: string;
+    readonly reason: string;
+    readonly authority: string;
+    readonly expiresAt: string;
+    readonly idempotencyKey: string;
+  }): Promise<MediaLegalHoldProjection>;
+  releaseLegalHold?(context: ActorContext, input: {
+    readonly assetId: string;
+    readonly holdId: string;
+    readonly reason: string;
+    readonly authority: string;
+    readonly idempotencyKey: string;
+  }): Promise<MediaLegalHoldProjection>;
+  runLifecycleMaintenance?(context: ActorContext, input: {
+    readonly limit: number;
+    readonly cursor?: string;
+    readonly idempotencyKey: string;
+  }): Promise<MediaLifecycleMaintenanceProjection>;
+  scanOrphans?(context: ActorContext, input: {
+    readonly maximumObjects: number;
+    readonly idempotencyKey: string;
+  }): Promise<MediaOrphanScanProjection>;
   readiness(): Promise<{ readonly ready: boolean; readonly dependency: string }>;
+}
+
+export interface MediaDownloadAuthorizationProjection {
+  readonly downloadUrl: string;
+  readonly token: string;
+  readonly expiresAt: string;
+}
+
+export interface AuthorizedMediaStreamProjection {
+  readonly bytes: Uint8Array;
+  readonly canonicalSha256: string;
+  readonly mediaReference: string;
+  readonly expiresAt: string;
+}
+
+export interface MediaLegalHoldProjection {
+  readonly holdId: string;
+  readonly reason: string;
+  readonly authority: string;
+  readonly placedByActorId: string;
+  readonly placedAt: string;
+  readonly expiresAt?: string;
+  readonly releasedAt?: string;
+  readonly releasedByActorId?: string;
+  readonly releaseReason?: string;
+  readonly releaseAuthority?: string;
+}
+
+export interface MediaLifecycleMaintenanceProjection {
+  readonly inspected: number;
+  readonly expiredQueued: number;
+  readonly reconciled: number;
+  readonly pending: number;
+  readonly resurrectionDetected: number;
+  readonly cursor?: string;
+}
+
+export interface MediaOrphanScanProjection {
+  readonly inspectedObjects: number;
+  readonly orphanObjectKeys: readonly string[];
+  readonly evidenceSha256: string;
 }
 
 export interface MediaDeletionProjection {
@@ -89,7 +163,7 @@ export interface MediaDeletionProjection {
   readonly deletedAt: string;
   readonly policyId: string;
   readonly policySha256: string;
-  readonly classification: "raw" | "intermediate" | "derived" | "share" | "print" | "backup";
+  readonly classification: "raw" | "intermediate" | "embedding" | "derived" | "share" | "print" | "backup";
   readonly retentionDays: number;
   readonly retentionExpiresAt: string;
   readonly encrypted: true;
@@ -307,7 +381,7 @@ export class HttpResumableUploadBroker implements ResumableUploadPort {
     const policySha256 = upstreamDigest(response.policySha256, "policySha256");
     const classification = response.classification;
     if (mediaReference !== assetId || response.state !== "deleted" || response.encrypted !== true ||
-        !["raw", "intermediate", "derived", "share", "print", "backup"].includes(String(classification))) {
+        !["raw", "intermediate", "embedding", "derived", "share", "print", "backup"].includes(String(classification))) {
       unavailable("media broker changed the deletion binding");
     }
     const deletionTargets = upstreamIdentifiersBounded(response.deletionTargets, "deletionTargets", 64);
@@ -383,6 +457,144 @@ export class HttpResumableUploadBroker implements ResumableUploadPort {
     };
   }
 
+  async issueDownloadAuthorization(
+    context: ActorContext,
+    input: Parameters<NonNullable<ResumableUploadPort["issueDownloadAuthorization"]>>[1],
+  ): Promise<MediaDownloadAuthorizationProjection> {
+    const assetId = identifier(input.assetId, "assetId");
+    const value = await this.#broker.jsonMapped(
+      "POST",
+      `/v1/media/assets/${encodeURIComponent(assetId)}/download-authorizations`,
+      {
+        principal: principal(context),
+        audience: identifier(input.audience, "audience"),
+        purpose: bounded(input.purpose, "purpose", 120),
+        ttlSeconds: safeInteger(input.ttlSeconds, "ttlSeconds", 1, 900),
+      },
+      input.idempotencyKey,
+      context.requestId,
+    );
+    const response = record(value, "media download authorization response");
+    upstreamExactKeys(response, ["downloadUrl", "token", "expiresAt"], "media download authorization response");
+    const token = upstreamBounded(response.token, "download token", 8_192, 64);
+    if (!/^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/.test(token)) unavailable("media broker returned an invalid download token");
+    return {
+      downloadUrl: upstreamBounded(response.downloadUrl, "downloadUrl", 8_192, 20),
+      token,
+      expiresAt: futureTimestamp(response.expiresAt, "expiresAt"),
+    };
+  }
+
+  async readAuthorizedMedia(
+    context: ActorContext,
+    input: Parameters<NonNullable<ResumableUploadPort["readAuthorizedMedia"]>>[1],
+  ): Promise<AuthorizedMediaStreamProjection> {
+    return this.#broker.downloadAuthorizedMedia(input.token, context);
+  }
+
+  async placeLegalHold(
+    context: ActorContext,
+    input: Parameters<NonNullable<ResumableUploadPort["placeLegalHold"]>>[1],
+  ): Promise<MediaLegalHoldProjection> {
+    const assetId = identifier(input.assetId, "assetId");
+    const value = await this.#broker.jsonMapped(
+      "POST",
+      `/v1/media/assets/${encodeURIComponent(assetId)}/legal-holds`,
+      {
+        principal: principal(context),
+        reason: bounded(input.reason, "reason", 500),
+        authority: bounded(input.authority, "authority", 500),
+        expiresAt: bounded(input.expiresAt, "expiresAt", 64),
+      },
+      input.idempotencyKey,
+      context.requestId,
+    );
+    const response = record(value, "media legal hold response");
+    upstreamExactKeys(response, ["legalHold"], "media legal hold response");
+    return parseLegalHoldProjection(response.legalHold);
+  }
+
+  async releaseLegalHold(
+    context: ActorContext,
+    input: Parameters<NonNullable<ResumableUploadPort["releaseLegalHold"]>>[1],
+  ): Promise<MediaLegalHoldProjection> {
+    const assetId = identifier(input.assetId, "assetId");
+    const holdId = identifier(input.holdId, "holdId");
+    const value = await this.#broker.jsonMapped(
+      "POST",
+      `/v1/media/assets/${encodeURIComponent(assetId)}/legal-holds/${encodeURIComponent(holdId)}/release`,
+      {
+        principal: principal(context),
+        reason: bounded(input.reason, "reason", 500),
+        authority: bounded(input.authority, "authority", 500),
+      },
+      input.idempotencyKey,
+      context.requestId,
+    );
+    const response = record(value, "media legal hold release response");
+    upstreamExactKeys(response, ["legalHold"], "media legal hold release response");
+    const hold = parseLegalHoldProjection(response.legalHold);
+    if (hold.holdId !== holdId || hold.releasedAt === undefined) unavailable("media broker returned an unreleased legal hold");
+    return hold;
+  }
+
+  async runLifecycleMaintenance(
+    context: ActorContext,
+    input: Parameters<NonNullable<ResumableUploadPort["runLifecycleMaintenance"]>>[1],
+  ): Promise<MediaLifecycleMaintenanceProjection> {
+    const value = await this.#broker.jsonMapped(
+      "POST",
+      "/v1/media/lifecycle/maintenance",
+      {
+        principal: principal(context),
+        limit: safeInteger(input.limit, "limit", 1, 1_000),
+        ...(input.cursor === undefined ? {} : { cursor: bounded(input.cursor, "cursor", 32) }),
+      },
+      input.idempotencyKey,
+      context.requestId,
+    );
+    const response = record(value, "media lifecycle maintenance response");
+    const optional = response.cursor === undefined ? [] : ["cursor"];
+    upstreamExactKeys(response, [
+      "inspected", "expiredQueued", "reconciled", "pending", "resurrectionDetected", ...optional,
+    ], "media lifecycle maintenance response");
+    return {
+      inspected: safeInteger(response.inspected, "inspected", 0, 1_000),
+      expiredQueued: safeInteger(response.expiredQueued, "expiredQueued", 0, 1_000),
+      reconciled: safeInteger(response.reconciled, "reconciled", 0, 1_000),
+      pending: safeInteger(response.pending, "pending", 0, 1_000),
+      resurrectionDetected: safeInteger(response.resurrectionDetected, "resurrectionDetected", 0, 1_000),
+      ...(response.cursor === undefined ? {} : { cursor: upstreamBounded(response.cursor, "cursor", 32) }),
+    };
+  }
+
+  async scanOrphans(
+    context: ActorContext,
+    input: Parameters<NonNullable<ResumableUploadPort["scanOrphans"]>>[1],
+  ): Promise<MediaOrphanScanProjection> {
+    const value = await this.#broker.jsonMapped(
+      "POST",
+      "/v1/media/lifecycle/orphan-scan",
+      {
+        principal: principal(context),
+        maximumObjects: safeInteger(input.maximumObjects, "maximumObjects", 1, 10_000),
+      },
+      input.idempotencyKey,
+      context.requestId,
+    );
+    const response = record(value, "media orphan scan response");
+    upstreamExactKeys(response, ["inspectedObjects", "orphanObjectKeys", "evidenceSha256"], "media orphan scan response");
+    if (!Array.isArray(response.orphanObjectKeys) || response.orphanObjectKeys.length > 10_000 ||
+        response.orphanObjectKeys.some((entry) => typeof entry !== "string" || entry.length < 1 || entry.length > 1_024)) {
+      unavailable("media broker returned invalid orphan object keys");
+    }
+    return {
+      inspectedObjects: safeInteger(response.inspectedObjects, "inspectedObjects", 0, 10_000),
+      orphanObjectKeys: response.orphanObjectKeys as readonly string[],
+      evidenceSha256: upstreamDigest(response.evidenceSha256, "evidenceSha256"),
+    };
+  }
+
   readiness(): Promise<{ ready: boolean; dependency: string }> { return this.#broker.readiness("resumable-upload"); }
 }
 
@@ -415,7 +627,15 @@ export class BrokerClient {
       "idempotency-key": header(idempotencyKey, "idempotencyKey", 200),
       "x-request-id": header(requestId, "requestId", 128),
       ...(subjectToken === undefined ? {} : { "x-ltm-subject-token": header(subjectToken, "subject token", 8_192) }),
-    }, true);
+    }, true, false);
+  }
+
+  async jsonMapped(method: "POST", path: string, value: object, idempotencyKey: string, requestId: string): Promise<unknown> {
+    return this.#request(method, path, JSON.stringify(value), {
+      "content-type": "application/json",
+      "idempotency-key": header(idempotencyKey, "idempotencyKey", 200),
+      "x-request-id": header(requestId, "requestId", 128),
+    }, true, true);
   }
 
   async bytes(method: "PUT", path: string, value: Uint8Array, idempotencyKey: string, requestId: string,
@@ -496,9 +716,78 @@ export class BrokerClient {
     return bytes;
   }
 
+  async downloadAuthorizedMedia(token: string, context: ActorContext): Promise<AuthorizedMediaStreamProjection> {
+    if (!/^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/.test(token) || token.length < 64 || token.length > 8_192) {
+      throw validation("invalid media download token");
+    }
+    const response = await this.#fetch(`${this.#baseUrl}/v1/media/downloads/${token}`, {
+      redirect: "error",
+      signal: AbortSignal.timeout(this.#timeoutMs),
+      headers: { authorization: `Bearer ${this.#workloadToken()}`, ...principalHeaders(context) },
+    }).catch(() => unavailable("media broker is unreachable"));
+    if (!response.ok) {
+      await cancelResponseBody(response);
+      if (response.status === 401) throw new DomainError("AUTH_UNAUTHENTICATED", "signed media download token is invalid or expired");
+      if (response.status === 404) throw new DomainError("RESOURCE_NOT_FOUND", "media asset is not available for download");
+      unavailable("media broker rejected download");
+    }
+    const expiresAt = response.headers.get("x-ltm-authorization-expires-at") ?? "";
+    const expiresMs = Date.parse(expiresAt);
+    const mediaReference = identifier(response.headers.get("x-ltm-media-reference"), "mediaReference");
+    const digestHeader = response.headers.get("digest") ?? "";
+    const digestMatch = /^sha-256=:([A-Za-z0-9+/=]+):$/.exec(digestHeader);
+    if (response.headers.get("content-type") !== "image/jpeg" || !Number.isFinite(expiresMs) || expiresMs <= Date.now() ||
+        digestMatch?.[1] === undefined) {
+      await cancelResponseBody(response);
+      unavailable("media broker download headers are invalid");
+    }
+    const expectedSha256 = Buffer.from(digestMatch[1], "base64").toString("hex");
+    if (!/^[a-f0-9]{64}$/.test(expectedSha256)) {
+      await cancelResponseBody(response);
+      unavailable("media broker digest header is invalid");
+    }
+    const reader = response.body?.getReader();
+    if (!reader) unavailable("media broker returned empty download body");
+    const chunks: Buffer[] = [];
+    let size = 0;
+    let completed = false;
+    let cancelled = false;
+    let bytes: Buffer;
+    try {
+      for (;;) {
+        const next = await reader.read();
+        if (next.done) { completed = true; break; }
+        const chunk = Buffer.from(next.value);
+        size += chunk.byteLength;
+        if (size > 25 * 1024 * 1024) {
+          chunk.fill(0);
+          await reader.cancel().catch(() => undefined);
+          cancelled = true;
+          unavailable("downloaded media exceeded 25 MiB");
+        }
+        chunks.push(chunk);
+      }
+      bytes = Buffer.concat(chunks, size);
+    } finally {
+      if (!completed && !cancelled) await reader.cancel().catch(() => undefined);
+      for (const chunk of chunks) chunk.fill(0);
+      reader.releaseLock();
+    }
+    if (size < 4 || createHash("sha256").update(bytes).digest("hex") !== expectedSha256) {
+      bytes.fill(0);
+      unavailable("downloaded media digest verification failed");
+    }
+    return {
+      bytes,
+      canonicalSha256: expectedSha256,
+      mediaReference,
+      expiresAt: new Date(expiresMs).toISOString(),
+    };
+  }
+
   async #request(method: "GET" | "POST" | "PUT", path: string, body: string | Uint8Array | undefined,
-    headers: Readonly<Record<string, string>>, expectsJson: boolean): Promise<unknown> {
-    if (!/^\/[A-Za-z0-9/_-]+$/.test(path) || path.includes("..")) throw configuration("broker path is invalid");
+    headers: Readonly<Record<string, string>>, expectsJson: boolean, mapStatusErrors = false): Promise<unknown> {
+    if (!/^\/[A-Za-z0-9/._:-]+$/.test(path) || path.includes("..") || path.includes("//")) throw configuration("broker path is invalid");
     const workloadToken = this.#workloadToken();
     let response: Response;
     try {
@@ -512,6 +801,12 @@ export class BrokerClient {
     } catch { unavailable("client integration broker is unreachable"); }
     if (!response.ok) {
       await cancelResponseBody(response);
+      if (mapStatusErrors) {
+        if (response.status === 401) throw new DomainError("AUTH_UNAUTHENTICATED", "media broker authentication or token validation failed");
+        if (response.status === 404) throw new DomainError("RESOURCE_NOT_FOUND", "requested media asset or hold was not found");
+        if (response.status === 409) throw new DomainError("VERSION_CONFLICT", "media lifecycle conflict or active legal hold");
+        if (response.status === 400 || response.status === 422) throw new DomainError("VALIDATION_FAILED", "media lifecycle request failed validation");
+      }
       unavailable("client integration broker rejected the request");
     }
     if (!expectsJson && response.status === 204) {
@@ -679,6 +974,24 @@ function upstreamExactKeys(value: Record<string, unknown>, keys: readonly string
 async function cancelResponseBody(response: Response): Promise<void> {
   try { await response.body?.cancel(); }
   catch { /* releasing an unread upstream response stream must not mask the primary failure */ }
+}
+function parseLegalHoldProjection(value: unknown): MediaLegalHoldProjection {
+  const hold = record(value, "legalHold");
+  const optional = ["expiresAt", "releasedAt", "releasedByActorId", "releaseReason", "releaseAuthority"]
+    .filter((key) => hold[key] !== undefined);
+  upstreamExactKeys(hold, ["holdId", "reason", "authority", "placedByActorId", "placedAt", ...optional], "legalHold");
+  return {
+    holdId: identifier(hold.holdId, "holdId"),
+    reason: upstreamBounded(hold.reason, "reason", 500),
+    authority: upstreamBounded(hold.authority, "authority", 500),
+    placedByActorId: identifier(hold.placedByActorId, "placedByActorId"),
+    placedAt: pastTimestamp(hold.placedAt, "placedAt"),
+    ...(hold.expiresAt === undefined ? {} : { expiresAt: anyTimestamp(hold.expiresAt, "expiresAt") }),
+    ...(hold.releasedAt === undefined ? {} : { releasedAt: pastTimestamp(hold.releasedAt, "releasedAt") }),
+    ...(hold.releasedByActorId === undefined ? {} : { releasedByActorId: identifier(hold.releasedByActorId, "releasedByActorId") }),
+    ...(hold.releaseReason === undefined ? {} : { releaseReason: upstreamBounded(hold.releaseReason, "releaseReason", 500) }),
+    ...(hold.releaseAuthority === undefined ? {} : { releaseAuthority: upstreamBounded(hold.releaseAuthority, "releaseAuthority", 500) }),
+  };
 }
 function configuration(message: string): DomainError { return new DomainError("CONFIGURATION_INVALID", message); }
 function validation(message: string): never { throw new DomainError("VALIDATION_FAILED", message); }
