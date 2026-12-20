@@ -266,7 +266,9 @@ test("B14-R02 decomposes pose/background/wardrobe/lighting/negative into version
   });
   assert.equal((planA.posePolicy as JsonObject).version, "front-neutral.v2");
   assert.equal((planA.backgroundPolicy as JsonObject).version, "warm-studio.v1");
-  assert.equal((planA.wardrobePolicy as JsonObject).version, "timeless-linen.v1");
+  assert.equal(planA.wardrobePolicy, undefined, "wardrobePolicy must remain undefined on base age plans so @ltm/core qualityTemplate classifies operation as age");
+  assert.equal((planA.attirePolicy as JsonObject).version, "timeless-linen.v1");
+  assert.equal(planA.wardrobePolicyVersion, "timeless-linen.v1");
   assert.equal((planA.lightingPolicy as JsonObject).version, "soft-key.v2");
   assert.equal((planA.negativePolicy as JsonObject).version, "anti-drift-public-figure.v2");
 

@@ -236,11 +236,12 @@ export function buildAgeGenerationPlan(input: {
       descriptor: "consistent_plain_neutral_background",
       instruction: "consistent plain neutral background",
     },
-    wardrobePolicy: {
+    attirePolicy: {
       version: wardrobePolicyVersion,
       descriptor: "plain_age_appropriate_modest_attire",
       instruction: "plain age-appropriate clothing",
     },
+    wardrobePolicyVersion,
     lightingPolicy: {
       version: lightingPolicyVersion,
       descriptor: "consistent_soft_key_light",
@@ -355,7 +356,11 @@ export function extendTimelinePlanWithNodeOperation(op: TimelineNodeOperationInp
   const identityPolicyVersion = String((existing.identityPolicy as JsonObject | undefined)?.version ?? "original-reference.v1");
   const posePolicyVersion = String((existing.posePolicy as JsonObject | undefined)?.version ?? "neutral-eye-level.v1");
   const backgroundPolicyVersion = String((existing.backgroundPolicy as JsonObject | undefined)?.version ?? "plain-neutral-studio.v1");
-  const wardrobePolicyVersion = String((existing.wardrobePolicy as JsonObject | undefined)?.version ?? "age-appropriate-plain.v1");
+  const wardrobePolicyVersion = String(
+    typeof existing.wardrobePolicyVersion === "string"
+      ? existing.wardrobePolicyVersion
+      : (existing.attirePolicy as JsonObject | undefined)?.version ?? "age-appropriate-plain.v1",
+  );
   const lightingPolicyVersion = String((existing.lightingPolicy as JsonObject | undefined)?.version ?? "soft-photographic.v1");
   const negativePolicyVersion = String((existing.negativePolicy as JsonObject | undefined)?.version ?? "photographic-defects.v1");
 
