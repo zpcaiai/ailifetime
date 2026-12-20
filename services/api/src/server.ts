@@ -935,6 +935,19 @@ async function handleRequest(
       return;
     }
 
+    if (path.startsWith("/v1/media/")) {
+      const handledMedia = await handleMediaLifecycleApiRequest(
+        options,
+        request,
+        response,
+        method,
+        path,
+        requestId,
+        bodyLimit,
+      );
+      if (handledMedia) return;
+    }
+
     if (path.startsWith("/v1/commerce/")) {
       let commerceContext: ActorContext;
       let preReadBody: unknown;
@@ -2009,6 +2022,463 @@ async function handlePartnerTenancyRequest(input: {
   } catch (error) {
     mapPartnerError(error);
   }
+}
+
+const MEDIA_LEGAL_HOLDS_COLLECTION = "media.legal-holds";
+const MEDIA_DELETION_RECEIPTS_COLLECTION = "media.deletion-receipts";
+const MEDIA_DELETION_ALERTS_COLLECTION = "media.deletion-alert-queue";
+
+function mediaSystemActor(tenantId: string, requestId: string): ActorContext {
+  return {
+    actorId: "system-media-lifecycle-governor",
+    tenantId,
+    roles: ["platform_admin"],
+    permissions: ["record:create", "record:read", "record:update", "record:list", "media.lifecycle.manage"],
+    purpose: "product_operation",
+    requestId,
+    stepUp: true,
+  };
+}
+
+function assertPrivacyStepUpAuthority(context: ActorContext, actionLabel: string): void {
+  const roles = new Set(context.roles);
+  const allowedRole = roles.has("platform_admin") || roles.has("privacy_officer");
+  const allowedPurpose = ["product_operation", "privacy_compliance", "legal_hold", "data_deletion"].includes(context.purpose);
+  if (!allowedRole || !allowedPurpose || context.stepUp !== true) {
+    throw new DomainError("AUTH_FORBIDDEN", `${actionLabel} requires step-up privacy_officer or platform_admin authority`);
+  }
+}
+
+function assertMaintenanceAuthority(context: ActorContext, actionLabel: string): void {
+  const roles = new Set(context.roles);
+  const allowedRole = roles.has("platform_admin") || roles.has("privacy_officer") || roles.has("service_account");
+  if (!allowedRole) {
+    throw new DomainError("AUTH_FORBIDDEN", `${actionLabel} requires platform_admin, privacy_officer, or service_account authority`);
+  }
+}
+
+async function enqueueMediaLifecycleAlert(
+  runtime: LifeTimeMachineRuntimePort,
+  tenantId: string,
+  requestId: string,
+  alert: {
+    readonly kind: "deletion_target_gap" | "maintenance_gap" | "orphan_object_detected";
+    readonly assetId?: string;
+    readonly errorCode: string;
+    readonly detail: string;
+    readonly raisedByActorId: string;
+    readonly orphanCount?: number;
+    readonly pendingCount?: number;
+  },
+): Promise<string> {
+  const alertId = `media-alert-${randomUUID()}`;
+  const sys = mediaSystemActor(tenantId, requestId);
+  const raisedAt = runtime.currentTime().toISOString();
+  await runtime.createRecord(sys, {
+    collection: MEDIA_DELETION_ALERTS_COLLECTION,
+    id: alertId,
+    processingPurpose: "product_operation",
+    ownerActorId: alert.raisedByActorId,
+    data: {
+      alertId,
+      kind: alert.kind,
+      ...(alert.assetId === undefined ? {} : { assetId: alert.assetId }),
+      errorCode: alert.errorCode,
+      detail: alert.detail,
+      status: "open_manual_queue",
+      raisedByActorId: alert.raisedByActorId,
+      ...(alert.orphanCount === undefined ? {} : { orphanCount: alert.orphanCount }),
+      ...(alert.pendingCount === undefined ? {} : { pendingCount: alert.pendingCount }),
+      raisedAt,
+    },
+    idempotencyKey: `media-alert:${alertId}`,
+  });
+  await runtime.appendAudit(sys, {
+    action: "media.deletion.alert_queued",
+    resourceType: MEDIA_DELETION_ALERTS_COLLECTION,
+    resourceId: alertId,
+    details: {
+      kind: alert.kind,
+      ...(alert.assetId === undefined ? {} : { assetId: alert.assetId }),
+      errorCode: alert.errorCode,
+      status: "open_manual_queue",
+    },
+  });
+  return alertId;
+}
+
+async function handleMediaLifecycleApiRequest(
+  options: ApiServerOptions,
+  request: IncomingMessage,
+  response: ServerResponse,
+  method: string,
+  path: string,
+  requestId: string,
+  bodyLimit: number,
+): Promise<boolean> {
+  // 1. POST /v1/media/assets/:assetId/download-urls (B05-R03 short-lived, audience & purpose bound signed URL)
+  const downloadIssueMatch = /^\/v1\/media\/assets\/([A-Za-z0-9][A-Za-z0-9._:-]{0,255})\/download-urls$/.exec(path);
+  if (method === "POST" && downloadIssueMatch?.[1] !== undefined) {
+    const assetId = requestIdentifier(downloadIssueMatch[1], "assetId");
+    const uploads = requireUploads(options.clientIntegrations);
+    if (uploads.issueDownloadAuthorization === undefined) {
+      throw new DomainError("DEPENDENCY_UNAVAILABLE", "Media download authorization broker is not configured");
+    }
+    const context = await authenticate(options, request, requestId);
+    const idempotencyKey = requireIdempotencyKey(request);
+    const body = object(await readJsonBody(request, bodyLimit), "download URL request body");
+    if (body.publicBucket === true || body.permanentUrl === true) {
+      throw new DomainError("VALIDATION_FAILED", "Public buckets and permanent media links are strictly prohibited");
+    }
+    const allowedKeys = ["ttlSeconds", "audience", "purpose"].filter((key) => body[key] !== undefined);
+    assertExactKeys(body, allowedKeys, "download URL request body");
+    const ttlSeconds = body.ttlSeconds === undefined ? 300 : requestInteger(body.ttlSeconds, "ttlSeconds", 1, 900);
+    const audience = body.audience === undefined ? context.actorId : requestIdentifier(body.audience, "audience");
+    const purpose = body.purpose === undefined ? context.purpose : requestString(body.purpose, "purpose", 120);
+    if (audience !== context.actorId || purpose !== context.purpose) {
+      throw new DomainError("AUTH_FORBIDDEN", "Signed media download URL must bind to the authenticated actor audience and purpose");
+    }
+    const issued = await uploads.issueDownloadAuthorization(context, {
+      assetId,
+      audience,
+      purpose,
+      ttlSeconds,
+      idempotencyKey,
+    });
+    await options.runtime.appendAudit(mediaSystemActor(context.tenantId, requestId), {
+      action: "media.download_url.issued",
+      resourceType: "media.asset",
+      resourceId: assetId,
+      details: {
+        actorId: context.actorId,
+        audience,
+        purpose,
+        ttlSeconds,
+        expiresAt: issued.expiresAt,
+      },
+    });
+    response.setHeader("cache-control", "private, no-store");
+    sendJson(response, 201, {
+      data: {
+        assetId,
+        audience,
+        purpose,
+        ttlSeconds,
+        downloadUrl: issued.downloadUrl,
+        apiDownloadPath: `/v1/media/downloads/${issued.token}`,
+        token: issued.token,
+        expiresAt: issued.expiresAt,
+      },
+      requestId,
+    });
+    return true;
+  }
+
+  // 2. GET /v1/media/downloads/:token (B05-R03 verified audience/purpose-bound download stream)
+  const downloadReadMatch = /^\/v1\/media\/downloads\/([A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)$/.exec(path);
+  if (method === "GET" && downloadReadMatch?.[1] !== undefined) {
+    const uploads = requireUploads(options.clientIntegrations);
+    if (uploads.readAuthorizedMedia === undefined) {
+      throw new DomainError("DEPENDENCY_UNAVAILABLE", "Media download broker is not configured");
+    }
+    const context = await authenticate(options, request, requestId);
+    const media = await uploads.readAuthorizedMedia(context, { token: downloadReadMatch[1] });
+    response.statusCode = 200;
+    response.setHeader("cache-control", "private, no-store");
+    response.setHeader("x-content-type-options", "nosniff");
+    response.setHeader("content-type", "image/jpeg");
+    response.setHeader("content-length", String(media.bytes.byteLength));
+    response.setHeader("digest", `sha-256=:${Buffer.from(media.canonicalSha256, "hex").toString("base64")}:`);
+    response.setHeader("x-ltm-media-reference", media.mediaReference);
+    response.setHeader("x-ltm-authorization-expires-at", media.expiresAt);
+    await streamVerifiedImage(response, media.bytes);
+    return true;
+  }
+
+  // 3. POST /v1/media/assets/:assetId/legal-holds (B05-R02 & Constraint #3: reason, authority, expiresAt mandatory)
+  const legalHoldPlaceMatch = /^\/v1\/media\/assets\/([A-Za-z0-9][A-Za-z0-9._:-]{0,255})\/legal-holds$/.exec(path);
+  if (method === "POST" && legalHoldPlaceMatch?.[1] !== undefined) {
+    const assetId = requestIdentifier(legalHoldPlaceMatch[1], "assetId");
+    const uploads = requireUploads(options.clientIntegrations);
+    if (uploads.placeLegalHold === undefined) {
+      throw new DomainError("DEPENDENCY_UNAVAILABLE", "Media legal hold broker is not configured");
+    }
+    const context = await authenticate(options, request, requestId);
+    assertPrivacyStepUpAuthority(context, "Placing a media legal hold");
+    const idempotencyKey = requireIdempotencyKey(request);
+    const body = object(await readJsonBody(request, bodyLimit), "legal hold request body");
+    assertExactKeys(body, ["reason", "authority", "expiresAt"], "legal hold request body");
+    const reason = requestString(body.reason, "reason", 500);
+    const authority = requestString(body.authority, "authority", 500);
+    const expiresAt = requestString(body.expiresAt, "expiresAt", 64);
+    const expiresMs = Date.parse(expiresAt);
+    if (!Number.isFinite(expiresMs) || expiresMs <= options.runtime.currentTime().getTime()) {
+      throw new DomainError("VALIDATION_FAILED", "Legal hold requires a valid future expiresAt timestamp");
+    }
+    const legalHold = await uploads.placeLegalHold(context, {
+      assetId,
+      reason,
+      authority,
+      expiresAt: new Date(expiresMs).toISOString(),
+      idempotencyKey,
+    });
+    const sys = mediaSystemActor(context.tenantId, requestId);
+    await options.runtime.createRecord(sys, {
+      collection: MEDIA_LEGAL_HOLDS_COLLECTION,
+      id: legalHold.holdId,
+      processingPurpose: "product_operation",
+      ownerActorId: context.actorId,
+      data: {
+        assetId,
+        ...legalHold,
+      },
+      idempotencyKey: `b05-hold-place:${idempotencyKey}`,
+    });
+    await options.runtime.appendAudit(sys, {
+      action: "media.legal_hold.placed",
+      resourceType: MEDIA_LEGAL_HOLDS_COLLECTION,
+      resourceId: legalHold.holdId,
+      details: { assetId, authority, placedByActorId: context.actorId, expiresAt: legalHold.expiresAt ?? expiresAt },
+    });
+    response.setHeader("cache-control", "private, no-store");
+    sendJson(response, 201, { data: { assetId, legalHold }, requestId });
+    return true;
+  }
+
+  // 4. POST /v1/media/assets/:assetId/legal-holds/:holdId/release (B05-R02 & Constraint #3 release workflow)
+  const legalHoldReleaseMatch = /^\/v1\/media\/assets\/([A-Za-z0-9][A-Za-z0-9._:-]{0,255})\/legal-holds\/([A-Za-z0-9][A-Za-z0-9._:-]{0,255})\/release$/.exec(path);
+  if (method === "POST" && legalHoldReleaseMatch?.[1] !== undefined && legalHoldReleaseMatch[2] !== undefined) {
+    const assetId = requestIdentifier(legalHoldReleaseMatch[1], "assetId");
+    const holdId = requestIdentifier(legalHoldReleaseMatch[2], "holdId");
+    const uploads = requireUploads(options.clientIntegrations);
+    if (uploads.releaseLegalHold === undefined) {
+      throw new DomainError("DEPENDENCY_UNAVAILABLE", "Media legal hold broker is not configured");
+    }
+    const context = await authenticate(options, request, requestId);
+    assertPrivacyStepUpAuthority(context, "Releasing a media legal hold");
+    const idempotencyKey = requireIdempotencyKey(request);
+    const body = object(await readJsonBody(request, bodyLimit), "legal hold release request body");
+    assertExactKeys(body, ["reason", "authority"], "legal hold release request body");
+    const reason = requestString(body.reason, "reason", 500);
+    const authority = requestString(body.authority, "authority", 500);
+    const legalHold = await uploads.releaseLegalHold(context, {
+      assetId,
+      holdId,
+      reason,
+      authority,
+      idempotencyKey,
+    });
+    const sys = mediaSystemActor(context.tenantId, requestId);
+    try {
+      const existing = await options.runtime.getRecord<JsonObject>(sys, MEDIA_LEGAL_HOLDS_COLLECTION, holdId);
+      await options.runtime.updateRecord(sys, {
+        collection: MEDIA_LEGAL_HOLDS_COLLECTION,
+        id: holdId,
+        expectedVersion: existing.version,
+        ownerActorId: existing.ownerActorId ?? context.actorId,
+        data: { ...existing.data, assetId, ...legalHold },
+        idempotencyKey: `b05-hold-release:${idempotencyKey}`,
+      });
+    } catch (error) {
+      if (!(error instanceof DomainError && error.code === "RESOURCE_NOT_FOUND")) throw error;
+    }
+    await options.runtime.appendAudit(sys, {
+      action: "media.legal_hold.released",
+      resourceType: MEDIA_LEGAL_HOLDS_COLLECTION,
+      resourceId: holdId,
+      details: { assetId, releaseAuthority: authority, releasedByActorId: context.actorId },
+    });
+    response.setHeader("cache-control", "private, no-store");
+    sendJson(response, 200, { data: { assetId, legalHold }, requestId });
+    return true;
+  }
+
+  // 5. POST | GET /v1/media/assets/:assetId/deletion-receipts (B05-R04 deletion receipt API & B05-R05 failure alert queue)
+  const deletionReceiptMatch = /^\/v1\/media\/assets\/([A-Za-z0-9][A-Za-z0-9._:-]{0,255})\/deletion-receipts$/.exec(path);
+  if (deletionReceiptMatch?.[1] !== undefined && (method === "POST" || method === "GET")) {
+    const assetId = requestIdentifier(deletionReceiptMatch[1], "assetId");
+    const context = await authenticate(options, request, requestId);
+    const sys = mediaSystemActor(context.tenantId, requestId);
+    if (method === "GET") {
+      const envelope = await options.runtime.getRecord<JsonObject>(sys, MEDIA_DELETION_RECEIPTS_COLLECTION, assetId);
+      const privileged = context.roles.includes("platform_admin") || context.roles.includes("privacy_officer") || context.roles.includes("auditor");
+      if (!privileged && envelope.ownerActorId !== context.actorId) {
+        throw new DomainError("RESOURCE_NOT_FOUND", "Deletion receipt was not found");
+      }
+      response.setHeader("cache-control", "private, no-store");
+      sendJson(response, 200, { data: envelope.data, requestId });
+      return true;
+    }
+
+    const uploads = requireUploads(options.clientIntegrations);
+    const idempotencyKey = requireIdempotencyKey(request);
+    const body = object(await readJsonBody(request, bodyLimit), "deletion receipt request body");
+    assertExactKeys(body, ["reason"], "deletion receipt request body");
+    const reason = requestString(body.reason, "reason", 500);
+    const roles = new Set(context.roles);
+    const privileged = roles.has("platform_admin") || roles.has("privacy_officer");
+    const dataSubject = roles.has("consumer") || roles.has("guardian") || roles.has("household_admin");
+    const purposeAllowed = privileged
+      ? ["product_operation", "privacy_compliance", "data_deletion"].includes(context.purpose)
+      : ["data_deletion", "privacy_request", "product_operation"].includes(context.purpose);
+    if (context.stepUp !== true || (!privileged && !dataSubject) || !purposeAllowed) {
+      throw new DomainError("AUTH_FORBIDDEN", "Verifiable media deletion requires step-up data-subject or privacy authority");
+    }
+
+    // Check if an active legal hold is recorded in durable runtime so legal-hold blocks report 409 without false alert spam
+    const holdsPage = await options.runtime.scanRecordPage<JsonObject>(sys, {
+      collection: MEDIA_LEGAL_HOLDS_COLLECTION,
+      limit: 200,
+    });
+    const nowMs = options.runtime.currentTime().getTime();
+    const activeRuntimeHold = holdsPage.records.find(
+      (record) =>
+        record.data.assetId === assetId &&
+        record.data.releasedAt === undefined &&
+        (typeof record.data.expiresAt !== "string" || Date.parse(record.data.expiresAt) > nowMs),
+    );
+    if (activeRuntimeHold !== undefined) {
+      throw new DomainError("VERSION_CONFLICT", `Media asset ${assetId} is protected by active legal hold ${activeRuntimeHold.id}`);
+    }
+
+    let deletion: MediaDeletionProjection;
+    try {
+      deletion = await uploads.deleteAsset(context, {
+        assetId,
+        reason,
+        idempotencyKey,
+      });
+    } catch (error) {
+      const errorCode = error instanceof DomainError ? error.code : "DEPENDENCY_UNAVAILABLE";
+      await enqueueMediaLifecycleAlert(options.runtime, context.tenantId, requestId, {
+        kind: "deletion_target_gap",
+        assetId,
+        errorCode,
+        detail: error instanceof Error ? error.message : "deletion orchestration incomplete",
+        raisedByActorId: context.actorId,
+      });
+      throw error;
+    }
+
+    const receiptBundle: JsonObject = {
+      assetId,
+      requestedByActorId: context.actorId,
+      deletion: deletion as unknown as JsonObject,
+    };
+    try {
+      await options.runtime.createRecord(sys, {
+        collection: MEDIA_DELETION_RECEIPTS_COLLECTION,
+        id: assetId,
+        processingPurpose: "product_operation",
+        ownerActorId: context.actorId,
+        data: receiptBundle,
+        idempotencyKey: `b05-del-receipt:${idempotencyKey}`,
+      });
+    } catch (error) {
+      if (!(error instanceof DomainError && error.code === "VERSION_CONFLICT")) throw error;
+    }
+    await options.runtime.appendAudit(sys, {
+      action: "media.deletion.verified",
+      resourceType: MEDIA_DELETION_RECEIPTS_COLLECTION,
+      resourceId: assetId,
+      details: {
+        deletionRequestId: deletion.deletionRequestId,
+        auditId: deletion.auditId,
+        classification: deletion.classification,
+        targetCount: deletion.targetReceipts.length,
+        policySha256: deletion.policySha256,
+      },
+    });
+    response.setHeader("cache-control", "private, no-store");
+    sendJson(response, 200, { data: receiptBundle, requestId });
+    return true;
+  }
+
+  // 6. POST /v1/media/lifecycle/maintenance (B05-R05 expiry task & backup/target revalidation)
+  if (method === "POST" && path === "/v1/media/lifecycle/maintenance") {
+    const uploads = requireUploads(options.clientIntegrations);
+    if (uploads.runLifecycleMaintenance === undefined) {
+      throw new DomainError("DEPENDENCY_UNAVAILABLE", "Media lifecycle maintenance broker is not configured");
+    }
+    const context = await authenticate(options, request, requestId);
+    assertMaintenanceAuthority(context, "Media lifecycle maintenance");
+    const idempotencyKey = requireIdempotencyKey(request);
+    const body = object(await readJsonBody(request, bodyLimit), "lifecycle maintenance request body");
+    const allowed = body.cursor === undefined ? ["limit"] : ["limit", "cursor"];
+    assertExactKeys(body, allowed, "lifecycle maintenance request body");
+    const limit = requestInteger(body.limit, "limit", 1, 1_000);
+    const cursor = body.cursor === undefined ? undefined : requestString(body.cursor, "cursor", 32);
+    const maintenance = await uploads.runLifecycleMaintenance(context, {
+      limit,
+      ...(cursor === undefined ? {} : { cursor }),
+      idempotencyKey,
+    });
+    let alertId: string | null = null;
+    if (maintenance.pending > 0 || maintenance.resurrectionDetected > 0) {
+      alertId = await enqueueMediaLifecycleAlert(options.runtime, context.tenantId, requestId, {
+        kind: "maintenance_gap",
+        errorCode: maintenance.resurrectionDetected > 0 ? "RESURRECTION_DETECTED" : "DELETION_PENDING",
+        detail: `maintenance observed pending=${maintenance.pending}, resurrectionDetected=${maintenance.resurrectionDetected}`,
+        raisedByActorId: context.actorId,
+        pendingCount: maintenance.pending + maintenance.resurrectionDetected,
+      });
+    }
+    response.setHeader("cache-control", "private, no-store");
+    sendJson(response, 200, { data: { ...maintenance, alertId }, requestId });
+    return true;
+  }
+
+  // 7. POST /v1/media/lifecycle/orphan-scan (B05-R05 orphan object detection & alert queue)
+  if (method === "POST" && path === "/v1/media/lifecycle/orphan-scan") {
+    const uploads = requireUploads(options.clientIntegrations);
+    if (uploads.scanOrphans === undefined) {
+      throw new DomainError("DEPENDENCY_UNAVAILABLE", "Media orphan scan broker is not configured");
+    }
+    const context = await authenticate(options, request, requestId);
+    assertMaintenanceAuthority(context, "Media orphan scan");
+    const idempotencyKey = requireIdempotencyKey(request);
+    const body = object(await readJsonBody(request, bodyLimit), "orphan scan request body");
+    assertExactKeys(body, ["maximumObjects"], "orphan scan request body");
+    const maximumObjects = requestInteger(body.maximumObjects, "maximumObjects", 1, 10_000);
+    const scan = await uploads.scanOrphans(context, {
+      maximumObjects,
+      idempotencyKey,
+    });
+    let alertId: string | null = null;
+    if (scan.orphanObjectKeys.length > 0) {
+      alertId = await enqueueMediaLifecycleAlert(options.runtime, context.tenantId, requestId, {
+        kind: "orphan_object_detected",
+        errorCode: "ORPHAN_DETECTED",
+        detail: `detected ${scan.orphanObjectKeys.length} unreferenced storage object(s)`,
+        raisedByActorId: context.actorId,
+        orphanCount: scan.orphanObjectKeys.length,
+      });
+    }
+    response.setHeader("cache-control", "private, no-store");
+    sendJson(response, 200, { data: { ...scan, alertId }, requestId });
+    return true;
+  }
+
+  // 8. GET /v1/media/lifecycle/alerts (B05-R05 manual queue inspection)
+  if (method === "GET" && path === "/v1/media/lifecycle/alerts") {
+    const context = await authenticate(options, request, requestId);
+    assertMaintenanceAuthority(context, "Listing media deletion alerts");
+    const sys = mediaSystemActor(context.tenantId, requestId);
+    const page = await options.runtime.scanRecordPage<JsonObject>(sys, {
+      collection: MEDIA_DELETION_ALERTS_COLLECTION,
+      limit: 200,
+    });
+    response.setHeader("cache-control", "private, no-store");
+    sendJson(response, 200, {
+      data: {
+        alerts: page.records.map((record) => record.data),
+      },
+      requestId,
+    });
+    return true;
+  }
+
+  return false;
 }
 
 /** Call only after byte integrity, ownership and current authorization checks.
