@@ -143,6 +143,13 @@ export class MediaLifecycleRegistry {
     if (Date.parse(this.expiresAt) <= now.getTime()) throw new BrokerError("POLICY_EXPIRED", "media lifecycle catalog has expired", 503, false);
   }
 
+  policies(): readonly MediaLifecyclePolicy[] {
+    return [...this.#policies.values()].map((policy) => ({
+      ...policy,
+      deletionTargetIds: [...policy.deletionTargetIds],
+    }));
+  }
+
   bindAsset(input: {
     readonly classification?: MediaClassification;
     readonly objectKey: string;
@@ -280,11 +287,18 @@ export class MediaLifecycleRegistry {
     } finally {
       bytes.fill(0);
     }
-    const receipt = object(value, "media deletion receipt");
-    exactKeys(receipt, [
-      "schemaVersion", "receiptId", "requestNonce", "targetId", "deletionRequestId", "tenantId",
-      "mediaReference", "canonicalSha256", "policySha256", "state", "completedAt", "evidenceSha256", "signature",
-    ], "media deletion receipt");
+    let receipt: Record<string, unknown>;
+    let signature: string;
+    try {
+      receipt = object(value, "media deletion receipt");
+      exactKeys(receipt, [
+        "schemaVersion", "receiptId", "requestNonce", "targetId", "deletionRequestId", "tenantId",
+        "mediaReference", "canonicalSha256", "policySha256", "state", "completedAt", "evidenceSha256", "signature",
+      ], "media deletion receipt");
+      signature = base64url(receipt.signature, "media deletion receipt signature", 256);
+    } catch {
+      throw dependency("media deletion receipt shape is invalid", false);
+    }
     const signed = {
       schemaVersion: receipt.schemaVersion,
       receiptId: receipt.receiptId,
@@ -299,23 +313,38 @@ export class MediaLifecycleRegistry {
       completedAt: receipt.completedAt,
       evidenceSha256: receipt.evidenceSha256,
     };
-    const signature = base64url(receipt.signature, "media deletion receipt signature", 256);
     const publicKey = readPublicKey(definition.receiptPublicKeyFile);
     if (!verify(null, Buffer.from(canonicalJson(signed)), publicKey, Buffer.from(signature, "base64url"))) {
       throw dependency("media deletion receipt signature is invalid", false);
     }
-    if (signed.schemaVersion !== RECEIPT_VERSION || signed.state !== "deleted" || signed.requestNonce !== nonce ||
+    if (signed.schemaVersion !== RECEIPT_VERSION || (signed.state !== "deleted" && signed.state !== "pending") || signed.requestNonce !== nonce ||
         signed.targetId !== input.target.targetId || signed.deletionRequestId !== input.deletionRequestId ||
         signed.tenantId !== input.tenantId || signed.mediaReference !== input.mediaReference ||
         signed.canonicalSha256 !== input.canonicalSha256 || signed.policySha256 !== input.policySha256) {
       throw dependency("media deletion receipt binding is invalid", false);
     }
-    const completedAt = timestamp(signed.completedAt, "media deletion receipt completedAt");
+    let completedAt: string;
+    let providerReceiptId: string;
+    try {
+      completedAt = timestamp(signed.completedAt, "media deletion receipt completedAt");
+      providerReceiptId = identifier(signed.receiptId, "media deletion receiptId");
+    } catch {
+      throw dependency("media deletion receipt fields are invalid", false);
+    }
     if (Math.abs(Date.now() - Date.parse(completedAt)) > 15 * 60_000) throw dependency("media deletion receipt is outside its freshness window", false);
+    const verifiedEvidenceSha256 = digest(signed.evidenceSha256, "media deletion receipt evidenceSha256");
+    if (signed.state === "pending") {
+      throw new MediaLifecycleTargetPending(
+        input.target.targetId,
+        "TARGET_PENDING",
+        verifiedEvidenceSha256,
+        `media deletion target ${input.target.targetId} reported pending purge or stale CDN/cache state`,
+      );
+    }
     return targetReceipt(input, {
       completedAt,
-      evidenceSha256: digest(signed.evidenceSha256, "media deletion receipt evidenceSha256"),
-      providerReceiptId: identifier(signed.receiptId, "media deletion receiptId"),
+      evidenceSha256: verifiedEvidenceSha256,
+      providerReceiptId,
     });
   }
 }
@@ -375,14 +404,64 @@ export function developmentMediaLifecycleRegistry(now = new Date()): MediaLifecy
     keyId: "development-only",
     issuedAt: new Date(now.getTime() - 60_000).toISOString(),
     expiresAt: new Date(now.getTime() + 365 * 86_400_000).toISOString(),
-    policies: [{
-      policyId: "development-raw-v1",
-      classification: "raw",
-      retentionDays: 365,
-      subjectDeletionAllowed: true,
-      legalHoldMode: "allowed",
-      deletionTargetIds: ["s3-primary", "s3-derived"],
-    }],
+    policies: [
+      {
+        policyId: "development-raw-v1",
+        classification: "raw",
+        retentionDays: 365,
+        subjectDeletionAllowed: true,
+        legalHoldMode: "allowed",
+        deletionTargetIds: ["s3-primary", "s3-derived"],
+      },
+      {
+        policyId: "development-intermediate-v1",
+        classification: "intermediate",
+        retentionDays: 3,
+        subjectDeletionAllowed: true,
+        legalHoldMode: "prohibited",
+        deletionTargetIds: ["s3-primary", "s3-derived"],
+      },
+      {
+        policyId: "development-embedding-v1",
+        classification: "embedding",
+        retentionDays: 1,
+        subjectDeletionAllowed: true,
+        legalHoldMode: "prohibited",
+        deletionTargetIds: ["s3-primary", "s3-derived"],
+      },
+      {
+        policyId: "development-derived-v1",
+        classification: "derived",
+        retentionDays: 90,
+        subjectDeletionAllowed: true,
+        legalHoldMode: "allowed",
+        deletionTargetIds: ["s3-primary", "s3-derived"],
+      },
+      {
+        policyId: "development-share-v1",
+        classification: "share",
+        retentionDays: 7,
+        subjectDeletionAllowed: true,
+        legalHoldMode: "prohibited",
+        deletionTargetIds: ["s3-primary", "s3-derived"],
+      },
+      {
+        policyId: "development-print-v1",
+        classification: "print",
+        retentionDays: 14,
+        subjectDeletionAllowed: true,
+        legalHoldMode: "allowed",
+        deletionTargetIds: ["s3-primary", "s3-derived"],
+      },
+      {
+        policyId: "development-backup-v1",
+        classification: "backup",
+        retentionDays: 35,
+        subjectDeletionAllowed: false,
+        legalHoldMode: "allowed",
+        deletionTargetIds: ["s3-primary", "s3-derived"],
+      },
+    ],
     targets: [
       { targetId: "s3-primary", kind: "s3-object" },
       { targetId: "s3-derived", kind: "s3-prefix" },
@@ -605,7 +684,8 @@ function insideRoot(path: string, root: string): boolean {
 }
 
 function classification(value: unknown): MediaClassification {
-  if (value !== "raw" && value !== "intermediate" && value !== "derived" && value !== "share" && value !== "print" && value !== "backup") {
+  if (value !== "raw" && value !== "intermediate" && value !== "embedding" && value !== "derived" &&
+      value !== "share" && value !== "print" && value !== "backup") {
     throw configuration("media lifecycle classification is invalid");
   }
   return value;

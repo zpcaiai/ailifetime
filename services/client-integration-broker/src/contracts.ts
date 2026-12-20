@@ -235,7 +235,7 @@ export interface MediaAssetDeletionAudit {
   readonly alert?: MediaDeletionAlert;
 }
 
-export type MediaClassification = "raw" | "intermediate" | "derived" | "share" | "print" | "backup";
+export type MediaClassification = "raw" | "intermediate" | "embedding" | "derived" | "share" | "print" | "backup";
 
 export interface MediaLifecycleTargetBinding {
   readonly targetId: string;
@@ -605,7 +605,7 @@ function assertMediaAssetRecord(asset: MediaAssetRecord): void {
 function validLifecycleBinding(value: MediaLifecycleBinding | undefined, createdAtValue: string): boolean {
   if (value === undefined || value.schemaVersion !== "ltm.media-lifecycle-binding.v1" ||
       !/^[a-f0-9]{64}$/.test(value.policySha256) || value.encrypted !== true ||
-      !["raw", "intermediate", "derived", "share", "print", "backup"].includes(value.classification) ||
+      !["raw", "intermediate", "embedding", "derived", "share", "print", "backup"].includes(value.classification) ||
       !["allowed", "required", "prohibited"].includes(value.legalHoldMode) ||
       !Number.isSafeInteger(value.retentionDays) || value.retentionDays < 0 || value.retentionDays > 36_500 ||
       !Array.isArray(value.deletionTargets) || value.deletionTargets.length < 1 || value.deletionTargets.length > 64 ||
