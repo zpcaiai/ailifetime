@@ -1,6 +1,6 @@
-FROM cgr.dev/chainguard/node:latest@sha256:d33f3c8d96a230358551e4fe707ea41aad4869cee6d139315e888daa455cda05 AS runtime-base
+FROM cgr.dev/chainguard/node:latest@sha256:cea8f53ea13b69521f845cf988e06b21c7b29ec7873e4d130706b6541c18b094 AS runtime-base
 
-FROM cgr.dev/chainguard/node:latest-dev@sha256:35a6eb96f6e34b540d0313255868648910d96a94486841744d01b4397dd92f86 AS build
+FROM cgr.dev/chainguard/node:latest-dev@sha256:d8e2efcb4b9f640a302fb0e23a955d9045dc239e90116b235c57f87269dcd78b AS build
 USER 0
 
 ENV PNPM_HOME=/pnpm
@@ -23,7 +23,7 @@ RUN find /runtime/integration-gateway -type d \( -name test -o -name tests -o -n
     && test -z "$(find /runtime/integration-gateway -type f \( -name '*.test.js' -o -name '*.test.cjs' -o -name '*.test.mjs' -o -name '*.spec.js' -o -name '*.spec.cjs' -o -name '*.spec.mjs' -o -name '*.d.ts' -o -name '*.d.ts.map' -o -name '*.js.map' -o -name '*.tsbuildinfo' \) -print -quit)" \
     && test -z "$(find /runtime/integration-gateway/node_modules/.pnpm -mindepth 1 -maxdepth 1 -type d \( -name '@types+*' -o -name 'typescript@*' -o -name 'tsx@*' \) -print -quit)"
 
-FROM cgr.dev/chainguard/node:latest-dev@sha256:35a6eb96f6e34b540d0313255868648910d96a94486841744d01b4397dd92f86 AS runtime-root
+FROM cgr.dev/chainguard/node:latest-dev@sha256:d8e2efcb4b9f640a302fb0e23a955d9045dc239e90116b235c57f87269dcd78b AS runtime-root
 USER 0
 COPY --from=runtime-base / /runtime-root/
 RUN apk --root /runtime-root --no-network --no-scripts del npm-12 node-gyp busybox \

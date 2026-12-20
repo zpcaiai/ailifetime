@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, test } from "node:test";
 import { DomainError } from "@ltm/core";
+import { BrokerClient } from "../dist/client-integrations.js";
 import { HttpResumableUploadBroker, HttpWechatIdentityBroker } from "../dist/index.js";
 
 const directories = [];
@@ -337,4 +338,73 @@ test("broker configuration and malformed dependency responses fail closed", asyn
     ),
     (error) => error instanceof DomainError && error.code === "EXTERNAL_ADAPTER_UNAVAILABLE",
   );
+});
+
+test("client integration brokers cancel unread upstream response streams on status or header rejections and preserve caller image chunks", async () => {
+  const actorContext = {
+    actorId: "consumer-1",
+    tenantId: "tenant-a",
+    roles: ["consumer"],
+    purpose: "age_transformation",
+    requestId: "request-stream-disposal-1",
+  };
+  for (const [status, headers] of [
+    [503, { "content-type": "application/json" }],
+    [400, { "content-type": "application/json" }],
+    [200, { "content-type": "application/json", "content-length": "invalid-size" }],
+    [200, { "content-type": "application/json", "content-length": "99999999" }],
+  ]) {
+    let cancelled = 0;
+    const broker = new HttpWechatIdentityBroker({
+      baseUrl: "https://identity.example.test",
+      workloadTokenFile: tokenFile(),
+      fetch: async () => {
+        const stream = new ReadableStream({
+          start(controller) { controller.enqueue(new Uint8Array([0x7b, 0x7d])); },
+          cancel() { cancelled += 1; },
+        });
+        return new Response(stream, { status, headers });
+      },
+    });
+    await assert.rejects(
+      broker.createSession({ code: "code", consentVersion: "v1", clientRequestId: "request-1", idempotencyKey: "idem-1", requestId: "request-1" }),
+      (error) => error instanceof DomainError && error.code === "EXTERNAL_ADAPTER_UNAVAILABLE",
+    );
+    assert.equal(cancelled, 1, `expected stream cancel on HTTP ${status}`);
+  }
+
+  let imageStreamCancelled = 0;
+  const providerChunk = new Uint8Array([0xff, 0xd8, 0x01, 0x02, 0x03, 0xff, 0xd9]);
+  const snapshot = Buffer.from(providerChunk);
+  const brokerClient = new BrokerClient({
+    baseUrl: "https://media.example.test",
+    workloadTokenFile: tokenFile(),
+    fetch: async () => {
+      const stream = new ReadableStream({
+        start(controller) {
+          controller.enqueue(providerChunk);
+          controller.enqueue(new Uint8Array([0x99, 0x88]));
+        },
+        cancel() { imageStreamCancelled += 1; },
+      });
+      return new Response(stream, {
+        status: 200,
+        headers: {
+          "content-type": "image/jpeg",
+          "x-ltm-media-reference": "media-1",
+          "x-ltm-authorization-expires-at": new Date(Date.now() + 60_000).toISOString(),
+        },
+      });
+    },
+  });
+  await assert.rejects(
+    brokerClient.authorizedImage("header.payload", actorContext, {
+      id: "media-1",
+      byteLength: providerChunk.byteLength,
+      sha256: createHash("sha256").update(providerChunk).digest("hex"),
+    }),
+    (error) => error instanceof DomainError && error.code === "EXTERNAL_ADAPTER_UNAVAILABLE",
+  );
+  assert.equal(imageStreamCancelled, 1);
+  assert.deepEqual(Buffer.from(providerChunk), snapshot);
 });

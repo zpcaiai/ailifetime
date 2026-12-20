@@ -2,7 +2,6 @@ package com.ailifetime.sdk;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
-import java.io.InputStream;
 import java.math.BigDecimal;
 import java.net.URI;
 import java.net.http.HttpClient;
@@ -26,6 +25,10 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.regex.Pattern;
 
 public final class LifeTimeMachineClient {
@@ -461,12 +464,8 @@ public final class LifeTimeMachineClient {
                 } else {
                     builder.GET();
                 }
-                HttpResponse<InputStream> response = http.send(builder.build(), HttpResponse.BodyHandlers.ofInputStream());
-                String responseBody;
-                try (InputStream stream = response.body()) {
-                    responseBody = readBounded(stream, response.headers(), maxResponseBytes);
-                }
-                Map<String, Object> body = parseResponse(responseBody);
+                HttpResponse<byte[]> response = sendBounded(builder.build());
+                Map<String, Object> body = parseResponse(decodeResponse(response.body()));
                 int status = response.statusCode();
                 if ((status >= 200 && status < 300) || acceptedStatuses.contains(status)) return body;
                 ApiException error = parseError(status, body, response.headers());
@@ -496,6 +495,29 @@ public final class LifeTimeMachineClient {
         throw new IllegalStateException("bounded retry loop ended unexpectedly");
     }
 
+    private HttpResponse<byte[]> sendBounded(HttpRequest request) throws IOException, InterruptedException {
+        CompletableFuture<HttpResponse<byte[]>> exchange = http.sendAsync(
+            request, info -> boundedBody(info.headers(), maxResponseBytes)
+        );
+        try {
+            return exchange.get(timeout.toNanos(), TimeUnit.NANOSECONDS);
+        } catch (TimeoutException error) {
+            exchange.cancel(true);
+            HttpTimeoutException expired = new HttpTimeoutException("response was not complete before the request deadline");
+            expired.initCause(error);
+            throw expired;
+        } catch (InterruptedException error) {
+            exchange.cancel(true);
+            throw error;
+        } catch (ExecutionException error) {
+            Throwable cause = error.getCause();
+            if (cause instanceof IOException io) throw io;
+            if (cause instanceof RuntimeException runtime) throw runtime;
+            if (cause instanceof Error failure) throw failure;
+            throw new IOException("HTTP response failed", cause);
+        }
+    }
+
     private static URI validateBaseUri(URI value) {
         String scheme = value.getScheme() == null ? "" : value.getScheme().toLowerCase(Locale.ROOT);
         if (!value.isAbsolute() || !("http".equals(scheme) || "https".equals(scheme)) || value.getHost() == null) {
@@ -522,10 +544,13 @@ public final class LifeTimeMachineClient {
         String[] parts = host.split("\\.", -1);
         if (parts.length != 4 || !"127".equals(parts[0])) return false;
         for (String part : parts) {
-            try {
-                if (part.isEmpty() || Integer.parseInt(part) > 255) return false;
-            } catch (NumberFormatException error) {
-                return false;
+            if (part.isEmpty()) return false;
+            int octet = 0;
+            for (int index = 0; index < part.length(); index++) {
+                char digit = part.charAt(index);
+                if (digit < '0' || digit > '9') return false;
+                octet = octet * 10 + digit - '0';
+                if (octet > 255) return false;
             }
         }
         return true;
@@ -572,24 +597,27 @@ public final class LifeTimeMachineClient {
         );
     }
 
-    private static String readBounded(InputStream stream, HttpHeaders headers, int maximum) throws IOException {
+    private static HttpResponse.BodySubscriber<byte[]> boundedBody(HttpHeaders headers, int maximum) {
         long declared = headers.firstValueAsLong("content-length").orElse(-1);
         if (declared > maximum) throw invalidResponse("response body exceeds maxResponseBytes", null);
         ByteArrayOutputStream output = new ByteArrayOutputStream(Math.min(maximum, 8192));
-        byte[] buffer = new byte[8192];
-        int total = 0;
-        while (true) {
-            int read = stream.read(buffer);
-            if (read < 0) break;
-            total += read;
-            if (total > maximum) throw invalidResponse("response body exceeds maxResponseBytes", null);
-            output.write(buffer, 0, read);
-        }
+        return HttpResponse.BodySubscribers.mapping(
+            HttpResponse.BodySubscribers.ofByteArrayConsumer(chunk -> chunk.ifPresent(bytes -> {
+                if (bytes.length > maximum - output.size()) {
+                    throw invalidResponse("response body exceeds maxResponseBytes", null);
+                }
+                output.writeBytes(bytes);
+            })),
+            ignored -> output.toByteArray()
+        );
+    }
+
+    private static String decodeResponse(byte[] bytes) {
         try {
             return StandardCharsets.UTF_8.newDecoder()
                 .onMalformedInput(CodingErrorAction.REPORT)
                 .onUnmappableCharacter(CodingErrorAction.REPORT)
-                .decode(ByteBuffer.wrap(output.toByteArray()))
+                .decode(ByteBuffer.wrap(bytes))
                 .toString();
         } catch (CharacterCodingException error) {
             throw invalidResponse("server returned malformed UTF-8", null);

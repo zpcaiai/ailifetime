@@ -1,8 +1,9 @@
 #!/usr/bin/env node
 
-import { existsSync, readFileSync, readdirSync } from "node:fs";
-import { relative, resolve } from "node:path";
+import { existsSync, readFileSync, readdirSync, realpathSync } from "node:fs";
+import { isAbsolute, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
+import { parseArgs } from "node:util";
 
 const WORKFLOW_STATES = new Set([
   "planned",
@@ -16,13 +17,11 @@ const WORKFLOW_STATES = new Set([
   "excluded",
 ]);
 
-export function loadFactoryStatus(rootValue = process.cwd()) {
-  const root = resolve(rootValue);
+export function loadFactoryStatus(rootValue = process.cwd(), { statePath } = {}) {
+  const root = realpathSync(rootValue);
   const manifest = json(resolve(root, ".ai-life-time-machine/skill-package/manifest.json"), "factory manifest");
   const profile = json(resolve(root, ".ai-life-time-machine/project-profile.json"), "active factory profile");
   const batches = jsonArray(resolve(root, ".ai-life-time-machine/skill-package/manifests/batches.json"), "batch manifest");
-  const statePath = resolve(root, ".ai-life-time-machine/state/orchestration.json");
-  const state = existsSync(statePath) ? json(statePath, "factory workflow state") : undefined;
   if (batches.length !== 128 || new Set(batches.map((item) => item?.id)).size !== 128) {
     throw new Error("batch manifest must contain 128 unique batches");
   }
@@ -40,23 +39,7 @@ export function loadFactoryStatus(rootValue = process.cwd()) {
     throw new Error("active full-commercial profile must include all 128 batches");
   }
   const executable = loadExecutableCapabilityInventory(root, batches, skillNames);
-
-  const workflowCounts = {};
-  const ready = [];
-  if (state !== undefined) {
-    if (state.profile_id !== profile.id || typeof state.batches !== "object" || state.batches === null) {
-      throw new Error("factory workflow state does not match the active profile");
-    }
-    for (const batch of batches) {
-      const rawState = state.batches[batch.id]?.state;
-      if (!WORKFLOW_STATES.has(rawState)) throw new Error(`invalid workflow state for ${batch.id}`);
-      // Legacy "certified" means only that the local Factory accepted a file.
-      // Rename it so it cannot be confused with independently verified B127.
-      const displayState = rawState === "certified" ? "factory_attested" : rawState;
-      workflowCounts[displayState] = (workflowCounts[displayState] ?? 0) + 1;
-      if (rawState === "ready") ready.push(batch.id);
-    }
-  }
+  const workflow = loadFactoryWorkflow(root, statePath, manifest, profile, batches);
 
   return {
     schemaVersion: "ltm.factory-status.v2",
@@ -79,9 +62,7 @@ export function loadFactoryStatus(rootValue = process.cwd()) {
     },
     factoryWorkflow: {
       scope: "CODE_IMPLEMENTATION_WORKFLOW_ONLY",
-      stateFilePresent: state !== undefined,
-      counts: workflowCounts,
-      ready,
+      ...workflow,
       warning: "factory_attested/merged are local workflow states, not production certification",
     },
     productionCertification: {
@@ -91,6 +72,49 @@ export function loadFactoryStatus(rootValue = process.cwd()) {
       requirement: "live PostgreSQL/FORCE-RLS B127 evidence plus independent signed approvals",
     },
   };
+}
+
+function loadFactoryWorkflow(root, statePath, manifest, profile, batches) {
+  const explicit = statePath !== undefined;
+  const requested = resolve(root, statePath ?? ".ai-life-time-machine/state/orchestration.json");
+  const empty = { stateFilePresent: false, binding: "MISSING", counts: {}, ready: [] };
+  if (!existsSync(requested)) {
+    if (explicit) throw new Error("factory workflow state is unreadable");
+    return empty;
+  }
+
+  const file = realpathSync(requested);
+  const localPath = relative(root, file);
+  if (localPath === ".." || localPath.startsWith(`..${sep}`) || isAbsolute(localPath)) {
+    throw new Error("factory workflow state must be inside the repository");
+  }
+  const state = json(file, "factory workflow state");
+  const bound = typeof state.repo_root === "string" && isAbsolute(state.repo_root) && resolve(state.repo_root) === root;
+  if (state.repo_root !== undefined && !bound) {
+    if (explicit) throw new Error("factory workflow state belongs to a different repository");
+    return { ...empty, stateFilePresent: true, binding: "FOREIGN_REPOSITORY" };
+  }
+  if (explicit && !bound) throw new Error("factory workflow state has no repository binding");
+
+  // The canonical orchestrator v1 omits profile_id and includes the full manifest.
+  const canonical = state.schema_version === "1.0" && state.package_version === manifest.version;
+  const profileMatches = state.profile_id === profile.id || (canonical && state.profile_id === undefined);
+  if (!profileMatches || (state.package_version !== undefined && state.package_version !== manifest.version)
+    || state.batches === null || typeof state.batches !== "object" || Array.isArray(state.batches)
+    || Object.keys(state.batches).length !== batches.length) {
+    throw new Error("factory workflow state does not match the active profile");
+  }
+
+  const counts = {};
+  const ready = [];
+  for (const batch of batches) {
+    const rawState = state.batches[batch.id]?.state;
+    if (!WORKFLOW_STATES.has(rawState)) throw new Error(`invalid workflow state for ${batch.id}`);
+    const displayState = rawState === "certified" ? "factory_attested" : rawState;
+    counts[displayState] = (counts[displayState] ?? 0) + 1;
+    if (bound && rawState === "ready") ready.push(batch.id);
+  }
+  return { stateFilePresent: true, binding: bound ? "BOUND" : "UNBOUND", counts, ready };
 }
 
 export function formatFactoryStatus(status, readyOnly = false) {
@@ -105,7 +129,7 @@ export function formatFactoryStatus(status, readyOnly = false) {
     `Executable mappings: ${status.implementationSurface.executableBatches}/${status.implementationSurface.batches} batches | ` +
       `${status.implementationSurface.boundRequirements}/${status.implementationSurface.requirements} requirement IDs | ` +
       `${status.implementationSurface.dedicatedValidators} dedicated validators`,
-    `Workflow: ${counts}`,
+    `Workflow: ${counts} (${status.factoryWorkflow.binding})`,
     `Production certification: ${status.productionCertification.status} (${status.productionCertification.verification})`,
     `Production authority: ${status.productionCertification.authority}`,
   ];
@@ -200,13 +224,11 @@ function parse(path, label) {
 
 if (process.argv[1] !== undefined && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   try {
-    const arguments_ = new Set(process.argv.slice(2));
-    const allowed = new Set(["--json", "--ready"]);
-    for (const argument of arguments_) if (!allowed.has(argument)) throw new Error(`unknown argument: ${argument}`);
-    const status = loadFactoryStatus();
-    process.stdout.write(arguments_.has("--json")
+    const { values } = parseArgs({ options: { json: { type: "boolean" }, ready: { type: "boolean" }, state: { type: "string" } } });
+    const status = loadFactoryStatus(process.cwd(), { statePath: values.state });
+    process.stdout.write(values.json
       ? `${JSON.stringify(status, null, 2)}\n`
-      : formatFactoryStatus(status, arguments_.has("--ready")));
+      : formatFactoryStatus(status, values.ready));
   } catch (error) {
     process.stderr.write(`FACTORY_STATUS_FAILED: ${error instanceof Error ? error.message : "unknown error"}\n`);
     process.exitCode = 1;

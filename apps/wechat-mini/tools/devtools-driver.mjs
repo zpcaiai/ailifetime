@@ -1,4 +1,3 @@
-import { setTimeout as sleep } from "node:timers/promises";
 import { performance } from "node:perf_hooks";
 import { randomUUID } from "node:crypto";
 
@@ -52,8 +51,10 @@ export async function waitForState(name, observe, { timeoutMs = 8000, intervalMs
     const end = performance.now() + timeoutMs;
     while (performance.now() < end) {
       const value = await withDeadline(name, observe, Math.max(1, end - performance.now()));
+      if (performance.now() >= end) break;
       if (value) return value;
-      await sleep(Math.min(intervalMs, Math.max(1, end - performance.now())));
+      const delay = Math.min(intervalMs, Math.max(1, end - performance.now()));
+      await new Promise(resolve => setTimeout(resolve, delay));
     }
     throw new Error(`${name} timed out after ${timeoutMs}ms`);
   }, timeoutMs);

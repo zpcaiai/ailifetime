@@ -28,9 +28,11 @@ from __future__ import annotations
 import hashlib
 import json
 import sqlite3
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
-from typing import Any
+from threading import Lock
+from typing import Any, Iterator
 
 
 DEFAULT_TIMELINE_AGES: tuple[int, ...] = (0, 5, 10, 18, 25, 35, 45, 55, 65, 75, 85, 100)
@@ -2321,14 +2323,34 @@ class PortraitTemplateEngine:
     """
 
     def __init__(self, db_path: str = ":memory:") -> None:
+        self._connection_lock = Lock()
         self._conn = sqlite3.connect(db_path, isolation_level=None, check_same_thread=False)
-        self._conn.row_factory = sqlite3.Row
-        self._init_schema()
-        self._seed_builtin_templates()
+        try:
+            self._conn.row_factory = sqlite3.Row
+            self._init_schema()
+            self._seed_builtin_templates()
+        except BaseException:
+            self._conn.close()
+            raise
+
+    def close(self) -> None:
+        with self._connection_lock:
+            self._conn.close()
+
+    @contextmanager
+    def _transaction(self) -> Iterator[None]:
+        with self._connection_lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                yield
+                self._conn.execute("COMMIT")
+            except BaseException:
+                if self._conn.in_transaction:
+                    self._conn.execute("ROLLBACK")
+                raise
 
     def _init_schema(self) -> None:
-        self._conn.execute("BEGIN IMMEDIATE")
-        try:
+        with self._transaction():
             self._conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS portrait_templates (
@@ -2435,15 +2457,10 @@ class PortraitTemplateEngine:
                 )
                 """
             )
-            self._conn.execute("COMMIT")
-        except Exception:
-            self._conn.execute("ROLLBACK")
-            raise
 
     def _seed_builtin_templates(self) -> None:
         now_iso = datetime.now(timezone.utc).isoformat()
-        self._conn.execute("BEGIN IMMEDIATE")
-        try:
+        with self._transaction():
             for tpl in build_builtin_portrait_templates():
                 self._conn.execute(
                     """
@@ -2468,10 +2485,6 @@ class PortraitTemplateEngine:
                         now_iso,
                     ),
                 )
-            self._conn.execute("COMMIT")
-        except Exception:
-            self._conn.execute("ROLLBACK")
-            raise
 
     @staticmethod
     def _deserialize_template(spec_json: str) -> PortraitTemplateSpec:
@@ -2528,7 +2541,8 @@ class PortraitTemplateEngine:
         if not include_retired:
             query += " WHERE status = 'active'"
         query += " ORDER BY rowid ASC"
-        rows = self._conn.execute(query, params).fetchall()
+        with self._connection_lock:
+            rows = self._conn.execute(query, params).fetchall()
         templates = [self._deserialize_template(r["spec_json"]) for r in rows]
         if channel:
             templates = [t for t in templates if channel in t.allowed_channels]
@@ -2536,10 +2550,11 @@ class PortraitTemplateEngine:
 
     def get_template(self, template_id: str, *, allow_retired: bool = False) -> PortraitTemplateSpec:
         resolved_id = LEGACY_TEMPLATE_ALIASES.get(template_id.strip(), template_id.strip())
-        row = self._conn.execute(
-            "SELECT spec_json, status FROM portrait_templates WHERE template_id = ?",
-            (resolved_id,),
-        ).fetchone()
+        with self._connection_lock:
+            row = self._conn.execute(
+                "SELECT spec_json, status FROM portrait_templates WHERE template_id = ?",
+                (resolved_id,),
+            ).fetchone()
         if row is None:
             raise TemplateEngineError(
                 "TEMPLATE_NOT_FOUND",
@@ -2566,18 +2581,18 @@ class PortraitTemplateEngine:
         if new_status not in ("active", "draft", "retired"):
             raise TemplateEngineError("INVALID_TEMPLATE_STATUS", f"Invalid status: {new_status}", 400)
         resolved_id = LEGACY_TEMPLATE_ALIASES.get(template_id.strip(), template_id.strip())
-        row = self._conn.execute(
-            "SELECT spec_json, row_version FROM portrait_templates WHERE template_id = ?",
-            (resolved_id,),
-        ).fetchone()
-        if row is None:
-            raise TemplateEngineError("TEMPLATE_NOT_FOUND", f"Unknown template: {template_id}", 404)
-        spec_dict = json.loads(row["spec_json"])
-        spec_dict["status"] = new_status
         now_iso = datetime.now(timezone.utc).isoformat()
 
-        self._conn.execute("BEGIN IMMEDIATE")
-        try:
+        with self._transaction():
+            row = self._conn.execute(
+                "SELECT spec_json FROM portrait_templates WHERE template_id = ?",
+                (resolved_id,),
+            ).fetchone()
+            if row is None:
+                raise TemplateEngineError("TEMPLATE_NOT_FOUND", f"Unknown template: {template_id}", 404)
+            spec_dict = json.loads(row["spec_json"])
+            spec_dict["status"] = new_status
+            updated_spec = json.dumps(spec_dict, ensure_ascii=False)
             cur = self._conn.execute(
                 """
                 UPDATE portrait_templates
@@ -2586,25 +2601,19 @@ class PortraitTemplateEngine:
                 """,
                 (
                     new_status,
-                    json.dumps(spec_dict, ensure_ascii=False),
+                    updated_spec,
                     now_iso,
                     resolved_id,
                     expected_row_version,
                 ),
             )
             if cur.rowcount == 0:
-                self._conn.execute("ROLLBACK")
                 raise TemplateEngineError(
                     "CONCURRENT_MODIFICATION",
                     "Template row_version mismatch during status update",
                     409,
                 )
-            self._conn.execute("COMMIT")
-        except Exception:
-            if self._conn.in_transaction:
-                self._conn.execute("ROLLBACK")
-            raise
-        return self.get_template(resolved_id, allow_retired=True)
+        return self._deserialize_template(updated_spec)
 
     def save_composition_draft(
         self,
@@ -2636,15 +2645,13 @@ class PortraitTemplateEngine:
         normalized_ages = sorted({int(a) for a in timeline_ages})
         now_iso = datetime.now(timezone.utc).isoformat()
 
-        self._conn.execute("BEGIN IMMEDIATE")
-        try:
+        with self._transaction():
             existing = self._conn.execute(
                 "SELECT version, tenant_id FROM composition_drafts WHERE draft_id = ?",
                 (draft_id,),
             ).fetchone()
             if existing is None:
                 if expected_version is not None and expected_version != 0:
-                    self._conn.execute("ROLLBACK")
                     raise TemplateEngineError(
                         "DRAFT_VERSION_CONFLICT",
                         f"Draft {draft_id} does not exist for expected_version={expected_version}",
@@ -2677,7 +2684,6 @@ class PortraitTemplateEngine:
                 )
             else:
                 if existing["tenant_id"] != tenant_id:
-                    self._conn.execute("ROLLBACK")
                     raise TemplateEngineError("CROSS_TENANT_FORBIDDEN", "Draft belongs to another tenant", 403)
                 target_version = expected_version if expected_version is not None else int(existing["version"])
                 new_version = target_version + 1
@@ -2706,17 +2712,11 @@ class PortraitTemplateEngine:
                     ),
                 )
                 if cur.rowcount == 0:
-                    self._conn.execute("ROLLBACK")
                     raise TemplateEngineError(
                         "DRAFT_VERSION_CONFLICT",
                         f"Optimistic lock failed for draft {draft_id} at version {target_version}",
                         409,
                     )
-            self._conn.execute("COMMIT")
-        except Exception:
-            if self._conn.in_transaction:
-                self._conn.execute("ROLLBACK")
-            raise
 
         return CompositionDraftRecord(
             draft_id=draft_id,
@@ -3125,8 +3125,7 @@ class PortraitTemplateEngine:
             created_at=now_iso,
         )
 
-        self._conn.execute("BEGIN IMMEDIATE")
-        try:
+        with self._transaction():
             self._conn.execute(
                 """
                 INSERT INTO timeline_generation_plans (
@@ -3149,11 +3148,6 @@ class PortraitTemplateEngine:
                     plan.created_at,
                 ),
             )
-            self._conn.execute("COMMIT")
-        except Exception:
-            if self._conn.in_transaction:
-                self._conn.execute("ROLLBACK")
-            raise
 
         return plan
 
@@ -3320,8 +3314,7 @@ class PortraitTemplateEngine:
             created_at=now_iso,
         )
 
-        self._conn.execute("BEGIN IMMEDIATE")
-        try:
+        with self._transaction():
             self._conn.execute(
                 """
                 INSERT INTO curated_gallery_runs (
@@ -3347,13 +3340,32 @@ class PortraitTemplateEngine:
                     record.created_at,
                 ),
             )
-            self._conn.execute("COMMIT")
-        except Exception:
-            if self._conn.in_transaction:
-                self._conn.execute("ROLLBACK")
-            raise
 
         return record
+
+    def read_photobook_source(
+        self, *, gallery_id: str, selection_id: str, tenant_id: str
+    ) -> tuple[sqlite3.Row, sqlite3.Row]:
+        with self._connection_lock:
+            gallery = self._conn.execute(
+                "SELECT tenant_id, project_id, template_id, run_json FROM curated_gallery_runs WHERE gallery_id = ?",
+                (gallery_id,),
+            ).fetchone()
+            if gallery is None:
+                raise TemplateEngineError("GALLERY_NOT_FOUND", f"Unknown gallery_id: {gallery_id}", 404)
+            if gallery["tenant_id"] != tenant_id:
+                raise TemplateEngineError("CROSS_TENANT_FORBIDDEN", "Gallery belongs to another tenant", 403)
+
+            selection = self._conn.execute(
+                "SELECT tenant_id, selected_shot_ids_json, photobook_sku FROM curated_gallery_selections "
+                "WHERE selection_id = ? AND gallery_id = ?",
+                (selection_id, gallery_id),
+            ).fetchone()
+            if selection is None:
+                raise TemplateEngineError("SELECTION_NOT_FOUND", f"Unknown selection_id: {selection_id}", 404)
+            if selection["tenant_id"] != tenant_id:
+                raise TemplateEngineError("CROSS_TENANT_FORBIDDEN", "Selection belongs to another tenant", 403)
+        return gallery, selection
 
     def save_curated_gallery_selection(
         self,
@@ -3375,10 +3387,11 @@ class PortraitTemplateEngine:
         if export_mode not in ("xhs_9_grid", "photobook_hardcover", "digital_bundle"):
             raise TemplateEngineError("INVALID_EXPORT_MODE", f"Unsupported export_mode: {export_mode}", 400)
 
-        row = self._conn.execute(
-            "SELECT tenant_id, template_id, run_json FROM curated_gallery_runs WHERE gallery_id = ?",
-            (gallery_id,),
-        ).fetchone()
+        with self._connection_lock:
+            row = self._conn.execute(
+                "SELECT tenant_id, template_id, run_json FROM curated_gallery_runs WHERE gallery_id = ?",
+                (gallery_id,),
+            ).fetchone()
         if row is None:
             raise TemplateEngineError("GALLERY_NOT_FOUND", f"Unknown gallery_id: {gallery_id}", 404)
         if row["tenant_id"] != tenant_id:
@@ -3414,15 +3427,13 @@ class PortraitTemplateEngine:
         )
         now_iso = datetime.now(timezone.utc).isoformat()
 
-        self._conn.execute("BEGIN IMMEDIATE")
-        try:
+        with self._transaction():
             existing = self._conn.execute(
                 "SELECT version, tenant_id FROM curated_gallery_selections WHERE selection_id = ?",
                 (selection_id,),
             ).fetchone()
             if existing is None:
                 if expected_version is not None and expected_version != 0:
-                    self._conn.execute("ROLLBACK")
                     raise TemplateEngineError(
                         "SELECTION_VERSION_CONFLICT",
                         f"Selection {selection_id} does not exist for expected_version={expected_version}",
@@ -3454,7 +3465,6 @@ class PortraitTemplateEngine:
                 )
             else:
                 if existing["tenant_id"] != tenant_id:
-                    self._conn.execute("ROLLBACK")
                     raise TemplateEngineError("CROSS_TENANT_FORBIDDEN", "Selection belongs to another tenant", 403)
                 target_version = expected_version if expected_version is not None else int(existing["version"])
                 new_version = target_version + 1
@@ -3479,17 +3489,11 @@ class PortraitTemplateEngine:
                     ),
                 )
                 if cur.rowcount == 0:
-                    self._conn.execute("ROLLBACK")
                     raise TemplateEngineError(
                         "SELECTION_VERSION_CONFLICT",
                         f"Optimistic lock failed for selection {selection_id} at version {target_version}",
                         409,
                     )
-            self._conn.execute("COMMIT")
-        except Exception:
-            if self._conn.in_transaction:
-                self._conn.execute("ROLLBACK")
-            raise
 
         return CuratedGallerySelectionRecord(
             selection_id=selection_id,
@@ -3599,8 +3603,7 @@ class PortraitTemplateEngine:
             evaluated_at=now_iso,
         )
 
-        self._conn.execute("BEGIN IMMEDIATE")
-        try:
+        with self._transaction():
             self._conn.execute(
                 """
                 INSERT INTO quality_evaluations (
@@ -3620,11 +3623,6 @@ class PortraitTemplateEngine:
                     report.evaluated_at,
                 ),
             )
-            self._conn.execute("COMMIT")
-        except Exception:
-            if self._conn.in_transaction:
-                self._conn.execute("ROLLBACK")
-            raise
 
         return report
 
