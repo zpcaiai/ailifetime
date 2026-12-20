@@ -44,6 +44,7 @@ import {
   developmentMediaLifecycleRegistry,
   type MediaDownloadAuthorizer,
 } from "./media-lifecycle.js";
+import { analyzeJpegPreflightMetrics, type JpegPreflightMetrics } from "./media-security.js";
 
 const MAX_FILE_BYTES = 25 * 1024 * 1024;
 const PART_BYTES = 5 * 1024 * 1024;
@@ -69,6 +70,21 @@ interface MediaIntakeResolution {
   readonly participantMappingProvider: string;
   readonly participantMappingAssessedAt: string;
   readonly participantMapComplete: true;
+  readonly mimeType: "image/jpeg";
+  readonly metadataStripped: true;
+}
+
+export interface MediaPreflightAnalysis extends JpegPreflightMetrics {
+  readonly assetId: string;
+  readonly sourceSha256: string;
+  readonly canonicalSha256: string;
+  readonly lineageSha256: string;
+  readonly faceCount: number;
+  readonly malwareState: "clean";
+  readonly contentPolicyState: "allowed";
+  readonly scanEvidenceId: string;
+  readonly scannerProvider: string;
+  readonly scanAssessedAt: string;
   readonly mimeType: "image/jpeg";
   readonly metadataStripped: true;
 }
@@ -547,6 +563,63 @@ export class ClientIntegrationBroker {
     );
     await this.#requiredAvailableAsset(mediaReference, principal, binding);
     return result as unknown as MediaIntakeResolution;
+  }
+
+  async analyzeMediaPreflight(
+    principal: Principal,
+    mediaReferenceValue: string,
+    idempotencyKeyValue: string,
+  ): Promise<MediaPreflightAnalysis> {
+    const mediaReference = identifier(mediaReferenceValue, "mediaReference");
+    const binding = principalFingerprint(principal);
+    const key = idempotencyKey(idempotencyKeyValue);
+    const result = await this.dependencies.idempotency.execute(
+      this.#uploadOperation("media-intake.preflight", binding),
+      key,
+      fingerprint({ binding, mediaReference }),
+      async () =>
+        this.dependencies.assets.withAssetLease(mediaReference, async () => {
+          const asset = await this.#requiredAvailableAsset(mediaReference, principal, binding);
+          this.#assertSafetyEvidence(
+            asset.safetyEvidence,
+            asset.canonicalSha256,
+            asset.tenantId,
+            asset.ownerActorId,
+            asset.mediaReference,
+          );
+          const stored = await this.#readObject(asset.objectKey, MAX_FILE_BYTES);
+          try {
+            if (stored.sha256 !== asset.canonicalSha256 || stored.bytes.byteLength !== asset.byteLength) {
+              throw dependency("canonical media object digest no longer matches its durable binding", false);
+            }
+            const metrics = analyzeJpegPreflightMetrics(stored.bytes);
+            if (metrics.width !== asset.width || metrics.height !== asset.height) {
+              throw dependency("canonical media pixel dimensions no longer match durable asset metadata", false);
+            }
+            const analysis: MediaPreflightAnalysis = {
+              assetId: mediaReference,
+              sourceSha256: asset.sourceSha256,
+              canonicalSha256: asset.canonicalSha256,
+              lineageSha256: asset.lineageSha256,
+              faceCount: asset.safetyEvidence.faceCount,
+              malwareState: asset.safetyEvidence.malwareState,
+              contentPolicyState: asset.safetyEvidence.contentPolicyState,
+              scanEvidenceId: asset.safetyEvidence.evidenceId,
+              scannerProvider: asset.safetyEvidence.provider,
+              scanAssessedAt: asset.safetyEvidence.assessedAt,
+              mimeType: "image/jpeg",
+              metadataStripped: true,
+              ...metrics,
+            };
+            return analysis as unknown as JsonValue;
+          } finally {
+            stored.bytes.fill(0);
+          }
+        }),
+      { completedTtlMs: SESSION_IDEMPOTENCY_MAX_TTL_MS },
+    );
+    await this.#requiredAvailableAsset(mediaReference, principal, binding);
+    return result as unknown as MediaPreflightAnalysis;
   }
 
   async deleteMediaAsset(
