@@ -59,6 +59,7 @@ import {
   EditorTemplateComposerService,
   resolveAnchoredAgeScheme,
 } from "./editor-template-composer.js";
+import { AgeTimelineOrchestratorService } from "./age-timeline-orchestrator.js";
 import {
   handlePartnerOnboardingRequest,
   syncB32CapabilityToDurableOnboarding,
@@ -768,6 +769,67 @@ async function handleRequest(
       sendJson(response, 200, { cancelled: true, requestId });
       return;
     }
+
+    if (path === "/v1/timelines/projects" || path.startsWith("/v1/timelines/projects/")) {
+      const timelineActor = await authenticate(options, request, requestId, "age_transformation");
+      const orchestrator = new AgeTimelineOrchestratorService({ runtime: options.runtime });
+      response.setHeader("cache-control", "private, no-store");
+
+      if (method === "POST" && path === "/v1/timelines/projects") {
+        const key = requireIdempotencyKey(request);
+        const body = await readJsonBody(request, bodyLimit);
+        const result = await orchestrator.createProject(timelineActor, body, key);
+        sendJson(response, result.status, { data: result.data, meta: { requestId } });
+        return;
+      }
+
+      const projectMatch =
+        /^\/v1\/timelines\/projects\/([A-Za-z0-9][A-Za-z0-9._:-]{0,127})(?:\/(nodes\/redo|nodes\/insert|outputs|remedy))?$/.exec(
+          path,
+        );
+      if (projectMatch !== null) {
+        const projectId = projectMatch[1]!;
+        const sub = projectMatch[2];
+        if (method === "GET" && sub === undefined) {
+          if (url.search !== "") {
+            throw new DomainError("VALIDATION_FAILED", "Timeline project delivery does not accept query parameters");
+          }
+          const data = await orchestrator.getProjectDelivery(timelineActor, projectId);
+          sendJson(response, 200, { data, meta: { requestId } });
+          return;
+        }
+        if (method === "POST" && sub === "nodes/redo") {
+          const key = requireIdempotencyKey(request);
+          const body = await readJsonBody(request, bodyLimit);
+          const result = await orchestrator.mutateProjectNode(timelineActor, projectId, "redo", body, key);
+          sendJson(response, result.status, { data: result.data, meta: { requestId } });
+          return;
+        }
+        if (method === "POST" && sub === "nodes/insert") {
+          const key = requireIdempotencyKey(request);
+          const body = await readJsonBody(request, bodyLimit);
+          const result = await orchestrator.mutateProjectNode(timelineActor, projectId, "insert", body, key);
+          sendJson(response, result.status, { data: result.data, meta: { requestId } });
+          return;
+        }
+        if (method === "POST" && sub === "outputs") {
+          const key = requireIdempotencyKey(request);
+          const body = await readJsonBody(request, bodyLimit);
+          const result = await orchestrator.recordNodeOutput(timelineActor, projectId, body, key);
+          sendJson(response, result.status, { data: result.data, meta: { requestId } });
+          return;
+        }
+        if (method === "POST" && sub === "remedy") {
+          const key = requireIdempotencyKey(request);
+          const body = await readJsonBody(request, bodyLimit);
+          const result = await orchestrator.applyBlockedNodeRefundRemedy(timelineActor, projectId, body, key);
+          sendJson(response, result.status, { data: result.data, meta: { requestId } });
+          return;
+        }
+      }
+      throw new DomainError("RESOURCE_NOT_FOUND", "Timeline project route was not found");
+    }
+
     const wardrobeMatch = /^\/v1\/timelines\/([A-Za-z0-9](?:[A-Za-z0-9._:-]|%3[Aa]){0,127})\/nodes\/(\d{1,3})\/wardrobe$/.exec(path);
     if (wardrobeMatch && (method === "GET" || method === "POST")) {
       const actor = await authenticate(options, request, requestId), rootId = decodeURIComponent(wardrobeMatch[1]!), age = Number(wardrobeMatch[2]);
