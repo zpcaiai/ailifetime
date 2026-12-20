@@ -206,6 +206,7 @@ export interface PartnerSsoConfiguration {
 
 export interface PartnerApiDeprecationNotice {
   readonly apiVersion: string;
+  readonly tenantId?: string;
   readonly deprecatedAt: string;
   readonly sunsetAt: string;
   readonly replacementVersion: string;
@@ -221,6 +222,7 @@ export interface PartnerDeveloperIdempotencyEntry {
 
 export interface PartnerDeveloperPlatformDurableState {
   readonly schemaVersion: 1;
+  ownerTenantId?: string;
   readonly clients: Record<string, DurablePartnerApiClientRecord>;
   readonly usedNonces: Record<string, string>;
   readonly rateWindows: Record<string, readonly number[]>;
@@ -258,6 +260,41 @@ export function emptyPartnerDeveloperPlatformState(): PartnerDeveloperPlatformDu
     webhookEvents: {},
     deprecations: {},
   };
+}
+
+export function canonicalPartnerJson(value: unknown): string {
+  if (Array.isArray(value)) {
+    return `[${value.map((item) => canonicalPartnerJson(item)).join(",")}]`;
+  }
+  if (value !== null && typeof value === "object") {
+    const entries = Object.entries(value as Record<string, unknown>).sort(([a], [b]) =>
+      a < b ? -1 : a > b ? 1 : 0,
+    );
+    return `{${entries.map(([key, item]) => `${JSON.stringify(key)}:${canonicalPartnerJson(item)}`).join(",")}}`;
+  }
+  return JSON.stringify(value) ?? "null";
+}
+
+export function isLoopbackOrPrivateWebhookHost(rawHost: string): boolean {
+  const host = rawHost.toLowerCase().replace(/^\[|\]$/g, "");
+  if (host === "localhost" || host.endsWith(".localhost") || host === "::1" || host === "0:0:0:0:0:0:0:1" || host === "::") {
+    return true;
+  }
+  if (host.startsWith("fe80:") || host.startsWith("fc") || host.startsWith("fd")) {
+    return true;
+  }
+  const mappedIpv4 = host.startsWith("::ffff:") ? host.slice(7) : host;
+  const parts = mappedIpv4.split(".");
+  if (parts.length === 4 && parts.every((p) => /^\d{1,3}$/.test(p) && Number(p) <= 255)) {
+    const a = Number(parts[0]);
+    const b = Number(parts[1]);
+    if (a === 127 || a === 10 || a === 0) return true;
+    if (a === 169 && b === 254) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true;
+  }
+  return false;
 }
 
 const CONTROLLED_PARTNER_SSO_ROLES = new Set([
@@ -347,9 +384,66 @@ export class PartnerDeveloperPlatformService {
     return `ltm_whsec_${mac}`;
   }
 
-  #ensureState(state: PartnerSettlementState): PartnerDeveloperPlatformDurableState {
+  #assertTenantOwnsPartnerRow(state: Readonly<PartnerSettlementState>, tenantId: string | undefined): void {
+    if (tenantId === undefined) return;
+    if (state.tenancyControlPlane !== undefined && state.tenancyControlPlane.tenantId !== tenantId) {
+      throw new PartnerError(
+        "AUTHORIZATION",
+        "CROSS_TENANT_PARTNER_ACCESS_FORBIDDEN: settlement row belongs to another tenant's tenancyControlPlane",
+      );
+    }
+    if (state.onboardingControlPlane !== undefined) {
+      if (state.onboardingControlPlane.tenantId !== tenantId) {
+        throw new PartnerError(
+          "AUTHORIZATION",
+          "CROSS_TENANT_PARTNER_ACCESS_FORBIDDEN: settlement row belongs to another tenant's onboardingControlPlane",
+        );
+      }
+      for (const rec of state.onboardingControlPlane.records) {
+        if (rec.application.tenantId !== undefined && rec.application.tenantId !== tenantId) {
+          throw new PartnerError(
+            "AUTHORIZATION",
+            "CROSS_TENANT_PARTNER_ACCESS_FORBIDDEN: onboarding application belongs to another tenant",
+          );
+        }
+      }
+    }
+    const cp = state.developerPlatformControlPlane;
+    if (cp !== undefined) {
+      if (cp.ownerTenantId !== undefined && cp.ownerTenantId !== tenantId) {
+        throw new PartnerError(
+          "AUTHORIZATION",
+          "CROSS_TENANT_PARTNER_ACCESS_FORBIDDEN: partner developer state is owned by another tenant",
+        );
+      }
+      for (const client of Object.values(cp.clients)) {
+        if (client.tenantId !== tenantId) {
+          throw new PartnerError("AUTHORIZATION", "CROSS_TENANT_PARTNER_ACCESS_FORBIDDEN: partner client belongs to another tenant");
+        }
+      }
+      for (const ep of Object.values(cp.webhookEndpoints)) {
+        if (ep.tenantId !== tenantId) {
+          throw new PartnerError("AUTHORIZATION", "CROSS_TENANT_PARTNER_ACCESS_FORBIDDEN: partner webhook belongs to another tenant");
+        }
+      }
+      if (cp.ssoConfig !== undefined && cp.ssoConfig.tenantId !== tenantId) {
+        throw new PartnerError("AUTHORIZATION", "CROSS_TENANT_PARTNER_ACCESS_FORBIDDEN: partner SSO belongs to another tenant");
+      }
+      for (const dep of Object.values(cp.deprecations)) {
+        if (dep.tenantId !== undefined && dep.tenantId !== tenantId) {
+          throw new PartnerError("AUTHORIZATION", "CROSS_TENANT_PARTNER_ACCESS_FORBIDDEN: deprecation notice belongs to another tenant");
+        }
+      }
+    }
+  }
+
+  #ensureState(state: PartnerSettlementState, tenantId?: string): PartnerDeveloperPlatformDurableState {
+    this.#assertTenantOwnsPartnerRow(state, tenantId);
     if (state.developerPlatformControlPlane === undefined) {
       state.developerPlatformControlPlane = emptyPartnerDeveloperPlatformState();
+    }
+    if (tenantId !== undefined && state.developerPlatformControlPlane.ownerTenantId === undefined) {
+      state.developerPlatformControlPlane.ownerTenantId = tenantId;
     }
     return state.developerPlatformControlPlane;
   }
@@ -382,10 +476,10 @@ export class PartnerDeveloperPlatformService {
     }
 
     return this.#repository.transaction(input.partnerId, (state) => {
-      const cp = this.#ensureState(state);
-      const idemKey = `register-client:${input.idempotencyKey}`;
+      const cp = this.#ensureState(state, input.tenantId);
+      const idemKey = `register-client:${input.tenantId}:${input.idempotencyKey}`;
       const { idempotencyKey: _ignored, ...payloadForHash } = input;
-      const reqSha = sha256(stableJson(payloadForHash));
+      const reqSha = sha256(canonicalPartnerJson(payloadForHash));
       const prior = cp.idempotencyLedger[idemKey];
       if (prior !== undefined) {
         if (prior.requestSha256 !== reqSha) {
@@ -456,6 +550,7 @@ export class PartnerDeveloperPlatformService {
     readonly surface: PartnerApiSurface;
     readonly request: PartnerApiRequest;
     readonly payload: Readonly<Record<string, unknown>>;
+    readonly rawBody?: string;
     readonly verifyExternalConsentReference?: (ref: {
       readonly participantId: string;
       readonly coreConsentId: string;
@@ -497,8 +592,8 @@ export class PartnerDeveloperPlatformService {
     }
 
     return this.#repository.transaction(input.partnerId, (state) => {
-      const cp = this.#ensureState(state);
       const req = input.request;
+      const cp = this.#ensureState(state, req.tenantId);
       const client = cp.clients[req.clientId];
       const nowMs = this.#now().getTime();
       const nowIso = new Date(nowMs).toISOString();
@@ -528,8 +623,12 @@ export class PartnerDeveloperPlatformService {
         throw new PartnerError("VALIDATION", "idempotencyKey and nonce must be at least 8 characters");
       }
 
-      const computedBodySha256 = sha256(stableJson(input.payload));
-      if (req.bodySha256 !== computedBodySha256) {
+      const semanticBodySha256 = sha256(canonicalPartnerJson(input.payload));
+      const wireBodyMatches =
+        input.rawBody !== undefined
+          ? req.bodySha256 === sha256(input.rawBody)
+          : req.bodySha256 === semanticBodySha256 || req.bodySha256 === sha256(stableJson(input.payload));
+      if (!wireBodyMatches) {
         throw new PartnerError("AUTHORIZATION", "BODY_DIGEST_MISMATCH: bodySha256 does not match payload");
       }
 
@@ -576,7 +675,7 @@ export class PartnerDeveloperPlatformService {
       const idemScope = `surface:${req.tenantId}:${req.sandbox ? "sbx" : "prd"}:${input.surface}:${req.idempotencyKey}`;
       const priorIdem = cp.idempotencyLedger[idemScope];
       if (priorIdem !== undefined) {
-        if (priorIdem.requestSha256 !== computedBodySha256) {
+        if (priorIdem.requestSha256 !== semanticBodySha256) {
           throw new PartnerError(
             "CONFLICT",
             "IDEMPOTENCY_KEY_PAYLOAD_MISMATCH: partner idempotency key reused with mutated payload",
@@ -596,32 +695,7 @@ export class PartnerDeveloperPlatformService {
       // Execute surface-specific domain contract
       let createdRecord: DurablePartnerResourceRecord | DurablePartnerConsentRef;
 
-      if (input.surface === "customer_session") {
-        const sessionId = typeof input.payload.sessionId === "string" && input.payload.sessionId.trim() !== ""
-          ? input.payload.sessionId.trim()
-          : `psess_${traceId.slice(0, 20)}`;
-        const customerExternalId = typeof input.payload.customerExternalId === "string" ? input.payload.customerExternalId.trim() : "";
-        const channel = typeof input.payload.channel === "string" ? input.payload.channel.trim() : "partner_embedded";
-        if (customerExternalId === "") {
-          throw new PartnerError("VALIDATION", "customerExternalId is required for customer_session");
-        }
-        createdRecord = Object.freeze({
-          id: sessionId,
-          surface: "customer_session",
-          tenantId: req.tenantId,
-          partnerId: input.partnerId,
-          sandbox: req.sandbox,
-          status: "active",
-          payload: Object.freeze({
-            customerExternalId,
-            channel,
-            illustrativeAiDisclosureRequired: true,
-          }),
-          traceId,
-          createdAt: nowIso,
-        });
-        cp.customerSessions[sessionId] = createdRecord;
-      } else if (input.surface === "consent") {
+      if (input.surface === "consent") {
         const participantId = String(input.payload.participantId).trim();
         const coreConsentId = String(input.payload.coreConsentId).trim();
         const purpose = typeof input.payload.purpose === "string" ? input.payload.purpose.trim() : "age_transformation";
@@ -640,7 +714,7 @@ export class PartnerDeveloperPlatformService {
         });
         cp.consentReferences[consentRefId] = createdRecord;
       } else {
-        // upload, generation, order, delivery, deletion require verified consentReferenceId (except deletion which accepts resourceId + reason + optional consentReferenceId)
+        // B33-R02: ALL 6 non-consent surfaces (customer_session, upload, generation, order, delivery, deletion) require a verified consentReferenceId
         const requireConsentRef = (): DurablePartnerConsentRef => {
           const refId = typeof input.payload.consentReferenceId === "string" ? input.payload.consentReferenceId.trim() : "";
           if (refId === "") {
@@ -659,7 +733,34 @@ export class PartnerDeveloperPlatformService {
           return found;
         };
 
-        if (input.surface === "upload") {
+        if (input.surface === "customer_session") {
+          const cref = requireConsentRef();
+          const sessionId = typeof input.payload.sessionId === "string" && input.payload.sessionId.trim() !== ""
+            ? input.payload.sessionId.trim()
+            : `psess_${traceId.slice(0, 20)}`;
+          const customerExternalId = typeof input.payload.customerExternalId === "string" ? input.payload.customerExternalId.trim() : "";
+          const channel = typeof input.payload.channel === "string" ? input.payload.channel.trim() : "partner_embedded";
+          if (customerExternalId === "") {
+            throw new PartnerError("VALIDATION", "customerExternalId is required for customer_session");
+          }
+          createdRecord = Object.freeze({
+            id: sessionId,
+            surface: "customer_session",
+            tenantId: req.tenantId,
+            partnerId: input.partnerId,
+            sandbox: req.sandbox,
+            consentReferenceId: cref.consentReferenceId,
+            status: "active",
+            payload: Object.freeze({
+              customerExternalId,
+              channel,
+              illustrativeAiDisclosureRequired: true,
+            }),
+            traceId,
+            createdAt: nowIso,
+          });
+          cp.customerSessions[sessionId] = createdRecord;
+        } else if (input.surface === "upload") {
           const cref = requireConsentRef();
           const uploadId = typeof input.payload.uploadId === "string" && input.payload.uploadId.trim() !== ""
             ? input.payload.uploadId.trim()
@@ -793,6 +894,7 @@ export class PartnerDeveloperPlatformService {
           cp.deliveries[deliveryId] = createdRecord;
         } else {
           // deletion
+          const cref = requireConsentRef();
           const targetResourceId =
             typeof input.payload.targetResourceId === "string" ? input.payload.targetResourceId.trim() : "";
           const reason = typeof input.payload.reason === "string" ? input.payload.reason.trim() : "";
@@ -808,6 +910,7 @@ export class PartnerDeveloperPlatformService {
             tenantId: req.tenantId,
             partnerId: input.partnerId,
             sandbox: req.sandbox,
+            consentReferenceId: cref.consentReferenceId,
             status: "propagation_scheduled",
             payload: Object.freeze({
               targetResourceId,
@@ -821,7 +924,7 @@ export class PartnerDeveloperPlatformService {
       }
 
       cp.idempotencyLedger[idemScope] = Object.freeze({
-        requestSha256: computedBodySha256,
+        requestSha256: semanticBodySha256,
         response: Object.freeze({
           traceId,
           record: createdRecord as unknown as Record<string, unknown>,
@@ -858,8 +961,15 @@ export class PartnerDeveloperPlatformService {
     } catch {
       throw new PartnerError("VALIDATION", "targetUrl must be a valid URL");
     }
-    const isLoopback = parsedUrl.hostname === "127.0.0.1" || parsedUrl.hostname === "localhost" || parsedUrl.hostname === "::1";
-    if (parsedUrl.protocol !== "https:" && !(input.allowLoopbackHttp === true && parsedUrl.protocol === "http:" && isLoopback)) {
+    const isPrivateOrLoopback = isLoopbackOrPrivateWebhookHost(parsedUrl.hostname);
+    if (input.allowLoopbackHttp !== true) {
+      if (parsedUrl.protocol !== "https:" || isPrivateOrLoopback) {
+        throw new PartnerError(
+          "VALIDATION",
+          "WEBHOOK_PRIVATE_TARGET_FORBIDDEN: webhook targetUrl must use public HTTPS (loopback/private/link-local hosts forbidden)",
+        );
+      }
+    } else if (parsedUrl.protocol !== "https:" && !(parsedUrl.protocol === "http:" && isPrivateOrLoopback)) {
       throw new PartnerError("VALIDATION", "webhook targetUrl must use HTTPS (or loopback HTTP in local test mode)");
     }
     if (input.subscribedEvents.length === 0 || new Set(input.subscribedEvents).size !== input.subscribedEvents.length) {
@@ -870,10 +980,10 @@ export class PartnerDeveloperPlatformService {
     }
 
     return this.#repository.transaction(input.partnerId, (state) => {
-      const cp = this.#ensureState(state);
-      const idemKey = `register-webhook:${input.idempotencyKey}`;
+      const cp = this.#ensureState(state, input.tenantId);
+      const idemKey = `register-webhook:${input.tenantId}:${input.idempotencyKey}`;
       const { idempotencyKey: _ignored, ...payloadForHash } = input;
-      const reqSha = sha256(stableJson(payloadForHash));
+      const reqSha = sha256(canonicalPartnerJson(payloadForHash));
       const prior = cp.idempotencyLedger[idemKey];
       if (prior !== undefined) {
         if (prior.requestSha256 !== reqSha) {
@@ -942,9 +1052,33 @@ export class PartnerDeveloperPlatformService {
     readonly payload: Readonly<Record<string, unknown>>;
     readonly idempotencyKey: string;
   }): Promise<DurablePartnerWebhookEvent> {
+    if (input.idempotencyKey.trim().length < 8) {
+      throw new PartnerError("VALIDATION", "idempotencyKey must be at least 8 characters");
+    }
     const cleanPayload = assertPhotoFreeWebhookPayload(input.payload);
     return this.#repository.transaction(input.partnerId, (state) => {
-      const cp = this.#ensureState(state);
+      const cp = this.#ensureState(state, input.tenantId);
+      const idemKey = `enqueue-webhook:${input.tenantId}:${input.idempotencyKey}`;
+      const reqSha = sha256(
+        canonicalPartnerJson({
+          partnerId: input.partnerId,
+          tenantId: input.tenantId,
+          endpointId: input.endpointId,
+          eventId: input.eventId,
+          eventType: input.eventType,
+          payload: cleanPayload,
+        }),
+      );
+      const prior = cp.idempotencyLedger[idemKey];
+      if (prior !== undefined) {
+        if (prior.requestSha256 !== reqSha) {
+          throw new PartnerError(
+            "CONFLICT",
+            "IDEMPOTENCY_KEY_PAYLOAD_MISMATCH: webhook enqueue idempotency key reused with mutated payload",
+          );
+        }
+        return prior.response.event as DurablePartnerWebhookEvent;
+      }
       const endpoint = cp.webhookEndpoints[input.endpointId];
       if (endpoint === undefined || !endpoint.active || endpoint.tenantId !== input.tenantId) {
         throw new PartnerError("NOT_FOUND", `Active webhook endpoint '${input.endpointId}' does not exist`);
@@ -953,7 +1087,7 @@ export class PartnerDeveloperPlatformService {
         throw new PartnerError("VALIDATION", `Endpoint '${input.endpointId}' is not subscribed to '${input.eventType}'`);
       }
       const existing = cp.webhookEvents[input.eventId];
-      const rawEnvelopeSha = sha256(stableJson({ eventId: input.eventId, eventType: input.eventType, payload: cleanPayload }));
+      const rawEnvelopeSha = sha256(canonicalPartnerJson({ eventId: input.eventId, eventType: input.eventType, payload: cleanPayload }));
       if (existing !== undefined) {
         if (existing.payloadSha256 !== rawEnvelopeSha) {
           throw new PartnerError("CONFLICT", `Webhook eventId '${input.eventId}' was reused with different payload`);
@@ -976,6 +1110,11 @@ export class PartnerDeveloperPlatformService {
         replayCount: 0,
       });
       cp.webhookEvents[input.eventId] = event;
+      cp.idempotencyLedger[idemKey] = Object.freeze({
+        requestSha256: reqSha,
+        response: Object.freeze({ event }),
+        recordedAt: nowIso,
+      });
       return event;
     });
   }
@@ -1113,10 +1252,31 @@ export class PartnerDeveloperPlatformService {
       throw new PartnerError("AUTHORIZATION", "Webhook self-service replay requires partner_admin or partner_webhook_replay role");
     }
 
+    if (input.idempotencyKey.trim().length < 8) {
+      throw new PartnerError("VALIDATION", "idempotencyKey must be at least 8 characters");
+    }
     return this.#repository.transaction(input.partnerId, (state) => {
-      const cp = this.#ensureState(state);
+      const cp = this.#ensureState(state, input.tenantId);
       if (state.tenancyControlPlane?.offboarding?.keysRevoked === true) {
         throw new PartnerError("AUTHORIZATION", "Cannot replay webhooks after partner offboarding key revocation");
+      }
+      const idemKey = `replay-webhook:${input.tenantId}:${input.idempotencyKey}`;
+      const reqSha = sha256(
+        canonicalPartnerJson({
+          partnerId: input.partnerId,
+          tenantId: input.tenantId,
+          eventId: input.eventId,
+        }),
+      );
+      const prior = cp.idempotencyLedger[idemKey];
+      if (prior !== undefined) {
+        if (prior.requestSha256 !== reqSha) {
+          throw new PartnerError(
+            "CONFLICT",
+            "IDEMPOTENCY_KEY_PAYLOAD_MISMATCH: webhook replay idempotency key reused with mutated eventId",
+          );
+        }
+        return prior.response.event as DurablePartnerWebhookEvent;
       }
       const current = cp.webhookEvents[input.eventId];
       if (current === undefined || current.tenantId !== input.tenantId) {
@@ -1138,6 +1298,11 @@ export class PartnerDeveloperPlatformService {
         replayCount: current.replayCount + 1,
       });
       cp.webhookEvents[input.eventId] = reset;
+      cp.idempotencyLedger[idemKey] = Object.freeze({
+        requestSha256: reqSha,
+        response: Object.freeze({ event: reset }),
+        recordedAt: nowIso,
+      });
       return reset;
     });
   }
@@ -1150,12 +1315,28 @@ export class PartnerDeveloperPlatformService {
     readonly groupBindings: Readonly<Record<string, PartnerSsoGroupBinding>>;
     readonly idempotencyKey: string;
   }): Promise<PartnerSsoConfiguration> {
+    if (input.idempotencyKey.trim().length < 8) {
+      throw new PartnerError("VALIDATION", "idempotencyKey must be at least 8 characters");
+    }
     const groups = Object.keys(input.groupBindings);
     if (groups.length === 0 || input.issuer.trim() === "") {
       throw new PartnerError("VALIDATION", "SSO issuer and non-empty groupBindings are required");
     }
     return this.#repository.transaction(input.partnerId, (state) => {
-      const cp = this.#ensureState(state);
+      const cp = this.#ensureState(state, input.tenantId);
+      const idemKey = `configure-sso:${input.tenantId}:${input.idempotencyKey}`;
+      const { idempotencyKey: _ignored, ...payloadForHash } = input;
+      const reqSha = sha256(canonicalPartnerJson(payloadForHash));
+      const prior = cp.idempotencyLedger[idemKey];
+      if (prior !== undefined) {
+        if (prior.requestSha256 !== reqSha) {
+          throw new PartnerError(
+            "CONFLICT",
+            "IDEMPOTENCY_KEY_PAYLOAD_MISMATCH: SSO configuration idempotency key reused with mutated payload",
+          );
+        }
+        return prior.response.ssoConfig as PartnerSsoConfiguration;
+      }
       const tenancyNodes = state.tenancyControlPlane?.nodes ?? [];
 
       for (const [groupName, binding] of Object.entries(input.groupBindings)) {
@@ -1183,15 +1364,21 @@ export class PartnerDeveloperPlatformService {
         }
       }
 
+      const updatedAt = this.#now().toISOString();
       const config: PartnerSsoConfiguration = Object.freeze({
         tenantId: input.tenantId,
         partnerId: input.partnerId,
         protocol: input.protocol,
         issuer: input.issuer,
         groupBindings: structuredClone(input.groupBindings),
-        updatedAt: this.#now().toISOString(),
+        updatedAt,
       });
       cp.ssoConfig = config;
+      cp.idempotencyLedger[idemKey] = Object.freeze({
+        requestSha256: reqSha,
+        response: Object.freeze({ ssoConfig: config }),
+        recordedAt: updatedAt,
+      });
       return config;
     });
   }
@@ -1202,6 +1389,7 @@ export class PartnerDeveloperPlatformService {
     readonly subjectId: string;
     readonly principalType: "human" | "service_account";
     readonly groups: readonly string[];
+    readonly idempotencyKey?: string;
   }): Promise<{
     readonly sessionId: string;
     readonly principalType: "human";
@@ -1221,9 +1409,37 @@ export class PartnerDeveloperPlatformService {
     if (input.groups.length === 0 || input.subjectId.trim() === "") {
       throw new PartnerError("AUTHORIZATION", "SSO assertion requires subjectId and at least one mapped group");
     }
+    if (input.idempotencyKey !== undefined && input.idempotencyKey.trim().length < 8) {
+      throw new PartnerError("VALIDATION", "idempotencyKey must be at least 8 characters");
+    }
 
-    return this.#repository.read(input.partnerId, (state) => {
-      const sso = state.developerPlatformControlPlane?.ssoConfig;
+    return this.#repository.transaction(input.partnerId, (state) => {
+      const cp = this.#ensureState(state, input.tenantId);
+      if (input.idempotencyKey !== undefined) {
+        const idemKey = `sso-session:${input.tenantId}:${input.idempotencyKey}`;
+        const { idempotencyKey: _ignored, ...payloadForHash } = input;
+        const reqSha = sha256(canonicalPartnerJson(payloadForHash));
+        const prior = cp.idempotencyLedger[idemKey];
+        if (prior !== undefined) {
+          if (prior.requestSha256 !== reqSha) {
+            throw new PartnerError(
+              "CONFLICT",
+              "IDEMPOTENCY_KEY_PAYLOAD_MISMATCH: SSO session idempotency key reused with mutated payload",
+            );
+          }
+          return prior.response.session as {
+            readonly sessionId: string;
+            readonly principalType: "human";
+            readonly tenantId: string;
+            readonly partnerId: string;
+            readonly subjectId: string;
+            readonly roles: readonly string[];
+            readonly orgNodeIds: readonly string[];
+            readonly issuedAt: string;
+          };
+        }
+      }
+      const sso = cp.ssoConfig;
       if (sso === undefined || sso.tenantId !== input.tenantId) {
         throw new PartnerError("NOT_FOUND", "Partner SSO configuration does not exist for this tenant");
       }
@@ -1237,9 +1453,9 @@ export class PartnerDeveloperPlatformService {
       const roles = [...new Set(input.groups.flatMap((g) => sso.groupBindings[g]!.roles))];
       const orgNodeIds = [...new Set(input.groups.map((g) => sso.groupBindings[g]!.orgNodeId))];
       const issuedAt = this.#now().toISOString();
-      return Object.freeze({
-        sessionId: `psso_${sha256(`${input.tenantId}:${input.subjectId}:${issuedAt}`).slice(0, 24)}`,
-        principalType: "human",
+      const session = Object.freeze({
+        sessionId: `psso_${sha256(`${input.tenantId}:${input.subjectId}:${issuedAt}:${input.idempotencyKey ?? ""}`).slice(0, 24)}`,
+        principalType: "human" as const,
         tenantId: input.tenantId,
         partnerId: input.partnerId,
         subjectId: input.subjectId,
@@ -1247,17 +1463,33 @@ export class PartnerDeveloperPlatformService {
         orgNodeIds: Object.freeze(orgNodeIds),
         issuedAt,
       });
+      if (input.idempotencyKey !== undefined) {
+        const idemKey = `sso-session:${input.tenantId}:${input.idempotencyKey}`;
+        const { idempotencyKey: _ignored, ...payloadForHash } = input;
+        const reqSha = sha256(canonicalPartnerJson(payloadForHash));
+        cp.idempotencyLedger[idemKey] = Object.freeze({
+          requestSha256: reqSha,
+          response: Object.freeze({ session }),
+          recordedAt: issuedAt,
+        });
+      }
+      return session;
     });
   }
 
   async scheduleApiVersionDeprecation(input: {
     readonly partnerId: string;
+    readonly tenantId?: string;
     readonly apiVersion: string;
     readonly sunsetAt: string;
     readonly replacementVersion: string;
     readonly changelogEntry: string;
     readonly announcedBy: string;
+    readonly idempotencyKey?: string;
   }): Promise<PartnerApiDeprecationNotice> {
+    if (input.idempotencyKey !== undefined && input.idempotencyKey.trim().length < 8) {
+      throw new PartnerError("VALIDATION", "idempotencyKey must be at least 8 characters");
+    }
     if (!strictUtc(input.sunsetAt)) {
       throw new PartnerError("VALIDATION", "sunsetAt must be canonical UTC");
     }
@@ -1271,7 +1503,22 @@ export class PartnerDeveloperPlatformService {
     }
 
     return this.#repository.transaction(input.partnerId, (state) => {
-      const cp = this.#ensureState(state);
+      const cp = this.#ensureState(state, input.tenantId);
+      if (input.idempotencyKey !== undefined) {
+        const idemKey = `deprecation:${input.tenantId ?? input.partnerId}:${input.idempotencyKey}`;
+        const { idempotencyKey: _ignored, ...payloadForHash } = input;
+        const reqSha = sha256(canonicalPartnerJson(payloadForHash));
+        const prior = cp.idempotencyLedger[idemKey];
+        if (prior !== undefined) {
+          if (prior.requestSha256 !== reqSha) {
+            throw new PartnerError(
+              "CONFLICT",
+              "IDEMPOTENCY_KEY_PAYLOAD_MISMATCH: deprecation idempotency key reused with mutated payload",
+            );
+          }
+          return prior.response.deprecation as PartnerApiDeprecationNotice;
+        }
+      }
 
       // Deterministic constraint #3: 弃用不能破坏在合同支持期内的伙伴
       const activeClientSupportTerms = Object.values(cp.clients)
@@ -1291,21 +1538,34 @@ export class PartnerDeveloperPlatformService {
         );
       }
 
+      const deprecatedAt = new Date(nowMs).toISOString();
       const notice: PartnerApiDeprecationNotice = Object.freeze({
         apiVersion: input.apiVersion,
-        deprecatedAt: new Date(nowMs).toISOString(),
+        ...(input.tenantId !== undefined ? { tenantId: input.tenantId } : {}),
+        deprecatedAt,
         sunsetAt: input.sunsetAt,
         replacementVersion: input.replacementVersion,
         changelogEntry: input.changelogEntry,
         announcedBy: input.announcedBy,
       });
       cp.deprecations[input.apiVersion] = notice;
+      if (input.idempotencyKey !== undefined) {
+        const idemKey = `deprecation:${input.tenantId ?? input.partnerId}:${input.idempotencyKey}`;
+        const { idempotencyKey: _ignored, ...payloadForHash } = input;
+        const reqSha = sha256(canonicalPartnerJson(payloadForHash));
+        cp.idempotencyLedger[idemKey] = Object.freeze({
+          requestSha256: reqSha,
+          response: Object.freeze({ deprecation: notice }),
+          recordedAt: deprecatedAt,
+        });
+      }
       return notice;
     });
   }
 
-  async getDeveloperPortalBundle(partnerId: string): Promise<Readonly<Record<string, unknown>>> {
+  async getDeveloperPortalBundle(partnerId: string, tenantId?: string): Promise<Readonly<Record<string, unknown>>> {
     return this.#repository.read(partnerId, (state) => {
+      this.#assertTenantOwnsPartnerRow(state, tenantId);
       const cp = state.developerPlatformControlPlane;
       const basePath = `/v1/partners/platform/v${CURRENT_PARTNER_API_VERSION}`;
       const paths: Record<string, unknown> = {

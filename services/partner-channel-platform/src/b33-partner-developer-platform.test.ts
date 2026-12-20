@@ -158,27 +158,8 @@ test("B33-R01 & B33-R02: pepper-derived show-once secrets, 7 signed partner surf
     /UNVERIFIED_CLIENT_CONSENT_ASSERTION_FORBIDDEN/,
   );
 
-  // Execute all 7 partner surfaces end-to-end
-  // 1) customer_session
-  const s1Payload = { sessionId: "psess-001", customerExternalId: "cust-ext-1", channel: "studio_kiosk" };
-  const s1 = await service.executeSignedSurfaceOperation({
-    partnerId: "partner-studio-1",
-    apiVersion: CURRENT_PARTNER_API_VERSION,
-    surface: "customer_session",
-    payload: s1Payload,
-    request: buildSignedPartnerRequest({
-      clientId: "client-svc-1",
-      clientSecret,
-      tenantId: "tenant-studio-1",
-      surface: "customer_session",
-      payload: s1Payload,
-      idempotencyKey: "idem-surf-session-001",
-      nonce: "nonce-surf-session-001",
-    }),
-  });
-  assert.equal(s1.status, 201);
-
-  // 2) consent (verified against external B04 callback)
+  // Execute all 7 partner surfaces end-to-end (every surface requires verified B04 consent reference)
+  // 1) consent (verified against external B04 callback)
   const badConsentPayload = { participantId: "part-1", coreConsentId: "forged-consent", purpose: "age_transformation" };
   await assert.rejects(
     () =>
@@ -199,6 +180,28 @@ test("B33-R01 & B33-R02: pepper-derived show-once secrets, 7 signed partner surf
         }),
       }),
     /UNVERIFIED_CONSENT_REFERENCE/,
+  );
+
+  // customer_session without consentReferenceId is rejected at the domain engine too
+  const unconsentedSessionPayload = { sessionId: "psess-bad", customerExternalId: "cust-ext-1", channel: "studio_kiosk" };
+  await assert.rejects(
+    () =>
+      service.executeSignedSurfaceOperation({
+        partnerId: "partner-studio-1",
+        apiVersion: CURRENT_PARTNER_API_VERSION,
+        surface: "customer_session",
+        payload: unconsentedSessionPayload,
+        request: buildSignedPartnerRequest({
+          clientId: "client-svc-1",
+          clientSecret,
+          tenantId: "tenant-studio-1",
+          surface: "customer_session",
+          payload: unconsentedSessionPayload,
+          idempotencyKey: "idem-surf-session-nocref",
+          nonce: "nonce-surf-session-nocref",
+        }),
+      }),
+    /CONSENT_REFERENCE_REQUIRED/,
   );
 
   const s2Payload = {
@@ -224,6 +227,30 @@ test("B33-R01 & B33-R02: pepper-derived show-once secrets, 7 signed partner surf
     }),
   });
   assert.equal(s2.status, 201);
+
+  // 2) customer_session (with verified consentReferenceId)
+  const s1Payload = {
+    sessionId: "psess-001",
+    consentReferenceId: "pcref-001",
+    customerExternalId: "cust-ext-1",
+    channel: "studio_kiosk",
+  };
+  const s1 = await service.executeSignedSurfaceOperation({
+    partnerId: "partner-studio-1",
+    apiVersion: CURRENT_PARTNER_API_VERSION,
+    surface: "customer_session",
+    payload: s1Payload,
+    request: buildSignedPartnerRequest({
+      clientId: "client-svc-1",
+      clientSecret,
+      tenantId: "tenant-studio-1",
+      surface: "customer_session",
+      payload: s1Payload,
+      idempotencyKey: "idem-surf-session-001",
+      nonce: "nonce-surf-session-001",
+    }),
+  });
+  assert.equal(s1.status, 201);
 
   // 3) upload
   const s3Payload = {
@@ -364,9 +391,10 @@ test("B33-R01 & B33-R02: pepper-derived show-once secrets, 7 signed partner surf
   });
   assert.equal(s6.status, 201);
 
-  // 7) deletion
+  // 7) deletion (requires verified consentReferenceId)
   const s7Payload = {
     deletionId: "pdel-001",
+    consentReferenceId: "pcref-001",
     targetResourceId: "pupl-001",
     reason: "Customer requested post-pickup media purge",
   };
@@ -622,15 +650,62 @@ test("B33-R03, B33-R04 & B33-R05: photo-free signed webhooks + 5x 500 dead-lette
 
   const validDep = await service.scheduleApiVersionDeprecation({
     partnerId: "partner-studio-1",
+    tenantId: "tenant-studio-1",
     apiVersion: CURRENT_PARTNER_API_VERSION,
     sunsetAt: "2027-11-01T00:00:00.000Z",
     replacementVersion: "2027-03-01",
     changelogEntry: "Migrate to v2027-03-01 after contract renewal window",
     announcedBy: "platform-api-board",
+    idempotencyKey: "idem-dep-valid-001",
   });
   assert.equal(validDep.replacementVersion, "2027-03-01");
 
-  const portal = await service.getDeveloperPortalBundle("partner-studio-1");
+  // Mutating deprecation payload with same idempotencyKey fails closed with IDEMPOTENCY_KEY_PAYLOAD_MISMATCH
+  await assert.rejects(
+    () =>
+      service.scheduleApiVersionDeprecation({
+        partnerId: "partner-studio-1",
+        tenantId: "tenant-studio-1",
+        apiVersion: CURRENT_PARTNER_API_VERSION,
+        sunsetAt: "2027-12-01T00:00:00.000Z",
+        replacementVersion: "2027-04-01",
+        changelogEntry: "Mutated deprecation payload",
+        announcedBy: "platform-api-board",
+        idempotencyKey: "idem-dep-valid-001",
+      }),
+    /IDEMPOTENCY_KEY_PAYLOAD_MISMATCH/,
+  );
+
+  // HTTPS private/loopback/link-local SSRF guard when allowLoopbackHttp is false
+  for (const ssrfUrl of [
+    "https://127.0.0.1:8443/hook",
+    "https://localhost/hook",
+    "https://169.254.169.254/latest/meta-data",
+    "https://10.0.0.5/internal-hook",
+    "https://192.168.1.20/hook",
+  ]) {
+    await assert.rejects(
+      () =>
+        service.registerWebhookEndpoint({
+          partnerId: "partner-studio-1",
+          tenantId: "tenant-studio-1",
+          endpointId: `wh-ssrf-${ssrfUrl.length}`,
+          targetUrl: ssrfUrl,
+          subscribedEvents: ["partner.order.confirmed"],
+          allowLoopbackHttp: false,
+          idempotencyKey: `idem-ssrf-${ssrfUrl.replace(/[^a-z0-9]/gi, "")}`,
+        }),
+      /WEBHOOK_PRIVATE_TARGET_FORBIDDEN/,
+    );
+  }
+
+  // Cross-tenant access to partner-studio-1 fails closed with CROSS_TENANT_PARTNER_ACCESS_FORBIDDEN
+  await assert.rejects(
+    () => service.getDeveloperPortalBundle("partner-studio-1", "tenant-attacker-2"),
+    /CROSS_TENANT_PARTNER_ACCESS_FORBIDDEN/,
+  );
+
+  const portal = await service.getDeveloperPortalBundle("partner-studio-1", "tenant-studio-1");
   assert.equal(portal.apiVersion, CURRENT_PARTNER_API_VERSION);
   assert.deepEqual(portal.sdkLanguages, ["TypeScript", "Java", "Python"]);
   assert.ok(typeof portal.httpExamples === "string" && portal.httpExamples.includes("POST "));
