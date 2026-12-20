@@ -52,6 +52,7 @@ import {
   issueSignedAcquisitionShareToken,
   type AcquisitionExperienceKind,
 } from "./guest-acquisition.js";
+import { PhotoIntakePreflightService } from "./photo-intake-preflight.js";
 import { TimelineDeliveryService } from "./timeline-delivery.js";
 import type { TimelinePhotoQualityService } from "./timeline-photo-quality.js";
 import {PhotoQualityGovernance,qualityHuman} from "./photo-quality-governance.js";
@@ -1248,7 +1249,20 @@ async function secureMediaCapabilityInput(
     purpose: "age_transformation",
     scope: { resource: `media.asset:${assetId}`, action: "ingest" },
   });
-  const intake = await requireUploads(ports).resolveIntake(context, {
+  const uploads = requireUploads(ports);
+  if (uploads.analyzePreflightMetrics !== undefined) {
+    const preflightService = new PhotoIntakePreflightService({
+      runtime,
+      uploads,
+    });
+    const preflightVerifiedInput = await preflightService.enforceCapabilityB07Preflight(context, {
+      assetId,
+      participantIds,
+      idempotencyKey,
+    });
+    return { input: preflightVerifiedInput };
+  }
+  const intake = await uploads.resolveIntake(context, {
     assetId,
     participantIds,
     idempotencyKey,
@@ -2510,6 +2524,62 @@ async function handleMediaLifecycleApiRequest(
       },
       requestId,
     });
+    return true;
+  }
+
+  // 9. POST /v1/media/intakes/preflight (B07-R01..R05 photo intake, per-person declaration, quality preflight & override)
+  if (method === "POST" && path === "/v1/media/intakes/preflight") {
+    const uploads = requireUploads(options.clientIntegrations);
+    const context = await authenticate(options, request, requestId, "age_transformation");
+    const idempotencyKey = requireIdempotencyKey(request);
+    const body = await readJsonBody(request, bodyLimit);
+    const preflightService = new PhotoIntakePreflightService({
+      runtime: options.runtime,
+      capabilityRegistry: options.capabilityRegistry,
+      uploads,
+    });
+    const result = await preflightService.executePreflight(context, body, idempotencyKey);
+    response.setHeader("cache-control", "private, no-store");
+    sendJson(response, 200, { data: result, requestId });
+    return true;
+  }
+
+  // 10. GET /v1/media/intakes/:assetId (B07 persisted preflight dossier + guidance + outcome attribution)
+  const intakeDossierMatch = /^\/v1\/media\/intakes\/([A-Za-z0-9][A-Za-z0-9._:-]{0,255})$/.exec(path);
+  if (intakeDossierMatch?.[1] !== undefined && intakeDossierMatch[1] !== "preflight" && method === "GET") {
+    const uploads = requireUploads(options.clientIntegrations);
+    const context = await authenticate(options, request, requestId, "age_transformation");
+    const preflightService = new PhotoIntakePreflightService({
+      runtime: options.runtime,
+      capabilityRegistry: options.capabilityRegistry,
+      uploads,
+    });
+    const result = await preflightService.getPreflightDossier(context, intakeDossierMatch[1]);
+    response.setHeader("cache-control", "private, no-store");
+    sendJson(response, 200, { data: result, requestId });
+    return true;
+  }
+
+  // 11. POST /v1/media/intakes/:assetId/outcome-binding (B07-R05 trusted workload/support outcome & refund attribution)
+  const intakeOutcomeMatch = /^\/v1\/media\/intakes\/([A-Za-z0-9][A-Za-z0-9._:-]{0,255})\/outcome-binding$/.exec(path);
+  if (intakeOutcomeMatch?.[1] !== undefined && method === "POST") {
+    const uploads = requireUploads(options.clientIntegrations);
+    const context = await authenticate(options, request, requestId, "age_transformation");
+    const idempotencyKey = requireIdempotencyKey(request);
+    const body = await readJsonBody(request, bodyLimit);
+    const preflightService = new PhotoIntakePreflightService({
+      runtime: options.runtime,
+      capabilityRegistry: options.capabilityRegistry,
+      uploads,
+    });
+    const binding = await preflightService.bindGenerationOutcome(
+      context,
+      intakeOutcomeMatch[1],
+      body,
+      idempotencyKey,
+    );
+    response.setHeader("cache-control", "private, no-store");
+    sendJson(response, 201, { data: binding, requestId });
     return true;
   }
 
