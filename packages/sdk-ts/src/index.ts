@@ -166,6 +166,7 @@ export interface ClientOptions {
   session: ClientSession;
   timeoutMs?: number;
   maxRetries?: number;
+  /** Maximum byte length of the decoded response body. */
   maxResponseBytes?: number;
   maxRetryDelayMs?: number;
   fetch?: typeof fetch;
@@ -755,7 +756,9 @@ function validatePlainJsonInput(value: unknown): asserts value is Record<string,
 }
 
 async function readBoundedBody(response: Response, limit: number): Promise<string> {
-  const declaredLength = response.headers.get("content-length");
+  const encoding = response.headers.get("content-encoding")?.trim().toLowerCase();
+  // With content coding, the header describes wire bytes and Fetch exposes decoded bytes.
+  const declaredLength = !encoding || encoding === "identity" ? response.headers.get("content-length") : null;
   if (declaredLength !== null && /^\d+$/.test(declaredLength) && Number(declaredLength) > limit) {
     await response.body?.cancel().catch(() => undefined);
     throw invalidResponse("response body exceeds maxResponseBytes");

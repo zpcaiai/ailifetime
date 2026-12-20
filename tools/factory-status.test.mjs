@@ -6,11 +6,17 @@ import { tmpdir } from "node:os";
 import { join, relative, resolve, sep } from "node:path";
 import test from "node:test";
 import { formatFactoryStatus, loadFactoryStatus } from "./factory-status.mjs";
+import {
+  detectWorktreeAndContractConflicts,
+  evaluateDagReadiness,
+  reclaimDisconnectedLeasePreservingWorktree,
+} from "./b50-orchestration-governor.mjs";
 
 const root = resolve(import.meta.dirname, "..");
 
-function factoryFixture() {
+function factoryFixture(testContext) {
   const sandbox = mkdtempSync(join(tmpdir(), "ltm-factory-status-"));
+  testContext.after(() => rmSync(sandbox, { recursive: true, force: true, maxRetries: 3, retryDelay: 25 }));
   const repo = join(sandbox, "repo");
   mkdirSync(join(repo, ".ai-life-time-machine/skill-package/manifests"), { recursive: true });
   mkdirSync(join(repo, ".ai-life-time-machine/state"), { recursive: true });
@@ -24,17 +30,26 @@ function factoryFixture() {
     recursive: true,
     filter: (source) => !/\.(?:js|d\.ts|map)$/u.test(source),
   });
+  return { repo, sandbox };
+}
+
+function gitFactoryFixture(testContext) {
+  const fixture = factoryFixture(testContext);
   for (const arguments_ of [
     ["init", "--initial-branch=main"],
+    ["config", "core.fsmonitor", "false"],
+    ["config", "maintenance.auto", "false"],
+    ["config", "gc.auto", "0"],
     ["config", "user.email", "factory-test@example.invalid"],
     ["config", "user.name", "Factory Test"],
     ["add", "."],
     ["commit", "-m", "fixture"],
   ]) {
-    const result = spawnSync("git", arguments_, { cwd: repo, encoding: "utf8", timeout: 10_000 });
+    const result = spawnSync("git", arguments_, { cwd: fixture.repo, encoding: "utf8", timeout: 10_000 });
+    assert.ifError(result.error);
     assert.equal(result.status, 0, `git ${arguments_.join(" ")}: ${result.stderr}`);
   }
-  return { repo, sandbox };
+  return fixture;
 }
 
 function addFixtureWorktree(fixture, branch, name) {
@@ -62,8 +77,7 @@ function orchestrationOk(repo, state, ...arguments_) {
 }
 
 test("factory status keeps local workflow attestation separate from production certification", (testContext) => {
-  const fixture = factoryFixture();
-  testContext.after(() => rmSync(fixture.sandbox, { recursive: true, force: true }));
+  const fixture = factoryFixture(testContext);
   const temporary = fixture.repo;
   const batches = JSON.parse(readFileSync(join(root, ".ai-life-time-machine/skill-package/manifests/batches.json"), "utf8"));
   const states = Object.fromEntries(batches.map((batch, index) => [batch.id, {
@@ -83,17 +97,46 @@ test("factory status keeps local workflow attestation separate from production c
 });
 
 test("factory status fails closed when a manifest batch loses its executable mapping", (testContext) => {
-  const fixture = factoryFixture();
-  testContext.after(() => rmSync(fixture.sandbox, { recursive: true, force: true }));
+  const fixture = factoryFixture(testContext);
   const temporary = fixture.repo;
   const target = join(temporary, "packages/capabilities/src/domains/launching-complete-commercial-product.ts");
   writeFileSync(target, readFileSync(target, "utf8").replace('defineCapability("B127"', 'defineCapability("B126"'));
   assert.throws(() => loadFactoryStatus(temporary), /128 executable definitions|duplicate batchId|no executable capability/u);
 });
 
+test("factory status shows the bound workflow and withholds reserved readiness from a foreign default", (testContext) => {
+  const fixture = gitFactoryFixture(testContext);
+  const temporary = fixture.repo;
+  const active = join(temporary, "bound-orchestration.json");
+  orchestrationOk(temporary, active, "init");
+  orchestrationOk(temporary, active, "block", "B00", "--note", "verification pending");
+  const state = JSON.parse(readFileSync(active, "utf8"));
+
+  const legacy = {
+    ...state, schema_version: "2.0", profile_id: "full-commercial", repo_root: join(fixture.sandbox, "previous-repo"),
+    batches: { ...state.batches, B00: { ...state.batches.B00, state: "ready" } },
+  };
+  writeFileSync(join(temporary, ".ai-life-time-machine/state/orchestration.json"), JSON.stringify(legacy));
+  const stale = loadFactoryStatus(temporary);
+  assert.equal(stale.factoryWorkflow.binding, "FOREIGN_REPOSITORY");
+  assert.deepEqual(stale.factoryWorkflow.ready, []);
+  assert.equal(stale.implementationSurface.executableBatches, 128);
+
+  const cli = join(root, "tools/factory-status.mjs");
+  const current = spawnSync(process.execPath, [cli, "--json", "--state", active], {
+    cwd: temporary, encoding: "utf8", timeout: 10_000,
+  });
+  assert.equal(current.status, 0, current.stderr);
+  const workflow = JSON.parse(current.stdout).factoryWorkflow;
+  assert.equal(workflow.binding, "BOUND");
+  assert.equal(workflow.counts.blocked, 1);
+  assert.deepEqual(workflow.ready, []);
+  assert.throws(() => loadFactoryStatus(temporary, { statePath: join(temporary, "missing.json") }), /state is unreadable/u);
+  assert.throws(() => loadFactoryStatus(temporary, { statePath: ".ai-life-time-machine/state/orchestration.json" }), /different repository/u);
+});
+
 test("canonical B50 orchestration provides owned leases, heartbeat, context, and explicit expiry recovery", (testContext) => {
-  const fixture = factoryFixture();
-  testContext.after(() => rmSync(fixture.sandbox, { recursive: true, force: true }));
+  const fixture = gitFactoryFixture(testContext);
   const temporary = fixture.repo;
   const state = join(temporary, "orchestration.json");
   orchestrationOk(temporary, state, "init");
@@ -133,8 +176,7 @@ test("canonical B50 orchestration provides owned leases, heartbeat, context, and
 });
 
 test("canonical B50 orchestration rejects overlapping active path ownership", (testContext) => {
-  const fixture = factoryFixture();
-  testContext.after(() => rmSync(fixture.sandbox, { recursive: true, force: true }));
+  const fixture = gitFactoryFixture(testContext);
   const temporary = fixture.repo;
   const state = join(temporary, "orchestration.json");
   orchestrationOk(temporary, state, "init");
@@ -167,8 +209,7 @@ test("canonical orchestration cannot promote a local file to production certifie
 });
 
 test("canonical completion verifier rejects prose-only traceability and empty entrypoints", (testContext) => {
-  const fixture = factoryFixture();
-  testContext.after(() => rmSync(fixture.sandbox, { recursive: true, force: true }));
+  const fixture = gitFactoryFixture(testContext);
   const temporary = fixture.repo;
   const report = join(temporary, "evidence/completion/B00.json");
   mkdirSync(join(temporary, "evidence/completion"), { recursive: true });
@@ -224,4 +265,72 @@ test("canonical skill CLIs resolve the repository package and execute", () => {
     "skills/orchestrating-life-time-machine/scripts/orchestrate_batches.py",
     "skills/certifying-life-time-machine-release/scripts/verify_release.py",
   ]) assert.match(run(relative, "--help"), /usage:/);
+});
+
+test("B50 governor interoperates with canonical orchestrate_batches.py state and loadFactoryStatus", (testContext) => {
+  const fixture = gitFactoryFixture(testContext);
+  const temporary = fixture.repo;
+  const statePath = join(temporary, ".ai-life-time-machine/state/orchestration.json");
+  orchestrationOk(temporary, statePath, "init");
+
+  const wtB00 = addFixtureWorktree(fixture, "feat/b00-gov", "wt-b00-gov");
+  orchestrationOk(
+    temporary,
+    statePath,
+    "start",
+    "B00",
+    "--owner",
+    "agent-alpha",
+    "--worktree",
+    wtB00,
+    "--branch",
+    "feat/b00-gov",
+    "--allowed-path",
+    "docs/baseline",
+  );
+
+  // Leave uncommitted progress in wtB00 and simulate disconnected agent lease expiry
+  mkdirSync(join(wtB00, "docs/baseline"), { recursive: true });
+  writeFileSync(join(wtB00, "docs/baseline/wip.md"), "# WIP preserved across disconnect\n");
+  const rawState = JSON.parse(readFileSync(statePath, "utf8"));
+
+  // Shared OpenAPI conflict against another running batch is caught
+  rawState.batches.B00.shared_contracts = ["services/api/openapi.yaml"];
+  const conflict = detectWorktreeAndContractConflicts({
+    candidateBatchId: "B51",
+    candidateWorktree: join(fixture.sandbox, "wt-b51"),
+    candidateBranch: "feat/b51",
+    candidateAllowedPaths: ["docs/experience"],
+    candidateSharedContracts: ["services/api/openapi.yaml"],
+    activeBatches: rawState.batches,
+  });
+  assert.equal(conflict.allowed, false);
+  assert.equal(conflict.code, "UNCOORDINATED_SHARED_CONTRACT_CONFLICT");
+
+  // Expire B00 lease and reclaim via B50 governor while preserving uncommitted wip.md
+  rawState.batches.B00.lease_expires_at = "2020-01-01T00:00:00.000Z";
+  const reclaimed = reclaimDisconnectedLeasePreservingWorktree({
+    stateBatches: rawState.batches,
+    batchId: "B00",
+    nowIso: "2026-12-20T01:00:00.000Z",
+    reclaimedBy: "b50-governor",
+  });
+  rawState.batches.B00 = reclaimed.updatedBatch;
+  writeFileSync(statePath, `${JSON.stringify(rawState, null, 2)}\n`);
+
+  assert.equal(readFileSync(join(wtB00, "docs/baseline/wip.md"), "utf8"), "# WIP preserved across disconnect\n");
+  const status = loadFactoryStatus(temporary, { statePath: ".ai-life-time-machine/state/orchestration.json" });
+  assert.equal(status.factoryWorkflow.binding, "BOUND");
+  assert.ok(status.factoryWorkflow.ready.includes("B00"));
+
+  const manifestBatches = JSON.parse(
+    readFileSync(join(temporary, ".ai-life-time-machine/skill-package/manifests/batches.json"), "utf8"),
+  );
+  const dag = evaluateDagReadiness({
+    repoRoot: temporary,
+    manifestBatches,
+    stateBatches: rawState.batches,
+  });
+  assert.ok(dag.readyBatchIds.includes("B00"));
+  assert.ok(!dag.readyBatchIds.includes("B01"));
 });

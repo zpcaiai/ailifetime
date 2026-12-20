@@ -1,12 +1,12 @@
 # Runtime image security
 
-All five production services use Node 26.14.0 with OpenSSL 4.0.4 from the same
+All five production services use Node 26.15.1 (`nodejs-26 26.15.1-r0`, `glibc-2.44 2.44-r38`) with OpenSSL 4.0.4 (`openssl-4.0-libssl 4.0.4-r6`, remediating CVE-2026-136270 and CVE-2026-143945) from the same
 digest-pinned Chainguard build. The public image and preparation image signatures
 were verified with the issuer `https://token.actions.githubusercontent.com` and
 identity `https://github.com/chainguard-images/images/.github/workflows/release.yaml@refs/heads/main`.
 
-- Runtime source: `cgr.dev/chainguard/node:latest@sha256:d33f3c8d96a230358551e4fe707ea41aad4869cee6d139315e888daa455cda05`
-- Builder/preparer: `cgr.dev/chainguard/node:latest-dev@sha256:35a6eb96f6e34b540d0313255868648910d96a94486841744d01b4397dd92f86`
+- Runtime source: `cgr.dev/chainguard/node:latest@sha256:cea8f53ea13b69521f845cf988e06b21c7b29ec7873e4d130706b6541c18b094`
+- Builder/preparer: `cgr.dev/chainguard/node:latest-dev@sha256:d8e2efcb4b9f640a302fb0e23a955d9045dc239e90116b235c57f87269dcd78b`
 
 Tags are descriptive; the digests determine the actual inputs. In a separate
 preparation stage, APK performs an offline uninstall of `npm-12`, `node-gyp` and

@@ -41,8 +41,18 @@ function projectProfile(input: JsonObject, invocation: CapabilityInvocation): Js
   const northStarMetric = requiredString(input, "northStarMetric");
   const guardrails = stringList(input, "guardrails", { min: 4, unique: true });
   const dependencyClosureVerified = requireTrue(requiredBoolean(input, "dependencyClosureVerified"), "dependencyClosureVerified");
-  const vanityMetrics = ["downloads", "page_views", "impressions"];
-  if (vanityMetrics.includes(northStarMetric.toLowerCase())) {
+  const vanityMetrics = [
+    "downloads",
+    "app_downloads",
+    "installs",
+    "page_views",
+    "pageviews",
+    "pv",
+    "impressions",
+    "raw_clicks",
+    "registered_users_total",
+  ];
+  if (vanityMetrics.includes(northStarMetric.trim().toLowerCase())) {
     throw new DomainError("VALIDATION_FAILED", "northStarMetric must measure durable customer value");
   }
   for (const requiredGuardrail of ["safety", "quality", "cost", "revenue"]) {
@@ -53,6 +63,19 @@ function projectProfile(input: JsonObject, invocation: CapabilityInvocation): Js
   if (selectedBatches.some((batch) => !/^B(?:0[0-9]|[1-9][0-9]|1[01][0-9]|12[0-7])$/.test(batch))) {
     throw new DomainError("VALIDATION_FAILED", "selectedBatches contains an invalid batch id");
   }
+  const statutoryBatches = new Set(["B00", "B01", "B02", "B03", "B04", "B05", "B10", "B51"]);
+  const excludedBatches = input.excludedBatches === undefined
+    ? undefined
+    : stringList(input, "excludedBatches", { min: 0, unique: true });
+  if (excludedBatches !== undefined) {
+    if (excludedBatches.some((batch) => !/^B(?:0[0-9]|[1-9][0-9]|1[01][0-9]|12[0-7])$/.test(batch))) {
+      throw new DomainError("VALIDATION_FAILED", "excludedBatches contains an invalid batch id");
+    }
+    const illegalExclusion = excludedBatches.find((batch) => statutoryBatches.has(batch));
+    if (illegalExclusion !== undefined) {
+      throw new DomainError("VALIDATION_FAILED", `excludedBatches cannot disable statutory batch ${illegalExclusion}`);
+    }
+  }
   return {
     profileId,
     stackProfile,
@@ -61,27 +84,77 @@ function projectProfile(input: JsonObject, invocation: CapabilityInvocation): Js
     locales,
     channels,
     selectedBatches,
+    ...(excludedBatches === undefined ? {} : { excludedBatches }),
     northStarMetric,
     guardrails,
     dependencyClosureVerified,
   };
 }
 
+const ALLOWED_PERSONA_TYPES = new Set([
+  "consumer",
+  "family",
+  "minor_guardian",
+  "studio",
+  "gift",
+  "insurance_retirement",
+  "support",
+  "operations",
+]);
+
 function researchBlueprint(input: JsonObject): JsonObject {
   const researchId = requiredString(input, "researchId");
   const personaTypes = stringList(input, "personaTypes", { min: 2, unique: true });
+  if (personaTypes.some((kind) => !ALLOWED_PERSONA_TYPES.has(kind))) {
+    throw new DomainError("VALIDATION_FAILED", "personaTypes contains an unregistered B52 persona kind");
+  }
   const journeys = stringList(input, "journeys", { min: 3, unique: true });
   const failureJourneys = stringList(input, "failureJourneys", { min: 2, unique: true });
   const sampleSize = requireInteger(requiredNumber(input, "sampleSize", 1), "sampleSize", 1);
   const anonymized = requireTrue(requiredBoolean(input, "anonymized"), "anonymized");
   const includesMinorResearch = requiredBoolean(input, "includesMinorResearch");
-  const guardianEvidenceHash = typeof input.guardianEvidenceHash === "string" ? input.guardianEvidenceHash : undefined;
-  if (includesMinorResearch && !guardianEvidenceHash) {
+  const guardianEvidenceHash =
+    input.guardianEvidenceHash === undefined ? undefined : requiredString(input, "guardianEvidenceHash");
+  if (includesMinorResearch && (!guardianEvidenceHash || guardianEvidenceHash.trim().length < 16)) {
     throw new DomainError("GUARDIAN_VERIFICATION_REQUIRED", "minor research requires guardian evidence");
   }
   if (!failureJourneys.includes("refund") || !failureJourneys.includes("deletion")) {
     throw new DomainError("VALIDATION_FAILED", "research must cover refund and deletion failure journeys");
   }
+  const internalEmployeesOnly =
+    input.internalEmployeesOnly === undefined ? false : requiredBoolean(input, "internalEmployeesOnly");
+  const internalEmployeeCount =
+    input.internalEmployeeCount === undefined
+      ? undefined
+      : requireInteger(requiredNumber(input, "internalEmployeeCount", 0), "internalEmployeeCount", 0);
+  if (internalEmployeesOnly || (internalEmployeeCount !== undefined && internalEmployeeCount >= sampleSize)) {
+    throw new DomainError("VALIDATION_FAILED", "research sample cannot consist solely of internal employees");
+  }
+  const containsUnauthorizedRealFaces =
+    input.containsUnauthorizedRealFaces === undefined
+      ? false
+      : requiredBoolean(input, "containsUnauthorizedRealFaces");
+  if (containsUnauthorizedRealFaces) {
+    throw new DomainError("AUTH_FORBIDDEN", "research materials cannot contain unauthorized real human faces");
+  }
+  const automatedDecisioningAllowed =
+    input.automatedDecisioningAllowed === undefined
+      ? false
+      : requiredBoolean(input, "automatedDecisioningAllowed");
+  if (automatedDecisioningAllowed) {
+    throw new DomainError(
+      "AUTH_FORBIDDEN",
+      "personas are restricted to UX and service design and cannot drive automated high-impact decisions",
+    );
+  }
+  const claimType =
+    input.claimType === undefined
+      ? undefined
+      : assertKnownState(requiredString(input, "claimType"), ["qualitative", "statistical"] as const, "claimType");
+  if (claimType === "statistical" && sampleSize < 100) {
+    throw new DomainError("VALIDATION_FAILED", "statistical claims require sampleSize >= 100; small samples are qualitative only");
+  }
+
   return {
     researchId,
     personaTypes,
@@ -90,7 +163,10 @@ function researchBlueprint(input: JsonObject): JsonObject {
     sampleSize,
     anonymized,
     includesMinorResearch,
+    automatedDecisioningAllowed: false,
     ...(guardianEvidenceHash ? { guardianEvidenceHash } : {}),
+    ...(internalEmployeeCount === undefined ? {} : { internalEmployeeCount }),
+    ...(claimType === undefined ? {} : { claimType }),
   };
 }
 

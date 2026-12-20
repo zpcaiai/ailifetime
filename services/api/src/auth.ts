@@ -1,6 +1,6 @@
-import { createHash } from "node:crypto";
-import { DomainError } from "@ltm/core";
-import type { ActorContext, Role } from "@ltm/core";
+import { createHash, randomUUID } from "node:crypto";
+import { DomainError, IDENTITY_PRINCIPAL_KINDS } from "@ltm/core";
+import type { ActorContext, IdentityPrincipalKind, JsonObject, LifeTimeMachineRuntimePort, Role } from "@ltm/core";
 
 export interface AuthenticationRequest {
   readonly authorization: string | undefined;
@@ -19,7 +19,10 @@ interface PrincipalFields {
   readonly permissions?: readonly string[];
   readonly allowedPurposes: readonly string[];
   readonly stepUp?: boolean;
+  readonly stepUpExpiresAt?: string;
   readonly guardianVerified?: boolean;
+  readonly identityKind?: IdentityPrincipalKind;
+  readonly partnerId?: string;
 }
 
 export type StaticTokenPrincipal = PrincipalFields &
@@ -35,7 +38,10 @@ interface StoredPrincipal {
   readonly permissions?: readonly string[];
   readonly allowedPurposes: readonly string[];
   readonly stepUp?: boolean;
+  readonly stepUpExpiresAt?: string;
   readonly guardianVerified?: boolean;
+  readonly identityKind?: IdentityPrincipalKind;
+  readonly partnerId?: string;
 }
 
 const ROLES = new Set<Role>([
@@ -103,7 +109,10 @@ export class StaticTokenAuthenticator implements RequestAuthenticator {
         allowedPurposes,
         ...(permissions === undefined ? {} : { permissions }),
         ...(principal.stepUp === undefined ? {} : { stepUp: principal.stepUp }),
+        ...(principal.stepUpExpiresAt === undefined ? {} : { stepUpExpiresAt: visibleText(principal.stepUpExpiresAt, "stepUpExpiresAt", 64) }),
         ...(principal.guardianVerified === undefined ? {} : { guardianVerified: principal.guardianVerified }),
+        ...(principal.identityKind === undefined ? {} : { identityKind: principal.identityKind }),
+        ...(principal.partnerId === undefined ? {} : { partnerId: visibleText(principal.partnerId, "partnerId", 128) }),
       };
       this.#principals.set(tokenDigest, stored);
     }
@@ -130,7 +139,10 @@ export class StaticTokenAuthenticator implements RequestAuthenticator {
       requestId: request.requestId,
       ...(principal.permissions === undefined ? {} : { permissions: principal.permissions }),
       ...(principal.stepUp === undefined ? {} : { stepUp: principal.stepUp }),
+      ...(principal.stepUpExpiresAt === undefined ? {} : { stepUpExpiresAt: principal.stepUpExpiresAt }),
       ...(principal.guardianVerified === undefined ? {} : { guardianVerified: principal.guardianVerified }),
+      ...(principal.identityKind === undefined ? {} : { identityKind: principal.identityKind }),
+      ...(principal.partnerId === undefined ? {} : { partnerId: principal.partnerId }),
     };
   }
 
@@ -201,7 +213,12 @@ function parsePrincipal(value: unknown): StaticTokenPrincipal {
     (record.permissions !== undefined &&
       (!Array.isArray(record.permissions) || !record.permissions.every((permission) => typeof permission === "string"))) ||
     (record.stepUp !== undefined && typeof record.stepUp !== "boolean") ||
-    (record.guardianVerified !== undefined && typeof record.guardianVerified !== "boolean")
+    (record.stepUpExpiresAt !== undefined && typeof record.stepUpExpiresAt !== "string") ||
+    (record.guardianVerified !== undefined && typeof record.guardianVerified !== "boolean") ||
+    (record.identityKind !== undefined &&
+      (typeof record.identityKind !== "string" ||
+        !(IDENTITY_PRINCIPAL_KINDS as readonly string[]).includes(record.identityKind))) ||
+    (record.partnerId !== undefined && typeof record.partnerId !== "string")
   ) {
     throw new DomainError("VALIDATION_FAILED", "API principal has an invalid shape");
   }
@@ -215,6 +232,74 @@ function parsePrincipal(value: unknown): StaticTokenPrincipal {
       : { token: record.token as string }),
     ...(record.permissions === undefined ? {} : { permissions: record.permissions as string[] }),
     ...(record.stepUp === undefined ? {} : { stepUp: record.stepUp as boolean }),
+    ...(record.stepUpExpiresAt === undefined ? {} : { stepUpExpiresAt: record.stepUpExpiresAt as string }),
     ...(record.guardianVerified === undefined ? {} : { guardianVerified: record.guardianVerified as boolean }),
+    ...(record.identityKind === undefined ? {} : { identityKind: record.identityKind as IdentityPrincipalKind }),
+    ...(record.partnerId === undefined ? {} : { partnerId: record.partnerId as string }),
   };
+}
+
+const REVOKED_TOKENS_COLLECTION = "identity.revoked-bearer-tokens";
+
+function revocationSystemActor(tenantId: string): ActorContext {
+  return {
+    actorId: "system:api-token-revocation",
+    tenantId,
+    roles: ["service_account"],
+    identityKind: "service_account",
+    permissions: ["record:create", "record:read", "audit:append"],
+    purpose: "identity_security",
+    requestId: `token-revocation-${randomUUID()}`,
+  };
+}
+
+export async function revokeBearerTokenInRuntime(
+  runtime: LifeTimeMachineRuntimePort,
+  authenticated: ActorContext,
+  rawBearerToken: string,
+  idempotencyKey: string,
+  reason = "session_logout",
+): Promise<void> {
+  const tokenSha256 = digest(rawBearerToken);
+  const system = revocationSystemActor(authenticated.tenantId);
+  const revokedAt = runtime.currentTime().toISOString();
+  const payload: JsonObject = {
+    tokenSha256,
+    actorId: authenticated.actorId,
+    tenantId: authenticated.tenantId,
+    revokedAt,
+    reason,
+  };
+  await runtime.createRecord(system, {
+    collection: REVOKED_TOKENS_COLLECTION,
+    id: tokenSha256,
+    data: payload,
+    processingPurpose: "identity_security",
+    ownerActorId: authenticated.actorId,
+    idempotencyKey: `bearer.revoke:${idempotencyKey}`,
+  });
+  await runtime.appendAudit(system, {
+    action: "identity.bearer_token.revoked",
+    resourceType: REVOKED_TOKENS_COLLECTION,
+    resourceId: tokenSha256,
+    details: { actorId: authenticated.actorId, reason },
+  });
+}
+
+export async function assertBearerTokenNotRevoked(
+  runtime: LifeTimeMachineRuntimePort,
+  tenantId: string,
+  rawBearerToken: string,
+): Promise<void> {
+  const tokenSha256 = digest(rawBearerToken);
+  const system = revocationSystemActor(tenantId);
+  try {
+    await runtime.getRecord(system, REVOKED_TOKENS_COLLECTION, tokenSha256);
+    throw new DomainError("AUTH_UNAUTHENTICATED", "Revoked bearer token cannot be replayed");
+  } catch (error) {
+    if (error instanceof DomainError && error.code === "RESOURCE_NOT_FOUND") {
+      return;
+    }
+    throw error;
+  }
 }

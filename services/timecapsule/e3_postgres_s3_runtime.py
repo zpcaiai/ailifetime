@@ -26,6 +26,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import signal
 import socket
 import struct
 import subprocess
@@ -257,7 +258,6 @@ class Postgres17ClusterManager:
         self.bin_dir = resolved_bin
         self.base_dir = base_dir
         self.data_dir = base_dir / "pgdata"
-        self.socket_dir = base_dir / "pgsock"
         self.log_file = base_dir / "postgres.log"
         self.port = allocate_ephemeral_port()
         self.superuser = "tc_pg_admin"
@@ -265,8 +265,12 @@ class Postgres17ClusterManager:
         self.postmaster_pid: int = 0
 
     def init_and_start(self) -> None:
+        self._initialize()
+        self.start()
+        self._create_database()
+
+    def _initialize(self) -> None:
         self.base_dir.mkdir(parents=True, exist_ok=True)
-        self.socket_dir.mkdir(parents=True, exist_ok=True)
         env = dict(os.environ)
         env["LC_ALL"] = "C"
         env["LANG"] = "C"
@@ -290,10 +294,12 @@ class Postgres17ClusterManager:
             env=env,
         )
 
+        # All clients use loopback TCP. A socket under the runner's temporary
+        # directory can exceed the operating system's Unix socket path limit.
         conf_append = (
             f"\nlisten_addresses = '127.0.0.1'\n"
             f"port = {self.port}\n"
-            f"unix_socket_directories = '{self.socket_dir}'\n"
+            "unix_socket_directories = ''\n"
             f"fsync = on\n"
             f"synchronous_commit = on\n"
             f"max_connections = 50\n"
@@ -301,9 +307,59 @@ class Postgres17ClusterManager:
         with (self.data_dir / "postgresql.conf").open("a", encoding="utf-8") as f:
             f.write(conf_append)
 
-        self.start()
+    def _create_database(self) -> None:
         with self.connect(database="postgres") as conn:
             conn.execute(f"CREATE DATABASE {self.database}")
+
+    @contextmanager
+    def foreground(self) -> Iterator[None]:
+        """Keep the disposable postmaster in the caller's process group."""
+        self._initialize()
+        with self.log_file.open("w", encoding="utf-8") as log:
+            server = subprocess.Popen(
+                [str(self.bin_dir / "postgres"), "-D", str(self.data_dir)],
+                stdout=log,
+                stderr=subprocess.STDOUT,
+            )
+            try:
+                self._wait_for_foreground_server(server)
+                self.postmaster_pid = server.pid
+                self._create_database()
+                yield
+            finally:
+                if server.poll() is None:
+                    server.send_signal(signal.SIGINT)
+                try:
+                    server.wait(timeout=15)
+                except subprocess.TimeoutExpired:
+                    server.kill()
+                    server.wait(timeout=5)
+                    raise RuntimeError("Foreground PostgreSQL did not shut down within 15 seconds")
+                finally:
+                    self.postmaster_pid = 0
+
+    def _wait_for_foreground_server(self, server: subprocess.Popen) -> None:
+        deadline = time.monotonic() + 30
+        pid_file = self.data_dir / "postmaster.pid"
+        while time.monotonic() < deadline:
+            if server.poll() is not None:
+                raise RuntimeError(f"Foreground PostgreSQL exited before readiness: {self.log_file.read_text()[-4096:]}")
+            try:
+                identity = pid_file.read_text(encoding="utf-8").splitlines()
+            except FileNotFoundError:
+                identity = []
+            # PostgreSQL 17 records its PID and configured port before binding.
+            # Line 8 becomes "ready" when this postmaster accepts connections.
+            if (
+                len(identity) >= 8
+                and identity[0] == str(server.pid)
+                and identity[3] == str(self.port)
+                and identity[7].strip() == "ready"
+                and server.poll() is None
+            ):
+                return
+            time.sleep(0.1)
+        raise RuntimeError("Foreground PostgreSQL readiness timed out")
 
     def start(self) -> None:
         subprocess.run(
@@ -415,7 +471,7 @@ class S3CompatibleHttpServer:
                 file_path = parent.storage_root / bucket / key if key else parent.storage_root / bucket
                 return bucket, key, file_path, query
 
-            def do_PUT(self) -> None:  # noqa: N802
+            def do_PUT(self) -> None:
                 bucket, key, file_path, query = self._resolve_path()
                 if not key or not self._verify_presigned_if_present("PUT", bucket, key, query):
                     self.send_response(403)
@@ -450,7 +506,7 @@ class S3CompatibleHttpServer:
                 self.send_header("Content-Length", "0")
                 self.end_headers()
 
-            def do_HEAD(self) -> None:  # noqa: N802
+            def do_HEAD(self) -> None:
                 _, key, file_path, _ = self._resolve_path()
                 if not key or not file_path.is_file():
                     self.send_response(404)
@@ -463,7 +519,7 @@ class S3CompatibleHttpServer:
                 self.send_header("Content-Length", str(len(raw)))
                 self.end_headers()
 
-            def do_GET(self) -> None:  # noqa: N802
+            def do_GET(self) -> None:
                 bucket, key, file_path, query = self._resolve_path()
                 if not key:
                     bucket_dir = parent.storage_root / bucket
@@ -504,7 +560,7 @@ class S3CompatibleHttpServer:
                 self.end_headers()
                 self.wfile.write(raw)
 
-            def do_DELETE(self) -> None:  # noqa: N802
+            def do_DELETE(self) -> None:
                 _, key, file_path, _ = self._resolve_path()
                 if not key or not file_path.is_file():
                     self.send_response(404)
@@ -558,7 +614,8 @@ class S3CompatibleHttpServer:
             with urllib.request.urlopen(req, timeout=10) as resp:
                 return int(resp.status)
         except urllib.error.HTTPError as exc:
-            return int(exc.code)
+            with exc:
+                return int(exc.code)
 
     def delete_object(self, bucket: str, key: str) -> int:
         req = urllib.request.Request(f"{self.endpoint_url}/{bucket}/{key}", method="DELETE")
@@ -566,7 +623,8 @@ class S3CompatibleHttpServer:
             with urllib.request.urlopen(req, timeout=10) as resp:
                 return int(resp.status)
         except urllib.error.HTTPError as exc:
-            return int(exc.code)
+            with exc:
+                return int(exc.code)
 
     def list_objects(self, bucket: str) -> list[dict[str, Any]]:
         req = urllib.request.Request(f"{self.endpoint_url}/{bucket}?list-type=2", method="GET")
