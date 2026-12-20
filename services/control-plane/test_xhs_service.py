@@ -1,27 +1,278 @@
 from __future__ import annotations
 
+import hashlib
+import sqlite3
 import sys
 import unittest
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait
+from contextlib import ExitStack, closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from threading import Barrier
+from threading import Barrier, Event
+from unittest.mock import patch
+from zoneinfo import ZoneInfo
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from xhs_service import (  # noqa: E402
+from xhs_service import (
     AI_WATERMARK_BADGE,
     ControlPlaneError,
+    PortraitTemplateEngine,
     ShareGrantRecord,
+    WorldLandmarkCompositorEngine,
     XhsControlPlaneService,
 )
+
+
+class MediaCatalogConnectionTests(unittest.TestCase):
+    def test_parallel_portrait_drafts_keep_both_committed_versions(self) -> None:
+        first_inserted = Event()
+        finish_first = Event()
+        second_attempted = Event()
+
+        class ObservedConnection(sqlite3.Connection):
+            def execute(self, sql, parameters=()):
+                cursor = super().execute(sql, parameters)
+                if "INSERT INTO composition_drafts" in sql and parameters[0] == "first":
+                    first_inserted.set()
+                    if not finish_first.wait(5):
+                        raise TimeoutError("draft test did not release its transaction")
+                return cursor
+
+        connect = sqlite3.connect
+
+        def connect_observed(*args, **kwargs):
+            return connect(*args, **kwargs, factory=ObservedConnection)
+
+        with TemporaryDirectory() as directory:
+            path = str(Path(directory) / "portraits.sqlite")
+            with patch.object(sqlite3, "connect", side_effect=connect_observed):
+                engine = PortraitTemplateEngine(db_path=path)
+            with closing(engine), ThreadPoolExecutor(max_workers=2) as executor:
+                def save_draft(draft_id):
+                    if draft_id == "second":
+                        second_attempted.set()
+                    return engine.save_composition_draft(
+                        draft_id=draft_id,
+                        tenant_id="tenant",
+                        actor_id="actor",
+                        template_id="tpl_xhs_oriental_aesthetics_portrait",
+                        current_age_anchor=28,
+                        timeline_ages=[18, 28, 45],
+                    )
+
+                first = executor.submit(save_draft, "first")
+                try:
+                    self.assertTrue(first_inserted.wait(5))
+                    second = executor.submit(save_draft, "second")
+                    self.assertTrue(second_attempted.wait(5))
+                    wait([second], timeout=0.3)
+                finally:
+                    finish_first.set()
+                self.assertEqual(first.result(timeout=5).version, 1)
+                self.assertEqual(second.result(timeout=5).version, 1)
+
+            with closing(connect(path)) as reopened:
+                self.assertEqual(
+                    reopened.execute("SELECT draft_id, version FROM composition_drafts ORDER BY draft_id").fetchall(),
+                    [("first", 1), ("second", 1)],
+                )
+
+    def test_parallel_landmark_synthesis_keeps_both_committed_runs(self) -> None:
+        first_inserted = Event()
+        allow_first_commit = Event()
+        second_attempted = Event()
+
+        class ObservedConnection(sqlite3.Connection):
+            def execute(self, sql, parameters=()):
+                cursor = super().execute(sql, parameters)
+                if "INSERT INTO landmark_synthesis_runs" in sql and parameters[2] == "first":
+                    first_inserted.set()
+                    if not allow_first_commit.wait(5):
+                        raise TimeoutError("landmark test did not release its transaction")
+                return cursor
+
+        connect = sqlite3.connect
+
+        def connect_observed(*args, **kwargs):
+            return connect(*args, **kwargs, factory=ObservedConnection)
+
+        with TemporaryDirectory() as directory:
+            path = str(Path(directory) / "landmarks.sqlite")
+            with patch.object(sqlite3, "connect", side_effect=connect_observed):
+                engine = WorldLandmarkCompositorEngine(db_path=path)
+            with closing(engine), ThreadPoolExecutor(max_workers=2) as executor:
+                landmark_id = engine.list_landmarks()[0].landmark_id
+
+                def synthesize(project_id):
+                    if project_id == "second":
+                        second_attempted.set()
+                    return engine.synthesize_user_at_landmarks(
+                        tenant_id="tenant",
+                        project_id=project_id,
+                        actor_id="actor",
+                        source_asset_ids=["portrait_asset"],
+                        landmark_ids=[landmark_id],
+                    )
+
+                first = executor.submit(synthesize, "first")
+                try:
+                    self.assertTrue(first_inserted.wait(5))
+                    second = executor.submit(synthesize, "second")
+                    self.assertTrue(second_attempted.wait(5))
+                    wait([second], timeout=0.3)
+                finally:
+                    allow_first_commit.set()
+                first_id = first.result(timeout=5).synthesis_run_id
+                second_id = second.result(timeout=5).synthesis_run_id
+
+            with closing(connect(path)) as reopened:
+                self.assertEqual(
+                    reopened.execute(
+                        "SELECT project_id, synthesis_run_id FROM landmark_synthesis_runs ORDER BY project_id"
+                    ).fetchall(),
+                    [("first", first_id), ("second", second_id)],
+                )
+
+    def test_catalog_connection_can_be_explicitly_closed(self) -> None:
+        for engine_type, method in (
+            (PortraitTemplateEngine, "list_templates"),
+            (WorldLandmarkCompositorEngine, "list_landmarks"),
+        ):
+            with self.subTest(engine=engine_type.__name__):
+                engine = engine_type()
+                self.addCleanup(engine._conn.close)
+                self.assertTrue(getattr(engine, method)())
+                engine.close()
+                with self.assertRaises(sqlite3.ProgrammingError):
+                    getattr(engine, method)()
+
+    def test_catalog_connection_is_closed_when_initialization_fails(self) -> None:
+        connect = sqlite3.connect
+        for engine_type, table in (
+            (PortraitTemplateEngine, "portrait_templates"),
+            (WorldLandmarkCompositorEngine, "world_landmark_templates"),
+        ):
+            with self.subTest(engine=engine_type.__name__), TemporaryDirectory() as directory:
+                db = str(Path(directory) / "incompatible.sqlite")
+                with closing(connect(db)) as schema:
+                    schema.execute(f"CREATE TABLE {table} (unrelated_column TEXT)")
+                connections = []
+
+                def observe_connection(*args, **kwargs):
+                    connection = connect(*args, **kwargs)
+                    connections.append(connection)
+                    self.addCleanup(connection.close)
+                    return connection
+
+                with patch.object(sqlite3, "connect", side_effect=observe_connection):
+                    with self.assertRaises(sqlite3.OperationalError):
+                        engine_type(db_path=db)
+                self.assertEqual(len(connections), 1)
+                with self.assertRaises(sqlite3.ProgrammingError):
+                    connections[0].execute("SELECT 1")
+
+    def test_control_plane_connection_close_releases_all_databases(self) -> None:
+        connect = sqlite3.connect
+        connections = []
+
+        def observe_connection(*args, **kwargs):
+            connection = connect(*args, **kwargs)
+            connections.append(connection)
+            self.addCleanup(connection.close)
+            return connection
+
+        with TemporaryDirectory() as directory:
+            db = str(Path(directory) / "reopen.sqlite")
+            with patch.object(sqlite3, "connect", side_effect=observe_connection):
+                service = XhsControlPlaneService(db_path=db)
+            terms = {"order_id": "order_close", "checkout_id": "checkout_close", "amount_minor": 9900}
+            service.register_server_priced_order(**terms)
+            self.assertEqual(len(connections), 4)
+            service.close()
+            service.close()
+            for connection in connections:
+                with self.assertRaises(sqlite3.ProgrammingError):
+                    connection.execute("SELECT 1")
+            with closing(connect(db)) as reopened:
+                self.assertEqual(reopened.execute("SELECT order_id, amount_minor FROM cp_orders").fetchall(), [
+                    ("order_close", 9900),
+                ])
+
+    def test_control_plane_connection_is_closed_after_partial_startup(self) -> None:
+        connect = sqlite3.connect
+        connections = []
+
+        def observe_connection(*args, **kwargs):
+            connection = connect(*args, **kwargs)
+            connections.append(connection)
+            self.addCleanup(connection.close)
+            return connection
+
+        with TemporaryDirectory() as directory:
+            db = str(Path(directory) / "incompatible-landmarks.sqlite")
+            with closing(connect(db)) as schema:
+                schema.execute("CREATE TABLE world_landmark_templates (unrelated_column TEXT)")
+            with patch.object(sqlite3, "connect", side_effect=observe_connection):
+                with self.assertRaises(sqlite3.OperationalError):
+                    XhsControlPlaneService(db_path=db)
+            self.assertEqual(len(connections), 3)
+            for connection in connections:
+                with self.assertRaises(sqlite3.ProgrammingError):
+                    connection.execute("SELECT 1")
 
 
 class XhsControlPlaneTests(unittest.TestCase):
     def setUp(self) -> None:
         self.svc = XhsControlPlaneService()
+        self.addCleanup(self.svc.close)
         self.now = datetime(2026, 11, 6, 12, 0, 0, tzinfo=timezone.utc)
+
+    def test_order_and_share_registration_serialize_on_the_shared_database_connection(self) -> None:
+        order_read = self.svc._read_payment_order
+        order_in_progress = Event()
+        finish_order = Event()
+        share_attempted = Event()
+        grant = ShareGrantRecord(
+            share_id="share_parallel",
+            artifact_ids=["art_parallel"],
+            participant_consent_refs=["consent_parallel"],
+            status="active",
+            expires_at=(self.now + timedelta(hours=1)).isoformat(),
+        )
+
+        def wait_before_order_commit(order_id):
+            record = order_read(order_id)
+            order_in_progress.set()
+            if not finish_order.wait(5):
+                raise TimeoutError("order test did not release its transaction")
+            return record
+
+        def register_grant() -> None:
+            share_attempted.set()
+            self.svc.register_share_grant(grant)
+
+        with patch.object(self.svc, "_read_payment_order", side_effect=wait_before_order_commit):
+            with ThreadPoolExecutor(max_workers=2) as executor:
+                order = executor.submit(
+                    self.svc.register_server_priced_order,
+                    order_id="order_parallel",
+                    checkout_id="checkout_parallel",
+                    amount_minor=9900,
+                )
+                try:
+                    self.assertTrue(order_in_progress.wait(5))
+                    share = executor.submit(register_grant)
+                    self.assertTrue(share_attempted.wait(5))
+                    wait([share], timeout=0.3)
+                finally:
+                    finish_order.set()
+                self.assertEqual(order.result(timeout=5).state, "pending")
+                share.result(timeout=5)
+
+        self.assertEqual(self.svc._read_payment_order("order_parallel").amount_minor, 9900)
+        self.assertEqual(self.svc.revoke_share_grant("share_parallel").artifact_ids, ["art_parallel"])
 
     def test_b70_r01_xhs_session_exchange_pseudonymizes_actor_and_isolates_review_account(self) -> None:
         session = self.svc.exchange_mini_program_session(
@@ -48,6 +299,17 @@ class XhsControlPlaneTests(unittest.TestCase):
         with self.assertRaises(ControlPlaneError) as ctx:
             self.svc.assert_tenant_access(review_session, "tenant_cn_b2c")
         self.assertEqual(ctx.exception.code, "REVIEW_ACCOUNT_TENANT_FORBIDDEN")
+
+    def test_mini_program_session_expiry_counts_elapsed_time(self) -> None:
+        session = self.svc.exchange_mini_program_session(
+            platform="mp-xhs",
+            js_code="xhs_clock_test",
+            idempotency_key="idem_xhs_clock_0001",
+            now=datetime(2026, 3, 8, 1, 30, tzinfo=ZoneInfo("America/New_York")),
+        )
+        self.assertEqual(
+            datetime.fromisoformat(session.expires_at), datetime(2026, 3, 8, 8, 30, tzinfo=timezone.utc),
+        )
 
     def test_b71_r01_r02_xhs_payment_webhook_signature_dedup_and_amount_guard(self) -> None:
         self.svc.register_server_priced_order(
@@ -109,10 +371,10 @@ class XhsControlPlaneTests(unittest.TestCase):
         self.assertEqual(ctx.exception.code, "AMOUNT_MISMATCH")
 
     def test_payment_retries_and_out_of_order_events_preserve_the_durable_ledger(self) -> None:
-        with TemporaryDirectory() as directory:
+        with TemporaryDirectory() as directory, ExitStack() as resources:
             db_path = str(Path(directory) / "orders.sqlite")
-            first = XhsControlPlaneService(db_path=db_path)
-            second = XhsControlPlaneService(db_path=db_path)
+            first = resources.enter_context(closing(XhsControlPlaneService(db_path=db_path)))
+            second = resources.enter_context(closing(XhsControlPlaneService(db_path=db_path)))
             terms = {"order_id": "ord_xhs_replay", "checkout_id": "chk_xhs_replay", "amount_minor": 9900}
             first.register_server_priced_order(**terms)
 
@@ -213,6 +475,36 @@ class XhsControlPlaneTests(unittest.TestCase):
                 now=self.now,
             )
         self.assertEqual(rev_ctx.exception.code, "SHARE_NOT_ACTIVE")
+
+    def test_note_mount_normalizes_share_deadline_and_clock(self) -> None:
+        for expiry, now in (
+            ("2026-11-06T14:00:00", self.now),
+            ("2026-11-06T22:00:00+08:00", self.now.replace(tzinfo=None)),
+        ):
+            with self.subTest(expiry=expiry):
+                self.svc.register_share_grant(ShareGrantRecord(
+                    share_id="share_note_clock", artifact_ids=["art_clock"], participant_consent_refs=["con_01"],
+                    status="active", expires_at=expiry,
+                ))
+                card = self.svc.create_xhs_note_mount(
+                    share_id="share_note_clock", title="家庭纪念", topic_tags=[],
+                    participant_consent_refs=["con_01"], idempotency_key="idem_clock_000001", now=now,
+                )
+                self.assertEqual(card.expires_at, expiry)
+                self.assertEqual(card.ai_watermark_badge, AI_WATERMARK_BADGE)
+
+    def test_note_mount_reports_invalid_persisted_deadline(self) -> None:
+        self.svc.register_share_grant(ShareGrantRecord(
+            share_id="share_invalid_deadline", artifact_ids=["art_clock"], participant_consent_refs=["con_01"],
+            status="active", expires_at="invalid",
+        ))
+        with self.assertRaises(ControlPlaneError) as invalid:
+            self.svc.create_xhs_note_mount(
+                share_id="share_invalid_deadline", title="家庭纪念", topic_tags=[],
+                participant_consent_refs=["con_01"], idempotency_key="idem_clock_000002", now=self.now,
+            )
+        self.assertEqual(invalid.exception.code, "INVALID_SHARE_EXPIRY")
+        self.assertEqual(invalid.exception.status_code, 409)
 
     def test_b08_builtin_portrait_templates_catalog_and_draft_optimistic_locking(self) -> None:
         templates = self.svc.list_portrait_templates(channel="mp-xhs")
@@ -456,6 +748,63 @@ class XhsControlPlaneTests(unittest.TestCase):
         self.assertTrue(webp_export["ai_label_verification"]["verified"])
         self.assertTrue(webp_export["ai_label_verification"]["has_explicit_label"])
         self.assertEqual(webp_export["output_format"], "webp")
+
+    def test_xhs_card_export_reports_the_rendered_svg_digest(self) -> None:
+        renderer = self.svc.timecapsule_app.renderer
+        render = renderer.render_card
+        rendered_svg: list[bytes] = []
+
+        def observe_render(*args, **kwargs):
+            card = render(*args, **kwargs)
+            rendered_svg.append(card.svg_document.encode("utf-8"))
+            return card
+
+        with patch.object(renderer, "render_card", side_effect=observe_render):
+            result = self.svc.render_and_export_timecapsule_card(
+                template_id="life_0_100",
+                style_id="retro",
+                fields={"title": "时光纪念", "display_name": "小满"},
+                output_format="PNG",
+            )
+        self.assertEqual(len(rendered_svg), 1)
+        self.assertEqual(result["svg_sha256"], hashlib.sha256(rendered_svg[0]).hexdigest())
+        self.assertEqual(result["output_format"], "png")
+        self.assertTrue(result["media_bytes"].startswith(b"\x89PNG\r\n\x1a\n"))
+        self.assertTrue(result["ai_label_verification"]["verified"])
+
+    def test_xhs_card_export_only_encodes_a_supplied_qr_url(self) -> None:
+        request = {
+            "template_id": "life_0_100",
+            "style_id": "retro",
+            "fields": {"title": "时光纪念", "display_name": "小满"},
+        }
+        renderer = self.svc.timecapsule_app.renderer
+        with patch.object(renderer, "generate_qr_matrix", wraps=renderer.generate_qr_matrix) as encode:
+            without_link = self.svc.render_and_export_timecapsule_card(**request)
+            encode.assert_not_called()
+            url = "https://timecapsule.cn/s/shr_fixture"
+            with_link = self.svc.render_and_export_timecapsule_card(**request, qr_url=url)
+            encode.assert_called_once_with(url)
+        self.assertTrue(without_link["ai_label_verification"]["verified"])
+        self.assertTrue(with_link["ai_label_verification"]["verified"])
+        self.assertNotEqual(without_link["svg_sha256"], with_link["svg_sha256"])
+
+    def test_xhs_card_export_rejects_unknown_format_and_invalid_encoder_output(self) -> None:
+        request = {
+            "template_id": "life_0_100",
+            "style_id": "retro",
+            "fields": {"title": "时光纪念", "display_name": "小满"},
+        }
+        with self.subTest(format="jpeg"):
+            with self.assertRaises(ControlPlaneError) as unsupported:
+                self.svc.render_and_export_timecapsule_card(**request, output_format="jpeg")
+            self.assertEqual(unsupported.exception.code, "UNSUPPORTED_EXPORT_FORMAT")
+
+        # The real verifier must reject an encoder that completes without output.
+        with patch.object(self.svc.timecapsule_app.exports, "transcode_exported_bytes", return_value=b""):
+            with self.assertRaises(ControlPlaneError) as empty:
+                self.svc.render_and_export_timecapsule_card(**request, output_format="webp")
+        self.assertEqual(empty.exception.code, "EXPORT_LABEL_VERIFICATION_FAILED")
 
     def test_v22_every_template_has_at_least_9_curated_shots_and_physiological_era_matrix(self) -> None:
         templates = self.svc.list_portrait_templates(channel="mp-xhs")

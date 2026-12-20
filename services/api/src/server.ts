@@ -5,18 +5,46 @@ import { extname, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { externalBusinessEventReducerRegistry, type CapabilityRegistry } from "@ltm/capabilities";
 import {
+  CONSENT_PRODUCT_FEATURES,
+  ConsentJourneyAuthority,
   DomainError,
+  IdentitySessionAuthority,
+  assertConsumerUiAccessAllowed,
   hasPermission,
   isDomainError,
+  resolveIdentityPrincipalKind,
   QUALITY_CONTROLS,
   listQualityRecords,
   type ActorContext,
+  type ConsentProductFeature,
   type ExternalBusinessEventReducerRegistry,
+  type IssuedInteractiveSession,
   type LifeTimeMachineRuntimePort,
   type JsonObject,
 } from "@ltm/core";
-import type { RequestAuthenticator } from "./auth.js";
+import {
+  assertBearerTokenNotRevoked,
+  revokeBearerTokenInRuntime,
+  type RequestAuthenticator,
+} from "./auth.js";
+import {
+  InMemoryCommerceFinanceRepository,
+  type CommerceFinanceRepository,
+  type PaymentAdapter,
+} from "@ltm/commerce-platform";
+import {
+  InMemoryPartnerSettlementRepository,
+  PartnerError,
+  PartnerTenantService,
+  type PartnerNodeKind,
+  type PartnerSettlementRepository,
+} from "@ltm/partner-channel-platform";
 import type { ProductionDomainRuntime } from "./domain-runtime.js";
+import {
+  handleCommerceApiRequest,
+  syncB25CapabilityToDurableCatalog,
+  type CommerceHttpDispatchInput,
+} from "./commerce-api.js";
 import type { BrowserOidcPublicConfiguration } from "./browser-oidc.js";
 import type { ClientIntegrationPorts, MediaDeletionProjection } from "./client-integrations.js";
 import { TimelineDeliveryService } from "./timeline-delivery.js";
@@ -71,13 +99,28 @@ export interface ApiServerOptions {
   readonly seedreamReadiness?: () => Promise<boolean>;
   /** Production bounded-context composition; omitted only for local/test fixtures. */
   readonly domainRuntime?: ProductionDomainRuntime;
+  /** Optional explicit durable commerce repository override; defaults to domainRuntime.forTenant(...).commerce. */
+  readonly commerceRepository?: CommerceFinanceRepository;
+  /** Optional explicit durable partner repository override; defaults to domainRuntime.forTenant(...).partner. */
+  readonly partnerRepository?: PartnerSettlementRepository;
+  /** Tokenized payment adapter for B26 checkout/payment/refund orchestration. */
+  readonly paymentAdapter?: PaymentAdapter;
+  /** HMAC secret (>= 32 bytes) verifying payment provider webhooks. */
+  readonly paymentWebhookSecret?: string;
+  /** Deterministic clock override for testing; defaults to system UTC clock. */
+  readonly clock?: () => Date;
   readonly browserOidcConfiguration?: BrowserOidcPublicConfiguration;
+  /** Server-enrolled tenant for the consumer guest identity authority. */
+  readonly consumerGuestTenantId?: string;
   readonly logger?: (entry: ApiLogEntry) => void;
 }
 
 const DEFAULT_BODY_LIMIT = 256 * 1024;
 const DEFAULT_STATIC_DIRECTORY = fileURLToPath(new URL("../../../apps/web/public/", import.meta.url));
 const REQUEST_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{7,127}$/;
+const CONSUMER_GUEST_TENANT_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
+const CONSUMER_IDENTITY_BEARER = /^Bearer ltm_at_[A-Za-z0-9_-]{43}$/i;
+const CONSUMER_GUEST_ISSUANCE = "consumer_guest_issuance";
 const FORBIDDEN_CONTEXT_HEADERS = [
   "x-actor-id",
   "x-actor-role",
@@ -88,6 +131,12 @@ const FORBIDDEN_CONTEXT_HEADERS = [
   "x-permissions",
   "x-guardian-verified",
   "x-operation-id",
+  "x-partner-id",
+  "x-partner-tenant-id",
+  "x-partner-role",
+  "x-org-id",
+  "x-impersonate-actor-id",
+  "x-step-up-verified",
 ] as const;
 
 interface ApiMetrics {
@@ -117,6 +166,9 @@ const MIME_TYPES: Readonly<Record<string, string>> = {
 };
 
 export function createApiServer(options: ApiServerOptions): Server {
+  if (options.consumerGuestTenantId !== undefined && !CONSUMER_GUEST_TENANT_ID.test(options.consumerGuestTenantId)) {
+    throw new DomainError("CONFIGURATION_INVALID", "Consumer guest identity requires a valid server-enrolled tenant");
+  }
   if (options.appEnvironment === "production" && options.timelineArtifacts instanceof FileTimelineArtifactStore) {
     throw new DomainError("CONFIGURATION_INVALID", "local timeline file storage cannot run in production");
   }
@@ -143,8 +195,21 @@ export function createApiServer(options: ApiServerOptions): Server {
     responsesByStatus: new Map(),
   };
 
+  const fallbackCommerceRepository = new InMemoryCommerceFinanceRepository();
+  const fallbackPartnerRepository = new InMemoryPartnerSettlementRepository();
+
   const server = createServer((request, response) => {
-    void handleRequest(options, request, response, bodyLimit, staticDirectory, logger, metrics);
+    void handleRequest(
+      options,
+      request,
+      response,
+      bodyLimit,
+      staticDirectory,
+      logger,
+      metrics,
+      fallbackCommerceRepository,
+      fallbackPartnerRepository,
+    );
   });
   server.requestTimeout = 15_000;
   server.headersTimeout = 10_000;
@@ -167,6 +232,8 @@ async function handleRequest(
   staticDirectory: string | null,
   logger: (entry: ApiLogEntry) => void,
   metrics: ApiMetrics,
+  fallbackCommerceRepository: CommerceFinanceRepository,
+  fallbackPartnerRepository: PartnerSettlementRepository,
 ): Promise<void> {
   const requestId = requestIdFor(request);
   response.setHeader("x-request-id", requestId);
@@ -230,6 +297,62 @@ async function handleRequest(
       return;
     }
 
+    if (method === "POST" && path === "/v1/auth/guest/session") {
+      const tenantId = options.consumerGuestTenantId;
+      if (tenantId === undefined) {
+        throw new DomainError("DEPENDENCY_UNAVAILABLE", "Consumer guest identity is not configured");
+      }
+      const issuer = await authenticate(options, request, requestId, CONSUMER_GUEST_ISSUANCE);
+      if (issuer.tenantId !== tenantId || issuer.purpose !== CONSUMER_GUEST_ISSUANCE ||
+          resolveIdentityPrincipalKind(issuer) !== "service_account" || !issuer.roles.includes("service_account") ||
+          issuer.permissions?.includes("identity:guest:issue") !== true) {
+        throw new DomainError("AUTH_FORBIDDEN", "Guest issuance requires an authorized workload in the enrolled consumer tenant");
+      }
+      const body = object(await readJsonBody(request, bodyLimit), "request body");
+      assertExactKeys(body, ["deviceId"], "request body");
+      const deviceId = requestIdentifier(body.deviceId, "deviceId");
+      const key = requireIdempotencyKey(request);
+      const scoped = operationContext(issuer, "consumer.guest.issue", key);
+      const issued = await new IdentitySessionAuthority(options.runtime).createAnonymousGuestSession({
+        tenantId,
+        deviceId,
+        idempotencyKey: `consumer-guest:${scoped.operationId!}`,
+      });
+      sendJson(response, 201, { session: projectConsumerSession(issued), requestId });
+      return;
+    }
+
+    if (method === "POST" && path === "/v1/auth/guest/upgrade") {
+      const tenantId = options.consumerGuestTenantId;
+      if (tenantId === undefined) {
+        throw new DomainError("DEPENDENCY_UNAVAILABLE", "Consumer guest identity is not configured");
+      }
+      const { authority, context, accessToken } = await authenticateConsumerIdentity(options, request, requestId, tenantId, "account_upgrade");
+      if (context.identityKind !== "anonymous_guest") {
+        throw new DomainError("AUTH_FORBIDDEN", "Consumer upgrade requires an active anonymous guest");
+      }
+      const body = object(await readJsonBody(request, bodyLimit), "request body");
+      assertExactKeys(body, ["password"], "request body");
+      const key = requireIdempotencyKey(request);
+      const accountKey = createHash("sha256").update(JSON.stringify([tenantId, context.actorId]), "utf8").digest("hex");
+      const requestKey = createHash("sha256").update(JSON.stringify([context.actorId, key]), "utf8").digest("hex");
+      const upgraded = await authority.upgradeAnonymousGuestToConsumer({
+        tenantId,
+        guestAccessToken: accessToken,
+        targetConsumerActorId: `consumer-${accountKey.slice(0, 24)}`,
+        draftCollections: ["timeline.drafts"],
+        draftPurpose: "age_transformation",
+        password: requestString(body.password, "password", 256),
+        idempotencyKey: `consumer-upgrade:${requestKey}`,
+      });
+      sendJson(response, 200, {
+        session: projectConsumerSession(upgraded),
+        migratedRecordIds: upgraded.migratedRecordIds,
+        requestId,
+      });
+      return;
+    }
+
     if (method === "POST" && path === "/v1/auth/wechat/session") {
       const identity = requireWechatIdentity(options.clientIntegrations);
       const body = object(await readJsonBody(request, bodyLimit), "request body");
@@ -258,19 +381,46 @@ async function handleRequest(
     }
 
     if (method === "POST" && path === "/v1/auth/session/logout") {
-      const identity = requireWechatIdentity(options.clientIntegrations);
       assertEmptyObject(await readJsonBody(request, bodyLimit), "request body");
-      await identity.revokeSession({
-        accessToken: requireBearerToken(request),
-        idempotencyKey: requireIdempotencyKey(request),
-        requestId,
-      });
+      const idempotencyKey = requireIdempotencyKey(request);
+      if (options.clientIntegrations?.wechatIdentity !== undefined) {
+        const rawBearer = requireBearerToken(request);
+        await options.clientIntegrations.wechatIdentity.revokeSession({
+          accessToken: rawBearer,
+          idempotencyKey,
+          requestId,
+        });
+        try {
+          const maybeAuthenticated = await options.authenticator.authenticate({
+            authorization: headerValue(request, "authorization"),
+            purpose: headerValue(request, "x-purpose") ?? "product_operation",
+            requestId,
+          });
+          await revokeBearerTokenInRuntime(options.runtime, maybeAuthenticated, rawBearer, idempotencyKey);
+        } catch {
+          // Broker-managed opaque WeChat tokens not present in the local authenticator are already revoked at the broker.
+        }
+        sendJson(response, 200, { revoked: true, requestId });
+        return;
+      }
+      const context = await authenticate(options, request, requestId, headerValue(request, "x-purpose") ?? "product_operation");
+      const rawBearer = /^Bearer ([^\s]+)$/i.exec(headerValue(request, "authorization") ?? "")?.[1];
+      if (rawBearer === undefined) {
+        throw new DomainError("AUTH_UNAUTHENTICATED", "A bearer token is required");
+      }
+      await revokeBearerTokenInRuntime(options.runtime, context, rawBearer, idempotencyKey);
       sendJson(response, 200, { revoked: true, requestId });
       return;
     }
 
     if (method === "GET" && path === "/v1/session") {
-      const context = await authenticate(options, request, requestId);
+      const tenantId = options.consumerGuestTenantId;
+      const context = tenantId !== undefined && CONSUMER_IDENTITY_BEARER.test(headerValue(request, "authorization") ?? "")
+        ? (await authenticateConsumerIdentity(options, request, requestId, tenantId, "age_transformation")).context
+        : await authenticate(options, request, requestId);
+      if (headerValue(request, "x-ltm-surface")?.trim().toLowerCase() === "consumer-ui") {
+        assertConsumerUiAccessAllowed(context);
+      }
       sendJson(response, 200, {
         session: {
           actorId: context.actorId,
@@ -293,8 +443,43 @@ async function handleRequest(
       return;
     }
 
+    if (method === "GET" && path === "/v1/consents/support-explanation") {
+      const context = await authenticate(options, request, requestId);
+      const allowedParams = new Set(["participantId", "assetId", "purpose", "action", "feature"]);
+      for (const key of url.searchParams.keys()) {
+        if (!allowedParams.has(key) || url.searchParams.getAll(key).length > 1) {
+          throw new DomainError("VALIDATION_FAILED", "Invalid support consent explanation query parameters");
+        }
+      }
+      const participantId = requestIdentifier(url.searchParams.get("participantId"), "participantId");
+      const assetId = requestIdentifier(url.searchParams.get("assetId"), "assetId");
+      const purpose = requestString(url.searchParams.get("purpose"), "purpose", 120);
+      const requiredAction = requestString(url.searchParams.get("action") ?? "transform", "action", 80);
+      const rawFeature = url.searchParams.get("feature");
+      let productFeature: ConsentProductFeature | undefined;
+      if (rawFeature !== null) {
+        if (!(CONSENT_PRODUCT_FEATURES as readonly string[]).includes(rawFeature)) {
+          throw new DomainError("VALIDATION_FAILED", "feature is not a canonical consent product feature");
+        }
+        productFeature = rawFeature as ConsentProductFeature;
+      }
+      const explanation = await new ConsentJourneyAuthority(options.runtime).explainConsentForSupport(context, {
+        participantId,
+        assetId,
+        purpose,
+        requiredAction,
+        ...(productFeature === undefined ? {} : { productFeature }),
+      });
+      response.setHeader("cache-control", "private, no-store");
+      sendJson(response, 200, { data: explanation, requestId });
+      return;
+    }
+
     if (method === "GET" && path === "/v1/capabilities/visible") {
       const context = await authenticate(options, request, requestId);
+      if (headerValue(request, "x-ltm-surface")?.trim().toLowerCase() === "consumer-ui") {
+        assertConsumerUiAccessAllowed(context);
+      }
       const capabilities = visibleCapabilityCatalog(options.capabilityRegistry, context);
       const portals = visibleCapabilityPortals(context, capabilities);
       sendJson(response, 200, {
@@ -627,6 +812,18 @@ async function handleRequest(
         if (Object.keys(input).length !== 2 || Object.keys(input).some(key => !["targetAge", "attempt"].includes(key)) ||
             typeof input.targetAge !== "number" || typeof input.attempt !== "number") throw new DomainError("VALIDATION_FAILED", "retry requires only targetAge and attempt");
         const key = requireIdempotencyKey(request);
+        const rootRecord = await options.runtime.getRecord(actor, "generation.timeline-commands", commandId);
+        const rootParticipants = Array.isArray(rootRecord.data.participantIds)
+          ? (rootRecord.data.participantIds as string[])
+          : [...rootRecord.participantIds];
+        const sourceAssetId = typeof rootRecord.data.sourceAssetId === "string" ? rootRecord.data.sourceAssetId : "";
+        if (rootParticipants.length > 0 && sourceAssetId.length > 0) {
+          await options.runtime.assertConsent(actor, {
+            participantIds: rootParticipants,
+            purpose: "age_transformation",
+            scope: { resource: `media.asset:${sourceAssetId}`, action: "transform" },
+          });
+        }
         await photoPurchases(options).authorizeRetry(actor, commandId);
         const result = await delivery.retry(operationContext(actor, "timeline.retry", key), commandId, input.targetAge, input.attempt);
         sendJson(response, 200, { data: result, requestId }); return;
@@ -716,8 +913,113 @@ async function handleRequest(
       const controlledData = secured.mediaDeletion === undefined
         ? data
         : controlledMediaDeletionResult(data, secured.mediaDeletion);
+      if (batchId === "B25" && (options.domainRuntime !== undefined || options.commerceRepository !== undefined)) {
+        const effectiveContext = secured.authorizedContext ?? context;
+        const commerceRepo = resolveCommerceRepository(options, fallbackCommerceRepository, effectiveContext.tenantId);
+        const b25Output =
+          controlledData !== null && typeof controlledData === "object" && !Array.isArray(controlledData) && "output" in controlledData
+            ? (controlledData as Record<string, unknown>).output
+            : secured.input;
+        await syncB25CapabilityToDurableCatalog(commerceRepo, effectiveContext, b25Output, options.clock);
+      }
+      if (batchId === "B31" && (options.domainRuntime !== undefined || options.partnerRepository !== undefined)) {
+        const effectiveContext = secured.authorizedContext ?? context;
+        const partnerRepo = resolvePartnerRepository(options, fallbackPartnerRepository, effectiveContext.tenantId);
+        const b31Output =
+          controlledData !== null && typeof controlledData === "object" && !Array.isArray(controlledData) && "output" in controlledData
+            ? object((controlledData as Record<string, unknown>).output, "B31 output")
+            : object(secured.input, "B31 input");
+        await syncB31CapabilityToDurablePartner(partnerRepo, effectiveContext, b31Output, options.clock);
+      }
       sendJson(response, 200, { data: controlledData, meta: { requestId, batchId } });
       return;
+    }
+
+    if (path.startsWith("/v1/commerce/")) {
+      let commerceContext: ActorContext;
+      let preReadBody: unknown;
+      let hasPreReadBody = false;
+
+      if (path === "/v1/commerce/payments/webhooks" && method === "POST") {
+        assertServerResolvedContext(request);
+        const rawBytes = await readBody(request, bodyLimit, "application/json");
+        const rawBody = rawBytes.toString("utf8");
+        let parsedJson: unknown;
+        try {
+          parsedJson = JSON.parse(rawBody) as unknown;
+        } catch {
+          throw new DomainError("VALIDATION_FAILED", "Request body contains invalid JSON", { httpStatus: 400 });
+        }
+        const payloadObj = object(parsedJson, "payment webhook body");
+        const webhookTenantId = requestString(payloadObj.tenantId, "tenantId", 200);
+        commerceContext = {
+          actorId: "payment-webhook-ingress",
+          tenantId: webhookTenantId,
+          identityKind: "service_account",
+          roles: ["service_account"],
+          purpose: "commerce",
+          requestId,
+        };
+        preReadBody = {
+          ...payloadObj,
+          __rawBody: rawBody,
+          __signature: headerValue(request, "x-ltm-webhook-signature") ?? "",
+        };
+        hasPreReadBody = true;
+      } else {
+        commerceContext = await authenticate(options, request, requestId, "commerce");
+      }
+
+      const idempotencyKey =
+        method === "POST" &&
+        path !== "/v1/commerce/payments/webhooks" &&
+        path !== "/v1/commerce/cart/validate" &&
+        path !== "/v1/commerce/checkout/browser-return"
+          ? requireIdempotencyKey(request)
+          : headerValue(request, "idempotency-key")?.trim();
+
+      const repository = resolveCommerceRepository(options, fallbackCommerceRepository, commerceContext.tenantId);
+      const dispatchInput: CommerceHttpDispatchInput & {
+        readonly paymentAdapter?: PaymentAdapter;
+        readonly paymentWebhookSecret?: string;
+      } = {
+        method,
+        path,
+        context: commerceContext,
+        ...(idempotencyKey === undefined ? {} : { idempotencyKey }),
+        readBody: async () => (hasPreReadBody ? preReadBody : readJsonBody(request, bodyLimit)),
+        repository,
+        ...(options.clock === undefined ? {} : { now: options.clock }),
+        ...(options.paymentAdapter === undefined ? {} : { paymentAdapter: options.paymentAdapter }),
+        ...(options.paymentWebhookSecret === undefined ? {} : { paymentWebhookSecret: options.paymentWebhookSecret }),
+      };
+      const handled = await handleCommerceApiRequest(dispatchInput);
+      if (handled !== undefined) {
+        response.setHeader("cache-control", "private, no-store");
+        sendJson(response, handled.status, { data: handled.data, meta: { requestId } });
+        return;
+      }
+    }
+
+    if (path.startsWith("/v1/partners/tenants")) {
+      const partnerContext = await authenticate(options, request, requestId, "partner_control");
+      if (method === "POST") {
+        requireIdempotencyKey(request);
+      }
+      const handled = await handlePartnerTenancyRequest({
+        method,
+        path,
+        context: partnerContext,
+        readBody: () => readJsonBody(request, bodyLimit),
+        resolveRepository: (tenantId: string) =>
+          resolvePartnerRepository(options, fallbackPartnerRepository, tenantId),
+        ...(options.clock === undefined ? {} : { now: options.clock }),
+      });
+      if (handled !== undefined) {
+        response.setHeader("cache-control", "private, no-store");
+        sendJson(response, handled.status, { data: handled.data, meta: { requestId } });
+        return;
+      }
     }
 
     if (path.startsWith("/v1/") || path.startsWith("/health/")) {
@@ -733,16 +1035,54 @@ async function handleRequest(
   }
 }
 
-async function authenticate(
-  options: ApiServerOptions,
-  request: IncomingMessage,
-  requestId: string,
-): Promise<ActorContext> {
+function projectConsumerSession(issued: IssuedInteractiveSession) {
+  return {
+    accessToken: issued.accessToken,
+    expiresAt: issued.accessExpiresAt,
+    tenantId: issued.tenantId,
+    actorId: issued.actorId,
+    roles: issued.roles,
+    purpose: "age_transformation",
+  };
+}
+
+function assertServerResolvedContext(request: IncomingMessage): void {
   for (const header of FORBIDDEN_CONTEXT_HEADERS) {
     if (request.headers[header] !== undefined) {
       throw new DomainError("AUTH_FORBIDDEN", `${header} is server-resolved and must not be client supplied`);
     }
   }
+}
+
+async function authenticateConsumerIdentity(
+  options: ApiServerOptions,
+  request: IncomingMessage,
+  requestId: string,
+  tenantId: string,
+  purpose: "account_upgrade" | "age_transformation",
+) {
+  assertServerResolvedContext(request);
+  const callerPurpose = headerValue(request, "x-purpose");
+  if (request.headers["x-ltm-step-up"] !== undefined || (callerPurpose !== undefined && callerPurpose !== purpose)) {
+    throw new DomainError("AUTH_FORBIDDEN", "Consumer identity requires the route's server-resolved purpose");
+  }
+  if (!CONSUMER_IDENTITY_BEARER.test(headerValue(request, "authorization") ?? "")) {
+    throw new DomainError("AUTH_UNAUTHENTICATED", "A consumer identity access token is required");
+  }
+  const accessToken = requireBearerToken(request);
+  const authority = new IdentitySessionAuthority(options.runtime);
+  const context = await authority.verifyAccessToken({ tenantId, accessToken, purpose, surface: "consumer_ui", requestId });
+  await assertBearerTokenNotRevoked(options.runtime, context.tenantId, accessToken);
+  return { authority, context, accessToken };
+}
+
+async function authenticate(
+  options: ApiServerOptions,
+  request: IncomingMessage,
+  requestId: string,
+  fallbackPurpose?: string,
+): Promise<ActorContext> {
+  assertServerResolvedContext(request);
   const sandboxStepUp = request.headers["x-ltm-step-up"];
   if (sandboxStepUp !== undefined && options.allowSandboxStepUpHeader !== true) {
     throw new DomainError("AUTH_FORBIDDEN", "x-ltm-step-up is disabled outside explicit local sandbox mode");
@@ -750,11 +1090,16 @@ async function authenticate(
   if (sandboxStepUp !== undefined && sandboxStepUp !== "true") {
     throw new DomainError("VALIDATION_FAILED", "x-ltm-step-up must be true when supplied");
   }
+  const authorizationHeader = headerValue(request, "authorization");
   const authenticated = await options.authenticator.authenticate({
-    authorization: headerValue(request, "authorization"),
-    purpose: headerValue(request, "x-purpose"),
+    authorization: authorizationHeader,
+    purpose: headerValue(request, "x-purpose") ?? fallbackPurpose,
     requestId,
   });
+  const rawBearer = /^Bearer ([^\s]+)$/i.exec(authorizationHeader ?? "")?.[1];
+  if (rawBearer !== undefined) {
+    await assertBearerTokenNotRevoked(options.runtime, authenticated.tenantId, rawBearer);
+  }
   return {
     ...authenticated,
     requestId,
@@ -1252,6 +1597,417 @@ function photoPurchases(options: ApiServerOptions): PhotoPurchaseService {
 function requireOperatorGeneration(actor: ActorContext): void {
   if (!actor.roles.some(role => ["platform_admin", "service_account", "studio_operator"].includes(role))) {
     throw new DomainError("AUTH_FORBIDDEN", "consumer generation requires a server-verified paid photo purchase");
+  }
+}
+
+function resolveCommerceRepository(
+  options: ApiServerOptions,
+  fallbackRepository: CommerceFinanceRepository,
+  tenantId: string,
+): CommerceFinanceRepository {
+  if (options.commerceRepository !== undefined) return options.commerceRepository;
+  if (options.domainRuntime !== undefined) return options.domainRuntime.forTenant(tenantId).commerce;
+  if (options.appEnvironment?.toLowerCase() === "production") {
+    throw new DomainError(
+      "DEPENDENCY_UNAVAILABLE",
+      "Production commerce API requires canonical PostgreSQL domainRuntime",
+    );
+  }
+  return fallbackRepository;
+}
+
+function resolvePartnerRepository(
+  options: ApiServerOptions,
+  fallbackRepository: PartnerSettlementRepository,
+  tenantId: string,
+): PartnerSettlementRepository {
+  if (options.partnerRepository !== undefined) return options.partnerRepository;
+  if (options.domainRuntime !== undefined) return options.domainRuntime.forTenant(tenantId).partner;
+  if (options.appEnvironment?.toLowerCase() === "production") {
+    throw new DomainError(
+      "DEPENDENCY_UNAVAILABLE",
+      "Production partner control-plane API requires canonical PostgreSQL domainRuntime",
+    );
+  }
+  return fallbackRepository;
+}
+
+function mapPartnerError(error: unknown): never {
+  if (error instanceof DomainError) throw error;
+  if (error instanceof PartnerError) {
+    switch (error.code) {
+      case "VALIDATION":
+        throw new DomainError("VALIDATION_FAILED", error.message);
+      case "AUTHORIZATION":
+        throw new DomainError("AUTH_FORBIDDEN", error.message);
+      case "NOT_FOUND":
+        throw new DomainError("RESOURCE_NOT_FOUND", error.message);
+      case "CONFLICT":
+        throw new DomainError("VERSION_CONFLICT", error.message);
+      case "DEPENDENCY":
+        throw new DomainError("DEPENDENCY_UNAVAILABLE", error.message, { retryable: true });
+    }
+  }
+  throw error;
+}
+
+function requirePartnerAdminOrPlatform(context: ActorContext): void {
+  const allowed = context.roles.some((r) =>
+    ["partner_admin", "platform_admin", "service_account"].includes(r),
+  );
+  if (!allowed && !hasPermission(context, "partner.tenant.manage")) {
+    throw new DomainError("AUTH_FORBIDDEN", "partner tenant administration requires partner_admin or platform_admin");
+  }
+}
+
+async function syncB31CapabilityToDurablePartner(
+  repository: PartnerSettlementRepository,
+  context: ActorContext,
+  payload: Record<string, unknown>,
+  clock?: () => Date,
+): Promise<void> {
+  const svc = new PartnerTenantService(clock);
+  try {
+    await svc.hydrateFromRepository(repository, context.tenantId);
+    let nextVersion = 1;
+    try {
+      nextVersion = svc.effectivePolicy(context.tenantId).version + 1;
+    } catch {
+      nextVersion = 1;
+    }
+    const region = typeof payload.region === "string" ? payload.region : "GLOBAL";
+    const partnerId = typeof payload.partnerId === "string" ? payload.partnerId : `partner:${context.tenantId}`;
+    svc.publishPolicy({
+      tenantId: context.tenantId,
+      version: nextVersion,
+      regions: [region],
+      products: ["illustrative_timeline"],
+      retentionDays: 30,
+      brands: [partnerId],
+      models: ["seedream-illustrative"],
+      budgetMinor: 100_000,
+      sharingAllowed: true,
+      exportAllowed: true,
+      humanReviewRequired: false,
+      participantConsentRequired: true,
+      childSafetyRequired: true,
+      aiLabelRequired: true,
+    });
+    const existingNodes = svc.exportDurableState(context.tenantId).nodes;
+    if (!existingNodes.some((n) => n.id === partnerId)) {
+      svc.addNode({
+        id: partnerId,
+        tenantId: context.tenantId,
+        kind: "partner",
+        roles: ["partner_admin"],
+        dataDomains: ["orders", "captures", "analytics"],
+        active: payload.status !== "suspended",
+      });
+    }
+    await svc.persistToRepository(repository, context.tenantId);
+  } catch (error) {
+    mapPartnerError(error);
+  }
+}
+
+const PARTNER_NODE_KINDS = new Set<PartnerNodeKind>([
+  "partner",
+  "brand",
+  "store",
+  "team",
+  "employee",
+  "service_account",
+  "device",
+]);
+
+async function handlePartnerTenancyRequest(input: {
+  readonly method: string;
+  readonly path: string;
+  readonly context: ActorContext;
+  readonly readBody: () => Promise<unknown>;
+  readonly resolveRepository: (tenantId: string) => PartnerSettlementRepository;
+  readonly now?: () => Date;
+}): Promise<Readonly<{ status: number; data: unknown }> | undefined> {
+  const { method, path, context } = input;
+  const svc = new PartnerTenantService(input.now);
+  const ownRepo = input.resolveRepository(context.tenantId);
+
+  try {
+    await svc.hydrateFromRepository(ownRepo, context.tenantId);
+
+    // 1. POST / GET /v1/partners/tenants/policies (B31-R03 + white-label statutory disclosure lock)
+    if (path === "/v1/partners/tenants/policies" && method === "POST") {
+      requirePartnerAdminOrPlatform(context);
+      const body = object(await input.readBody(), "partner policy body");
+      if (body.tenantId !== undefined && body.tenantId !== context.tenantId) {
+        throw new DomainError("TENANT_SCOPE_MISMATCH", "policy tenantId must match server-resolved tenant scope");
+      }
+      const whiteLabel =
+        body.whiteLabel !== undefined && body.whiteLabel !== null
+          ? object(body.whiteLabel, "whiteLabel")
+          : undefined;
+      svc.publishPolicy({
+        tenantId: context.tenantId,
+        version: typeof body.version === "number" ? body.version : 1,
+        regions: Array.isArray(body.regions) ? body.regions.map(String) : [],
+        products: Array.isArray(body.products) ? body.products.map(String) : [],
+        retentionDays: typeof body.retentionDays === "number" ? body.retentionDays : 0,
+        brands: Array.isArray(body.brands) ? body.brands.map(String) : [],
+        models: Array.isArray(body.models) ? body.models.map(String) : [],
+        budgetMinor: typeof body.budgetMinor === "number" ? body.budgetMinor : -1,
+        sharingAllowed: Boolean(body.sharingAllowed),
+        exportAllowed: Boolean(body.exportAllowed),
+        humanReviewRequired: Boolean(body.humanReviewRequired),
+        participantConsentRequired: body.participantConsentRequired as true,
+        childSafetyRequired: body.childSafetyRequired as true,
+        aiLabelRequired: body.aiLabelRequired as true,
+        ...(whiteLabel === undefined
+          ? {}
+          : {
+              whiteLabel: {
+                ...(typeof whiteLabel.customBrandName === "string" ? { customBrandName: whiteLabel.customBrandName } : {}),
+                ...(typeof whiteLabel.hideAiDisclosure === "boolean" ? { hideAiDisclosure: whiteLabel.hideAiDisclosure } : {}),
+                ...(typeof whiteLabel.hidePrivacyNotice === "boolean" ? { hidePrivacyNotice: whiteLabel.hidePrivacyNotice } : {}),
+                ...(typeof whiteLabel.hideVendorDisclosure === "boolean"
+                  ? { hideVendorDisclosure: whiteLabel.hideVendorDisclosure }
+                  : {}),
+              },
+            }),
+      });
+      await svc.persistToRepository(ownRepo, context.tenantId);
+      return { status: 201, data: svc.effectivePolicy(context.tenantId) };
+    }
+
+    if (path === "/v1/partners/tenants/policies" && method === "GET") {
+      return { status: 200, data: svc.effectivePolicy(context.tenantId) };
+    }
+
+    // 2. POST /v1/partners/tenants/nodes (B31-R01 7-level hierarchy)
+    if (path === "/v1/partners/tenants/nodes" && method === "POST") {
+      requirePartnerAdminOrPlatform(context);
+      const body = object(await input.readBody(), "partner node body");
+      const kind = typeof body.kind === "string" ? (body.kind as PartnerNodeKind) : undefined;
+      if (kind === undefined || !PARTNER_NODE_KINDS.has(kind) || typeof body.id !== "string") {
+        throw new DomainError("VALIDATION_FAILED", "partner node requires valid id and kind");
+      }
+      const targetNodeTenant = typeof body.tenantId === "string" ? body.tenantId : context.tenantId;
+      svc.addNode({
+        id: body.id,
+        tenantId: targetNodeTenant,
+        kind,
+        ...(typeof body.parentId === "string" ? { parentId: body.parentId } : {}),
+        roles: Array.isArray(body.roles) ? body.roles.map(String) : [],
+        dataDomains: Array.isArray(body.dataDomains) ? body.dataDomains.map(String) : [],
+        active: body.active !== false,
+      });
+      if (targetNodeTenant !== context.tenantId) {
+        throw new DomainError("AUTH_FORBIDDEN", "cannot add organization node outside authenticated tenant");
+      }
+      await svc.persistToRepository(ownRepo, context.tenantId);
+      return {
+        status: 201,
+        data: svc.exportDurableState(context.tenantId).nodes.find((n) => n.id === body.id),
+      };
+    }
+
+    // 3. POST /v1/partners/tenants/nodes/:nodeId/reparent (Negative Case: 门店被转移到另一伙伴)
+    const reparentMatch = /^\/v1\/partners\/tenants\/nodes\/([A-Za-z0-9._:-]+)\/reparent$/u.exec(path);
+    if (reparentMatch?.[1] !== undefined && method === "POST") {
+      requirePartnerAdminOrPlatform(context);
+      const body = object(await input.readBody(), "reparent node body");
+      if (typeof body.newParentId !== "string") {
+        throw new DomainError("VALIDATION_FAILED", "newParentId is required");
+      }
+      if (typeof body.targetTenantId === "string" && body.targetTenantId !== context.tenantId) {
+        const targetRepo = input.resolveRepository(body.targetTenantId);
+        await svc.hydrateFromRepository(targetRepo, body.targetTenantId);
+      }
+      const moved = svc.reparentNode({
+        nodeId: decodeURIComponent(reparentMatch[1]),
+        newParentId: body.newParentId,
+        actorTenantId: context.tenantId,
+      });
+      await svc.persistToRepository(ownRepo, context.tenantId);
+      return { status: 200, data: moved };
+    }
+
+    // 4. POST /v1/partners/tenants/nodes/:nodeId/authorize
+    const authNodeMatch = /^\/v1\/partners\/tenants\/nodes\/([A-Za-z0-9._:-]+)\/authorize$/u.exec(path);
+    if (authNodeMatch?.[1] !== undefined && method === "POST") {
+      const body = object(await input.readBody(), "authorize node body");
+      if (typeof body.role !== "string" || typeof body.dataDomain !== "string") {
+        throw new DomainError("VALIDATION_FAILED", "role and dataDomain are required");
+      }
+      const authorized = svc.authorize({
+        nodeId: decodeURIComponent(authNodeMatch[1]),
+        tenantId: context.tenantId,
+        role: body.role,
+        dataDomain: body.dataDomain,
+      });
+      return { status: 200, data: authorized };
+    }
+
+    // 5. POST /v1/partners/tenants/isolation-keys/validate (B31-R02 + Negative Case: 缓存键遗漏 tenant_id)
+    if (path === "/v1/partners/tenants/isolation-keys/validate" && method === "POST") {
+      const body = object(await input.readBody(), "isolation key validation body");
+      if (body.candidateKeys !== undefined && body.candidateKeys !== null) {
+        const candidate = object(body.candidateKeys, "candidateKeys");
+        const verified = svc.assertTenantScopedKeys(context.tenantId, {
+          ...(typeof candidate.databaseTenantId === "string" ? { databaseTenantId: candidate.databaseTenantId } : {}),
+          ...(typeof candidate.objectKey === "string" ? { objectKey: candidate.objectKey } : {}),
+          ...(typeof candidate.cacheKey === "string" ? { cacheKey: candidate.cacheKey } : {}),
+          ...(typeof candidate.queuePartition === "string" ? { queuePartition: candidate.queuePartition } : {}),
+          ...(typeof candidate.analyticsTenantId === "string" ? { analyticsTenantId: candidate.analyticsTenantId } : {}),
+        });
+        return { status: 200, data: { valid: true, keys: verified } };
+      }
+      if (typeof body.resourceId !== "string") {
+        throw new DomainError("VALIDATION_FAILED", "resourceId or candidateKeys is required");
+      }
+      return { status: 200, data: { valid: true, keys: svc.isolationKeys(context.tenantId, body.resourceId) } };
+    }
+
+    // 6. POST /v1/partners/tenants/settlement-access (Constraint #2)
+    if (path === "/v1/partners/tenants/settlement-access" && method === "POST") {
+      const body = object(await input.readBody(), "settlement access body");
+      const targetTenantId = typeof body.targetTenantId === "string" ? body.targetTenantId : context.tenantId;
+      const scope = body.scope === "platform_internal_ledger" ? "platform_internal_ledger" : "partner_settlement";
+      if (targetTenantId !== context.tenantId) {
+        await svc.hydrateFromRepository(input.resolveRepository(targetTenantId), targetTenantId);
+      }
+      const decision = svc.authorizeSettlementAccess({
+        actorId: context.actorId,
+        actorTenantId: context.tenantId,
+        actorRoles: context.roles,
+        targetTenantId,
+        scope,
+        ...(typeof body.grantId === "string" ? { grantId: body.grantId } : {}),
+      });
+      if (decision.auditedCrossTenant) {
+        await svc.persistToRepository(input.resolveRepository(targetTenantId), targetTenantId);
+      }
+      return { status: 200, data: decision };
+    }
+
+    // 7. POST /v1/partners/tenants/cross-tenant-grants (B31-R04 <=1h two-person platform grant)
+    if (path === "/v1/partners/tenants/cross-tenant-grants" && method === "POST") {
+      if (!context.roles.includes("platform_admin")) {
+        throw new DomainError("AUTH_FORBIDDEN", "cross-tenant grants require platform_admin");
+      }
+      const body = object(await input.readBody(), "cross-tenant grant body");
+      if (
+        typeof body.targetTenantId !== "string" ||
+        typeof body.ticketId !== "string" ||
+        typeof body.reason !== "string" ||
+        typeof body.expiresAt !== "string" ||
+        typeof body.approvedBy !== "string"
+      ) {
+        throw new DomainError("VALIDATION_FAILED", "targetTenantId, ticketId, reason, expiresAt, and approvedBy are required");
+      }
+      const targetRepo = input.resolveRepository(body.targetTenantId);
+      await svc.hydrateFromRepository(targetRepo, body.targetTenantId);
+      const grant = svc.grantPlatformAccess({
+        operatorId: context.actorId,
+        tenantId: body.targetTenantId,
+        ticketId: body.ticketId,
+        reason: body.reason,
+        expiresAt: body.expiresAt,
+        approvedBy: body.approvedBy,
+      });
+      await svc.persistToRepository(targetRepo, body.targetTenantId);
+      return { status: 201, data: grant };
+    }
+
+    // 8. POST /v1/partners/tenants/customer-assets & /search (B31-R04 cross-partner search ban)
+    if (path === "/v1/partners/tenants/customer-assets" && method === "POST") {
+      requirePartnerAdminOrPlatform(context);
+      const body = object(await input.readBody(), "customer asset body");
+      if (
+        typeof body.partnerId !== "string" ||
+        typeof body.assetId !== "string" ||
+        typeof body.customerPseudonym !== "string"
+      ) {
+        throw new DomainError("VALIDATION_FAILED", "partnerId, assetId, and customerPseudonym are required");
+      }
+      svc.registerScopedCustomerAsset({
+        tenantId: context.tenantId,
+        partnerId: body.partnerId,
+        assetId: body.assetId,
+        customerPseudonym: body.customerPseudonym,
+      });
+      await svc.persistToRepository(ownRepo, context.tenantId);
+      return { status: 201, data: { registered: true, assetId: body.assetId, tenantId: context.tenantId } };
+    }
+
+    if (path === "/v1/partners/tenants/customer-assets/search" && method === "POST") {
+      const body = object(await input.readBody(), "customer asset search body");
+      const targetTenantId = typeof body.targetTenantId === "string" ? body.targetTenantId : context.tenantId;
+      const targetRepo = input.resolveRepository(targetTenantId);
+      if (targetTenantId !== context.tenantId) {
+        await svc.hydrateFromRepository(targetRepo, targetTenantId);
+      }
+      const results = svc.searchScopedCustomerAssets({
+        actorId: context.actorId,
+        actorTenantId: context.tenantId,
+        actorRoles: context.roles,
+        targetTenantId,
+        query: typeof body.query === "string" ? body.query : "",
+        ...(typeof body.grantId === "string" ? { grantId: body.grantId } : {}),
+      });
+      if (targetTenantId !== context.tenantId) {
+        await svc.persistToRepository(targetRepo, targetTenantId);
+      }
+      return { status: 200, data: { results, auditCount: svc.audit(targetTenantId).length } };
+    }
+
+    // 9. POST /v1/partners/tenants/analytics/aggregate (Constraint #3 k-anonymity suppression)
+    if (path === "/v1/partners/tenants/analytics/aggregate" && method === "POST") {
+      const body = object(await input.readBody(), "analytics aggregation body");
+      if (!Array.isArray(body.cohorts)) {
+        throw new DomainError("VALIDATION_FAILED", "cohorts array is required");
+      }
+      const cohorts = body.cohorts.map((item, idx) => {
+        const c = object(item, `cohorts[${idx}]`);
+        return {
+          dimensionKey: typeof c.dimensionKey === "string" ? c.dimensionKey : `cohort-${idx}`,
+          distinctParticipantIds: Array.isArray(c.distinctParticipantIds) ? c.distinctParticipantIds.map(String) : [],
+          metricTotal: typeof c.metricTotal === "number" ? c.metricTotal : 0,
+        };
+      });
+      const aggregated = svc.aggregateKAnonymousAnalytics({
+        tenantId: context.tenantId,
+        cohorts,
+        ...(typeof body.minimumCohortSize === "number" ? { minimumCohortSize: body.minimumCohortSize } : {}),
+      });
+      return { status: 200, data: { cohorts: aggregated } };
+    }
+
+    // 10. POST /v1/partners/tenants/offboarding (B31-R05 ordered offboarding)
+    if (path === "/v1/partners/tenants/offboarding" && method === "POST") {
+      requirePartnerAdminOrPlatform(context);
+      const body = object(await input.readBody(), "offboarding body");
+      const action = body.action;
+      if (action === "begin") {
+        const status = svc.beginOffboarding(context.tenantId);
+        await svc.persistToRepository(ownRepo, context.tenantId);
+        return { status: 200, data: status };
+      }
+      if (action === "export" || action === "revoke_keys" || action === "drain_orders" || action === "delete") {
+        const status = svc.recordOffboarding({
+          tenantId: context.tenantId,
+          step: action,
+          ...(typeof body.receiptSha256 === "string" ? { receiptSha256: body.receiptSha256 } : {}),
+          ...(typeof body.inFlightDisposition === "string" ? { inFlightDisposition: body.inFlightDisposition } : {}),
+        });
+        await svc.persistToRepository(ownRepo, context.tenantId);
+        return { status: 200, data: status };
+      }
+      throw new DomainError("VALIDATION_FAILED", "offboarding action must be begin, export, revoke_keys, drain_orders, or delete");
+    }
+
+    return undefined;
+  } catch (error) {
+    mapPartnerError(error);
   }
 }
 

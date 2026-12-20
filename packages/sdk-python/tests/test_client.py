@@ -405,6 +405,92 @@ class ClientTests(unittest.TestCase):
             timeout_client.query("record.list")
         self.assertEqual(caught.exception.code, "REQUEST_TIMEOUT")
 
+    def test_truncated_http_body_never_counts_as_a_successful_response(self) -> None:
+        attempts: list[str] = []
+
+        class InterruptedResponseHandler(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                attempts.append(self.path)
+                interrupted = len(attempts) == 1
+                payload = b'{"ready":false}' if interrupted else b'{"ready":true}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload) + (4 if interrupted else 0)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def log_message(self, format: str, *args: object) -> None:
+                return
+
+        with ThreadingHTTPServer(("127.0.0.1", 0), InterruptedResponseHandler) as server:
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                url = f"http://127.0.0.1:{server.server_port}"
+                client = LifeTimeMachineClient(url, self.session, max_retries=0)
+                with self.assertRaises(TransportError) as caught:
+                    client.health()
+                self.assertEqual(caught.exception.code, "NETWORK_ERROR")
+                self.assertEqual(attempts, ["/health/ready"])
+
+                attempts.clear()
+                client = LifeTimeMachineClient(url, self.session, max_retries=1, max_retry_delay=0)
+                self.assertEqual(client.health(), {"ready": True})
+                self.assertEqual(attempts, ["/health/ready", "/health/ready"])
+            finally:
+                server.shutdown()
+                thread.join(timeout=5)
+
+    def test_non_finite_json_input_is_rejected_before_dispatch(self) -> None:
+        class RequestHandler(_ContractHandler):
+            requests: list[dict[str, Any]] = []
+
+        server, base_url = self._server(RequestHandler)
+        try:
+            client = LifeTimeMachineClient(base_url, self.session, max_retries=0)
+            for value in (float("nan"), float("inf"), float("-inf")):
+                with self.subTest(value=value):
+                    with self.assertRaises(ValueError):
+                        client.command("record.create", {"rows": [{"value": value}]}, "key-numeric-request")
+            self.assertEqual(RequestHandler.requests, [])
+            self.assertEqual(
+                client.command("record.create", {"rows": [{"value": 0.25}]}, "key-numeric-request"),
+                {"id": "record-1"},
+            )
+            self.assertEqual(RequestHandler.requests[0]["body"]["input"]["rows"], [{"value": 0.25}])
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_non_finite_response_numbers_are_rejected(self) -> None:
+        literals = (b"NaN", b"Infinity", b"-Infinity", b"1e1000")
+        responses = iter(literals + (b"1.25",))
+
+        class ResponseHandler(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                payload = b'{"values":[' + next(responses) + b"]}"
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def log_message(self, _format: str, *_args: object) -> None:
+                return
+
+        server, base_url = self._server(ResponseHandler)
+        try:
+            client = LifeTimeMachineClient(base_url, self.session, max_retries=0)
+            for literal in literals:
+                with self.subTest(literal=literal):
+                    with self.assertRaises(ApiError) as rejected:
+                        client.health()
+                    self.assertEqual(rejected.exception.code, "INVALID_RESPONSE")
+            self.assertEqual(client.health(), {"values": [1.25]})
+        finally:
+            server.shutdown()
+            server.server_close()
+
     def test_non_idempotent_dispatch_never_reaches_transport_without_key(self) -> None:
         attempts = 0
 

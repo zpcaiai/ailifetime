@@ -13,17 +13,143 @@ import {
 
 const SKILL = "building-commerce-fulfillment";
 
+const ISO_4217_CURRENCY_EXPONENTS: Readonly<Record<string, 0 | 2 | 3>> = Object.freeze({
+  AUD: 2,
+  BHD: 3,
+  CAD: 2,
+  CHF: 2,
+  CNY: 2,
+  EUR: 2,
+  GBP: 2,
+  HKD: 2,
+  JOD: 3,
+  JPY: 0,
+  KRW: 0,
+  KWD: 3,
+  MYR: 2,
+  NZD: 2,
+  OMR: 3,
+  SGD: 2,
+  THB: 2,
+  TWD: 2,
+  USD: 2,
+  VND: 0,
+});
+
+const PROHIBITED_DISCRIMINATORY_PRICING_KEYS = new Set([
+  "apparentage",
+  "bereavementsignal",
+  "biometricscore",
+  "creditscore",
+  "elderlyvulnerability",
+  "ethnicity",
+  "facescore",
+  "facialembedding",
+  "gender",
+  "healthsignal",
+  "longevityscore",
+  "medicalrisk",
+  "race",
+  "sex",
+  "skintone",
+  "vulnerabilityflag",
+  "wealthestimate",
+]);
+
+function assertNoDiscriminatoryPricingFields(candidate: unknown): void {
+  if (candidate === null || typeof candidate !== "object") return;
+  const stack: unknown[] = [candidate];
+  while (stack.length > 0) {
+    const current = stack.pop();
+    if (current === null || typeof current !== "object") continue;
+    if (Array.isArray(current)) {
+      for (const item of current) stack.push(item);
+      continue;
+    }
+    for (const [key, val] of Object.entries(current as Record<string, unknown>)) {
+      const normalized = key.replace(/[_-]/gu, "").toLowerCase();
+      for (const banned of PROHIBITED_DISCRIMINATORY_PRICING_KEYS) {
+        if (normalized === banned || normalized.includes(banned)) {
+          throw new DomainError(
+            "VALIDATION_FAILED",
+            `discriminatory pricing attribute '${key}' is forbidden`,
+          );
+        }
+      }
+      if (val !== null && typeof val === "object") stack.push(val);
+    }
+  }
+}
+
 function publishPrice(input: JsonObject, invocation: CapabilityInvocation): JsonObject {
   assertActorTenant(input, invocation);
+  assertNoDiscriminatoryPricingFields(input);
   const sku = requiredString(input, "sku");
-  const priceMinor = requireInteger(requiredNumber(input, "priceMinor", 1), "priceMinor", 1);
+  const priceMinor = requireInteger(requiredNumber(input, "priceMinor", 0), "priceMinor", 0);
   const currency = requiredString(input, "currency").toUpperCase();
   const region = requiredString(input, "region");
   const quoteVersion = requiredString(input, "quoteVersion");
   const effectiveAt = assertISODate(requiredString(input, "effectiveAt"), "effectiveAt");
   const taxMode = assertKnownState(requiredString(input, "taxMode"), ["inclusive", "exclusive"] as const, "taxMode");
   if (!/^[A-Z]{3}$/.test(currency)) throw new DomainError("VALIDATION_FAILED", "currency must be an ISO-4217 code");
-  return { sku, priceMinor, currency, region, quoteVersion, effectiveAt, taxMode };
+  const expectedExponent = ISO_4217_CURRENCY_EXPONENTS[currency];
+  if (expectedExponent === undefined) {
+    throw new DomainError("VALIDATION_FAILED", `unsupported ISO-4217 currency '${currency}'`);
+  }
+  const currencyDecimals =
+    input.currencyDecimals === undefined
+      ? undefined
+      : requireInteger(requiredNumber(input, "currencyDecimals", 0), "currencyDecimals", 0, 3);
+  if (currencyDecimals !== undefined && currencyDecimals !== expectedExponent) {
+    throw new DomainError(
+      "VALIDATION_FAILED",
+      `CURRENCY_EXPONENT_MISMATCH: ${currency} requires ${expectedExponent} minor-unit decimals`,
+    );
+  }
+  if (input.displayMajorAmount !== undefined) {
+    const displayMajorAmount = requiredString(input, "displayMajorAmount").trim();
+    const pattern = expectedExponent === 0 ? /^\d+$/u : new RegExp(`^\\d+\\.\\d{${expectedExponent}}$`, "u");
+    if (!pattern.test(displayMajorAmount)) {
+      throw new DomainError(
+        "VALIDATION_FAILED",
+        `CURRENCY_EXPONENT_MISMATCH: displayMajorAmount '${displayMajorAmount}' violates ${currency} exponent ${expectedExponent}`,
+      );
+    }
+    const [whole, fraction = ""] = displayMajorAmount.split(".");
+    const computedMinor = Number(whole) * 10 ** expectedExponent + (fraction === "" ? 0 : Number(fraction));
+    if (computedMinor !== priceMinor) {
+      throw new DomainError(
+        "VALIDATION_FAILED",
+        "CURRENCY_EXPONENT_MISMATCH: displayMajorAmount does not match priceMinor",
+      );
+    }
+  }
+  let freeTierDailyBudgetMinor: number | undefined;
+  let maxClaimsPerActor: number | undefined;
+  if (priceMinor === 0) {
+    freeTierDailyBudgetMinor = requireInteger(
+      requiredNumber(input, "freeTierDailyBudgetMinor", 1),
+      "freeTierDailyBudgetMinor",
+      1,
+    );
+    maxClaimsPerActor = requireInteger(
+      requiredNumber(input, "maxClaimsPerActor", 1),
+      "maxClaimsPerActor",
+      1,
+    );
+  }
+  return {
+    sku,
+    priceMinor,
+    currency,
+    region,
+    quoteVersion,
+    effectiveAt,
+    taxMode,
+    ...(currencyDecimals === undefined ? {} : { currencyDecimals }),
+    ...(freeTierDailyBudgetMinor === undefined ? {} : { freeTierDailyBudgetMinor }),
+    ...(maxClaimsPerActor === undefined ? {} : { maxClaimsPerActor }),
+  };
 }
 
 function authorizeCheckout(input: JsonObject): JsonObject {

@@ -625,6 +625,24 @@ def has_verified_completion(repo: Path, batch_id: str, record: dict) -> bool:
         return False
 
 
+def resolve_batch_base_commit(repo: Path, state: dict, batch_id: str, requested_base: str | None) -> str:
+    orchestration_base = resolve_commit(repo, str(state.get("base_commit", "")), "orchestration base commit")
+    dependencies = BY_ID[batch_id]["depends_on"]
+    default_base = "HEAD" if dependencies else orchestration_base
+    batch_base = resolve_commit(repo, requested_base or default_base, "batch base commit")
+    if not is_ancestor(repo, orchestration_base, batch_base):
+        raise RuntimeError("Batch base commit must descend from the immutable orchestration base commit")
+    for dependency_id in dependencies:
+        dependency = state["batches"][dependency_id]
+        if not has_verified_completion(repo, dependency_id, dependency):
+            raise RuntimeError(f"Dependency {dependency_id} has no trusted completion receipt")
+        if not is_ancestor(repo, str(dependency["verified_result_commit"]), batch_base):
+            raise RuntimeError(
+                f"Dependency {dependency_id} result is not contained in the Batch base; trusted merge evidence is required"
+            )
+    return batch_base
+
+
 def refresh_ready(state: dict) -> None:
     repo = Path(str(state.get("repo_root", ""))).resolve()
     for batch_id in TOPO:
@@ -734,6 +752,7 @@ def parser() -> argparse.ArgumentParser:
     start.add_argument("--owner", required=True)
     start.add_argument("--worktree", required=True)
     start.add_argument("--branch", required=True)
+    start.add_argument("--base", help="Base commit; defaults to coordinator HEAD for dependent batches or orchestration base commit")
     start.add_argument("--lease-minutes", type=int, default=120)
     start.add_argument("--allowed-path", action="append", required=True, help="Repository-relative owned path; repeatable")
     start.add_argument("--shared-contract", action="append", default=[], help="Shared contract touched by this Batch")
@@ -855,20 +874,19 @@ def main() -> int:
                     raise RuntimeError(f"{batch_id} is {record['state']}, not ready")
                 branch = f"feat/ai-life-time-machine-{batch_id.lower()}"
                 worktree = repo.parent / f"{repo.name}-{batch_id.lower()}"
-                base = resolve_commit(repo, args.base or state["base_commit"], "worktree plan base commit")
-                if base != resolve_commit(repo, state["base_commit"], "orchestration base commit"):
-                    raise RuntimeError("Worktree plan base must equal the immutable orchestration base commit")
+                base = resolve_batch_base_commit(repo, state, batch_id, args.base)
                 print(f"git -C {repo} worktree add -b {branch} {worktree} {base}")
-                print(f"python3 {ORCHESTRATOR} --repo {repo} start {batch_id} --owner <agent> --worktree {worktree} --branch {branch} --allowed-path <repo-relative-path>")
+                print(
+                    f"python3 {ORCHESTRATOR} --repo {repo} start {batch_id} --owner <agent> "
+                    f"--worktree {worktree} --branch {branch} --base {base} --allowed-path <repo-relative-path>"
+                )
                 return 0
             if args.command == "create-worktree":
                 if record["state"] != "ready":
                     raise RuntimeError(f"{batch_id} is {record['state']}, not ready")
                 branch = args.branch or f"feat/ai-life-time-machine-{batch_id.lower()}"
                 assert_branch_name(repo, branch)
-                base_commit = resolve_commit(repo, args.base or state["base_commit"], "worktree base commit")
-                if base_commit != resolve_commit(repo, state["base_commit"], "orchestration base commit"):
-                    raise RuntimeError("Worktree base must equal the immutable orchestration base commit")
+                base_commit = resolve_batch_base_commit(repo, state, batch_id, args.base)
                 worktree = (args.worktree or (repo.parent / f"{repo.name}-{batch_id.lower()}"))
                 worktree = Path(os.path.abspath(worktree.expanduser()))
                 if worktree.exists() or worktree.is_symlink():
@@ -900,15 +918,7 @@ def main() -> int:
                 allowed_paths = sorted(set(owned_path(repo, path) for path in args.allowed_path))
                 shared_contracts = sorted(set(owned_path(repo, path) for path in args.shared_contract))
                 assert_path_ownership_available(state, batch_id, allowed_paths)
-                base_commit = resolve_commit(repo, state["base_commit"], "orchestration base commit")
-                for dependency_id in BY_ID[batch_id]["depends_on"]:
-                    dependency = state["batches"][dependency_id]
-                    if not has_verified_completion(repo, dependency_id, dependency):
-                        raise RuntimeError(f"Dependency {dependency_id} has no trusted completion receipt")
-                    if not is_ancestor(repo, str(dependency["verified_result_commit"]), base_commit):
-                        raise RuntimeError(
-                            f"Dependency {dependency_id} result is not contained in the Batch base; trusted merge evidence is required"
-                        )
+                base_commit = resolve_batch_base_commit(repo, state, batch_id, args.base)
                 worktree = Path(os.path.abspath(Path(args.worktree).expanduser()))
                 validate_worktree(repo, worktree, args.branch, base_commit, require_clean=True)
                 acceptance_commands = list(dict.fromkeys(args.acceptance_command))
@@ -1074,7 +1084,6 @@ def main() -> int:
                     raise RuntimeError("Factory attestation is not bound to the verified report, receipt, commit, and tree")
                 record["state"] = "factory_attested"
                 record["notes"] = f"factory_attestation={certificate};production=NOT_CERTIFIED"
-                record["lease_owner"] = None
                 record["lease_expires_at"] = None
                 record["last_heartbeat_at"] = None
             elif args.command == "block":

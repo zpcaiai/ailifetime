@@ -57,8 +57,10 @@ export function validateMiniProgram(root = DEFAULT_ROOT, options = {}) {
     }
   }
   const packages = Object.fromEntries(["main", ...roots].map(name => [name, 0]));
+  let fileCount = 0;
   for (const file of readdirSync(programRoot, {recursive: true, withFileTypes: true})) {
     if (!file.isFile()) continue;
+    fileCount += 1;
     const path = join(file.parentPath, file.name);
     const name = [...roots].find(root => path.startsWith(join(programRoot, root) + "/")) ?? "main";
     packages[name] += statSync(path).size;
@@ -151,7 +153,7 @@ export function validateMiniProgram(root = DEFAULT_ROOT, options = {}) {
   if (release && (!/^wx[0-9a-f]{16}$/.test(configuredAppId) || configuredAppId === "wx0000000000000000")) {
     fail("PRODUCTION_APP_ID_REQUIRED", "set LTM_WECHAT_APP_ID to the enrolled production mini-program app id");
   }
-  return Object.freeze({ pages: pages.length, files: pageFiles.length + 15, packages: Object.freeze(packages), release, appIdMode: release ? "production" : "development" });
+  return Object.freeze({ pages: pages.length, files: pageFiles.length + 15, fileCount, packages: Object.freeze(packages), release, appIdMode: release ? "production" : "development" });
 }
 
 function json(root, relative) {
@@ -181,7 +183,10 @@ function fail(code, message) { throw new MiniProgramValidationError(code, messag
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   try {
     const result = validateMiniProgram();
-    process.stdout.write(`WeChat mini-program validation passed (${result.pages} pages, ${result.files} files, ${result.appIdMode})\n`);
+    const output = process.argv[2] === "--json"
+      ? JSON.stringify(result)
+      : `WeChat mini-program validation passed (${result.pages} pages, ${result.files} files, ${result.appIdMode})`;
+    process.stdout.write(output + "\n");
   } catch (error) {
     process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);
     process.exitCode = 1;
