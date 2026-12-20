@@ -2325,20 +2325,31 @@ async function handleMediaLifecycleApiRequest(
       throw new DomainError("AUTH_FORBIDDEN", "Verifiable media deletion requires step-up data-subject or privacy authority");
     }
 
-    // Check if an active legal hold is recorded in durable runtime so legal-hold blocks report 409 without false alert spam
-    const holdsPage = await options.runtime.scanRecordPage<JsonObject>(sys, {
-      collection: MEDIA_LEGAL_HOLDS_COLLECTION,
-      limit: 200,
-    });
+    // Check across all paginated pages if an active legal hold is recorded in durable runtime
     const nowMs = options.runtime.currentTime().getTime();
-    const activeRuntimeHold = holdsPage.records.find(
-      (record) =>
-        record.data.assetId === assetId &&
-        record.data.releasedAt === undefined &&
-        (typeof record.data.expiresAt !== "string" || Date.parse(record.data.expiresAt) > nowMs),
-    );
-    if (activeRuntimeHold !== undefined) {
-      throw new DomainError("VERSION_CONFLICT", `Media asset ${assetId} is protected by active legal hold ${activeRuntimeHold.id}`);
+    let holdCursor: string | undefined;
+    for (;;) {
+      const holdsPage = await options.runtime.scanRecordPage<JsonObject>(sys, {
+        collection: MEDIA_LEGAL_HOLDS_COLLECTION,
+        limit: 200,
+        ...(holdCursor === undefined ? {} : { cursor: holdCursor }),
+      });
+      const activeRuntimeHold = holdsPage.records.find(
+        (record) =>
+          record.data.assetId === assetId &&
+          record.data.releasedAt === undefined &&
+          (typeof record.data.expiresAt !== "string" || Date.parse(record.data.expiresAt) > nowMs),
+      );
+      if (activeRuntimeHold !== undefined) {
+        throw new DomainError(
+          "VERSION_CONFLICT",
+          `Media asset ${assetId} is protected by active legal hold ${activeRuntimeHold.id}`,
+        );
+      }
+      if (holdsPage.nextCursor === undefined) {
+        break;
+      }
+      holdCursor = holdsPage.nextCursor;
     }
 
     let deletion: MediaDeletionProjection;
@@ -2349,6 +2360,9 @@ async function handleMediaLifecycleApiRequest(
         idempotencyKey,
       });
     } catch (error) {
+      if (error instanceof DomainError && error.code === "VERSION_CONFLICT") {
+        throw error;
+      }
       const errorCode = error instanceof DomainError ? error.code : "DEPENDENCY_UNAVAILABLE";
       await enqueueMediaLifecycleAlert(options.runtime, context.tenantId, requestId, {
         kind: "deletion_target_gap",

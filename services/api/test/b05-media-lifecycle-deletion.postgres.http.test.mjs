@@ -994,6 +994,45 @@ test(
     assert.equal(releasedHoldRes.status, 200);
     assert.ok((await releasedHoldRes.json()).data.legalHold.releasedAt);
 
+    // D5 check: Broker-direct legal hold (not recorded in API runtime table) also maps 409 LEGAL_HOLD_ACTIVE -> 409 VERSION_CONFLICT with 0 false alerts!
+    const directBrokerHold = await broker.placeMediaLegalHold(
+      { actorId: "privacy-officer-a", tenantId: tenantA, roles: ["privacy_officer"], purpose: "privacy_compliance" },
+      assetId,
+      {
+        reason: "direct broker hold test",
+        authority: "court-subpoena-2026-99",
+        expiresAt: holdExpiresAt,
+        idempotencyKey: "b05-direct-broker-hold-place-1",
+      },
+    );
+    const blockedByDirectBrokerHold = await fetch(`${apiBase}/v1/media/assets/${assetId}/deletion-receipts`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${TOKENS.ownerA}`,
+        "content-type": "application/json",
+        "x-purpose": "data_deletion",
+        "idempotency-key": "b05-del-during-direct-broker-hold",
+      },
+      body: JSON.stringify({ reason: "user requested deletion during direct broker hold" }),
+    });
+    assert.equal(blockedByDirectBrokerHold.status, 409);
+    const alertsAfterHoldBlock = await (
+      await fetch(`${apiBase}/v1/media/lifecycle/alerts`, {
+        headers: { authorization: `Bearer ${TOKENS.privacyOfficerA}`, "x-purpose": "privacy_compliance" },
+      })
+    ).json();
+    assert.equal(alertsAfterHoldBlock.data.alerts.length, 0);
+    await broker.releaseMediaLegalHold(
+      { actorId: "privacy-officer-a", tenantId: tenantA, roles: ["privacy_officer"], purpose: "privacy_compliance" },
+      assetId,
+      directBrokerHold.holdId,
+      {
+        reason: "direct broker hold lifted",
+        authority: "court-subpoena-release-2026-100",
+        idempotencyKey: "b05-direct-broker-hold-release-1",
+      },
+    );
+
     // 5. B05-R04 & B05-R05 Negative Cases:
     // (a) 对象存储删除部分失败 -> fails closed and enters manual alert queue
     encryptedObjectStore.simulatePartialDeleteFailure = true;

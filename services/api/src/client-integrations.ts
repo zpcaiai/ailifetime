@@ -800,6 +800,23 @@ export class BrokerClient {
       });
     } catch { unavailable("client integration broker is unreachable"); }
     if (!response.ok) {
+      if (response.status === 409 && !mapStatusErrors) {
+        let isAdministrativeLegalHold = false;
+        try {
+          const text = await response.text();
+          if (text.length <= 4_096) {
+            const parsed = JSON.parse(text) as { error?: { code?: unknown; retryable?: unknown } };
+            isAdministrativeLegalHold =
+              parsed?.error?.code === "LEGAL_HOLD_ACTIVE" && parsed?.error?.retryable === false;
+          }
+        } catch {
+          await cancelResponseBody(response);
+        }
+        if (isAdministrativeLegalHold) {
+          throw new DomainError("VERSION_CONFLICT", "LEGAL_HOLD_ACTIVE: media deletion is blocked by an active legal hold");
+        }
+        unavailable("client integration broker rejected the request");
+      }
       await cancelResponseBody(response);
       if (mapStatusErrors) {
         if (response.status === 401) throw new DomainError("AUTH_UNAUTHENTICATED", "media broker authentication or token validation failed");
