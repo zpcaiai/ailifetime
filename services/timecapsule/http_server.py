@@ -10,6 +10,7 @@ import base64
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
+import sqlite3
 import time
 from typing import Any
 from urllib.parse import parse_qs, urlparse
@@ -45,6 +46,13 @@ class TimeCapsuleApplication:
 
     def __init__(self, db_path: str | Path = ":memory:", spec_root: Path = SPEC_ROOT) -> None:
         self.db = TimeCapsuleDatabase(db_path)
+        try:
+            self._initialize_services(spec_root)
+        except BaseException:
+            self.db.close()
+            raise
+
+    def _initialize_services(self, spec_root: Path) -> None:
         self.validator = SpecContractValidator(spec_root)
         self.identity = IdentityConsentService(self.db, self.validator)
         self.catalog = CatalogService(self.db, self.validator, spec_root)
@@ -188,11 +196,14 @@ class TimeCapsuleApplication:
                 return status_code, res
 
             if method == "POST" and path == "/v1/uploads/intents":
+                size_bytes = payload.get("size_bytes")
+                if not isinstance(size_bytes, int) or isinstance(size_bytes, bool):
+                    raise TimeCapsuleError("INVALID_UPLOAD_SIZE", "size_bytes must be an integer", 400)
                 res = self.vault.create_upload_intent(
                     actor_user_id=session.user_id,
                     declared_media_type=str(payload.get("media_type", "")),
-                    declared_size_bytes=int(payload.get("size_bytes", 0)),
-                    declared_sha256=str(payload.get("sha256", "")),
+                    declared_size_bytes=size_bytes,
+                    declared_sha256=payload.get("sha256"),
                     client_supplied_storage_key=payload.get("storage_key"),
                 )
                 status_code = 201
@@ -200,7 +211,13 @@ class TimeCapsuleApplication:
 
             if method == "PUT" and path.startswith("/v1/uploads/"):
                 asset_id = path.split("/v1/uploads/", 1)[1]
-                raw_bytes = base64.b64decode(str(payload.get("content_base64", "")))
+                encoded = payload.get("content_base64")
+                if not isinstance(encoded, str) or not encoded:
+                    raise TimeCapsuleError("INVALID_UPLOAD_CONTENT", "content_base64 must contain Base64 data", 400)
+                try:
+                    raw_bytes = base64.b64decode(encoded, validate=True)
+                except ValueError as exc:
+                    raise TimeCapsuleError("INVALID_UPLOAD_CONTENT", "content_base64 must contain Base64 data", 400) from exc
                 res = self.vault.upload_and_sanitize(
                     actor_user_id=session.user_id,
                     asset_id=asset_id,
@@ -214,19 +231,43 @@ class TimeCapsuleApplication:
                 if not idem_key:
                     raise TimeCapsuleError("MISSING_IDEMPOTENCY_KEY", "Header 'Idempotency-Key' is required", 400)
                 render_req = payload.get("render_request", payload)
-                mod = self.moderation.screen_fields(
-                    actor_user_id=session.user_id,
-                    target_type="render_request",
-                    target_id=idem_key,
-                    fields=render_req.get("fields", {}),
-                )
-                moderation_meta = mod["decision"]
-                job_dict, deduplicated = self.jobs.create_job(
-                    actor_user_id=session.user_id,
-                    idempotency_key=idem_key,
-                    consent_id=str(payload["consent_id"]),
-                    render_request=render_req,
-                )
+                if not isinstance(render_req, dict):
+                    raise TimeCapsuleError("INVALID_RENDER_REQUEST", "render_request must be an object", 400)
+                fields = render_req.get("fields", {})
+                if not isinstance(fields, dict):
+                    raise TimeCapsuleError("INVALID_RENDER_FIELDS", "render_request.fields must be an object", 400)
+                consent_id = payload.get("consent_id")
+                if not isinstance(consent_id, str) or not consent_id.strip():
+                    raise TimeCapsuleError("INVALID_CONSENT_REFERENCE", "consent_id must be a nonempty string", 400)
+
+                def screen_new_job() -> None:
+                    nonlocal moderation_meta
+                    mod = self.moderation.screen_fields(
+                        actor_user_id=session.user_id,
+                        target_type="render_request",
+                        target_id=idem_key.strip(),
+                        fields=fields,
+                    )
+                    moderation_meta = mod["decision"]
+
+                refusal = None
+                with self.db.transaction():
+                    try:
+                        job_dict, deduplicated = self.jobs.create_job(
+                            actor_user_id=session.user_id,
+                            idempotency_key=idem_key,
+                            consent_id=consent_id,
+                            render_request=render_req,
+                            before_enqueue=screen_new_job,
+                        )
+                    except TimeCapsuleError as exc:
+                        if exc.code != "CONTENT_MODERATION_BLOCKED":
+                            raise
+                        # This path has only the refusal record to commit.
+                        moderation_meta = "BLOCK"
+                        refusal = exc
+                if refusal is not None:
+                    raise refusal
                 job_id_meta = job_dict["id"]
                 template_id_meta = job_dict["template_id"]
                 template_rev_meta = job_dict["template_version"]
@@ -242,6 +283,7 @@ class TimeCapsuleApplication:
 
             if method == "POST" and path.startswith("/v1/jobs/") and path.endswith("/process"):
                 job_id = path[len("/v1/jobs/") : -len("/process")]
+                self.jobs.get_job(actor_user_id=session.user_id, job_id=job_id)
                 job_id_meta = job_id
                 res = self.jobs.process_job_step(job_id)
                 status_code = 200
@@ -279,10 +321,10 @@ class TimeCapsuleApplication:
             if method == "POST" and path == "/v1/timeline/milestones":
                 res = self.timeline.add_timeline_milestone(
                     actor_user_id=session.user_id,
-                    work_id=str(payload["work_id"]),
-                    age_milestone=int(payload["age_milestone"]),
-                    event_date=str(payload["event_date"]),
-                    narrative=str(payload["narrative"]),
+                    work_id=payload.get("work_id"),
+                    age_milestone=payload.get("age_milestone"),
+                    event_date=payload.get("event_date"),
+                    narrative=payload.get("narrative"),
                 )
                 status_code = 201
                 return status_code, res
@@ -308,12 +350,15 @@ class TimeCapsuleApplication:
                 return status_code, res
 
             if method == "POST" and path == "/v1/albums":
-                res = self.albums.create_and_compose_album_video(
-                    actor_user_id=session.user_id,
-                    entitlement_id=str(payload["entitlement_id"]),
-                    work_ids=list(payload["work_ids"]),
-                    subtitles=list(payload["subtitles"]),
-                )
+                try:
+                    res = self.albums.create_and_compose_album_video(
+                        actor_user_id=session.user_id,
+                        entitlement_id=str(payload["entitlement_id"]),
+                        work_ids=payload["work_ids"],
+                        subtitles=payload["subtitles"],
+                    )
+                except sqlite3.Error as exc:
+                    raise TimeCapsuleError("ALBUM_STORAGE_FAILED", "Could not save the album manifest", 500) from exc
                 status_code = 202
                 return status_code, res
 
@@ -378,9 +423,24 @@ def create_http_server(
 
     class Handler(BaseHTTPRequestHandler):
         def _dispatch(self, method: str) -> None:
-            content_len = int(self.headers.get("Content-Length", "0"))
-            raw_body = self.rfile.read(content_len) if content_len > 0 else b""
-            parsed_body = json.loads(raw_body.decode("utf-8")) if raw_body else None
+            try:
+                content_len = int(self.headers.get("Content-Length", "0"))
+                if content_len < 0:
+                    raise ValueError("Negative content length")
+                parsed_body = None
+                if content_len > 0:
+                    raw_body = self.rfile.read(content_len)
+                    if len(raw_body) != content_len:
+                        raise ValueError("Incomplete request body")
+                    parsed_body = json.loads(raw_body.decode("utf-8"))
+                    if not isinstance(parsed_body, dict):
+                        raise ValueError("Expected a JSON object")
+            except ValueError:
+                request_id = self.headers.get("X-Request-Id") or f"req_{uuid.uuid4().hex[:12]}"
+                error = TimeCapsuleError("INVALID_REQUEST_BODY", "Request body must be a valid UTF-8 JSON object.")
+                self._write_json(error.status_code, error.to_dict(request_id=request_id))
+                return
+
             hdrs = {k: v for k, v in self.headers.items()}
             status, payload = app.handle_request(
                 method=method,
@@ -388,6 +448,9 @@ def create_http_server(
                 headers=hdrs,
                 body=parsed_body,
             )
+            self._write_json(status, payload)
+
+        def _write_json(self, status: int, payload: dict[str, Any]) -> None:
             encoded = json.dumps(payload, ensure_ascii=False).encode("utf-8")
             self.send_response(status)
             self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -395,13 +458,13 @@ def create_http_server(
             self.end_headers()
             self.wfile.write(encoded)
 
-        def do_GET(self) -> None:  # noqa: N802
+        def do_GET(self) -> None:
             self._dispatch("GET")
 
-        def do_POST(self) -> None:  # noqa: N802
+        def do_POST(self) -> None:
             self._dispatch("POST")
 
-        def do_PUT(self) -> None:  # noqa: N802
+        def do_PUT(self) -> None:
             self._dispatch("PUT")
 
         def log_message(self, fmt: str, *args: Any) -> None:

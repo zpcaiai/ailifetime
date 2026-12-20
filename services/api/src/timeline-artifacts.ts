@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
-import { constants, closeSync, fsyncSync, lstatSync, linkSync, mkdirSync, openSync, readSync, realpathSync, unlinkSync, writeFileSync } from "node:fs";
+import { constants, lstatSync, mkdirSync, realpathSync } from "node:fs";
+import { link, open, unlink, type FileHandle } from "node:fs/promises";
 import { isAbsolute, join } from "node:path";
 import { DomainError, parseTimelineImageAsset, type ActorContext, type TimelineImageAsset } from "@ltm/core";
 
@@ -25,27 +26,44 @@ export class FileTimelineArtifactStore implements TimelineArtifactReader {
     const image = Buffer.from(bytes), { width, height } = imageDimensions(image, mimeType);
     const asset = parseTimelineImageAsset({ id, sha256: createHash("sha256").update(image).digest("hex"), mimeType, width, height, byteLength: image.byteLength });
     const target = this.path(asset), temporary = join(this.directory, `.incoming-${randomUUID()}`);
-    const fd = openSync(temporary, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | constants.O_NOFOLLOW, 0o600);
-    try { writeFileSync(fd, image); fsyncSync(fd); } finally { closeSync(fd); }
-    try { linkSync(temporary, target); }
-    catch (error) { if (!(error instanceof Error && "code" in error && error.code === "EEXIST")) throw error; }
-    finally { unlinkSync(temporary); }
+    const file = await open(temporary, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | constants.O_NOFOLLOW, 0o600);
+    try {
+      try {
+        await file.writeFile(image);
+        await file.sync();
+      } finally {
+        await file.close();
+      }
+      try {
+        await link(temporary, target);
+      } catch (error) {
+        if (!(error instanceof Error && "code" in error && error.code === "EEXIST")) throw error;
+      }
+    } finally {
+      await unlink(temporary);
+    }
     await this.read(asset);
     return asset;
   }
   private path(asset: TimelineImageAsset): string { return join(this.directory, `${asset.sha256}.${asset.mimeType === "image/png" ? "png" : "jpg"}`); }
   async read(value: TimelineImageAsset): Promise<Uint8Array> {
     const asset = parseTimelineImageAsset(value);
-    let fd: number;
-    try { fd = openSync(this.path(asset), constants.O_RDONLY | constants.O_NOFOLLOW); }
+    let file: FileHandle;
+    try { file = await open(this.path(asset), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK); }
     catch { return invalid("timeline image is unavailable"); }
     let bytes: Buffer;
     try {
-      const buffer = Buffer.alloc(asset.byteLength + 1); let total = 0, amount = 0;
-      do { amount = readSync(fd, buffer, total, buffer.byteLength-total, null); total += amount; } while (amount > 0 && total < buffer.byteLength);
+      if (!(await file.stat()).isFile()) return invalid("timeline image is unavailable");
+      const buffer = Buffer.alloc(asset.byteLength + 1);
+      let total = 0;
+      while (total < buffer.byteLength) {
+        const { bytesRead } = await file.read(buffer, total, buffer.byteLength - total, null);
+        if (bytesRead === 0) break;
+        total += bytesRead;
+      }
       if (total !== asset.byteLength) return invalid("timeline image byte length changed");
-      bytes = buffer.subarray(0,total);
-    } finally { closeSync(fd); }
+      bytes = buffer.subarray(0, total);
+    } finally { await file.close(); }
     if (createHash("sha256").update(bytes).digest("hex") !== asset.sha256) return invalid("timeline image digest changed");
     const dimensions = imageDimensions(bytes, asset.mimeType);
     if (dimensions.width !== asset.width || dimensions.height !== asset.height) return invalid("timeline image dimensions changed");

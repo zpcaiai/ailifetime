@@ -32,6 +32,24 @@ test("default container evidence coverage requires every one of the five product
   assert.match(report.coverage.container.reason, /5 images required, 0 supplied/);
 });
 
+test("requires image digests without flagging the built-in scratch stage", () => {
+  const root = safeFixture();
+  const path = "services/api/Dockerfile";
+  write(root, path, [
+    "FROM node:26 AS build",
+    "FROM --platform=linux/amd64 node@sha256:" + "a".repeat(64) + " AS prepare",
+    "FROM --platform=linux/amd64 scratch AS runtime",
+    "USER root",
+    "",
+  ].join("\n"));
+
+  const report = scanRepository({ root });
+  const container = report.findings.filter((item) => item.file === path);
+  assert.deepEqual(container.filter((item) => item.ruleId === "LTM-CONTAINER-003").map((item) => item.line), [1]);
+  assert.ok(container.some((item) => item.ruleId === "LTM-CONTAINER-002"));
+  assert.equal(report.coverage.container.status, "not_run");
+});
+
 test("blocks exploitable source, insecure IaC, client token storage, and high dependency findings", () => {
   const root = safeFixture();
   write(root, "packages/example/vulnerable.ts", "const result = eval(userInput);\n");

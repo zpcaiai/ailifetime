@@ -18,6 +18,26 @@ import {
 
 const SKILL = "building-consumer-time-machine";
 
+const PROHIBITED_PREDICTIVE_COPY_PATTERN =
+  /(?:scientifically\s+predict|guaranteed?\s+future\s+face|predicts?\s+(?:lifespan|longevity|health|disease|wealth)|科学预测(?:寿命|健康|真实容貌)|预测真实寿命|保证真实未来容貌)/iu;
+
+const PROHIBITED_PRE_CONSENT_PROFILE_KEY_PATTERN =
+  /(?:photo|rawmedia|imagebytes|face|biometric|embedding|birthday|dob|health|medical|income|wealth|longevity|creditscore)/iu;
+
+function assertSafePreConsentAttribution(attribution: Record<string, unknown>): void {
+  for (const [key, val] of Object.entries(attribution)) {
+    if (PROHIBITED_PRE_CONSENT_PROFILE_KEY_PATTERN.test(key)) {
+      throw new DomainError(
+        "VALIDATION_FAILED",
+        `pre-consent attribution cannot store sensitive or biometric profile field '${key}'`,
+      );
+    }
+    if (typeof val === "string" && /^data:image\//iu.test(val.trim())) {
+      throw new DomainError("VALIDATION_FAILED", "funnel and attribution records must never contain raw photos");
+    }
+  }
+}
+
 function createGuestJourney(input: JsonObject): JsonObject {
   const sessionId = requiredString(input, "sessionId");
   const campaign = requiredString(input, "campaign");
@@ -25,13 +45,43 @@ function createGuestJourney(input: JsonObject): JsonObject {
   const retentionHours = requireInteger(requiredNumber(input, "retentionHours", 1), "retentionHours", 1, 24);
   const accessibilityMode = assertKnownState(
     requiredString(input, "accessibilityMode"),
-    ["standard", "reduced_motion", "screen_reader"] as const,
+    ["standard", "large_text", "screen_reader", "reduced_motion", "low_bandwidth"] as const,
     "accessibilityMode",
   );
+  const experience =
+    input.experience === undefined
+      ? undefined
+      : assertKnownState(
+          requiredString(input, "experience"),
+          ["future_at_80", "family_ages_together", "letter_to_future_self"] as const,
+          "experience",
+        );
+  if (input.weakenPrivacyDisclosure === true || input.bypassSafetyGate === true) {
+    throw new DomainError("VALIDATION_FAILED", "experiments cannot weaken mandatory privacy disclosures or safety gates");
+  }
+  if (typeof input.landingCopy === "string" && PROHIBITED_PREDICTIVE_COPY_PATTERN.test(input.landingCopy)) {
+    throw new DomainError(
+      "VALIDATION_FAILED",
+      "landing copy must not claim scientific prediction of lifespan, health, or real future appearance",
+    );
+  }
+  if (input.attribution !== undefined) {
+    const attribution = requireNonEmptyObject(input, "attribution");
+    assertSafePreConsentAttribution(attribution);
+  }
   if (!disclosureAccepted) {
     throw new DomainError("CONSENT_REQUIRED", "AI, authorization, deletion, price, and refund disclosures must be acknowledged");
   }
-  return { sessionId, campaign, disclosureAccepted, retentionHours, accessibilityMode, state: "guest" };
+  return {
+    sessionId,
+    campaign,
+    disclosureAccepted,
+    retentionHours,
+    accessibilityMode,
+    ...(experience === undefined ? {} : { experience }),
+    ...(input.attribution === undefined ? {} : { attribution: input.attribution }),
+    state: "guest",
+  };
 }
 
 function acceptPhoto(input: JsonObject): JsonObject {

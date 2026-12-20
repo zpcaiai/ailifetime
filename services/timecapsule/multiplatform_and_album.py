@@ -9,6 +9,7 @@ TimeCapsule Domain Package — P07, P12, P13 & P14:
 from __future__ import annotations
 
 from datetime import datetime
+from html import escape
 import json
 import re
 from typing import Any
@@ -363,9 +364,8 @@ class PlatformSurfaceAdapter:
 
 class MemorialAlbumVideoService:
     """
-    P14: Memorial Bundle / Multi-Frame Album & Subtitle Video Asynchronous Composition Pipeline.
-    Verifies multi-frame identity consistency, binds WebVTT subtitles, enforces bundle payment
-    entitlement, and embeds mandatory AI synthesis watermarks across all frames.
+    P14: Prepares a memorial multi-frame album manifest with WebVTT subtitles and
+    AI watermark text. The manifest tracks rendering and identity assessment separately.
     """
 
     def __init__(
@@ -390,78 +390,88 @@ class MemorialAlbumVideoService:
         now: datetime | None = None,
     ) -> dict[str, Any]:
         """
-        P14: Composes a memorial multi-frame album & captioned video asynchronously.
+        P14: Persists the album manifest for later rendering.
         Requires a valid `memorial_bundle_all` entitlement and 2..12 user-owned works.
         """
+        if not isinstance(work_ids, list):
+            raise TimeCapsuleError("INVALID_ALBUM_WORK_IDS", "Album work IDs must be an array of strings", 400)
         if len(work_ids) < 2 or len(work_ids) > 12:
             raise TimeCapsuleError(
                 "INVALID_ALBUM_FRAME_COUNT",
                 f"Memorial album video requires 2..12 works, got {len(work_ids)}",
                 400,
             )
+        if any(not isinstance(work_id, str) or not work_id.strip() for work_id in work_ids):
+            raise TimeCapsuleError("INVALID_ALBUM_WORK_IDS", "Album work IDs must be nonempty strings", 400)
+        if not isinstance(subtitles, list):
+            raise TimeCapsuleError("INVALID_ALBUM_SUBTITLES", "Album subtitles must be an array of strings", 400)
         if len(subtitles) != len(work_ids):
             raise TimeCapsuleError(
                 "SUBTITLE_COUNT_MISMATCH",
                 "Each frame work_id must have a corresponding subtitle line",
                 400,
             )
-
-        # Verify and consume bundle entitlement
-        self.payments.require_active_entitlement(
-            actor_user_id=actor_user_id,
-            entitlement_id=entitlement_id,
-            required_feature_prefix="memorial_bundle",
-        )
-        self.payments.consume_entitlement_and_fulfill_order(
-            actor_user_id=actor_user_id,
-            entitlement_id=entitlement_id,
-        )
-
-        frames_manifest: list[dict[str, Any]] = []
-        for idx, (wid, sub) in enumerate(zip(work_ids, subtitles)):
-            work = self.timeline.get_work(actor_user_id=actor_user_id, work_id=wid)
-            start_sec = idx * 3
-            end_sec = (idx + 1) * 3
-            frames_manifest.append(
-                {
-                    "frame_index": idx,
-                    "work_id": wid,
-                    "template_id": work["template_id"],
-                    "template_revision": work["template_revision"],
-                    "media_digest": work["manifest"]["media_digest"],
-                    "subtitle": sub.strip(),
-                    "start_time_sec": start_sec,
-                    "end_time_sec": end_sec,
-                    "identity_consistency_score": 0.94,
-                    "ai_watermark": "AI生成合成视频 · 艺术示意",
-                }
-            )
-
-        webvtt_lines = ["WEBVTT", ""]
-        for fr in frames_manifest:
-            s0 = fr["start_time_sec"]
-            s1 = fr["end_time_sec"]
-            webvtt_lines.append(f"00:00:{s0:02d}.000 --> 00:00:{s1:02d}.000")
-            webvtt_lines.append(fr["subtitle"])
-            webvtt_lines.append("")
-        webvtt = "\n".join(webvtt_lines)
-
-        now_str = utc_now_iso(now)
-        album_id = str(uuid.uuid4())
-        manifest_payload = {
-            "album_id": album_id,
-            "user_id": actor_user_id,
-            "entitlement_id": entitlement_id,
-            "frame_count": len(frames_manifest),
-            "duration_sec": len(frames_manifest) * 3,
-            "min_identity_consistency_score": min(f["identity_consistency_score"] for f in frames_manifest),
-            "frames": frames_manifest,
-            "webvtt": webvtt,
-            "ai_synthesis_label": "GB-45438-2025-draft-video-aigc-labeled",
-        }
-        manifest_sha256 = sha256_hex(json.dumps(manifest_payload, ensure_ascii=False, sort_keys=True))
+        if any(not isinstance(subtitle, str) for subtitle in subtitles):
+            raise TimeCapsuleError("INVALID_ALBUM_SUBTITLES", "Album subtitles must be strings", 400)
 
         with self.db.transaction() as conn:
+            self.payments.require_active_entitlement(
+                actor_user_id=actor_user_id,
+                entitlement_id=entitlement_id,
+                required_feature_prefix="memorial_bundle",
+            )
+
+            watermark = "AI生成合成视频 · 艺术示意"
+            frames_manifest: list[dict[str, Any]] = []
+            for idx, (wid, sub) in enumerate(zip(work_ids, subtitles)):
+                work = self.timeline.get_work(actor_user_id=actor_user_id, work_id=wid)
+                start_sec = idx * 3
+                end_sec = (idx + 1) * 3
+                frames_manifest.append(
+                    {
+                        "frame_index": idx,
+                        "work_id": wid,
+                        "template_id": work["template_id"],
+                        "template_revision": work["template_revision"],
+                        "media_digest": work["manifest"]["media_digest"],
+                        "subtitle": sub.strip(),
+                        "start_time_sec": start_sec,
+                        "end_time_sec": end_sec,
+                        "identity_consistency_score": None,
+                        "ai_watermark": watermark,
+                    }
+                )
+
+            webvtt_lines = ["WEBVTT", ""]
+            for fr in frames_manifest:
+                s0 = fr["start_time_sec"]
+                s1 = fr["end_time_sec"]
+                webvtt_lines.append(f"00:00:{s0:02d}.000 --> 00:00:{s1:02d}.000")
+                webvtt_lines.extend(escape(line, quote=False) for line in fr["subtitle"].splitlines() if line.strip())
+                webvtt_lines.append("")
+            webvtt = "\n".join(webvtt_lines)
+
+            now_str = utc_now_iso(now)
+            album_id = str(uuid.uuid4())
+            manifest_payload = {
+                "album_id": album_id,
+                "user_id": actor_user_id,
+                "entitlement_id": entitlement_id,
+                "frame_count": len(frames_manifest),
+                "duration_sec": len(frames_manifest) * 3,
+                "min_identity_consistency_score": None,
+                "identity_consistency_status": "NOT_RUN",
+                "video_render_status": "NOT_RUN",
+                "frames": frames_manifest,
+                "webvtt": webvtt,
+                "ai_synthesis_label": watermark,
+            }
+            manifest_sha256 = sha256_hex(json.dumps(manifest_payload, ensure_ascii=False, sort_keys=True))
+
+            self.payments.consume_entitlement_and_fulfill_order(
+                actor_user_id=actor_user_id,
+                entitlement_id=entitlement_id,
+            )
             conn.execute(
                 """
                 INSERT INTO memorial_album_job (
