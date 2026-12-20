@@ -25,11 +25,8 @@ const TOKENS = {
 
 test(
   "B27 PostgreSQL 17 FORCE RLS + HTTP E2E: subscription lifecycle, concurrent upgrade/downgrade conflict, permanent works preserved on 1-click cancel, payment-gated hash-chained credit ledger, peppered gift terms/duplicate/policy/rate-limit guards, and payment-redacted family credit caps",
-  {
-    skip: connectionString === undefined ? "set LTM_TEST_POSTGRES_URL to a migrated PostgreSQL 17 database" : false,
-  },
   async (t) => {
-    assert.ok(connectionString);
+    assert.ok(connectionString, "LTM_TEST_POSTGRES_URL is required for PostgreSQL 17 B27 verification");
     const dir = mkdtempSync(join(tmpdir(), "ltm-b27-pg-http-"));
     const pool = new Pool({ connectionString, max: 4, application_name: "ltm-b27-pg-http-test" });
     const domainRuntime = ProductionDomainRuntime.fromPool(pool, { ownsPool: false });
@@ -743,7 +740,23 @@ test(
     assert.equal(prohibitedRedeem.status, 403);
     assert.match(prohibitedRedeem.json.error.message, /GIFT_POLICY_PROHIBITED/);
 
-    // Valid gift redemption by memberA
+    // D2 check: Client-supplied consentActive / safetyPolicyAllowed assertions are strictly rejected (422)
+    const untrustedClientPolicyRes = await apiJson("/v1/commerce/gifts/redeem", {
+      method: "POST",
+      token: TOKENS.memberA,
+      idem: "b27-gift-untrusted-policy-bool",
+      body: {
+        code: "NEWYEAR-2026-GIFT-8800",
+        region: "CN",
+        acceptedTermsVersion: "holiday-2026-v1",
+        consentActive: true,
+        safetyPolicyAllowed: true,
+      },
+    });
+    assert.equal(untrustedClientPolicyRes.status, 422);
+    assert.match(untrustedClientPolicyRes.json.error.message, /CLIENT_POLICY_ASSERTION_FORBIDDEN/);
+
+    // Valid gift redemption by memberA (server resolves policy; zero client policy booleans)
     const okRedeem = await apiJson("/v1/commerce/gifts/redeem", {
       method: "POST",
       token: TOKENS.memberA,
@@ -752,9 +765,6 @@ test(
         code: "NEWYEAR-2026-GIFT-8800",
         region: "CN",
         acceptedTermsVersion: "holiday-2026-v1",
-        requesterFingerprint: "fp-member-a",
-        consentActive: true,
-        safetyPolicyAllowed: true,
       },
     });
     assert.equal(okRedeem.status, 200);
@@ -769,12 +779,12 @@ test(
         code: "NEWYEAR-2026-GIFT-8800",
         region: "CN",
         acceptedTermsVersion: "holiday-2026-v1",
-        requesterFingerprint: "fp-member-a",
       },
     });
     assert.equal(dupRedeemSame.status, 409);
     assert.match(dupRedeemSame.json.error.message, /GIFT_ALREADY_REDEEMED/);
 
+    // Attempt #1 for otherBuyerA (`buyer-a-3`)
     const dupRedeemOther = await apiJson("/v1/commerce/gifts/redeem", {
       method: "POST",
       token: TOKENS.otherBuyerA,
@@ -783,14 +793,15 @@ test(
         code: "NEWYEAR-2026-GIFT-8800",
         region: "CN",
         acceptedTermsVersion: "holiday-2026-v1",
-        requesterFingerprint: "fp-other-buyer",
+        requesterFingerprint: "fp-rotating-spoof-0",
       },
     });
     assert.equal(dupRedeemOther.status, 409);
     assert.match(dupRedeemOther.json.error.message, /GIFT_ALREADY_REDEEMED/);
 
-    // Brute-force enumeration rate limit -> HTTP 429 after 5 failed attempts in 60s
-    for (let i = 1; i <= 5; i += 1) {
+    // Brute-force enumeration rate limit (D2 anti-bypass):
+    // Even if the client rotates `requesterFingerprint` on EVERY single request, server-actor rate limiting caps otherBuyerA at 5 attempts/60s (1 above + 4 below = 5 -> 6th returns 429)!
+    for (let i = 1; i <= 4; i += 1) {
       const guessRes = await apiJson("/v1/commerce/gifts/redeem", {
         method: "POST",
         token: TOKENS.otherBuyerA,
@@ -799,7 +810,7 @@ test(
           code: `ENUMERATE-GUESS-000${i}`,
           region: "CN",
           acceptedTermsVersion: "holiday-2026-v1",
-          requesterFingerprint: "fp-enumerator-bot",
+          requesterFingerprint: `fp-rotating-spoof-${i}`,
         },
       });
       assert.equal(guessRes.status, 403);
@@ -812,7 +823,7 @@ test(
         code: "ENUMERATE-GUESS-0006",
         region: "CN",
         acceptedTermsVersion: "holiday-2026-v1",
-        requesterFingerprint: "fp-enumerator-bot",
+        requesterFingerprint: "fp-rotating-spoof-fresh-999",
       },
     });
     assert.equal(throttledRes.status, 429);

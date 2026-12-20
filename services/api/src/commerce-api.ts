@@ -973,8 +973,13 @@ function assertAccountSelfOrAdmin(context: ActorContext, targetAccountId: string
 }
 
 function createSubscriptionGiftService(input: CommerceHttpDispatchInput, now: () => Date): SubscriptionCreditGiftService {
-  const baseSecret = input.paymentWebhookSecret ?? "ltm-b27-default-gift-pepper-at-least-32-bytes-long!";
-  const derivedPepper = sha256(`ltm-b27-gift-pepper-v1:${baseSecret}`);
+  if (typeof input.paymentWebhookSecret !== "string" || input.paymentWebhookSecret.length < 32) {
+    throw new DomainError(
+      "EXTERNAL_ADAPTER_UNAVAILABLE",
+      "Gift code pepper secret is not configured on this API instance",
+    );
+  }
+  const derivedPepper = sha256(`ltm-b27-gift-pepper-v1:${input.paymentWebhookSecret}`);
   return new SubscriptionCreditGiftService(derivedPepper, now);
 }
 
@@ -1364,8 +1369,8 @@ async function handleSubscriptionCreditGiftRoutes(
     if (typeof body.code !== "string") {
       throw new DomainError("VALIDATION_FAILED", "gift terms lookup requires code");
     }
-    const fingerprint =
-      typeof body.requesterFingerprint === "string" ? body.requesterFingerprint : `actor:${context.actorId}`;
+    // Always enforce anti-enumeration rate limit against server-authenticated actor identity (never trust client-rotatable fingerprint)
+    const serverActorBucket = `actor:${context.actorId}`;
     const svc = createSubscriptionGiftService(input, now);
     let deferredTermsError: unknown;
     const terms = await svc.transactInRepository(repository, context.tenantId, (active) => {
@@ -1373,7 +1378,7 @@ async function handleSubscriptionCreditGiftRoutes(
         return active.giftTerms({
           code: body.code as string,
           tenantId: context.tenantId,
-          requesterFingerprint: fingerprint,
+          requesterFingerprint: serverActorBucket,
         });
       } catch (err) {
         if (err instanceof CommerceError && (err.code === "NOT_FOUND" || err.code === "AUTHORIZATION")) {
@@ -1392,6 +1397,12 @@ async function handleSubscriptionCreditGiftRoutes(
   // 20m. POST /v1/commerce/gifts/redeem (B27-R03, Constraint 3 & Negative Case 1: 重复兑换礼品码)
   if (path === "/v1/commerce/gifts/redeem" && method === "POST") {
     const body = requireObject(await input.readBody(), "gift redeem body");
+    if ("consentActive" in body || "safetyPolicyAllowed" in body) {
+      throw new DomainError(
+        "VALIDATION_FAILED",
+        "CLIENT_POLICY_ASSERTION_FORBIDDEN: consent and safety policy states are resolved server-side and must not be client-supplied",
+      );
+    }
     if (
       typeof body.code !== "string" ||
       typeof body.region !== "string" ||
@@ -1405,8 +1416,9 @@ async function handleSubscriptionCreditGiftRoutes(
     }
     const accountId = typeof body.accountId === "string" ? body.accountId : context.actorId;
     assertAccountSelfOrAdmin(context, accountId, "redeeming gift code");
-    const fingerprint =
-      typeof body.requesterFingerprint === "string" ? body.requesterFingerprint : `actor:${context.actorId}`;
+    // Enforce rate limiting strictly on server-authenticated actor identity so rotating body.requesterFingerprint cannot bypass 5/60s cap
+    const serverActorBucket = `actor:${context.actorId}`;
+    const serverPolicyAuthorized = context.purpose === "commerce";
     const svc = createSubscriptionGiftService(input, now);
     let deferredRedeemError: unknown;
     const redeemed = await svc.transactInRepository(repository, context.tenantId, (active) => {
@@ -1417,11 +1429,11 @@ async function handleSubscriptionCreditGiftRoutes(
           accountId,
           region: body.region as string,
           acceptedTermsVersion: body.acceptedTermsVersion as string,
-          requesterFingerprint: fingerprint,
+          requesterFingerprint: serverActorBucket,
           idempotencyKey,
           ...(typeof body.requestedFeature === "string" ? { requestedFeature: body.requestedFeature } : {}),
-          ...(typeof body.consentActive === "boolean" ? { consentActive: body.consentActive } : {}),
-          ...(typeof body.safetyPolicyAllowed === "boolean" ? { safetyPolicyAllowed: body.safetyPolicyAllowed } : {}),
+          consentActive: serverPolicyAuthorized,
+          safetyPolicyAllowed: serverPolicyAuthorized,
         });
         return { gift, creditBalance: active.balance(accountId) };
       } catch (err) {
