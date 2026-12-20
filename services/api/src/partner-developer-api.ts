@@ -5,6 +5,7 @@ import {
   PARTNER_MIN_DEPRECATION_DAYS,
   PartnerDeveloperPlatformService,
   PartnerError,
+  isLoopbackOrPrivateWebhookHost,
   sha256,
   type PartnerApiRequest,
   type PartnerApiSurface,
@@ -201,22 +202,86 @@ async function assertPartnerOwnedByTenant(
   tenantId: string,
 ): Promise<void> {
   await repository.read(partnerId, (state) => {
-    const cp = state.developerPlatformControlPlane;
-    if (cp === undefined) return;
-    const ownerTenants = new Set<string>([
-      ...Object.values(cp.clients).map((c) => c.tenantId),
-      ...Object.values(cp.webhookEndpoints).map((e) => e.tenantId),
-      ...(cp.ssoConfig !== undefined ? [cp.ssoConfig.tenantId] : []),
-    ]);
-    for (const recordedTenant of ownerTenants) {
-      if (recordedTenant !== tenantId) {
+    if (state.tenancyControlPlane !== undefined && state.tenancyControlPlane.tenantId !== tenantId) {
+      throw new DomainError(
+        "AUTH_FORBIDDEN",
+        `CROSS_TENANT_PARTNER_ACCESS_FORBIDDEN: partnerId '${partnerId}' is bound to another tenant`,
+      );
+    }
+    if (state.onboardingControlPlane !== undefined) {
+      if (state.onboardingControlPlane.tenantId !== tenantId) {
         throw new DomainError(
           "AUTH_FORBIDDEN",
           `CROSS_TENANT_PARTNER_ACCESS_FORBIDDEN: partnerId '${partnerId}' is bound to another tenant`,
         );
       }
+      for (const rec of state.onboardingControlPlane.records) {
+        if (rec.application.tenantId !== tenantId) {
+          throw new DomainError(
+            "AUTH_FORBIDDEN",
+            `CROSS_TENANT_PARTNER_ACCESS_FORBIDDEN: partnerId '${partnerId}' is bound to another tenant`,
+          );
+        }
+      }
+    }
+    const cp = state.developerPlatformControlPlane;
+    if (cp !== undefined) {
+      const ownerTenants = new Set<string>([
+        ...(cp.ownerTenantId !== undefined ? [cp.ownerTenantId] : []),
+        ...Object.values(cp.clients).map((c) => c.tenantId),
+        ...Object.values(cp.webhookEndpoints).map((e) => e.tenantId),
+        ...Object.values(cp.webhookEvents).map((ev) => ev.tenantId),
+        ...(cp.ssoConfig !== undefined ? [cp.ssoConfig.tenantId] : []),
+        ...Object.values(cp.deprecations)
+          .map((d) => d.tenantId)
+          .filter((t): t is string => typeof t === "string" && t.length > 0),
+        ...Object.values(cp.consentReferences).map((c) => c.tenantId),
+      ]);
+      for (const recordedTenant of ownerTenants) {
+        if (recordedTenant !== tenantId) {
+          throw new DomainError(
+            "AUTH_FORBIDDEN",
+            `CROSS_TENANT_PARTNER_ACCESS_FORBIDDEN: partnerId '${partnerId}' is bound to another tenant`,
+          );
+        }
+      }
+    }
+    const hasUnownedSettlementData =
+      Object.keys(state.contracts).length > 0 ||
+      state.usage.length > 0 ||
+      Object.keys(state.statements).length > 0;
+    if (
+      hasUnownedSettlementData &&
+      cp?.ownerTenantId !== tenantId &&
+      state.tenancyControlPlane?.tenantId !== tenantId &&
+      state.onboardingControlPlane?.tenantId !== tenantId
+    ) {
+      throw new DomainError(
+        "AUTH_FORBIDDEN",
+        `CROSS_TENANT_PARTNER_ACCESS_FORBIDDEN: partnerId '${partnerId}' settlement row is not owned by authenticated tenant`,
+      );
     }
   });
+
+  if (partnerId !== tenantId) {
+    const enrolledInTenant = await repository.read(tenantId, (state) => {
+      const hasPartnerNode =
+        state.tenancyControlPlane?.nodes.some(
+          (n) => n.id === partnerId && n.tenantId === tenantId && n.kind === "partner" && n.active,
+        ) === true;
+      const hasOnboardingApp =
+        state.onboardingControlPlane?.records.some(
+          (r) => r.application.partnerId === partnerId && r.application.tenantId === tenantId,
+        ) === true;
+      return hasPartnerNode || hasOnboardingApp;
+    });
+    if (!enrolledInTenant) {
+      throw new DomainError(
+        "AUTH_FORBIDDEN",
+        `CROSS_TENANT_PARTNER_ACCESS_FORBIDDEN: partnerId '${partnerId}' is not enrolled under authenticated tenant`,
+      );
+    }
+  }
 }
 
 async function verifyLiveB04Consent(input: {
@@ -249,11 +314,22 @@ async function verifyLiveB04Consent(input: {
   );
 }
 
-async function deliverOutboundPartnerWebhook(delivery: {
-  readonly targetUrl: string;
-  readonly rawBody: string;
-  readonly headers: Readonly<Record<string, string>>;
-}): Promise<{ readonly statusCode: number; readonly receiptSha256?: string }> {
+async function deliverOutboundPartnerWebhook(
+  delivery: {
+    readonly targetUrl: string;
+    readonly rawBody: string;
+    readonly headers: Readonly<Record<string, string>>;
+  },
+  allowLoopbackWebhookHttp: boolean,
+): Promise<{ readonly statusCode: number; readonly receiptSha256?: string }> {
+  const parsedTarget = new URL(delivery.targetUrl);
+  const isPrivateOrLoopback = isLoopbackOrPrivateWebhookHost(parsedTarget.hostname);
+  if (!allowLoopbackWebhookHttp && (parsedTarget.protocol !== "https:" || isPrivateOrLoopback)) {
+    throw new DomainError(
+      "VALIDATION_FAILED",
+      "WEBHOOK_PRIVATE_TARGET_FORBIDDEN: outbound webhook delivery blocked for private/loopback/non-HTTPS target",
+    );
+  }
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 5_000);
   try {
@@ -376,6 +452,9 @@ export async function handleSignedPartnerSurfaceHttpRequest(input: {
     now: clock,
   });
 
+  // Enforce tenant-owned partnerId row boundary before reading consent references or mutating partner state
+  await assertPartnerOwnedByTenant(repository, partnerId, tenantId);
+
   // Cross-batch B31 tenant offboarding revocation check (stored under tenantId row)
   const tenantKeysRevoked = await repository.read(
     tenantId,
@@ -449,6 +528,7 @@ export async function handleSignedPartnerSurfaceHttpRequest(input: {
       surface,
       request: partnerRequest,
       payload,
+      rawBody,
       verifyExternalConsentReference: async (ref) =>
         verifyLiveB04Consent({
           runtime: input.runtime,
@@ -620,18 +700,32 @@ export async function handlePartnerDeveloperControlRequest(input: {
 
       if (action === "deliver") {
         requirePartnerWriteOrWorkloadRole(context);
-        // Ensure event belongs to caller's tenant before outbound delivery
+        // Ensure event belongs to caller's tenant and endpoint target passes SSRF policy before outbound delivery
         await repository.read(partnerId, (state) => {
-          const ev = state.developerPlatformControlPlane?.webhookEvents[eventId];
+          const cp = state.developerPlatformControlPlane;
+          const ev = cp?.webhookEvents[eventId];
           if (ev === undefined || ev.tenantId !== context.tenantId) {
             throw new DomainError("RESOURCE_NOT_FOUND", `Webhook event '${eventId}' does not exist in tenant`);
+          }
+          const ep = cp?.webhookEndpoints[ev.endpointId];
+          if (ep !== undefined) {
+            const parsedTarget = new URL(ep.targetUrl);
+            if (
+              !input.allowLoopbackWebhookHttp &&
+              (parsedTarget.protocol !== "https:" || isLoopbackOrPrivateWebhookHost(parsedTarget.hostname))
+            ) {
+              throw new DomainError(
+                "VALIDATION_FAILED",
+                "WEBHOOK_PRIVATE_TARGET_FORBIDDEN: webhook targetUrl must use public HTTPS",
+              );
+            }
           }
         });
         const updated = await service.deliverWebhookAttempt({
           partnerId,
           eventId,
           now: clock(),
-          dispatcher: deliverOutboundPartnerWebhook,
+          dispatcher: (delivery) => deliverOutboundPartnerWebhook(delivery, input.allowLoopbackWebhookHttp),
         });
         return { status: 200, data: { event: updated } };
       }
@@ -709,7 +803,7 @@ export async function handlePartnerDeveloperControlRequest(input: {
     // 6. POST /v1/partners/platform/sso/sessions
     if (method === "POST" && path === "/v1/partners/platform/sso/sessions") {
       requirePartnerWriteOrWorkloadRole(context);
-      requirePlatformIdempotencyKey(input.idempotencyKey);
+      const idem = requirePlatformIdempotencyKey(input.idempotencyKey);
       const body = plainObject(await input.readBody(), "SSO session body");
       assertAllowedKeys(body, ["partnerId", "subjectId", "principalType", "groups"], "SSO session body");
       if (body.principalType !== "human" && body.principalType !== "service_account") {
@@ -724,6 +818,7 @@ export async function handlePartnerDeveloperControlRequest(input: {
         subjectId: requiredString(body.subjectId, "subjectId", 200),
         principalType: body.principalType,
         groups,
+        idempotencyKey: idem,
       });
       return { status: 201, data: { session } };
     }
@@ -731,7 +826,7 @@ export async function handlePartnerDeveloperControlRequest(input: {
     // 7. POST /v1/partners/platform/deprecations
     if (method === "POST" && path === "/v1/partners/platform/deprecations") {
       requireInternalPlatformDeprecationAuthority(context);
-      requirePlatformIdempotencyKey(input.idempotencyKey);
+      const idem = requirePlatformIdempotencyKey(input.idempotencyKey);
       const body = plainObject(await input.readBody(), "API deprecation body");
       assertAllowedKeys(
         body,
@@ -746,9 +841,19 @@ export async function handlePartnerDeveloperControlRequest(input: {
       const nowMs = clock().getTime();
       const checkB32Row = async (rowKey: string): Promise<number> =>
         repository.read(rowKey, (state) => {
+          if (
+            state.onboardingControlPlane !== undefined &&
+            state.onboardingControlPlane.tenantId !== context.tenantId
+          ) {
+            throw new DomainError(
+              "AUTH_FORBIDDEN",
+              `CROSS_TENANT_PARTNER_ACCESS_FORBIDDEN: partnerId '${rowKey}' is bound to another tenant`,
+            );
+          }
           const records = state.onboardingControlPlane?.records ?? [];
           let maxProtectedMs = 0;
           for (const rec of records) {
+            if (rec.application.tenantId !== context.tenantId) continue;
             if (rec.application.partnerId !== undefined && rec.application.partnerId !== partnerId) continue;
             const noticeDays = Math.max(PARTNER_MIN_DEPRECATION_DAYS, rec.machinePolicy.terminationNoticeDays);
             const candidateMs = nowMs + noticeDays * 86_400_000;
@@ -770,11 +875,13 @@ export async function handlePartnerDeveloperControlRequest(input: {
 
       const notice = await service.scheduleApiVersionDeprecation({
         partnerId,
+        tenantId: context.tenantId,
         apiVersion: requiredString(body.apiVersion ?? CURRENT_PARTNER_API_VERSION, "apiVersion", 32),
         sunsetAt,
         replacementVersion: requiredString(body.replacementVersion, "replacementVersion", 32),
         changelogEntry: requiredString(body.changelogEntry, "changelogEntry", 1024),
         announcedBy: context.actorId,
+        idempotencyKey: idem,
       });
       return { status: 201, data: { deprecation: notice } };
     }
@@ -789,7 +896,7 @@ export async function handlePartnerDeveloperControlRequest(input: {
       }
       const partnerId = requiredString(input.url.searchParams.get("partnerId"), "partnerId", 200);
       await assertPartnerOwnedByTenant(repository, partnerId, context.tenantId);
-      const bundle = await service.getDeveloperPortalBundle(partnerId);
+      const bundle = await service.getDeveloperPortalBundle(partnerId, context.tenantId);
       return { status: 200, data: bundle };
     }
 

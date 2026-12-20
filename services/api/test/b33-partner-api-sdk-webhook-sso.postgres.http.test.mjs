@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { createHash, generateKeyPairSync, randomUUID } from "node:crypto";
+import { createHash, createHmac, generateKeyPairSync, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { createServer as createHttpServer } from "node:http";
 import test from "node:test";
@@ -512,6 +512,50 @@ test(
       );
       assert.equal(custSession.record.id, "psess-live-001");
 
+      // Direct non-canonical pretty-printed JSON wire request (B33-F03: non-alphabetical keys + whitespace signed via sha256(rawBody))
+      const prettyRawBody = `{\n  "sessionId": "psess-pretty-wire-002",\n  "channel": "photo_studio_kiosk",\n  "customerExternalId": "studio-cust-8802",\n  "consentReferenceId": "${crefId}"\n}`;
+      const prettyPath = partnerSurfacePath("customer_session");
+      const prettyTimestamp = clock().toISOString();
+      const prettyNonce = `nonce-pretty-${randomUUID()}`;
+      const prettyIdem = "idem-pretty-wire-session-002";
+      const prettyBodySha = sha256Hex(prettyRawBody);
+      const prettyCanonical = [
+        "ltm-partner-hmac-v1",
+        PARTNER_API_VERSION,
+        "client-studio-pos-1",
+        tenantA,
+        "service_account",
+        "sandbox",
+        "POST",
+        prettyPath,
+        prettyTimestamp,
+        prettyNonce,
+        prettyIdem,
+        prettyBodySha,
+      ].join("\n");
+      const prettySig = createHmac("sha256", clientSecret).update(prettyCanonical, "utf8").digest("hex");
+      const prettyWireRes = await fetch(`${baseUrl}${prettyPath}`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "idempotency-key": prettyIdem,
+          "x-partner-id": partnerA,
+          "x-partner-client-id": "client-studio-pos-1",
+          "x-partner-tenant-id": tenantA,
+          "x-partner-api-version": PARTNER_API_VERSION,
+          "x-partner-subject-type": "service_account",
+          "x-partner-sandbox": "true",
+          "x-partner-timestamp": prettyTimestamp,
+          "x-partner-nonce": prettyNonce,
+          "x-partner-body-sha256": prettyBodySha,
+          "x-partner-signature": prettySig,
+        },
+        body: prettyRawBody,
+      });
+      assert.equal(prettyWireRes.status, 201);
+      const prettyWireJson = await prettyWireRes.json();
+      assert.equal(prettyWireJson.data.record.id, "psess-pretty-wire-002");
+
       // Surface 3/7: registerUpload
       const uploadRes = await sdkClient.registerUpload(
         {
@@ -693,6 +737,23 @@ test(
       assert.equal(enqueuedWh.status, 201);
       assert.equal(enqueuedWh.json.data.event.state, "pending");
 
+      // Idempotency conflict on enqueueWebhookEvent when same Idempotency-Key is reused with mutated payload (B33-F02)
+      const enqueuedWhMismatch = await callControlApi("POST", "/v1/partners/platform/webhooks/events", {
+        idem: "idem-b33-wh-evt-001",
+        body: {
+          partnerId: partnerA,
+          endpointId: "wh-ep-studio-1",
+          eventId: "whevt-order-001",
+          eventType: "partner.deletion.scheduled",
+          payload: {
+            orderId: "pord-live-001",
+            status: "mutated",
+          },
+        },
+      });
+      assert.equal(enqueuedWhMismatch.status, 409);
+      assert.equal(enqueuedWhMismatch.json.error.code, "IDEMPOTENCY_CONFLICT");
+
       // Drive 5 consecutive 500 responses across exponential backoff (1s, 2s, 4s, 8s) -> dead_letter
       for (let attempt = 1; attempt <= 5; attempt += 1) {
         const deliv = await callControlApi(
@@ -742,6 +803,19 @@ test(
       assert.equal(replayedWh.json.data.event.eventId, "whevt-order-001");
       assert.equal(replayedWh.json.data.event.state, "pending");
       assert.equal(replayedWh.json.data.event.replayCount, 1);
+
+      // Same-Idempotency-Key retry of /replay returns cached 200 response instead of 409 state conflict (B33-F02)
+      const replayedWhRetry = await callControlApi(
+        "POST",
+        "/v1/partners/platform/webhooks/events/whevt-order-001/replay",
+        {
+          token: TOKENS.partnerAdminA,
+          idem: "idem-b33-wh-replay-ok",
+          body: { partnerId: partnerA },
+        },
+      );
+      assert.equal(replayedWhRetry.status, 200);
+      assert.equal(replayedWhRetry.json.data.event.replayCount, 1);
 
       // Receiver recovers -> delivery succeeds 200 and records cryptographic receiptSha256
       webhookShouldSucceed = true;
@@ -848,6 +922,36 @@ test(
       assert.deepEqual(humanSsoSession.json.data.session.orgNodeIds, ["store-shanghai-01"]);
       assert.deepEqual(humanSsoSession.json.data.session.roles, ["studio_operator", "partner_employee"]);
 
+      // Mutated payload with same Idempotency-Key on /sso/config and /sso/sessions returns 409 IDEMPOTENCY_CONFLICT (B33-F02)
+      const ssoConfigMismatch = await callControlApi("POST", "/v1/partners/platform/sso/config", {
+        idem: "idem-b33-sso-valid",
+        body: {
+          partnerId: partnerA,
+          protocol: "SAML2",
+          issuer: "https://idp.partner-studio-a.example",
+          groupBindings: {
+            "shanghai-store-staff": {
+              roles: ["studio_operator"],
+              orgNodeId: "store-shanghai-01",
+            },
+          },
+        },
+      });
+      assert.equal(ssoConfigMismatch.status, 409);
+      assert.equal(ssoConfigMismatch.json.error.code, "IDEMPOTENCY_CONFLICT");
+
+      const ssoSessionMismatch = await callControlApi("POST", "/v1/partners/platform/sso/sessions", {
+        idem: "idem-b33-sso-human-ok",
+        body: {
+          partnerId: partnerA,
+          subjectId: "emp-different-999",
+          principalType: "human",
+          groups: ["shanghai-store-staff"],
+        },
+      });
+      assert.equal(ssoSessionMismatch.status, 409);
+      assert.equal(ssoSessionMismatch.json.error.code, "IDEMPOTENCY_CONFLICT");
+
       // 7) B33-R01 & B33-R05: >=180-day deprecation guard + active contract support protection + Developer Portal bundle
       // Partner admin cannot schedule API deprecations (internal platform_admin only!)
       const partnerDepDenied = await callControlApi("POST", "/v1/partners/platform/deprecations", {
@@ -906,7 +1010,22 @@ test(
       });
       assert.equal(validDep.status, 201);
 
-      // 8) Cross-tenant isolation + server restart persistence + secret-free PostgreSQL 17 SQL verification
+      // Mutated deprecation payload with same Idempotency-Key returns 409 IDEMPOTENCY_CONFLICT (B33-F02)
+      const depMismatch = await callControlApi("POST", "/v1/partners/platform/deprecations", {
+        token: TOKENS.platformAdminA,
+        idem: "idem-b33-dep-valid-380d",
+        body: {
+          partnerId: partnerA,
+          apiVersion: PARTNER_API_VERSION,
+          sunsetAt: new Date(currentClock.getTime() + 420 * 86_400_000).toISOString(),
+          replacementVersion: "2027-06-01",
+          changelogEntry: "Mutated replacement version",
+        },
+      });
+      assert.equal(depMismatch.status, 409);
+      assert.equal(depMismatch.json.error.code, "IDEMPOTENCY_CONFLICT");
+
+      // 8) Cross-tenant isolation + row-hijack prevention (B33-F01) + server restart persistence + secret-free PostgreSQL 17 SQL verification
       const crossTenantPortal = await callControlApi(
         "GET",
         `/v1/partners/platform/developer-portal?partnerId=${partnerA}`,
@@ -915,7 +1034,49 @@ test(
       assert.equal(crossTenantPortal.status, 403);
       assert.match(crossTenantPortal.json.error.message, /CROSS_TENANT_PARTNER_ACCESS_FORBIDDEN/);
 
-      // Tenant B's own uninitialized partnerB developer portal has zero deprecations
+      // Tenant B attempting to hijack Tenant A's tenantId row OR an unenrolled partnerId fails closed 403!
+      const hijackTenantARow = await callControlApi("POST", "/v1/partners/platform/clients", {
+        token: TOKENS.partnerAdminB,
+        idem: "idem-b33-hijack-tenanta-row",
+        body: {
+          partnerId: tenantA,
+          clientId: "hijack-client-1",
+          subjectType: "service_account",
+          scopes: ["partner:all"],
+          sandboxOnly: true,
+        },
+      });
+      assert.equal(hijackTenantARow.status, 403);
+      assert.match(hijackTenantARow.json.error.message, /CROSS_TENANT_PARTNER_ACCESS_FORBIDDEN/);
+
+      const hijackUnenrolledRow = await callControlApi("POST", "/v1/partners/platform/clients", {
+        token: TOKENS.partnerAdminB,
+        idem: "idem-b33-hijack-unenrolled-row",
+        body: {
+          partnerId: partnerB,
+          clientId: "hijack-unenrolled-1",
+          subjectType: "service_account",
+          scopes: ["partner:all"],
+          sandboxOnly: true,
+        },
+      });
+      assert.equal(hijackUnenrolledRow.status, 403);
+      assert.match(hijackUnenrolledRow.json.error.message, /CROSS_TENANT_PARTNER_ACCESS_FORBIDDEN/);
+
+      // Once Tenant B enrolls partnerB in Tenant B's own B31 hierarchy, Tenant B can access partnerB's developer portal
+      const enrollPartnerB = await callControlApi("POST", "/v1/partners/tenants/nodes", {
+        token: TOKENS.partnerAdminB,
+        idem: "idem-b31-node-partnerb-root",
+        body: {
+          id: partnerB,
+          kind: "partner",
+          roles: ["partner_admin"],
+          dataDomains: ["orders"],
+          active: true,
+        },
+      });
+      assert.equal(enrollPartnerB.status, 201);
+
       const ownTenantBPortal = await callControlApi(
         "GET",
         `/v1/partners/platform/developer-portal?partnerId=${partnerB}`,
