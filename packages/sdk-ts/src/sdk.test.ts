@@ -756,6 +756,12 @@ test("B33 partner SDK canonical HMAC-SHA256 request signing, webhook verificatio
       () => partnerClient.invokeSurface("order", { externalOrderReference: "POS-X", sku: "s", amountMinor: 1 }, "idem-no-cref-01"),
       /CONSENT_REFERENCE_REQUIRED/,
     );
+
+    // Mixed-case & underscore keys serialize in exact UTF-16 code-unit / Unicode code-point order matching Python sort_keys=True and Java TreeMap
+    assert.equal(
+      stablePartnerJson({ item_b: 1, itemA: 2, itema: 3 }),
+      '{"itemA":2,"item_b":1,"itema":3}',
+    );
   } finally {
     await close(server);
   }

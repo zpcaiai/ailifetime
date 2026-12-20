@@ -1027,7 +1027,9 @@ export function stablePartnerJson(value: unknown): string {
     return `[${value.map((item) => stablePartnerJson(item)).join(",")}]`;
   }
   if (value !== null && typeof value === "object") {
-    const entries = Object.entries(value as Record<string, unknown>).sort(([a], [b]) => a.localeCompare(b));
+    const entries = Object.entries(value as Record<string, unknown>).sort(([a], [b]) =>
+      a < b ? -1 : a > b ? 1 : 0,
+    );
     return `{${entries.map(([key, item]) => `${JSON.stringify(key)}:${stablePartnerJson(item)}`).join(",")}}`;
   }
   return JSON.stringify(value) ?? "null";
