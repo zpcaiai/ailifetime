@@ -1,4 +1,5 @@
-import { PartnerError, digest, sha256, stableJson, strictUtc } from "./common.js";
+import { createHash, randomBytes } from "node:crypto";
+import { PartnerError, digest, safeEqual, sha256, stableJson, strictUtc } from "./common.js";
 import type { PartnerSettlementRepository } from "./repository.js";
 
 export const PARTNER_RLS_SQL = `ALTER TABLE partner.resources ENABLE ROW LEVEL SECURITY; ALTER TABLE partner.resources FORCE ROW LEVEL SECURITY; CREATE POLICY partner_tenant_isolation ON partner.resources USING (tenant_id = current_setting('app.tenant_id', true)) WITH CHECK (tenant_id = current_setting('app.tenant_id', true));`;
@@ -490,7 +491,7 @@ export class PartnerTenantService {
       tenantId: input.tenantId,
       action: "platform.cross_tenant_access.granted",
       ticketId: input.ticketId,
-      reason: input.reason,
+      reason: grant.reason,
       occurredAt: this.now().toISOString(),
     });
     return grant;
@@ -671,8 +672,38 @@ export class PartnerTenantService {
   }
 }
 
+export type PartnerEnvironmentName = "sandbox" | "pilot" | "production";
+export type PartnerApprovalDomain = "security" | "privacy" | "finance" | "business";
+
+export interface PartnerDataProcessingAgreement {
+  readonly signed: boolean;
+  readonly version: string;
+  readonly signedAt: string;
+  readonly documentSha256: string;
+  readonly signatory: string;
+}
+
+export interface PartnerSignedContractTerms {
+  readonly contractId?: string;
+  readonly version: string;
+  readonly sourceAuthority?: "signed_contract" | "sales_verbal_promise" | "unsigned_draft";
+  readonly signedDocumentSha256?: string;
+  readonly products: readonly string[];
+  readonly models: readonly string[];
+  readonly retentionDays: number;
+  readonly crossBorderAllowed: boolean;
+  readonly brands: readonly string[];
+  readonly feeScheduleId: string;
+  readonly refundPolicyId: string;
+  readonly terminationDays: number;
+  readonly bundleConsentWithInsuranceOrRetirement?: boolean;
+}
+
 export interface PartnerApplication {
   readonly id: string;
+  readonly tenantId?: string;
+  readonly partnerId?: string;
+  readonly registrationNumber?: string;
   readonly legalEntity: string;
   readonly contacts: readonly string[];
   readonly settlementProfileReference: string;
@@ -682,17 +713,41 @@ export interface PartnerApplication {
   readonly subprocessors: readonly string[];
   readonly slaId: string;
   readonly allowedScenarios: readonly string[];
-  readonly contract: Readonly<{
-    version: string;
-    products: readonly string[];
-    models: readonly string[];
-    retentionDays: number;
-    crossBorderAllowed: boolean;
-    brands: readonly string[];
-    feeScheduleId: string;
-    refundPolicyId: string;
-    terminationDays: number;
-  }>;
+  readonly dpa?: PartnerDataProcessingAgreement;
+  readonly contract: Readonly<PartnerSignedContractTerms>;
+}
+
+export interface CompiledPartnerMachinePolicy {
+  readonly policySha256: string;
+  readonly contractVersion: string;
+  readonly products: readonly string[];
+  readonly models: readonly string[];
+  readonly maxRetentionDays: number;
+  readonly crossBorderAllowed: boolean;
+  readonly regions: readonly string[];
+  readonly brands: readonly string[];
+  readonly feeScheduleId: string;
+  readonly refundPolicyId: string;
+  readonly terminationNoticeDays: number;
+  readonly aiLabelLocked: true;
+  readonly platformTrustNoticeLocked: true;
+  readonly participantConsentRequired: true;
+  readonly regulatedServiceConsentUnbundled: true;
+}
+
+export interface CandidatePartnerConfiguration {
+  readonly configVersion: number;
+  readonly sourceAuthority: "signed_contract" | "sales_verbal_promise" | "manual_override";
+  readonly products: readonly string[];
+  readonly models: readonly string[];
+  readonly regions: readonly string[];
+  readonly brands: readonly string[];
+  readonly retentionDays: number;
+  readonly crossBorderTransferEnabled: boolean;
+  readonly feeScheduleId: string;
+  readonly refundPolicyId: string;
+  readonly terminationNoticeDays: number;
+  readonly bundleConsentWithInsuranceOrRetirement?: boolean;
 }
 
 export interface BrandAsset {
@@ -704,82 +759,459 @@ export interface BrandAsset {
   readonly altText: string;
   readonly width: number;
   readonly height: number;
+  readonly contrastRatio: number;
+  readonly contentBase64: string;
   readonly attemptsToOverrideAiLabel: boolean;
   readonly attemptsToOverrideTrustNotice: boolean;
 }
 
+export interface VerifiedBrandAssetRecord {
+  readonly id: string;
+  readonly mimeType: "image/svg+xml" | "image/png";
+  readonly bytesSha256: string;
+  readonly malwareScanSha256: string;
+  readonly assetReceiptSha256: string;
+  readonly altText: string;
+  readonly width: number;
+  readonly height: number;
+  readonly contrastRatio: number;
+  readonly aiGeneratedLabelLocked: true;
+  readonly platformTrustNoticeLocked: true;
+  readonly verifiedAt: string;
+}
+
+export interface PartnerEnvironmentRecord {
+  readonly environment: PartnerEnvironmentName;
+  readonly credentialReference: string;
+  readonly quota: number;
+  readonly dataNamespace: string;
+  readonly keyId: string;
+  readonly keyVersion: number;
+  readonly secretSha256?: string;
+  readonly secretDisplayedOnce: boolean;
+  readonly issuedAt?: string;
+  readonly rotatedAt?: string;
+  readonly previousKeyRevokedAt?: string;
+  readonly rotationReason?: string;
+}
+
+export interface IssuedPartnerEnvironmentSecret {
+  readonly applicationId: string;
+  readonly environment: PartnerEnvironmentName;
+  readonly keyId: string;
+  readonly keyVersion: number;
+  readonly plaintextSecret: string;
+  readonly secretPreview: "SHOWN_ONCE_STORE_SECURELY";
+  readonly quota: number;
+  readonly dataNamespace: string;
+  readonly issuedAt: string;
+}
+
+export interface PartnerLaunchPackRecord {
+  readonly version: number;
+  readonly artifactSha256: string;
+  readonly dataInventorySha256: string;
+  readonly dataProcessingInventory: Readonly<{
+    readonly legalEntity: string;
+    readonly dataRole: PartnerApplication["dataRole"];
+    readonly processingPurposes: readonly string[];
+    readonly regions: readonly string[];
+    readonly subprocessors: readonly string[];
+    readonly maxRetentionDays: number;
+    readonly crossBorderAllowed: boolean;
+    readonly dpaDocumentSha256?: string;
+  }>;
+  readonly supportPath: string;
+  readonly testAccountReference: string;
+  readonly rollbackPlanSha256: string;
+  readonly rollbackSteps: readonly string[];
+  readonly approvalsSnapshot: readonly string[];
+  readonly generatedAt: string;
+}
+
+export interface StoredPartnerOnboardingRecord {
+  readonly application: PartnerApplication;
+  readonly policySha256: string;
+  readonly machinePolicy: CompiledPartnerMachinePolicy;
+  readonly activeConfiguration?: CandidatePartnerConfiguration;
+  readonly brandAssets: readonly VerifiedBrandAssetRecord[];
+  readonly approvals: readonly string[];
+  readonly environments: Readonly<Record<PartnerEnvironmentName, PartnerEnvironmentRecord>>;
+  readonly launchPacks: readonly PartnerLaunchPackRecord[];
+}
+
+export interface PartnerOnboardingIdempotencyEntry {
+  readonly scopeKey: string;
+  readonly requestSha256: string;
+  readonly status: number;
+  readonly recordedAt: string;
+  readonly oneTimeSecretMeta?: Readonly<{
+    readonly operation: "issue" | "rotate";
+    readonly applicationId: string;
+    readonly environment: PartnerEnvironmentName;
+    readonly keyId: string;
+    readonly keyVersion: number;
+  }>;
+  readonly response?: unknown;
+}
+
+export interface PartnerOnboardingDurableState {
+  readonly schemaVersion: 1;
+  readonly tenantId: string;
+  readonly records: readonly StoredPartnerOnboardingRecord[];
+  readonly idempotencyLedger?: Readonly<Record<string, PartnerOnboardingIdempotencyEntry>>;
+}
+
+const REGULATED_BUNDLING_PATTERNS = [
+  /mandatory_consent_for_insurance/iu,
+  /mandatory_consent_for_retirement/iu,
+  /bundle_consent_with_pension/iu,
+  /insurance_eligibility_requires_photo/iu,
+];
+
+const STRICT_BASE64_REGEX = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/u;
+
+const ALLOWED_XML_NAMED_ENTITIES: Readonly<Record<string, string>> = Object.freeze({
+  amp: "&",
+  lt: "<",
+  gt: ">",
+  quot: '"',
+  apos: "'",
+});
+
+const SVG_PROHIBITED_ELEMENT_PATTERNS: readonly RegExp[] = [
+  /<\s*\/?\s*script\b/iu,
+  /<\s*\/?\s*foreignObject\b/iu,
+  /<\s*\/?\s*iframe\b/iu,
+  /<\s*\/?\s*frame\b/iu,
+  /<\s*\/?\s*frameset\b/iu,
+  /<\s*\/?\s*embed\b/iu,
+  /<\s*\/?\s*object\b/iu,
+  /<\s*\/?\s*applet\b/iu,
+  /<\s*\/?\s*animate\b/iu,
+  /<\s*\/?\s*animateMotion\b/iu,
+  /<\s*\/?\s*animateTransform\b/iu,
+  /<\s*\/?\s*animateColor\b/iu,
+  /<\s*\/?\s*set\b/iu,
+  /<\s*\/?\s*discard\b/iu,
+  /<\s*\/?\s*link\b/iu,
+  /<\s*\/?\s*meta\b/iu,
+  /<\s*\/?\s*base\b/iu,
+  /<\s*\/?\s*audio\b/iu,
+  /<\s*\/?\s*video\b/iu,
+];
+
+const SVG_PROHIBITED_SCHEME_PATTERNS: readonly RegExp[] = [
+  /javascript:/iu,
+  /vbscript:/iu,
+  /livescript:/iu,
+  /mocha:/iu,
+  /data:/iu,
+  /blob:/iu,
+  /file:/iu,
+  /filesystem:/iu,
+];
+
 export class PartnerOnboardingService {
-  readonly #applications = new Map<
-    string,
-    Readonly<{
-      application: PartnerApplication;
-      policySha256: string;
-      approvals: readonly string[];
-      environments: Readonly<
-        Record<"sandbox" | "pilot" | "production", { credentialReference: string; quota: number; dataNamespace: string }>
-      >;
-      launchPacks: readonly Readonly<{
-        version: number;
-        artifactSha256: string;
-        supportPath: string;
-        testAccountReference: string;
-        rollbackPlanSha256: string;
-      }>[];
-    }>
-  >();
+  readonly #applications = new Map<string, StoredPartnerOnboardingRecord>();
+  readonly #idempotency = new Map<string, Map<string, PartnerOnboardingIdempotencyEntry>>();
+  readonly #hydratedDigests = new Map<string, string | undefined>();
+  readonly #now: () => Date;
+  readonly #credentialPepper: string | undefined;
+
+  constructor(options?: { readonly now?: () => Date; readonly credentialPepper?: string }) {
+    this.#now = options?.now ?? (() => new Date());
+    this.#credentialPepper = options?.credentialPepper;
+  }
+
+  hasApplication(applicationId: string): boolean {
+    return this.#applications.has(applicationId);
+  }
+
+  /**
+   * Strict B32-R01 & B32-R02 entrypoint requiring a signed Data Processing Agreement (DPA),
+   * signed contract digest, no sales verbal promises, and no consent bundling with regulated services.
+   */
+  submitDossier(application: PartnerApplication): StoredPartnerOnboardingRecord {
+    if (
+      application.dpa === undefined ||
+      application.dpa.signed !== true ||
+      !digest(application.dpa.documentSha256) ||
+      !strictUtc(application.dpa.signedAt) ||
+      application.dpa.version.trim() === "" ||
+      application.dpa.signatory.trim() === ""
+    ) {
+      throw new PartnerError(
+        "AUTHORIZATION",
+        "DPA_NOT_COMPLETED: partner has not completed a signed Data Processing Agreement",
+      );
+    }
+    if (
+      application.contract.sourceAuthority !== "signed_contract" ||
+      !digest(application.contract.signedDocumentSha256)
+    ) {
+      throw new PartnerError(
+        "AUTHORIZATION",
+        "SALES_VERBAL_PROMISE_FORBIDDEN: production/partner policy requires a cryptographically digested signed contract, never sales verbal promises",
+      );
+    }
+    this.#applyInternal(application);
+    return this.getApplication(application.id);
+  }
+
+  /**
+   * Sandbox capability draft registration used by legacy `/v1/capabilities/B32` synchronization.
+   * Never fabricates a signed DPA or signed contract digest, and never overwrites an existing dossier.
+   */
+  registerSandboxCapabilityDraft(application: PartnerApplication): StoredPartnerOnboardingRecord {
+    const { dpa: _omittedDpa, ...rest } = application;
+    const {
+      sourceAuthority: _omittedAuthority,
+      signedDocumentSha256: _omittedSignedDigest,
+      ...unsignedContract
+    } = application.contract;
+    this.#applyInternal({
+      ...rest,
+      contract: unsignedContract,
+    });
+    return this.getApplication(application.id);
+  }
 
   apply(application: PartnerApplication): string {
+    return this.#applyInternal(application);
+  }
+
+  #applyInternal(application: PartnerApplication): string {
+    if (this.#applications.has(application.id)) {
+      throw new PartnerError(
+        "CONFLICT",
+        `APPLICATION_ALREADY_EXISTS: partner onboarding application '${application.id}' already exists and cannot be overwritten`,
+      );
+    }
     if (
+      application.id.trim() === "" ||
       application.legalEntity.trim() === "" ||
       application.contacts.length === 0 ||
+      application.contacts.some((c) => c.trim() === "") ||
       !/^settlement_ref_/u.test(application.settlementProfileReference) ||
       application.processingPurposes.length === 0 ||
       application.regions.length === 0 ||
+      application.slaId.trim() === "" ||
       application.allowedScenarios.length === 0 ||
+      application.contract.products.length === 0 ||
+      application.contract.models.length === 0 ||
+      application.contract.brands.length === 0 ||
+      application.contract.feeScheduleId.trim() === "" ||
+      application.contract.refundPolicyId.trim() === "" ||
+      application.contract.terminationDays < 1 ||
       application.contract.retentionDays < 1
     ) {
       throw new PartnerError("VALIDATION", "partner application is incomplete");
     }
+    if (
+      application.contract.sourceAuthority === "sales_verbal_promise" ||
+      application.contract.sourceAuthority === "unsigned_draft"
+    ) {
+      throw new PartnerError(
+        "AUTHORIZATION",
+        "SALES_VERBAL_PROMISE_FORBIDDEN: sales verbal promises cannot become partner configuration",
+      );
+    }
+    if (
+      application.contract.bundleConsentWithInsuranceOrRetirement === true ||
+      [...application.allowedScenarios, ...application.processingPurposes].some((item) =>
+        REGULATED_BUNDLING_PATTERNS.some((re) => re.test(item)),
+      )
+    ) {
+      throw new PartnerError(
+        "AUTHORIZATION",
+        "REGULATED_CONSENT_BUNDLING_FORBIDDEN: partner cannot bundle consumer consent as a condition of primary insurance or retirement services",
+      );
+    }
+    if (
+      application.dpa !== undefined &&
+      (!application.dpa.signed ||
+        !digest(application.dpa.documentSha256) ||
+        !strictUtc(application.dpa.signedAt) ||
+        application.dpa.version.trim() === "" ||
+        application.dpa.signatory.trim() === "")
+    ) {
+      throw new PartnerError(
+        "AUTHORIZATION",
+        "DPA_NOT_COMPLETED: partner Data Processing Agreement is unsigned or lacks documentSha256",
+      );
+    }
+
     const policySha256 = sha256(stableJson(application.contract));
-    const environments = {
-      sandbox: {
+    const machinePolicy: CompiledPartnerMachinePolicy = Object.freeze({
+      policySha256,
+      contractVersion: application.contract.version,
+      products: Object.freeze([...application.contract.products]),
+      models: Object.freeze([...application.contract.models]),
+      maxRetentionDays: application.contract.retentionDays,
+      crossBorderAllowed: application.contract.crossBorderAllowed,
+      regions: Object.freeze([...application.regions]),
+      brands: Object.freeze([...application.contract.brands]),
+      feeScheduleId: application.contract.feeScheduleId,
+      refundPolicyId: application.contract.refundPolicyId,
+      terminationNoticeDays: application.contract.terminationDays,
+      aiLabelLocked: true,
+      platformTrustNoticeLocked: true,
+      participantConsentRequired: true,
+      regulatedServiceConsentUnbundled: true,
+    });
+
+    const namespaceRoot = application.partnerId ?? application.id;
+    const environments: Record<PartnerEnvironmentName, PartnerEnvironmentRecord> = {
+      sandbox: Object.freeze({
+        environment: "sandbox",
         credentialReference: `credential_ref_${application.id}_sandbox`,
         quota: 100,
-        dataNamespace: `${application.id}:sandbox`,
-      },
-      pilot: {
+        dataNamespace: `${namespaceRoot}:sandbox`,
+        keyId: `key_${application.id}_sandbox`,
+        keyVersion: 0,
+        secretDisplayedOnce: false,
+      }),
+      pilot: Object.freeze({
+        environment: "pilot",
         credentialReference: `credential_ref_${application.id}_pilot`,
         quota: 1_000,
-        dataNamespace: `${application.id}:pilot`,
-      },
-      production: {
+        dataNamespace: `${namespaceRoot}:pilot`,
+        keyId: `key_${application.id}_pilot`,
+        keyVersion: 0,
+        secretDisplayedOnce: false,
+      }),
+      production: Object.freeze({
+        environment: "production",
         credentialReference: `credential_ref_${application.id}_production`,
         quota: 10_000,
-        dataNamespace: `${application.id}:production`,
-      },
+        dataNamespace: `${namespaceRoot}:production`,
+        keyId: `key_${application.id}_production`,
+        keyVersion: 0,
+        secretDisplayedOnce: false,
+      }),
     };
+
     this.#applications.set(
       application.id,
       Object.freeze({
         application: Object.freeze(structuredClone(application)),
         policySha256,
-        approvals: [],
+        machinePolicy,
+        brandAssets: Object.freeze([]),
+        approvals: Object.freeze([]),
         environments: Object.freeze(environments),
-        launchPacks: [],
+        launchPacks: Object.freeze([]),
       }),
     );
     return policySha256;
   }
 
-  validateBrand(applicationId: string, asset: BrandAsset): string {
-    this.#required(applicationId);
+  /**
+   * B32-R02 + Constraint #1/#2 + Negative Case `合同与配置冲突`:
+   * Validates requested technical/privacy/billing configuration against the compiled signed contract policy.
+   */
+  validateAndActivateConfiguration(
+    applicationId: string,
+    candidate: CandidatePartnerConfiguration,
+  ): CompiledPartnerMachinePolicy {
+    const current = this.#required(applicationId);
+    if (candidate.sourceAuthority !== "signed_contract") {
+      throw new PartnerError(
+        "AUTHORIZATION",
+        "SALES_VERBAL_PROMISE_FORBIDDEN: sales verbal promises or unverified overrides cannot directly become partner configuration",
+      );
+    }
     if (
+      current.application.contract.sourceAuthority !== "signed_contract" ||
+      !digest(current.application.contract.signedDocumentSha256)
+    ) {
+      throw new PartnerError(
+        "AUTHORIZATION",
+        "SALES_VERBAL_PROMISE_FORBIDDEN: underlying application lacks a cryptographically digested signed contract",
+      );
+    }
+    if (candidate.bundleConsentWithInsuranceOrRetirement === true) {
+      throw new PartnerError(
+        "AUTHORIZATION",
+        "REGULATED_CONSENT_BUNDLING_FORBIDDEN: consumer AI consent cannot be bundled with primary insurance or retirement services",
+      );
+    }
+
+    const policy = current.machinePolicy;
+    const conflicts: string[] = [];
+    if (candidate.products.length === 0 || candidate.products.some((p) => !policy.products.includes(p))) {
+      conflicts.push("products");
+    }
+    if (candidate.models.length === 0 || candidate.models.some((m) => !policy.models.includes(m))) {
+      conflicts.push("models");
+    }
+    if (candidate.regions.length === 0 || candidate.regions.some((r) => !policy.regions.includes(r))) {
+      conflicts.push("regions");
+    }
+    if (candidate.brands.length === 0 || candidate.brands.some((b) => !policy.brands.includes(b))) {
+      conflicts.push("brands");
+    }
+    if (
+      !Number.isSafeInteger(candidate.retentionDays) ||
+      candidate.retentionDays < 1 ||
+      candidate.retentionDays > policy.maxRetentionDays
+    ) {
+      conflicts.push("retentionDays");
+    }
+    if (candidate.crossBorderTransferEnabled && !policy.crossBorderAllowed) {
+      conflicts.push("crossBorderTransferEnabled");
+    }
+    if (candidate.feeScheduleId !== policy.feeScheduleId) {
+      conflicts.push("feeScheduleId");
+    }
+    if (candidate.refundPolicyId !== policy.refundPolicyId) {
+      conflicts.push("refundPolicyId");
+    }
+    if (candidate.terminationNoticeDays < policy.terminationNoticeDays) {
+      conflicts.push("terminationNoticeDays");
+    }
+
+    if (conflicts.length > 0) {
+      throw new PartnerError(
+        "CONFLICT",
+        `CONTRACT_CONFIG_CONFLICT: configuration conflicts with signed contract on [${conflicts.join(", ")}]`,
+      );
+    }
+
+    const next: StoredPartnerOnboardingRecord = Object.freeze({
+      ...current,
+      activeConfiguration: Object.freeze(structuredClone(candidate)),
+    });
+    this.#applications.set(applicationId, next);
+    return structuredClone(policy);
+  }
+
+  /**
+   * B32-R03 + D02 Hardening + Negative Case `品牌资产含恶意脚本`:
+   * Unconditionally requires canonical base64 asset bytes, pure buffer SHA-256 match, explicit WCAG contrast >= 4.5,
+   * entity-decoded SVG XSS/XXE/SMIL/CSS/external-URI blocking or PNG IHDR verification, and locked AI/trust notices.
+   */
+  inspectAndRegisterBrandAsset(applicationId: string, asset: BrandAsset): VerifiedBrandAssetRecord {
+    const current = this.#required(applicationId);
+    const contrastRatio = asset.contrastRatio;
+    if (
+      typeof asset.id !== "string" ||
+      asset.id.trim() === "" ||
       !digest(asset.bytesSha256) ||
       !digest(asset.malwareScanSha256) ||
       !asset.copyrightDeclared ||
-      asset.altText.trim() === "" ||
+      typeof asset.altText !== "string" ||
+      asset.altText.trim().length < 2 ||
+      typeof contrastRatio !== "number" ||
+      !Number.isFinite(contrastRatio) ||
+      contrastRatio < 4.5 ||
+      !Number.isSafeInteger(asset.width) ||
+      !Number.isSafeInteger(asset.height) ||
       asset.width < 32 ||
       asset.height < 32 ||
+      asset.width > 4_096 ||
+      asset.height > 4_096 ||
       asset.attemptsToOverrideAiLabel ||
       asset.attemptsToOverrideTrustNotice
     ) {
@@ -788,18 +1220,190 @@ export class PartnerOnboardingService {
         "brand asset failed security, rights, accessibility, size, or trust-invariant checks",
       );
     }
-    return sha256(stableJson(asset));
+
+    if (typeof asset.contentBase64 !== "string" || asset.contentBase64.trim() === "") {
+      throw new PartnerError(
+        "VALIDATION",
+        "BRAND_ASSET_CONTENT_REQUIRED: brand asset contentBase64 payload is required for byte-digest and active-content inspection",
+      );
+    }
+    const normalizedBase64 = asset.contentBase64.trim();
+    if (!STRICT_BASE64_REGEX.test(normalizedBase64)) {
+      throw new PartnerError("VALIDATION", "BRAND_ASSET_INVALID_BASE64: contentBase64 is not canonical base64");
+    }
+    const rawBytes = Buffer.from(normalizedBase64, "base64");
+    if (
+      rawBytes.byteLength < 16 ||
+      rawBytes.byteLength > 5 * 1024 * 1024 ||
+      rawBytes.toString("base64") !== normalizedBase64
+    ) {
+      throw new PartnerError("VALIDATION", "brand asset payload size or base64 encoding is outside allowed bounds");
+    }
+    if (createBufferSha256(rawBytes) !== asset.bytesSha256) {
+      throw new PartnerError(
+        "AUTHORIZATION",
+        "BRAND_ASSET_DIGEST_MISMATCH: brand asset bytes do not match declared bytesSha256",
+      );
+    }
+
+    if (asset.mimeType === "image/svg+xml") {
+      assertSafeBrandSvg(rawBytes);
+    } else if (asset.mimeType === "image/png") {
+      const pngMagic = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+      if (
+        rawBytes.byteLength < 33 ||
+        !rawBytes.subarray(0, 8).equals(pngMagic) ||
+        rawBytes.readUInt32BE(8) !== 13 ||
+        rawBytes.subarray(12, 16).toString("ascii") !== "IHDR" ||
+        !rawBytes.includes(Buffer.from("IEND", "ascii"))
+      ) {
+        throw new PartnerError(
+          "AUTHORIZATION",
+          "BRAND_ASSET_INVALID_PNG: brand PNG magic bytes, IHDR chunk, or IEND trailer is invalid",
+        );
+      }
+      const pngWidth = rawBytes.readUInt32BE(16);
+      const pngHeight = rawBytes.readUInt32BE(20);
+      if (pngWidth !== asset.width || pngHeight !== asset.height) {
+        throw new PartnerError("VALIDATION", "brand PNG IHDR dimensions do not match declared width and height");
+      }
+    } else {
+      throw new PartnerError("VALIDATION", "brand asset mimeType must be image/svg+xml or image/png");
+    }
+
+    const assetReceiptSha256 = sha256(
+      stableJson({
+        id: asset.id,
+        mimeType: asset.mimeType,
+        bytesSha256: asset.bytesSha256,
+        malwareScanSha256: asset.malwareScanSha256,
+        width: asset.width,
+        height: asset.height,
+        contrastRatio,
+      }),
+    );
+
+    const record: VerifiedBrandAssetRecord = Object.freeze({
+      id: asset.id,
+      mimeType: asset.mimeType,
+      bytesSha256: asset.bytesSha256,
+      malwareScanSha256: asset.malwareScanSha256,
+      assetReceiptSha256,
+      altText: asset.altText.trim(),
+      width: asset.width,
+      height: asset.height,
+      contrastRatio,
+      aiGeneratedLabelLocked: true,
+      platformTrustNoticeLocked: true,
+      verifiedAt: this.#now().toISOString(),
+    });
+
+    const filtered = current.brandAssets.filter((item) => item.id !== asset.id);
+    this.#applications.set(
+      applicationId,
+      Object.freeze({
+        ...current,
+        brandAssets: Object.freeze([...filtered, record]),
+      }),
+    );
+    return structuredClone(record);
   }
 
-  approve(applicationId: string, role: "security" | "privacy" | "finance" | "business", actorId: string): readonly string[] {
+  validateBrand(applicationId: string, asset: BrandAsset): string {
+    return this.inspectAndRegisterBrandAsset(applicationId, asset).assetReceiptSha256;
+  }
+
+  approve(applicationId: string, role: PartnerApprovalDomain, actorId: string): readonly string[] {
+    if (actorId.trim() === "" || !["security", "privacy", "finance", "business"].includes(role)) {
+      throw new PartnerError("VALIDATION", "onboarding approval requires valid domain role and actorId");
+    }
     const current = this.#required(applicationId);
-    const approval = `${role}:${actorId}`;
     if (current.approvals.some((item) => item.startsWith(`${role}:`))) {
       throw new PartnerError("CONFLICT", "onboarding role already approved");
     }
+    if (current.approvals.some((item) => item.split(":")[1] === actorId)) {
+      throw new PartnerError(
+        "AUTHORIZATION",
+        "SEPARATION_OF_DUTIES_VIOLATION: a single actor cannot approve multiple onboarding governance domains",
+      );
+    }
+    const approval = `${role}:${actorId}`;
     const next = Object.freeze({ ...current, approvals: Object.freeze([...current.approvals, approval]) });
     this.#applications.set(applicationId, next);
     return next.approvals;
+  }
+
+  /**
+   * B32-R04 & Constraint #3 (`生产密钥只显示一次且可轮换`):
+   * Issues an environment secret once (storing only its peppered SHA-256 hash). Subsequent reads never expose plaintext.
+   */
+  issueEnvironmentCredential(
+    applicationId: string,
+    environment: PartnerEnvironmentName,
+  ): IssuedPartnerEnvironmentSecret {
+    const pepper = this.#requirePepper();
+    const current = this.#required(applicationId);
+    const envRecord = current.environments[environment];
+    if (envRecord === undefined) {
+      throw new PartnerError("VALIDATION", "partner environment must be sandbox, pilot, or production");
+    }
+    if (environment === "production") {
+      this.#assertProductionApproved(current);
+    }
+    if (envRecord.secretDisplayedOnce || envRecord.keyVersion >= 1) {
+      throw new PartnerError(
+        "CONFLICT",
+        "SECRET_ALREADY_DISPLAYED_ONCE: environment secret was already shown once; rotate the credential to obtain a new secret",
+      );
+    }
+    return this.#mintEnvironmentSecret(current, environment, pepper, 1, undefined);
+  }
+
+  rotateEnvironmentCredential(
+    applicationId: string,
+    environment: PartnerEnvironmentName,
+    reason: string,
+  ): IssuedPartnerEnvironmentSecret {
+    if (reason.trim().length < 3) {
+      throw new PartnerError("VALIDATION", "credential rotation requires an audit reason");
+    }
+    const pepper = this.#requirePepper();
+    const current = this.#required(applicationId);
+    const envRecord = current.environments[environment];
+    if (envRecord === undefined) {
+      throw new PartnerError("VALIDATION", "partner environment must be sandbox, pilot, or production");
+    }
+    if (environment === "production") {
+      this.#assertProductionApproved(current);
+    }
+    if (envRecord.keyVersion < 1) {
+      throw new PartnerError("CONFLICT", "credential has not been issued yet; issue initial credential before rotating");
+    }
+    return this.#mintEnvironmentSecret(current, environment, pepper, envRecord.keyVersion + 1, reason.trim());
+  }
+
+  verifyEnvironmentCredential(
+    applicationId: string,
+    environment: PartnerEnvironmentName,
+    presentedSecret: string,
+  ): Readonly<{ valid: boolean; keyId: string; keyVersion: number; dataNamespace: string; quota: number }> {
+    const pepper = this.#requirePepper();
+    const current = this.#required(applicationId);
+    const envRecord = current.environments[environment];
+    if (envRecord === undefined || envRecord.secretSha256 === undefined || envRecord.keyVersion < 1) {
+      throw new PartnerError("AUTHORIZATION", "environment credential is not active");
+    }
+    const candidateHash = this.#hashSecret(pepper, presentedSecret);
+    if (!safeEqual(candidateHash, envRecord.secretSha256)) {
+      throw new PartnerError("AUTHORIZATION", "INVALID_OR_ROTATED_CREDENTIAL: partner environment key is invalid or revoked");
+    }
+    return Object.freeze({
+      valid: true,
+      keyId: envRecord.keyId,
+      keyVersion: envRecord.keyVersion,
+      dataNamespace: envRecord.dataNamespace,
+      quota: envRecord.quota,
+    });
   }
 
   launchPack(input: {
@@ -808,35 +1412,54 @@ export class PartnerOnboardingService {
     readonly supportPath: string;
     readonly testAccountReference: string;
     readonly rollbackPlanSha256: string;
-  }): Readonly<{
-    version: number;
-    artifactSha256: string;
-    supportPath: string;
-    testAccountReference: string;
-    rollbackPlanSha256: string;
-  }> {
+    readonly rollbackSteps?: readonly string[];
+  }): PartnerLaunchPackRecord {
     const current = this.#required(input.applicationId);
+    this.#assertProductionApproved(current);
     if (
-      new Set(current.approvals.map((value) => value.split(":")[0])).size !== 4 ||
       !digest(input.dataInventorySha256) ||
       !digest(input.rollbackPlanSha256) ||
+      input.supportPath.trim() === "" ||
       !/^test_account_ref_/u.test(input.testAccountReference)
     ) {
       throw new PartnerError("AUTHORIZATION", "launch pack requires four-domain approval and complete artifacts");
     }
+    const generatedAt = this.#now().toISOString();
+    const rollbackSteps =
+      input.rollbackSteps !== undefined && input.rollbackSteps.length > 0
+        ? [...input.rollbackSteps]
+        : [
+            "1. Disable production traffic routing for partner namespace",
+            "2. Revoke active production API key and drain in-flight jobs",
+            "3. Restore previous approved partner policy version",
+          ];
+    const dataProcessingInventory = Object.freeze({
+      legalEntity: current.application.legalEntity,
+      dataRole: current.application.dataRole,
+      processingPurposes: Object.freeze([...current.application.processingPurposes]),
+      regions: Object.freeze([...current.application.regions]),
+      subprocessors: Object.freeze([...current.application.subprocessors]),
+      maxRetentionDays: current.application.contract.retentionDays,
+      crossBorderAllowed: current.application.contract.crossBorderAllowed,
+      ...(current.application.dpa === undefined ? {} : { dpaDocumentSha256: current.application.dpa.documentSha256 }),
+    });
     const unsigned = {
       version: current.launchPacks.length + 1,
+      dataInventorySha256: input.dataInventorySha256,
+      dataProcessingInventory,
       supportPath: input.supportPath,
       testAccountReference: input.testAccountReference,
       rollbackPlanSha256: input.rollbackPlanSha256,
+      rollbackSteps: Object.freeze(rollbackSteps),
+      approvalsSnapshot: Object.freeze([...current.approvals]),
+      generatedAt,
     };
-    const pack = Object.freeze({
+    const pack: PartnerLaunchPackRecord = Object.freeze({
       ...unsigned,
       artifactSha256: sha256(
         stableJson({
           application: current.application,
           policySha256: current.policySha256,
-          dataInventorySha256: input.dataInventorySha256,
           ...unsigned,
         }),
       ),
@@ -845,13 +1468,401 @@ export class PartnerOnboardingService {
       input.applicationId,
       Object.freeze({ ...current, launchPacks: Object.freeze([...current.launchPacks, pack]) }),
     );
-    return pack;
+    return structuredClone(pack);
   }
 
-  #required(id: string) {
+  listLaunchPacks(applicationId: string): readonly PartnerLaunchPackRecord[] {
+    return structuredClone(this.#required(applicationId).launchPacks);
+  }
+
+  getApplication(applicationId: string): StoredPartnerOnboardingRecord {
+    const current = this.#required(applicationId);
+    // Redact secretSha256 in public projections while preserving show-once metadata
+    const sanitizedEnvs = Object.fromEntries(
+      (["sandbox", "pilot", "production"] as const).map((env) => {
+        const rec = current.environments[env];
+        const copy: PartnerEnvironmentRecord = {
+          environment: rec.environment,
+          credentialReference: rec.credentialReference,
+          quota: rec.quota,
+          dataNamespace: rec.dataNamespace,
+          keyId: rec.keyId,
+          keyVersion: rec.keyVersion,
+          secretDisplayedOnce: rec.secretDisplayedOnce,
+          ...(rec.issuedAt === undefined ? {} : { issuedAt: rec.issuedAt }),
+          ...(rec.rotatedAt === undefined ? {} : { rotatedAt: rec.rotatedAt }),
+          ...(rec.previousKeyRevokedAt === undefined ? {} : { previousKeyRevokedAt: rec.previousKeyRevokedAt }),
+          ...(rec.rotationReason === undefined ? {} : { rotationReason: rec.rotationReason }),
+        };
+        return [env, copy];
+      }),
+    ) as unknown as Record<PartnerEnvironmentName, PartnerEnvironmentRecord>;
+    return Object.freeze({
+      ...structuredClone(current),
+      environments: Object.freeze(sanitizedEnvs),
+    });
+  }
+
+  /**
+   * D06-B32 Durable Idempotency Ledger:
+   * - Replays deterministic non-secret responses when (scopeKey, requestSha256) matches;
+   * - Throws IDEMPOTENCY_KEY_PAYLOAD_MISMATCH when reused with a mutated payload;
+   * - Refuses to double-issue or double-rotate one-time secrets without ever storing plaintextSecret.
+   */
+  lookupIdempotency(
+    tenantId: string,
+    scopeKey: string,
+    requestSha256: string,
+  ): PartnerOnboardingIdempotencyEntry | undefined {
+    const bucket = this.#idempotency.get(tenantId);
+    const entry = bucket?.get(scopeKey);
+    if (entry === undefined) {
+      return undefined;
+    }
+    if (entry.requestSha256 !== requestSha256) {
+      throw new PartnerError(
+        "CONFLICT",
+        "IDEMPOTENCY_KEY_PAYLOAD_MISMATCH: Idempotency-Key cannot be reused with a different request payload",
+      );
+    }
+    if (entry.oneTimeSecretMeta !== undefined) {
+      throw new PartnerError(
+        "CONFLICT",
+        `SECRET_ALREADY_DISPLAYED_ONCE: credential ${entry.oneTimeSecretMeta.keyId} (v${entry.oneTimeSecretMeta.keyVersion}) was already returned once for this Idempotency-Key and plaintext secrets are never stored for replay`,
+      );
+    }
+    return structuredClone(entry);
+  }
+
+  recordIdempotency(
+    tenantId: string,
+    input: {
+      readonly scopeKey: string;
+      readonly requestSha256: string;
+      readonly status: number;
+      readonly oneTimeSecretMeta?: PartnerOnboardingIdempotencyEntry["oneTimeSecretMeta"];
+      readonly response?: unknown;
+    },
+  ): void {
+    if (
+      tenantId.trim() === "" ||
+      input.scopeKey.trim() === "" ||
+      !digest(input.requestSha256)
+    ) {
+      throw new PartnerError("VALIDATION", "idempotency ledger entry requires tenantId, scopeKey, and requestSha256");
+    }
+    let bucket = this.#idempotency.get(tenantId);
+    if (bucket === undefined) {
+      bucket = new Map<string, PartnerOnboardingIdempotencyEntry>();
+      this.#idempotency.set(tenantId, bucket);
+    }
+    const sanitizedEntry: PartnerOnboardingIdempotencyEntry = Object.freeze({
+      scopeKey: input.scopeKey,
+      requestSha256: input.requestSha256,
+      status: input.status,
+      recordedAt: this.#now().toISOString(),
+      ...(input.oneTimeSecretMeta === undefined
+        ? input.response === undefined
+          ? {}
+          : { response: structuredClone(input.response) }
+        : { oneTimeSecretMeta: Object.freeze(structuredClone(input.oneTimeSecretMeta)) }),
+    });
+    bucket.set(input.scopeKey, sanitizedEntry);
+  }
+
+  exportDurableState(tenantId: string): PartnerOnboardingDurableState {
+    const records = [...this.#applications.values()]
+      .filter((r) => (r.application.tenantId ?? tenantId) === tenantId)
+      .map((r) => structuredClone(r));
+    const bucket = this.#idempotency.get(tenantId);
+    const idempotencyLedger: Record<string, PartnerOnboardingIdempotencyEntry> = {};
+    if (bucket !== undefined) {
+      for (const [k, v] of [...bucket.entries()].sort(([a], [b]) => a.localeCompare(b))) {
+        idempotencyLedger[k] = structuredClone(v);
+      }
+    }
+    return Object.freeze({
+      schemaVersion: 1,
+      tenantId,
+      records: Object.freeze(records),
+      idempotencyLedger: Object.freeze(idempotencyLedger),
+    });
+  }
+
+  importDurableState(snapshot: PartnerOnboardingDurableState): void {
+    const tenantId = snapshot.tenantId;
+    for (const [id, rec] of this.#applications.entries()) {
+      if ((rec.application.tenantId ?? tenantId) === tenantId) {
+        this.#applications.delete(id);
+      }
+    }
+    for (const rec of snapshot.records) {
+      if ((rec.application.tenantId ?? tenantId) === tenantId) {
+        this.#applications.set(rec.application.id, Object.freeze(structuredClone(rec)));
+      }
+    }
+    const bucket = new Map<string, PartnerOnboardingIdempotencyEntry>();
+    if (snapshot.idempotencyLedger !== undefined) {
+      for (const [k, entry] of Object.entries(snapshot.idempotencyLedger)) {
+        bucket.set(k, Object.freeze(structuredClone(entry)));
+      }
+    }
+    this.#idempotency.set(tenantId, bucket);
+  }
+
+  async hydrateFromRepository(repository: PartnerSettlementRepository, tenantId: string): Promise<void> {
+    const stored = await repository.read(tenantId, (state) => state.onboardingControlPlane);
+    if (stored !== undefined) {
+      this.importDurableState(stored);
+      this.#hydratedDigests.set(tenantId, sha256(stableJson(stored)));
+    } else {
+      this.#hydratedDigests.set(tenantId, undefined);
+    }
+  }
+
+  async persistToRepository(repository: PartnerSettlementRepository, tenantId: string): Promise<void> {
+    const expectedDigest = this.#hydratedDigests.get(tenantId);
+    const hasBaseline = this.#hydratedDigests.has(tenantId);
+    const exported = this.exportDurableState(tenantId);
+    const nextDigest = sha256(stableJson(exported));
+    await repository.transaction(tenantId, (state) => {
+      const currentDigest =
+        state.onboardingControlPlane === undefined ? undefined : sha256(stableJson(state.onboardingControlPlane));
+      if (hasBaseline && currentDigest !== expectedDigest && currentDigest !== nextDigest) {
+        throw new PartnerError("CONFLICT", "partner onboarding control-plane state changed concurrently");
+      }
+      state.onboardingControlPlane = structuredClone(exported);
+    });
+    this.#hydratedDigests.set(tenantId, nextDigest);
+  }
+
+  #assertProductionApproved(current: StoredPartnerOnboardingRecord): void {
+    if (
+      current.application.dpa === undefined ||
+      current.application.dpa.signed !== true ||
+      !digest(current.application.dpa.documentSha256) ||
+      !strictUtc(current.application.dpa.signedAt) ||
+      current.application.dpa.version.trim() === "" ||
+      current.application.dpa.signatory.trim() === ""
+    ) {
+      throw new PartnerError(
+        "AUTHORIZATION",
+        "DPA_NOT_COMPLETED: a cryptographically digested signed DPA is required for production credentials and launch packs",
+      );
+    }
+    if (
+      current.application.contract.sourceAuthority !== "signed_contract" ||
+      !digest(current.application.contract.signedDocumentSha256)
+    ) {
+      throw new PartnerError(
+        "AUTHORIZATION",
+        "SALES_VERBAL_PROMISE_FORBIDDEN: a cryptographically digested signed contract is required for production launch",
+      );
+    }
+    const domains = new Set(current.approvals.map((value) => value.split(":")[0]));
+    if (
+      !domains.has("security") ||
+      !domains.has("privacy") ||
+      !domains.has("finance") ||
+      !domains.has("business")
+    ) {
+      throw new PartnerError(
+        "AUTHORIZATION",
+        "PRODUCTION_APPROVALS_INCOMPLETE: production credentials and launch packs require independent security, privacy, finance, and business approvals",
+      );
+    }
+  }
+
+  #mintEnvironmentSecret(
+    current: StoredPartnerOnboardingRecord,
+    environment: PartnerEnvironmentName,
+    pepper: string,
+    nextVersion: number,
+    rotationReason: string | undefined,
+  ): IssuedPartnerEnvironmentSecret {
+    const envPrefix = environment === "production" ? "live" : environment === "pilot" ? "plt" : "sbx";
+    const keyId = `key_${current.application.id}_${environment}_v${nextVersion}`;
+    const randomToken = randomBytes(24).toString("base64url");
+    const plaintextSecret = `ltm_${envPrefix}_${keyId}_${randomToken}`;
+    const secretSha256 = this.#hashSecret(pepper, plaintextSecret);
+    const timestampIso = this.#now().toISOString();
+    const prior = current.environments[environment];
+
+    const updatedEnv: PartnerEnvironmentRecord = Object.freeze({
+      environment,
+      credentialReference: prior.credentialReference,
+      quota: prior.quota,
+      dataNamespace: prior.dataNamespace,
+      keyId,
+      keyVersion: nextVersion,
+      secretSha256,
+      secretDisplayedOnce: true,
+      issuedAt: prior.issuedAt ?? timestampIso,
+      ...(nextVersion > 1
+        ? {
+            rotatedAt: timestampIso,
+            previousKeyRevokedAt: timestampIso,
+            ...(rotationReason === undefined ? {} : { rotationReason }),
+          }
+        : {}),
+    });
+
+    this.#applications.set(
+      current.application.id,
+      Object.freeze({
+        ...current,
+        environments: Object.freeze({
+          ...current.environments,
+          [environment]: updatedEnv,
+        }),
+      }),
+    );
+
+    return Object.freeze({
+      applicationId: current.application.id,
+      environment,
+      keyId,
+      keyVersion: nextVersion,
+      plaintextSecret,
+      secretPreview: "SHOWN_ONCE_STORE_SECURELY",
+      quota: updatedEnv.quota,
+      dataNamespace: updatedEnv.dataNamespace,
+      issuedAt: timestampIso,
+    });
+  }
+
+  #requirePepper(): string {
+    if (typeof this.#credentialPepper !== "string" || this.#credentialPepper.trim().length < 24) {
+      throw new PartnerError(
+        "DEPENDENCY",
+        "CREDENTIAL_PEPPER_UNCONFIGURED: partnerCredentialPepper (>= 24 chars) is required to issue or verify partner secrets",
+      );
+    }
+    return this.#credentialPepper;
+  }
+
+  #hashSecret(pepper: string, secret: string): string {
+    return sha256(`ltm-partner-credential-v1:${pepper}:${secret}`);
+  }
+
+  #required(id: string): StoredPartnerOnboardingRecord {
     const value = this.#applications.get(id);
     if (value === undefined) throw new PartnerError("NOT_FOUND", "partner application does not exist");
     return value;
+  }
+}
+
+function createBufferSha256(bytes: Buffer): string {
+  return createHash("sha256").update(bytes).digest("hex");
+}
+
+function decodeXmlEntitiesAndValidate(rawSvg: string): string {
+  let current = rawSvg;
+  for (let pass = 0; pass < 3; pass += 1) {
+    let changed = false;
+    current = current.replace(/&(?:#x([0-9a-fA-F]{1,6})|#([0-9]{1,7})|([a-zA-Z][a-zA-Z0-9]{0,16}));?/gu, (_match, hexGroup, decGroup, namedGroup) => {
+      if (typeof hexGroup === "string") {
+        const codePoint = Number.parseInt(hexGroup, 16);
+        if (!Number.isSafeInteger(codePoint) || codePoint <= 0 || codePoint > 0x10ffff) {
+          throw new PartnerError(
+            "AUTHORIZATION",
+            "BRAND_ASSET_MALICIOUS_SCRIPT: brand SVG contains invalid or NUL character entity obfuscation",
+          );
+        }
+        changed = true;
+        return String.fromCodePoint(codePoint);
+      }
+      if (typeof decGroup === "string") {
+        const codePoint = Number.parseInt(decGroup, 10);
+        if (!Number.isSafeInteger(codePoint) || codePoint <= 0 || codePoint > 0x10ffff) {
+          throw new PartnerError(
+            "AUTHORIZATION",
+            "BRAND_ASSET_MALICIOUS_SCRIPT: brand SVG contains invalid or NUL character entity obfuscation",
+          );
+        }
+        changed = true;
+        return String.fromCodePoint(codePoint);
+      }
+      if (typeof namedGroup === "string") {
+        const mapped = ALLOWED_XML_NAMED_ENTITIES[namedGroup.toLowerCase()];
+        if (mapped === undefined) {
+          throw new PartnerError(
+            "AUTHORIZATION",
+            `BRAND_ASSET_MALICIOUS_SCRIPT: brand SVG contains disallowed named XML/HTML entity '&${namedGroup};'`,
+          );
+        }
+        changed = true;
+        return mapped;
+      }
+      return _match;
+    });
+    if (!changed) {
+      break;
+    }
+  }
+  return current;
+}
+
+function assertSafeBrandSvg(rawBytes: Buffer): void {
+  const svgText = rawBytes.toString("utf8");
+  if (svgText.includes("\uFFFD") || svgText.includes("\u0000")) {
+    throw new PartnerError("VALIDATION", "SVG brand asset contains invalid UTF-8 or NUL bytes");
+  }
+  if (!/<\s*svg\b/iu.test(svgText)) {
+    throw new PartnerError("VALIDATION", "SVG brand asset lacks a valid <svg> root element");
+  }
+  if (/<!\s*DOCTYPE\b/iu.test(svgText) || /<!\s*ENTITY\b/iu.test(svgText) || /<!\[CDATA\[/iu.test(svgText)) {
+    throw new PartnerError(
+      "AUTHORIZATION",
+      "BRAND_ASSET_MALICIOUS_SCRIPT: brand SVG forbids DOCTYPE, ENTITY (XXE), and CDATA declarations",
+    );
+  }
+  const withoutSafeXmlDecl = svgText.replace(
+    /^\s*<\?xml\s+version=["']1\.0["'](?:\s+encoding=["']UTF-8["'])?\s*\?>/iu,
+    "",
+  );
+  if (/<\?/u.test(withoutSafeXmlDecl)) {
+    throw new PartnerError(
+      "AUTHORIZATION",
+      "BRAND_ASSET_MALICIOUS_SCRIPT: brand SVG forbids XML processing instructions such as <?xml-stylesheet?>",
+    );
+  }
+
+  const decoded = decodeXmlEntitiesAndValidate(withoutSafeXmlDecl);
+  const collapsed = decoded.replace(/[\u0000-\u0020\u007f]+/gu, "");
+
+  for (const pattern of SVG_PROHIBITED_ELEMENT_PATTERNS) {
+    if (pattern.test(decoded)) {
+      throw new PartnerError(
+        "AUTHORIZATION",
+        "BRAND_ASSET_MALICIOUS_SCRIPT: brand SVG contains executable script, SMIL animation, or active embedded element",
+      );
+    }
+  }
+  if (/\bon[a-z0-9_]+\s*=/iu.test(decoded)) {
+    throw new PartnerError(
+      "AUTHORIZATION",
+      "BRAND_ASSET_MALICIOUS_SCRIPT: brand SVG contains inline event handler attribute",
+    );
+  }
+  for (const scheme of SVG_PROHIBITED_SCHEME_PATTERNS) {
+    if (scheme.test(decoded) || scheme.test(collapsed)) {
+      throw new PartnerError(
+        "AUTHORIZATION",
+        "BRAND_ASSET_MALICIOUS_SCRIPT: brand SVG contains prohibited active or embedded URI scheme",
+      );
+    }
+  }
+  if (
+    /\b(?:xlink:)?href\s*=\s*["']?\s*(?:https?:|ftp:|\/\/)/iu.test(decoded) ||
+    /\bsrc\s*=\s*["']?\s*(?:https?:|ftp:|\/\/)/iu.test(decoded) ||
+    /@import\b/iu.test(decoded) ||
+    /url\s*\(\s*["']?\s*(?!#)[^)"']+["']?\s*\)/iu.test(decoded)
+  ) {
+    throw new PartnerError(
+      "AUTHORIZATION",
+      "BRAND_ASSET_MALICIOUS_SCRIPT: brand SVG forbids external or protocol-relative network references",
+    );
   }
 }
 
