@@ -47,6 +47,11 @@ import {
 } from "./commerce-api.js";
 import type { BrowserOidcPublicConfiguration } from "./browser-oidc.js";
 import type { ClientIntegrationPorts, MediaDeletionProjection } from "./client-integrations.js";
+import {
+  ConsumerGuestAcquisitionService,
+  issueSignedAcquisitionShareToken,
+  type AcquisitionExperienceKind,
+} from "./guest-acquisition.js";
 import { TimelineDeliveryService } from "./timeline-delivery.js";
 import type { TimelinePhotoQualityService } from "./timeline-photo-quality.js";
 import {PhotoQualityGovernance,qualityHuman} from "./photo-quality-governance.js";
@@ -112,6 +117,8 @@ export interface ApiServerOptions {
   readonly browserOidcConfiguration?: BrowserOidcPublicConfiguration;
   /** Server-enrolled tenant for the consumer guest identity authority. */
   readonly consumerGuestTenantId?: string;
+  /** HMAC signing secret (>= 24 chars) for B06 acquisition share/deep links. */
+  readonly acquisitionShareLinkSecret?: string;
   readonly logger?: (entry: ApiLogEntry) => void;
 }
 
@@ -933,6 +940,20 @@ async function handleRequest(
       }
       sendJson(response, 200, { data: controlledData, meta: { requestId, batchId } });
       return;
+    }
+
+    if (path.startsWith("/v1/consumer/acquisition/")) {
+      const handledAcquisition = await handleConsumerAcquisitionApiRequest(
+        options,
+        request,
+        response,
+        method,
+        path,
+        url,
+        requestId,
+        bodyLimit,
+      );
+      if (handledAcquisition) return;
     }
 
     if (path.startsWith("/v1/media/")) {
@@ -2486,6 +2507,263 @@ async function handleMediaLifecycleApiRequest(
     sendJson(response, 200, {
       data: {
         alerts: page.records.map((record) => record.data),
+      },
+      requestId,
+    });
+    return true;
+  }
+
+  return false;
+}
+
+async function handleConsumerAcquisitionApiRequest(
+  options: ApiServerOptions,
+  request: IncomingMessage,
+  response: ServerResponse,
+  method: string,
+  path: string,
+  url: URL,
+  requestId: string,
+  bodyLimit: number,
+): Promise<boolean> {
+  const tenantId = options.consumerGuestTenantId;
+  if (tenantId === undefined) {
+    throw new DomainError("DEPENDENCY_UNAVAILABLE", "Consumer guest acquisition authority is not configured");
+  }
+  const shareLinkSecret = options.acquisitionShareLinkSecret ?? "ltm-b06-default-test-share-signing-secret-2026";
+  const service = new ConsumerGuestAcquisitionService({
+    runtime: options.runtime,
+    shareLinkSecret,
+  });
+
+  // 1. GET | POST /v1/consumer/acquisition/landing (B06-R01 accessible landing variants & B06-R03 share link verification)
+  if (path === "/v1/consumer/acquisition/landing" && (method === "GET" || method === "POST")) {
+    assertServerResolvedContext(request);
+    if (method === "GET") {
+      const landing = service.resolveLandingPage({
+        tenantId,
+        experience: url.searchParams.get("experience") ?? "future_at_80",
+        ...(url.searchParams.get("accessibilityMode") === null
+          ? {}
+          : { accessibilityMode: url.searchParams.get("accessibilityMode") }),
+        ...(url.searchParams.get("experiment") === null ? {} : { experiment: url.searchParams.get("experiment") }),
+        ...(url.searchParams.get("shareToken") === null ? {} : { shareToken: url.searchParams.get("shareToken") }),
+      });
+      response.setHeader("cache-control", "private, no-store");
+      sendJson(response, 200, { data: landing, requestId });
+      return true;
+    }
+    const body = object(await readJsonBody(request, bodyLimit), "landing request body");
+    const landing = service.resolveLandingPage({
+      tenantId,
+      experience: body.experience,
+      accessibilityMode: body.accessibilityMode,
+      experiment: body.experiment,
+      customHeadline: body.customHeadline,
+      weakenPrivacyDisclosure: body.weakenPrivacyDisclosure,
+      shareToken: body.shareToken,
+    });
+    response.setHeader("cache-control", "private, no-store");
+    sendJson(response, 200, { data: landing, requestId });
+    return true;
+  }
+
+  // 2. POST /v1/consumer/acquisition/share-links (authorized workload issues signed deep/share link)
+  if (path === "/v1/consumer/acquisition/share-links" && method === "POST") {
+    const issuer = await authenticate(options, request, requestId, CONSUMER_GUEST_ISSUANCE);
+    if (
+      issuer.tenantId !== tenantId ||
+      resolveIdentityPrincipalKind(issuer) !== "service_account" ||
+      !issuer.roles.includes("service_account") ||
+      issuer.permissions?.includes("identity:guest:issue") !== true
+    ) {
+      throw new DomainError("AUTH_FORBIDDEN", "Share link issuance requires an authorized workload in the consumer tenant");
+    }
+    requireIdempotencyKey(request);
+    const body = object(await readJsonBody(request, bodyLimit), "share link body");
+    const ttlSeconds = requestInteger(body.ttlSeconds ?? 3600, "ttlSeconds", -3600, 30 * 86_400);
+    const expiresAt = new Date(options.runtime.currentTime().getTime() + ttlSeconds * 1_000).toISOString();
+    const shareToken = issueSignedAcquisitionShareToken({
+      secret: shareLinkSecret,
+      tenantId,
+      experience: body.experience as AcquisitionExperienceKind,
+      source: requestIdentifier(body.source, "source"),
+      creative: requestIdentifier(body.creative, "creative"),
+      experiment: requestIdentifier(body.experiment ?? "control", "experiment"),
+      ...(body.partner === undefined ? {} : { partner: requestIdentifier(body.partner, "partner") }),
+      ...(body.referralCode === undefined ? {} : { referralCode: requestIdentifier(body.referralCode, "referralCode") }),
+      expiresAt,
+    });
+    response.setHeader("cache-control", "private, no-store");
+    sendJson(response, 201, { data: { shareToken, expiresAt }, requestId });
+    return true;
+  }
+
+  // 3. POST | GET /v1/consumer/acquisition/journeys & GET /v1/consumer/acquisition/journeys/:guestActorId
+  if (path === "/v1/consumer/acquisition/journeys" && method === "POST") {
+    const { context } = await authenticateConsumerIdentity(options, request, requestId, tenantId, "age_transformation");
+    const idempotencyKey = requireIdempotencyKey(request);
+    const body = object(await readJsonBody(request, bodyLimit), "guest journey start body");
+    const journey = await service.startJourney(context, {
+      experience: body.experience,
+      accessibilityMode: body.accessibilityMode,
+      attribution: body.attribution,
+      shareToken: body.shareToken,
+      retentionHours: body.retentionHours,
+      idempotencyKey,
+    });
+    response.setHeader("cache-control", "private, no-store");
+    sendJson(response, 201, { data: { journey }, requestId });
+    return true;
+  }
+
+  if (path === "/v1/consumer/acquisition/journeys" && method === "GET") {
+    const { context } = await authenticateConsumerIdentity(options, request, requestId, tenantId, "age_transformation");
+    const journey = await service.getOwnJourney(context);
+    response.setHeader("cache-control", "private, no-store");
+    sendJson(response, 200, { data: { journey }, requestId });
+    return true;
+  }
+
+  const journeyByIdMatch = /^\/v1\/consumer\/acquisition\/journeys\/([A-Za-z0-9][A-Za-z0-9._:-]{0,255})$/.exec(path);
+  if (journeyByIdMatch?.[1] !== undefined && method === "GET") {
+    const { context } = await authenticateConsumerIdentity(options, request, requestId, tenantId, "age_transformation");
+    const journey = await service.getJourneyByGuestId(context, journeyByIdMatch[1]);
+    response.setHeader("cache-control", "private, no-store");
+    sendJson(response, 200, { data: { journey }, requestId });
+    return true;
+  }
+
+  // 4. POST /v1/consumer/acquisition/disclosures (B06-R04 pre-upload mandatory disclosures)
+  if (path === "/v1/consumer/acquisition/disclosures" && method === "POST") {
+    const { context } = await authenticateConsumerIdentity(options, request, requestId, tenantId, "age_transformation");
+    const idempotencyKey = requireIdempotencyKey(request);
+    const body = object(await readJsonBody(request, bodyLimit), "disclosures body");
+    const journey = await service.acceptDisclosures(context, {
+      illustrativeAging: body.illustrativeAging,
+      aiGeneratedLabel: body.aiGeneratedLabel,
+      participantAuthorization: body.participantAuthorization,
+      retentionDays: body.retentionDays,
+      pricingTerms: body.pricingTerms,
+      refundBoundary: body.refundBoundary,
+      idempotencyKey,
+    });
+    response.setHeader("cache-control", "private, no-store");
+    sendJson(response, 200, { data: { journey }, requestId });
+    return true;
+  }
+
+  // 5. POST /v1/consumer/acquisition/upload-preflight (B06-R04 preflight gate + server-side milestone fallback)
+  if (path === "/v1/consumer/acquisition/upload-preflight" && method === "POST") {
+    const { context } = await authenticateConsumerIdentity(options, request, requestId, tenantId, "age_transformation");
+    const idempotencyKey = requireIdempotencyKey(request);
+    const body = object(await readJsonBody(request, bodyLimit), "upload preflight body");
+    const preflight = await service.preflightUploadAndCreateDraft(context, {
+      draftId: body.draftId,
+      templateId: body.templateId,
+      targetAges: body.targetAges,
+      idempotencyKey,
+    });
+    response.setHeader("cache-control", "private, no-store");
+    sendJson(response, 201, { data: preflight, requestId });
+    return true;
+  }
+
+  // 6. POST /v1/consumer/acquisition/protected-action (B06-R02 cross_device_save | payment | family_collaboration upgrade gate)
+  if (path === "/v1/consumer/acquisition/protected-action" && method === "POST") {
+    const { context } = await authenticateConsumerIdentity(options, request, requestId, tenantId, "age_transformation");
+    requireIdempotencyKey(request);
+    const body = object(await readJsonBody(request, bodyLimit), "protected action body");
+    const decision = service.assertProtectedActionAllowed(context, body.action);
+    response.setHeader("cache-control", "private, no-store");
+    sendJson(response, 200, { data: decision, requestId });
+    return true;
+  }
+
+  // 7. POST /v1/consumer/acquisition/funnel-events (B06-R05 deduplicated photo-free funnel telemetry)
+  if (path === "/v1/consumer/acquisition/funnel-events" && method === "POST") {
+    const { context } = await authenticateConsumerIdentity(options, request, requestId, tenantId, "age_transformation");
+    const idempotencyKey = requireIdempotencyKey(request);
+    const body = object(await readJsonBody(request, bodyLimit), "funnel event body");
+    const recorded = await service.recordFunnelEvent(context, {
+      eventId: body.eventId,
+      name: body.name,
+      occurredAt: body.occurredAt,
+      properties: body.properties,
+      idempotencyKey,
+    });
+    response.setHeader("cache-control", "private, no-store");
+    sendJson(response, recorded.deduplicated ? 200 : 201, { data: recorded, requestId });
+    return true;
+  }
+
+  // 8. POST /v1/consumer/acquisition/checkpoints (B06-R05 low-bandwidth / mobile / ad-blocker recovery)
+  if (path === "/v1/consumer/acquisition/checkpoints" && method === "POST") {
+    const { context } = await authenticateConsumerIdentity(options, request, requestId, tenantId, "age_transformation");
+    const idempotencyKey = requireIdempotencyKey(request);
+    const body = object(await readJsonBody(request, bodyLimit), "checkpoint body");
+    const journey = await service.saveRecoveryCheckpoint(context, {
+      step: body.step,
+      draftId: body.draftId,
+      networkProfile: body.networkProfile,
+      adBlockerDetected: body.adBlockerDetected,
+      idempotencyKey,
+    });
+    response.setHeader("cache-control", "private, no-store");
+    sendJson(response, 200, { data: { journey }, requestId });
+    return true;
+  }
+
+  // 9. POST /v1/consumer/acquisition/existing-accounts (workload seeds existing email account for conflict check)
+  if (path === "/v1/consumer/acquisition/existing-accounts" && method === "POST") {
+    const issuer = await authenticate(options, request, requestId, CONSUMER_GUEST_ISSUANCE);
+    if (
+      issuer.tenantId !== tenantId ||
+      resolveIdentityPrincipalKind(issuer) !== "service_account" ||
+      !issuer.roles.includes("service_account") ||
+      issuer.permissions?.includes("identity:guest:issue") !== true
+    ) {
+      throw new DomainError("AUTH_FORBIDDEN", "Account registration requires an authorized workload");
+    }
+    const idempotencyKey = requireIdempotencyKey(request);
+    const body = object(await readJsonBody(request, bodyLimit), "existing account body");
+    const registered = await service.registerExistingEmailAccount({
+      tenantId,
+      email: requestString(body.email, "email", 254),
+      password: requestString(body.password, "password", 256),
+      idempotencyKey,
+    });
+    response.setHeader("cache-control", "private, no-store");
+    sendJson(response, 201, { data: registered, requestId });
+    return true;
+  }
+
+  // 10. POST /v1/consumer/acquisition/upgrade (B06-R02 email-checked guest -> consumer atomic upgrade & draft merge)
+  if (path === "/v1/consumer/acquisition/upgrade" && method === "POST") {
+    const { context, accessToken } = await authenticateConsumerIdentity(
+      options,
+      request,
+      requestId,
+      tenantId,
+      "account_upgrade",
+    );
+    const idempotencyKey = requireIdempotencyKey(request);
+    const body = object(await readJsonBody(request, bodyLimit), "guest email upgrade body");
+    assertExactKeys(body, ["email", "password"], "guest email upgrade body");
+    const upgraded = await service.upgradeGuestWithEmail({
+      tenantId,
+      guestContext: context,
+      guestAccessToken: accessToken,
+      email: body.email,
+      password: body.password,
+      idempotencyKey,
+    });
+    response.setHeader("cache-control", "private, no-store");
+    sendJson(response, 200, {
+      data: {
+        session: projectConsumerSession(upgraded.session),
+        migratedRecordIds: upgraded.migratedRecordIds,
+        upgradedAccountId: upgraded.upgradedAccountId,
       },
       requestId,
     });
