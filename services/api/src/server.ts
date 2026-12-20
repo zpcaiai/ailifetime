@@ -2530,7 +2530,13 @@ async function handleConsumerAcquisitionApiRequest(
   if (tenantId === undefined) {
     throw new DomainError("DEPENDENCY_UNAVAILABLE", "Consumer guest acquisition authority is not configured");
   }
-  const shareLinkSecret = options.acquisitionShareLinkSecret ?? "ltm-b06-default-test-share-signing-secret-2026";
+  const shareLinkSecret = options.acquisitionShareLinkSecret;
+  if (typeof shareLinkSecret !== "string" || shareLinkSecret.length < 24) {
+    throw new DomainError(
+      "CONFIGURATION_INVALID",
+      "Consumer acquisition share-link signing secret is not configured",
+    );
+  }
   const service = new ConsumerGuestAcquisitionService({
     runtime: options.runtime,
     shareLinkSecret,

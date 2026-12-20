@@ -286,10 +286,16 @@ export class ConsumerGuestAcquisitionService {
 
   constructor(options: {
     readonly runtime: LifeTimeMachineRuntimePort;
-    readonly shareLinkSecret?: string;
+    readonly shareLinkSecret: string;
   }) {
+    if (typeof options.shareLinkSecret !== "string" || options.shareLinkSecret.length < 24) {
+      throw new DomainError(
+        "CONFIGURATION_INVALID",
+        "ConsumerGuestAcquisitionService requires an explicit shareLinkSecret of at least 24 characters",
+      );
+    }
     this.#runtime = options.runtime;
-    this.#shareLinkSecret = options.shareLinkSecret ?? "ltm-b06-default-test-share-signing-secret-2026";
+    this.#shareLinkSecret = options.shareLinkSecret;
   }
 
   resolveLandingPage(input: {
@@ -837,56 +843,73 @@ export class ConsumerGuestAcquisitionService {
     const indexId = `email-${emailSha256.slice(0, 32)}`;
     const sys = systemActor(input.tenantId, input.guestContext.requestId);
 
-    // Negative Case: 访客升级时邮箱已存在 — fail closed BEFORE retiring guest or mutating guest drafts!
-    let existingOwner: string | undefined;
-    try {
-      const existing = await this.#runtime.getRecord<JsonObject>(sys, EMAIL_INDEX_COLLECTION, indexId);
-      existingOwner = typeof existing.data.actorId === "string" ? existing.data.actorId : existing.ownerActorId ?? "existing";
-    } catch (error) {
-      if (!(error instanceof DomainError && error.code === "RESOURCE_NOT_FOUND")) {
-        throw error;
-      }
-    }
-    if (existingOwner !== undefined) {
-      throw new DomainError(
-        "VERSION_CONFLICT",
-        "EMAIL_ALREADY_REGISTERED: email is already associated with an existing account; sign in to merge or use another email",
-        {
-          details: {
-            conflictReason: "EMAIL_ALREADY_REGISTERED",
-            guestDraftsPreserved: true,
-          },
-        },
-      );
-    }
-
     const targetConsumerActorId = `consumer-${sha256Hex(`${input.tenantId}:${input.guestContext.actorId}:${emailSha256}`).slice(0, 24)}`;
     const authority = new IdentitySessionAuthority(this.#runtime);
     const requestKey = sha256Hex(JSON.stringify([input.guestContext.actorId, normalizedEmail, input.idempotencyKey]));
 
-    const upgraded = await authority.upgradeAnonymousGuestToConsumer({
-      tenantId: input.tenantId,
-      guestAccessToken: input.guestAccessToken,
-      targetConsumerActorId,
-      draftCollections: ["timeline.drafts"],
-      draftPurpose: "age_transformation",
-      password: input.password,
-      idempotencyKey: `b06-email-upgrade:${requestKey}`,
-    });
+    // Atomically reserve EMAIL_INDEX_COLLECTION BEFORE retiring guestAccessToken or migrating guest drafts (D4 concurrency safety)
+    let createdReservation = false;
+    try {
+      await this.#runtime.createRecord<JsonObject>(sys, {
+        collection: EMAIL_INDEX_COLLECTION,
+        id: indexId,
+        processingPurpose: "product_operation",
+        ownerActorId: targetConsumerActorId,
+        data: {
+          emailSha256,
+          actorId: targetConsumerActorId,
+          upgradedFromGuestActorId: input.guestContext.actorId,
+          registeredAt: this.#runtime.currentTime().toISOString(),
+        },
+        idempotencyKey: `b06-email-index:${requestKey}`,
+      });
+      createdReservation = true;
+    } catch (error) {
+      if (!(error instanceof DomainError && error.code === "VERSION_CONFLICT")) {
+        throw error;
+      }
+      const existing = await this.#runtime.getRecord<JsonObject>(sys, EMAIL_INDEX_COLLECTION, indexId);
+      if (existing.data.upgradedFromGuestActorId !== input.guestContext.actorId) {
+        throw new DomainError(
+          "VERSION_CONFLICT",
+          "EMAIL_ALREADY_REGISTERED: email is already associated with an existing account; sign in to merge or use another email",
+          {
+            details: {
+              conflictReason: "EMAIL_ALREADY_REGISTERED",
+              guestDraftsPreserved: true,
+            },
+          },
+        );
+      }
+    }
 
-    await this.#runtime.createRecord<JsonObject>(sys, {
-      collection: EMAIL_INDEX_COLLECTION,
-      id: indexId,
-      processingPurpose: "product_operation",
-      ownerActorId: targetConsumerActorId,
-      data: {
-        emailSha256,
-        actorId: targetConsumerActorId,
-        upgradedFromGuestActorId: input.guestContext.actorId,
-        registeredAt: this.#runtime.currentTime().toISOString(),
-      },
-      idempotencyKey: `b06-email-index:${requestKey}`,
-    });
+    let upgraded: Awaited<ReturnType<IdentitySessionAuthority["upgradeAnonymousGuestToConsumer"]>>;
+    try {
+      upgraded = await authority.upgradeAnonymousGuestToConsumer({
+        tenantId: input.tenantId,
+        guestAccessToken: input.guestAccessToken,
+        targetConsumerActorId,
+        draftCollections: ["timeline.drafts"],
+        draftPurpose: "age_transformation",
+        password: input.password,
+        idempotencyKey: `b06-email-upgrade:${requestKey}`,
+      });
+    } catch (error) {
+      if (createdReservation) {
+        try {
+          const reserved = await this.#runtime.getRecord<JsonObject>(sys, EMAIL_INDEX_COLLECTION, indexId);
+          await this.#runtime.deleteRecord(sys, {
+            collection: EMAIL_INDEX_COLLECTION,
+            id: indexId,
+            expectedVersion: reserved.version,
+            idempotencyKey: `b06-email-index-rollback:${requestKey}`,
+          });
+        } catch {
+          // Best-effort reservation cleanup; preserve primary upgrade error
+        }
+      }
+      throw error;
+    }
 
     // Mark acquisition journey upgraded & transfer ownership to the new consumer account
     try {

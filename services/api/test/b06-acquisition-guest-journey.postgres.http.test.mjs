@@ -476,5 +476,78 @@ test(
     const mergedDraft = await runtime.getRecord(consumerActor, "timeline.drafts", "draft-family-001");
     assert.equal(mergedDraft.ownerActorId, upgradedData.upgradedAccountId);
     assert.equal(mergedDraft.data.upgradedFromGuestActorId, guest1.actorId);
+
+    // 9. D4 Concurrent Duplicate-Email Race Check:
+    // Issue guest3 -> guest2 and guest3 concurrently attempt to upgrade to the SAME fresh email;
+    // one wins (200), the losing guest receives 409 EMAIL_ALREADY_REGISTERED AND its guest session token stays 200 active!
+    const guest3 = await issueGuest("mobile-safari-device-3", "b06-guest-3");
+
+    const [raceRes2, raceRes3] = await Promise.all([
+      fetch(`${base}/v1/consumer/acquisition/upgrade`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${guest2.accessToken}`,
+          "content-type": "application/json",
+          "x-purpose": "account_upgrade",
+          "idempotency-key": "b06-race-guest-2",
+        },
+        body: JSON.stringify({
+          email: "concurrent.race@example.com",
+          password: "ConcurrentUpgrade!2026Secure",
+        }),
+      }),
+      fetch(`${base}/v1/consumer/acquisition/upgrade`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${guest3.accessToken}`,
+          "content-type": "application/json",
+          "x-purpose": "account_upgrade",
+          "idempotency-key": "b06-race-guest-3",
+        },
+        body: JSON.stringify({
+          email: "concurrent.race@example.com",
+          password: "ConcurrentUpgrade!2026Secure",
+        }),
+      }),
+    ]);
+    assert.deepEqual([raceRes2.status, raceRes3.status].sort((a, b) => a - b), [200, 409]);
+    const losingGuest = raceRes2.status === 409 ? guest2 : guest3;
+    const losingSessionCheck = await fetch(`${base}/v1/session`, {
+      headers: {
+        authorization: `Bearer ${losingGuest.accessToken}`,
+        "x-purpose": "age_transformation",
+      },
+    });
+    assert.equal(losingSessionCheck.status, 200, "losing concurrent guest session must remain active and unrevoked");
+
+    // 10. D3 Fail-Closed Missing Share-Link Secret Check:
+    const unconfiguredServer = createApiServer({
+      runtime,
+      staticDirectory: null,
+      appEnvironment: "test",
+      capabilityRegistry: createCapabilityRegistry(),
+      consumerGuestTenantId: tenantA,
+      authenticator: new StaticTokenAuthenticator([
+        {
+          token: ISSUER_TOKEN,
+          actorId: "guest-issuer-workload",
+          tenantId: tenantA,
+          roles: ["service_account"],
+          permissions: ["identity:guest:issue"],
+          allowedPurposes: ["consumer_guest_issuance"],
+        },
+      ]),
+    });
+    unconfiguredServer.listen(0, "127.0.0.1");
+    await once(unconfiguredServer, "listening");
+    try {
+      const unconfiguredBase = `http://127.0.0.1:${unconfiguredServer.address().port}`;
+      const missingSecretRes = await fetch(`${unconfiguredBase}/v1/consumer/acquisition/landing?experience=future_at_80`);
+      assert.equal(missingSecretRes.status, 503);
+      assert.equal((await missingSecretRes.json()).error.code, "CONFIGURATION_INVALID");
+    } finally {
+      unconfiguredServer.closeAllConnections();
+      await new Promise((resolve) => unconfiguredServer.close(() => resolve()));
+    }
   },
 );
