@@ -7,12 +7,20 @@ import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.HexFormat;
 import java.util.List;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import javax.crypto.Mac;
+import javax.crypto.spec.SecretKeySpec;
 
 public final class ContractTest {
     private static final ClientSession SESSION = new ClientSession("synthetic-access-token", "product_operation");
@@ -47,7 +55,8 @@ public final class ContractTest {
                 () -> boundedRetryAfter(baseUri),
                 () -> timeoutAndIoAreTyped(baseUri),
                 () -> missingIdempotencyNeverReachesNetwork(baseUri),
-                this::responseBodyDeadlineAndChunkedLimit
+                this::responseBodyDeadlineAndChunkedLimit,
+                this::b33PartnerHmacWebhookAndSevenSurfaces
             );
             for (ThrowingRunnable test : cases) test.run();
             return cases.size();
@@ -307,6 +316,215 @@ public final class ContractTest {
         } finally {
             releaseBody.countDown();
             server.stop(0);
+        }
+    }
+
+    private void b33PartnerHmacWebhookAndSevenSurfaces() throws Exception {
+        String fixedSecret = "ltm_psec_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        String fixedTime = "2026-12-20T12:00:00.000Z";
+        Instant fixedInstant = Instant.parse(fixedTime);
+
+        LifeTimeMachineClient.SignedPartnerApiRequest signed = LifeTimeMachineClient.signPartnerApiRequest(
+            "client-polyglot-1",
+            fixedSecret,
+            "partner-studio-1",
+            "tenant-studio-1",
+            "service_account",
+            true,
+            LifeTimeMachineClient.PARTNER_API_VERSION,
+            "POST",
+            "/v1/partners/platform/v2026-08-28/orders",
+            "{\"sku\":\"studio-lifespan-album\",\"amountMinor\":19900,\"externalOrderReference\":\"POS-9001\",\"consentReferenceId\":\"pcref-001\",\"currency\":\"CNY\"}",
+            "idem-polyglot-order-0001",
+            fixedTime,
+            "nonce-polyglot-0001"
+        );
+        // Exact cross-language byte-for-byte parity with TypeScript & Python SDKs
+        assertEquals(
+            "{\"amountMinor\":19900,\"consentReferenceId\":\"pcref-001\",\"currency\":\"CNY\",\"externalOrderReference\":\"POS-9001\",\"sku\":\"studio-lifespan-album\"}",
+            signed.serializedBody()
+        );
+        assertEquals("df14af830251a985b94d425ae44c53fa39ae2cf3946c95bb6b29ffbe3cb38a88", signed.bodySha256());
+        assertEquals("45213726c7e2ae7dee2cdf2e63e3c3b48c6247adb882f845927c22c8ad2b31ef", signed.signature());
+
+        assertThrows(
+            IllegalArgumentException.class,
+            () -> LifeTimeMachineClient.signPartnerApiRequest(
+                "client-polyglot-1",
+                fixedSecret,
+                "partner-studio-1",
+                "tenant-studio-1",
+                "service_account",
+                true,
+                LifeTimeMachineClient.PARTNER_API_VERSION,
+                "POST",
+                LifeTimeMachineClient.partnerSurfacePath("upload", LifeTimeMachineClient.PARTNER_API_VERSION),
+                "{\"consentGranted\":true,\"contentSha256\":\"" + "a".repeat(64) + "\",\"byteLength\":1024}",
+                "idem-bad-consent-001",
+                fixedTime,
+                "nonce-bad-consent-001"
+            )
+        );
+
+        String whSecret = "ltm_whsec_fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+        String whBody = LifeTimeMachineClient.stablePartnerJson(
+            "{\"orderId\":\"pord-001\",\"eventId\":\"whevt-001\",\"eventType\":\"partner.order.confirmed\"}"
+        );
+        String whSha = HexFormat.of().formatHex(
+            MessageDigest.getInstance("SHA-256").digest(whBody.getBytes(StandardCharsets.UTF_8))
+        );
+        String whCanonical = String.join("\n", "ltm-partner-webhook-v1", "whevt-001", fixedTime, "whnonce-001", whSha);
+        Mac whMac = Mac.getInstance("HmacSHA256");
+        whMac.init(new SecretKeySpec(whSecret.getBytes(StandardCharsets.UTF_8), "HmacSHA256"));
+        String whSig = "v1=" + HexFormat.of().formatHex(whMac.doFinal(whCanonical.getBytes(StandardCharsets.UTF_8)));
+
+        Set<String> seenReplays = new HashSet<>();
+        assertTrue(
+            LifeTimeMachineClient.verifyPartnerWebhookSignature(
+                whSecret, "whevt-001", fixedTime, "whnonce-001", whBody, whSig,
+                Instant.parse("2026-12-20T12:02:00.000Z"), seenReplays, null
+            ),
+            "valid webhook signature must verify"
+        );
+        assertTrue(
+            !LifeTimeMachineClient.verifyPartnerWebhookSignature(
+                whSecret, "whevt-001", fixedTime, "whnonce-001", whBody, whSig,
+                Instant.parse("2026-12-20T12:02:00.000Z"), seenReplays, null
+            ),
+            "replayed webhook nonce must fail closed"
+        );
+        assertTrue(
+            !LifeTimeMachineClient.verifyPartnerWebhookSignature(
+                whSecret, "whevt-002", fixedTime, "whnonce-002", whBody, whSig,
+                Instant.parse("2026-12-20T12:10:00.000Z"), null, null
+            ),
+            "clock-skewed webhook must fail closed"
+        );
+
+        Set<String> seenNonces = ConcurrentHashMap.newKeySet();
+        List<String> calledSurfaces = new ArrayList<>();
+        AtomicInteger orderAttempts = new AtomicInteger();
+
+        HttpServer partnerServer = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        partnerServer.createContext("/", exchange -> {
+            byte[] rawBytes = exchange.getRequestBody().readAllBytes();
+            String rawStr = new String(rawBytes, StandardCharsets.UTF_8);
+            String path = exchange.getRequestURI().getPath();
+            String clientId = exchange.getRequestHeaders().getFirst("X-Partner-Client-Id");
+            String tenantId = exchange.getRequestHeaders().getFirst("X-Partner-Tenant-Id");
+            String subjectType = exchange.getRequestHeaders().getFirst("X-Partner-Subject-Type");
+            boolean sandbox = "true".equals(exchange.getRequestHeaders().getFirst("X-Partner-Sandbox"));
+            String apiVer = exchange.getRequestHeaders().getFirst("X-Partner-Api-Version");
+            String ts = exchange.getRequestHeaders().getFirst("X-Partner-Timestamp");
+            String nonce = exchange.getRequestHeaders().getFirst("X-Partner-Nonce");
+            String bodySha = exchange.getRequestHeaders().getFirst("X-Partner-Body-Sha256");
+            String sig = exchange.getRequestHeaders().getFirst("X-Partner-Signature");
+            String idem = exchange.getRequestHeaders().getFirst("Idempotency-Key");
+
+            if (!seenNonces.add(nonce)) {
+                respond(exchange, 409, "{\"error\":{\"code\":\"REPLAY\",\"message\":\"replayed nonce\",\"retryable\":false,\"details\":{}},\"requestId\":\"r-replay\"}", "r-replay", null);
+                return;
+            }
+            try {
+                String computedSha = HexFormat.of().formatHex(
+                    MessageDigest.getInstance("SHA-256").digest(rawStr.getBytes(StandardCharsets.UTF_8))
+                );
+                String canonical = String.join(
+                    "\n",
+                    "ltm-partner-hmac-v1",
+                    apiVer,
+                    clientId,
+                    tenantId,
+                    subjectType,
+                    sandbox ? "sandbox" : "production",
+                    "POST",
+                    path,
+                    ts,
+                    nonce,
+                    idem,
+                    bodySha
+                );
+                Mac mac = Mac.getInstance("HmacSHA256");
+                mac.init(new SecretKeySpec(fixedSecret.getBytes(StandardCharsets.UTF_8), "HmacSHA256"));
+                String expectedSig = HexFormat.of().formatHex(mac.doFinal(canonical.getBytes(StandardCharsets.UTF_8)));
+                if (!computedSha.equals(bodySha) || !expectedSig.equals(sig)) {
+                    respond(exchange, 403, "{\"error\":{\"code\":\"BAD_SIG\",\"message\":\"bad sig\",\"retryable\":false,\"details\":{}},\"requestId\":\"r-sig\"}", "r-sig", null);
+                    return;
+                }
+            } catch (Exception err) {
+                throw new IOException("crypto failure", err);
+            }
+
+            String matchedSurface = null;
+            for (String candidate : LifeTimeMachineClient.PARTNER_API_SURFACES) {
+                if (LifeTimeMachineClient.partnerSurfacePath(candidate, LifeTimeMachineClient.PARTNER_API_VERSION).equals(path)) {
+                    matchedSurface = candidate;
+                    break;
+                }
+            }
+            if (matchedSurface == null) {
+                respond(exchange, 404, "{\"error\":{\"code\":\"NOT_FOUND\",\"message\":\"missing\",\"retryable\":false,\"details\":{}},\"requestId\":\"r-404\"}", "r-404", null);
+                return;
+            }
+            if ("order".equals(matchedSurface) && orderAttempts.getAndIncrement() == 0) {
+                respond(exchange, 503, "{\"error\":{\"code\":\"BUSY\",\"message\":\"transient\",\"retryable\":true,\"details\":{}},\"requestId\":\"r-transient\"}", "r-transient", null);
+                return;
+            }
+            synchronized (calledSurfaces) {
+                calledSurfaces.add(matchedSurface);
+            }
+            String reqId = "req-" + matchedSurface;
+            respond(
+                exchange,
+                201,
+                "{\"data\":{\"replayed\":false,\"traceId\":\"trace-" + matchedSurface + "\",\"sandbox\":true,\"record\":{\"id\":\"rec-" + matchedSurface + "\",\"consentReferenceId\":\"pcref-001\"}},\"meta\":{\"requestId\":\"" + reqId + "\",\"apiVersion\":\"" + LifeTimeMachineClient.PARTNER_API_VERSION + "\",\"surface\":\"" + matchedSurface + "\"}}",
+                reqId,
+                null
+            );
+        });
+        partnerServer.start();
+        URI partnerBase = URI.create("http://127.0.0.1:" + partnerServer.getAddress().getPort());
+        try {
+            LifeTimeMachineClient.PartnerPlatformClient partnerClient = new LifeTimeMachineClient.PartnerPlatformClient(
+                partnerBase,
+                "partner-studio-1",
+                "tenant-studio-1",
+                "client-polyglot-1",
+                fixedSecret,
+                "service_account",
+                true,
+                LifeTimeMachineClient.PARTNER_API_VERSION,
+                Duration.ofSeconds(2),
+                1,
+                65536,
+                Duration.ofMillis(1),
+                () -> fixedInstant
+            );
+
+            LifeTimeMachineClient.PartnerSurfaceResult cRes = partnerClient.bindConsent(
+                "part-1", "b04-consent-1", "age_transformation", "pcref-001", "idem-jv-consent-01"
+            );
+            assertTrue(cRes.recordJson().contains("\"consentReferenceId\":\"pcref-001\""), "consent record returned");
+
+            partnerClient.createCustomerSession("pcref-001", "cust-001", "studio_kiosk", null, "idem-jv-session-01");
+            partnerClient.registerUpload("pcref-001", "b".repeat(64), 16384L, null, "idem-jv-upload-01");
+            partnerClient.createGeneration("pcref-001", "rec-upload", List.of(10, 35, 75), null, null, "idem-jv-gen-01");
+            partnerClient.createOrder("pcref-001", "POS-9001", "studio-lifespan-album", 19900L, "CNY", null, null, "idem-jv-order-01");
+            partnerClient.createDelivery("pcref-001", "rec-order", null, null, "idem-jv-delivery-01");
+            partnerClient.requestDeletion("pcref-001", "rec-upload", "customer_requested_erasure", null, "idem-jv-deletion-01");
+
+            assertEquals(
+                List.of("consent", "customer_session", "upload", "generation", "order", "delivery", "deletion"),
+                calledSurfaces
+            );
+            assertEquals(8, seenNonces.size());
+
+            assertThrows(
+                IllegalArgumentException.class,
+                () -> partnerClient.invokeSurface("order", "{\"externalOrderReference\":\"X\",\"sku\":\"s\",\"amountMinor\":1}", "idem-jv-nocref-01")
+            );
+        } finally {
+            partnerServer.stop(0);
         }
     }
 

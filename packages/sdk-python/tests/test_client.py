@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
 import sys
 import threading
 import time
 import unittest
+from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -20,6 +23,15 @@ from ailifetime_sdk import (
     RightsRequestSubmission,
     RightsReviewRequest,
     TransportError,
+)
+from ailifetime_sdk.client import (
+    PARTNER_API_SURFACES,
+    PARTNER_API_VERSION,
+    PartnerPlatformClient,
+    partner_surface_path,
+    sign_partner_api_request,
+    stable_partner_json,
+    verify_partner_webhook_signature,
 )
 
 
@@ -505,6 +517,266 @@ class ClientTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             client.execute("B14", {}, "x" * 201)
         self.assertEqual(attempts, 0)
+
+    def test_b33_partner_sdk_hmac_signing_webhook_verification_and_seven_surfaces(self) -> None:
+        fixed_secret = "ltm_psec_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        fixed_time = "2026-12-20T12:00:00.000Z"
+        fixed_dt = datetime(2026, 12, 20, 12, 0, 0, tzinfo=timezone.utc)
+
+        signed = sign_partner_api_request(
+            client_id="client-polyglot-1",
+            client_secret=fixed_secret,
+            partner_id="partner-studio-1",
+            tenant_id="tenant-studio-1",
+            subject_type="service_account",
+            sandbox=True,
+            api_version=PARTNER_API_VERSION,
+            method="POST",
+            path="/v1/partners/platform/v2026-08-28/orders",
+            payload={
+                "sku": "studio-lifespan-album",
+                "amountMinor": 19900,
+                "externalOrderReference": "POS-9001",
+                "consentReferenceId": "pcref-001",
+                "currency": "CNY",
+            },
+            idempotency_key="idem-polyglot-order-0001",
+            occurred_at=fixed_time,
+            nonce="nonce-polyglot-0001",
+        )
+        # Exact cross-language byte-for-byte parity with TypeScript & Java SDKs
+        self.assertEqual(
+            signed.serialized_body,
+            '{"amountMinor":19900,"consentReferenceId":"pcref-001","currency":"CNY","externalOrderReference":"POS-9001","sku":"studio-lifespan-album"}',
+        )
+        self.assertEqual(signed.body_sha256, "df14af830251a985b94d425ae44c53fa39ae2cf3946c95bb6b29ffbe3cb38a88")
+        self.assertEqual(signed.signature, "45213726c7e2ae7dee2cdf2e63e3c3b48c6247adb882f845927c22c8ad2b31ef")
+
+        # Self-claimed consent booleans fail closed before networking
+        with self.assertRaisesRegex(ValueError, "UNVERIFIED_CLIENT_CONSENT_ASSERTION_FORBIDDEN"):
+            sign_partner_api_request(
+                client_id="client-polyglot-1",
+                client_secret=fixed_secret,
+                partner_id="partner-studio-1",
+                tenant_id="tenant-studio-1",
+                method="POST",
+                path=partner_surface_path("upload"),
+                payload={"consentGranted": True, "contentSha256": "a" * 64, "byteLength": 1024},
+                idempotency_key="idem-bad-consent-001",
+                occurred_at=fixed_time,
+                nonce="nonce-bad-consent-001",
+            )
+
+        # Webhook HMAC verification + 300s clock-skew window + anti-replay
+        wh_secret = "ltm_whsec_fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
+        wh_body = stable_partner_json({
+            "eventId": "whevt-001",
+            "eventType": "partner.order.confirmed",
+            "orderId": "pord-001",
+        })
+        wh_canonical = "\n".join([
+            "ltm-partner-webhook-v1",
+            "whevt-001",
+            fixed_time,
+            "whnonce-001",
+            hashlib.sha256(wh_body.encode("utf-8")).hexdigest(),
+        ])
+        wh_sig = "v1=" + hmac.new(wh_secret.encode("utf-8"), wh_canonical.encode("utf-8"), hashlib.sha256).hexdigest()
+        seen_replays: set[str] = set()
+
+        self.assertTrue(
+            verify_partner_webhook_signature(
+                webhook_secret=wh_secret,
+                event_id="whevt-001",
+                timestamp=fixed_time,
+                delivery_nonce="whnonce-001",
+                raw_body=wh_body,
+                signature_header=wh_sig,
+                now=datetime(2026, 12, 20, 12, 2, 0, tzinfo=timezone.utc),
+                seen_replay_keys=seen_replays,
+            )
+        )
+        self.assertFalse(
+            verify_partner_webhook_signature(
+                webhook_secret=wh_secret,
+                event_id="whevt-001",
+                timestamp=fixed_time,
+                delivery_nonce="whnonce-001",
+                raw_body=wh_body,
+                signature_header=wh_sig,
+                now=datetime(2026, 12, 20, 12, 2, 0, tzinfo=timezone.utc),
+                seen_replay_keys=seen_replays,
+            )
+        )
+        self.assertFalse(
+            verify_partner_webhook_signature(
+                webhook_secret=wh_secret,
+                event_id="whevt-002",
+                timestamp=fixed_time,
+                delivery_nonce="whnonce-002",
+                raw_body=wh_body,
+                signature_header=wh_sig,
+                now=datetime(2026, 12, 20, 12, 10, 0, tzinfo=timezone.utc),
+            )
+        )
+
+        # Live local HTTP server verifying HMAC signature across all 7 partner surfaces
+        seen_nonces: set[str] = set()
+        called_surfaces: list[str] = []
+        order_attempts = 0
+
+        class PartnerHandler(BaseHTTPRequestHandler):
+            def do_POST(self) -> None:
+                nonlocal order_attempts
+                length = int(self.headers.get("Content-Length", "0"))
+                raw_bytes = self.rfile.read(length)
+                raw_str = raw_bytes.decode("utf-8")
+
+                client_id = self.headers.get("X-Partner-Client-Id", "")
+                tenant_id = self.headers.get("X-Partner-Tenant-Id", "")
+                subject_type = self.headers.get("X-Partner-Subject-Type", "")
+                sandbox_flag = self.headers.get("X-Partner-Sandbox", "") == "true"
+                api_ver = self.headers.get("X-Partner-Api-Version", "")
+                ts = self.headers.get("X-Partner-Timestamp", "")
+                nonce = self.headers.get("X-Partner-Nonce", "")
+                body_sha = self.headers.get("X-Partner-Body-Sha256", "")
+                sig = self.headers.get("X-Partner-Signature", "")
+                idem = self.headers.get("Idempotency-Key", "")
+
+                if nonce in seen_nonces:
+                    self._send(409, {"error": {"code": "REPLAY", "message": "replayed nonce", "retryable": False, "details": {}}, "requestId": "r-replay"})
+                    return
+                seen_nonces.add(nonce)
+
+                computed_sha = hashlib.sha256(raw_bytes).hexdigest()
+                canonical = "\n".join([
+                    "ltm-partner-hmac-v1",
+                    api_ver,
+                    client_id,
+                    tenant_id,
+                    subject_type,
+                    "sandbox" if sandbox_flag else "production",
+                    "POST",
+                    self.path,
+                    ts,
+                    nonce,
+                    idem,
+                    body_sha,
+                ])
+                expected_sig = hmac.new(fixed_secret.encode("utf-8"), canonical.encode("utf-8"), hashlib.sha256).hexdigest()
+                if computed_sha != body_sha or not hmac.compare_digest(expected_sig, sig):
+                    self._send(403, {"error": {"code": "BAD_SIG", "message": "bad hmac", "retryable": False, "details": {}}, "requestId": "r-sig"})
+                    return
+
+                matched_surface = next((s for s in PARTNER_API_SURFACES if partner_surface_path(s) == self.path), None)
+                assert matched_surface is not None
+                if matched_surface == "order" and order_attempts == 0:
+                    order_attempts += 1
+                    self._send(503, {"error": {"code": "BUSY", "message": "transient", "retryable": True, "details": {}}, "requestId": "r-transient"}, "r-transient")
+                    return
+
+                called_surfaces.append(matched_surface)
+                req_id = f"req-{matched_surface}"
+                self._send(
+                    201,
+                    {
+                        "data": {
+                            "replayed": False,
+                            "traceId": f"trace-{matched_surface}",
+                            "sandbox": True,
+                            "record": {"id": f"rec-{matched_surface}", "consentReferenceId": "pcref-001"},
+                        },
+                        "meta": {
+                            "requestId": req_id,
+                            "apiVersion": PARTNER_API_VERSION,
+                            "surface": matched_surface,
+                        },
+                    },
+                    req_id,
+                )
+
+            def _send(self, status: int, body_obj: object, req_id: str | None = None) -> None:
+                encoded = json.dumps(body_obj, separators=(",", ":")).encode("utf-8")
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(encoded)))
+                if req_id is not None:
+                    self.send_header("X-Request-Id", req_id)
+                self.end_headers()
+                self.wfile.write(encoded)
+
+            def log_message(self, _format: str, *_args: object) -> None:
+                return
+
+        server, base_url = self._server(PartnerHandler)
+        try:
+            partner_client: PartnerPlatformClient = LifeTimeMachineClient.create_partner_client(
+                base_url=base_url,
+                partner_id="partner-studio-1",
+                tenant_id="tenant-studio-1",
+                client_id="client-polyglot-1",
+                client_secret=fixed_secret,
+                max_retries=1,
+                max_retry_delay=0.001,
+                now=lambda: fixed_dt,
+            )
+
+            res_consent = partner_client.bind_consent(
+                participant_id="part-1",
+                core_consent_id="b04-consent-1",
+                consent_reference_id="pcref-001",
+                idempotency_key="idem-py-consent-01",
+            )
+            self.assertEqual(res_consent.record["consentReferenceId"], "pcref-001")
+
+            partner_client.create_customer_session(
+                consent_reference_id="pcref-001",
+                customer_external_id="cust-001",
+                channel="studio_kiosk",
+                idempotency_key="idem-py-session-01",
+            )
+            partner_client.register_upload(
+                consent_reference_id="pcref-001",
+                content_sha256="b" * 64,
+                byte_length=16384,
+                idempotency_key="idem-py-upload-01",
+            )
+            partner_client.create_generation(
+                consent_reference_id="pcref-001",
+                upload_id="rec-upload",
+                target_ages=[10, 35, 75],
+                idempotency_key="idem-py-gen-01",
+            )
+            partner_client.create_order(
+                consent_reference_id="pcref-001",
+                external_order_reference="POS-9001",
+                sku="studio-lifespan-album",
+                amount_minor=19900,
+                idempotency_key="idem-py-order-01",
+            )
+            partner_client.create_delivery(
+                consent_reference_id="pcref-001",
+                order_id="rec-order",
+                idempotency_key="idem-py-delivery-01",
+            )
+            partner_client.request_deletion(
+                consent_reference_id="pcref-001",
+                target_resource_id="rec-upload",
+                reason="customer_requested_erasure",
+                idempotency_key="idem-py-deletion-01",
+            )
+
+            self.assertEqual(
+                called_surfaces,
+                ["consent", "customer_session", "upload", "generation", "order", "delivery", "deletion"],
+            )
+            self.assertEqual(len(seen_nonces), 8)
+
+            with self.assertRaisesRegex(ValueError, "CONSENT_REFERENCE_REQUIRED"):
+                partner_client.invoke_surface("order", {"externalOrderReference": "X", "sku": "s", "amountMinor": 1}, "idem-py-nocref-01")
+        finally:
+            server.shutdown()
+            server.server_close()
 
     @staticmethod
     def _server(handler: type[BaseHTTPRequestHandler]) -> tuple[ThreadingHTTPServer, str]:
