@@ -27,7 +27,17 @@ import {
   revokeBearerTokenInRuntime,
   type RequestAuthenticator,
 } from "./auth.js";
+import {
+  InMemoryCommerceFinanceRepository,
+  type CommerceFinanceRepository,
+  type PaymentAdapter,
+} from "@ltm/commerce-platform";
 import type { ProductionDomainRuntime } from "./domain-runtime.js";
+import {
+  handleCommerceApiRequest,
+  syncB25CapabilityToDurableCatalog,
+  type CommerceHttpDispatchInput,
+} from "./commerce-api.js";
 import type { BrowserOidcPublicConfiguration } from "./browser-oidc.js";
 import type { ClientIntegrationPorts, MediaDeletionProjection } from "./client-integrations.js";
 import { TimelineDeliveryService } from "./timeline-delivery.js";
@@ -82,6 +92,14 @@ export interface ApiServerOptions {
   readonly seedreamReadiness?: () => Promise<boolean>;
   /** Production bounded-context composition; omitted only for local/test fixtures. */
   readonly domainRuntime?: ProductionDomainRuntime;
+  /** Optional explicit durable commerce repository override; defaults to domainRuntime.forTenant(...).commerce. */
+  readonly commerceRepository?: CommerceFinanceRepository;
+  /** Tokenized payment adapter for B26 checkout/payment/refund orchestration. */
+  readonly paymentAdapter?: PaymentAdapter;
+  /** HMAC secret (>= 32 bytes) verifying payment provider webhooks. */
+  readonly paymentWebhookSecret?: string;
+  /** Deterministic clock override for testing; defaults to system UTC clock. */
+  readonly clock?: () => Date;
   readonly browserOidcConfiguration?: BrowserOidcPublicConfiguration;
   /** Server-enrolled tenant for the consumer guest identity authority. */
   readonly consumerGuestTenantId?: string;
@@ -168,8 +186,10 @@ export function createApiServer(options: ApiServerOptions): Server {
     responsesByStatus: new Map(),
   };
 
+  const fallbackCommerceRepository = new InMemoryCommerceFinanceRepository();
+
   const server = createServer((request, response) => {
-    void handleRequest(options, request, response, bodyLimit, staticDirectory, logger, metrics);
+    void handleRequest(options, request, response, bodyLimit, staticDirectory, logger, metrics, fallbackCommerceRepository);
   });
   server.requestTimeout = 15_000;
   server.headersTimeout = 10_000;
@@ -192,6 +212,7 @@ async function handleRequest(
   staticDirectory: string | null,
   logger: (entry: ApiLogEntry) => void,
   metrics: ApiMetrics,
+  fallbackCommerceRepository: CommerceFinanceRepository,
 ): Promise<void> {
   const requestId = requestIdFor(request);
   response.setHeader("x-request-id", requestId);
@@ -871,8 +892,83 @@ async function handleRequest(
       const controlledData = secured.mediaDeletion === undefined
         ? data
         : controlledMediaDeletionResult(data, secured.mediaDeletion);
+      if (batchId === "B25" && (options.domainRuntime !== undefined || options.commerceRepository !== undefined)) {
+        const effectiveContext = secured.authorizedContext ?? context;
+        const commerceRepo = resolveCommerceRepository(options, fallbackCommerceRepository, effectiveContext.tenantId);
+        const b25Output =
+          controlledData !== null && typeof controlledData === "object" && !Array.isArray(controlledData) && "output" in controlledData
+            ? (controlledData as Record<string, unknown>).output
+            : secured.input;
+        await syncB25CapabilityToDurableCatalog(commerceRepo, effectiveContext, b25Output, options.clock);
+      }
       sendJson(response, 200, { data: controlledData, meta: { requestId, batchId } });
       return;
+    }
+
+    if (path.startsWith("/v1/commerce/")) {
+      let commerceContext: ActorContext;
+      let preReadBody: unknown;
+      let hasPreReadBody = false;
+
+      if (path === "/v1/commerce/payments/webhooks" && method === "POST") {
+        assertServerResolvedContext(request);
+        const rawBytes = await readBody(request, bodyLimit, "application/json");
+        const rawBody = rawBytes.toString("utf8");
+        let parsedJson: unknown;
+        try {
+          parsedJson = JSON.parse(rawBody) as unknown;
+        } catch {
+          throw new DomainError("VALIDATION_FAILED", "Request body contains invalid JSON", { httpStatus: 400 });
+        }
+        const payloadObj = object(parsedJson, "payment webhook body");
+        const webhookTenantId = requestString(payloadObj.tenantId, "tenantId", 200);
+        commerceContext = {
+          actorId: "payment-webhook-ingress",
+          tenantId: webhookTenantId,
+          identityKind: "service_account",
+          roles: ["service_account"],
+          purpose: "commerce",
+          requestId,
+        };
+        preReadBody = {
+          ...payloadObj,
+          __rawBody: rawBody,
+          __signature: headerValue(request, "x-ltm-webhook-signature") ?? "",
+        };
+        hasPreReadBody = true;
+      } else {
+        commerceContext = await authenticate(options, request, requestId, "commerce");
+      }
+
+      const idempotencyKey =
+        method === "POST" &&
+        path !== "/v1/commerce/payments/webhooks" &&
+        path !== "/v1/commerce/cart/validate" &&
+        path !== "/v1/commerce/checkout/browser-return"
+          ? requireIdempotencyKey(request)
+          : headerValue(request, "idempotency-key")?.trim();
+
+      const repository = resolveCommerceRepository(options, fallbackCommerceRepository, commerceContext.tenantId);
+      const dispatchInput: CommerceHttpDispatchInput & {
+        readonly paymentAdapter?: PaymentAdapter;
+        readonly paymentWebhookSecret?: string;
+      } = {
+        method,
+        path,
+        context: commerceContext,
+        ...(idempotencyKey === undefined ? {} : { idempotencyKey }),
+        readBody: async () => (hasPreReadBody ? preReadBody : readJsonBody(request, bodyLimit)),
+        repository,
+        ...(options.clock === undefined ? {} : { now: options.clock }),
+        ...(options.paymentAdapter === undefined ? {} : { paymentAdapter: options.paymentAdapter }),
+        ...(options.paymentWebhookSecret === undefined ? {} : { paymentWebhookSecret: options.paymentWebhookSecret }),
+      };
+      const handled = await handleCommerceApiRequest(dispatchInput);
+      if (handled !== undefined) {
+        response.setHeader("cache-control", "private, no-store");
+        sendJson(response, handled.status, { data: handled.data, meta: { requestId } });
+        return;
+      }
     }
 
     if (path.startsWith("/v1/") || path.startsWith("/health/")) {
@@ -1451,6 +1547,22 @@ function requireOperatorGeneration(actor: ActorContext): void {
   if (!actor.roles.some(role => ["platform_admin", "service_account", "studio_operator"].includes(role))) {
     throw new DomainError("AUTH_FORBIDDEN", "consumer generation requires a server-verified paid photo purchase");
   }
+}
+
+function resolveCommerceRepository(
+  options: ApiServerOptions,
+  fallbackRepository: CommerceFinanceRepository,
+  tenantId: string,
+): CommerceFinanceRepository {
+  if (options.commerceRepository !== undefined) return options.commerceRepository;
+  if (options.domainRuntime !== undefined) return options.domainRuntime.forTenant(tenantId).commerce;
+  if (options.appEnvironment?.toLowerCase() === "production") {
+    throw new DomainError(
+      "DEPENDENCY_UNAVAILABLE",
+      "Production commerce API requires canonical PostgreSQL domainRuntime",
+    );
+  }
+  return fallbackRepository;
 }
 
 /** Call only after byte integrity, ownership and current authorization checks.
