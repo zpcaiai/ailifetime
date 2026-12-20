@@ -4,10 +4,13 @@ import {
   OrderDeliveryService,
   PRODUCT_KINDS,
   PaymentLedgerService,
+  SubscriptionCreditGiftService,
   assertPciBoundaryClean,
   sanitizePaymentLogPayload,
+  sha256,
   type CartCheckoutLineInput,
   type CommerceFinanceRepository,
+  type CreditEntryKind,
   type EntitlementSnapshot,
   type FreeTierPolicy,
   type PaymentAdapter,
@@ -16,6 +19,7 @@ import {
   type ProductKind,
   type Promotion,
   type SkuVersion,
+  type SubscriptionPlan,
 } from "@ltm/commerce-platform";
 import { DomainError, hasPermission, type ActorContext } from "@ltm/core";
 
@@ -934,10 +938,591 @@ export async function handleCommerceApiRequest(
       return { status: 200, data: { payment, journals, effects, outbox } };
     }
 
+    // 20. B27 Subscription, Immutable Credit Ledger, Gift Code Redemption, Family Credit Caps & 1-Step Billing Portal
+    const b27Handled = await handleSubscriptionCreditGiftRoutes(input, now);
+    if (b27Handled !== undefined) {
+      return b27Handled;
+    }
+
     return undefined;
   } catch (error) {
     mapCommerceError(error);
   }
+}
+
+function isCommercePrivileged(context: ActorContext): boolean {
+  return (
+    hasPermission(context, "commerce.catalog.manage") ||
+    context.roles.some((role) =>
+      [
+        "platform_admin",
+        "finance_operator",
+        "commerce_admin",
+        "pricing_operator",
+        "pricing_approver",
+        "service_account",
+      ].includes(role),
+    )
+  );
+}
+
+function assertAccountSelfOrAdmin(context: ActorContext, targetAccountId: string, actionLabel: string): void {
+  if (context.actorId !== targetAccountId && !isCommercePrivileged(context)) {
+    throw new DomainError("AUTH_FORBIDDEN", `${actionLabel} requires account ownership or commerce administration`);
+  }
+}
+
+function createSubscriptionGiftService(input: CommerceHttpDispatchInput, now: () => Date): SubscriptionCreditGiftService {
+  const baseSecret = input.paymentWebhookSecret ?? "ltm-b27-default-gift-pepper-at-least-32-bytes-long!";
+  const derivedPepper = sha256(`ltm-b27-gift-pepper-v1:${baseSecret}`);
+  return new SubscriptionCreditGiftService(derivedPepper, now);
+}
+
+async function handleSubscriptionCreditGiftRoutes(
+  input: CommerceHttpDispatchInput,
+  now: () => Date,
+): Promise<Readonly<{ status: number; data: unknown }> | undefined> {
+  const { method, path, context, repository } = input;
+
+  // 20a. POST | GET /v1/commerce/subscriptions/plans (B27-R01 & B27-R05)
+  if (path === "/v1/commerce/subscriptions/plans" && (method === "POST" || method === "GET")) {
+    const svc = createSubscriptionGiftService(input, now);
+    if (method === "GET") {
+      await svc.hydrateFromRepository(repository, context.tenantId);
+      return { status: 200, data: { plans: svc.plans() } };
+    }
+    requireCatalogManagePermission(context);
+    const body = requireObject(await input.readBody(), "subscription plan body");
+    assertPciBoundaryClean(body, "subscription plan body");
+    if (
+      typeof body.id !== "string" ||
+      typeof body.version !== "number" ||
+      typeof body.periodDays !== "number" ||
+      typeof body.trialDays !== "number" ||
+      typeof body.graceDays !== "number" ||
+      typeof body.autoRenew !== "boolean" ||
+      (body.entitlementEffective !== "immediate" && body.entitlementEffective !== "next_period") ||
+      (body.cancellationEffective !== "immediate" && body.cancellationEffective !== "period_end")
+    ) {
+      throw new DomainError("VALIDATION_FAILED", "subscription plan fields are invalid");
+    }
+    const planInput: SubscriptionPlan = {
+      id: body.id,
+      version: body.version,
+      periodDays: body.periodDays,
+      trialDays: body.trialDays,
+      graceDays: body.graceDays,
+      autoRenew: body.autoRenew,
+      entitlementEffective: body.entitlementEffective,
+      cancellationEffective: body.cancellationEffective,
+      ...(typeof body.tierRank === "number" ? { tierRank: body.tierRank } : {}),
+      ...(typeof body.priceMinor === "number" ? { priceMinor: body.priceMinor } : {}),
+      ...(typeof body.currency === "string" ? { currency: body.currency.toUpperCase() } : {}),
+      ...(typeof body.creditAllowance === "number" ? { creditAllowance: body.creditAllowance } : {}),
+      ...(typeof body.cancellationStepsRequired === "number"
+        ? { cancellationStepsRequired: body.cancellationStepsRequired }
+        : {}),
+      ...(typeof body.requireSupportCallToCancel === "boolean"
+        ? { requireSupportCallToCancel: body.requireSupportCallToCancel }
+        : {}),
+    };
+    const published = await svc.transactInRepository(repository, context.tenantId, (active) =>
+      active.publishPlan(planInput),
+    );
+    return { status: 201, data: { plan: published } };
+  }
+
+  // 20b. POST /v1/commerce/subscriptions (B27-R01)
+  if (path === "/v1/commerce/subscriptions" && method === "POST") {
+    const svc = createSubscriptionGiftService(input, now);
+    const body = requireObject(await input.readBody(), "subscription create body");
+    assertPciBoundaryClean(body, "subscription create body");
+    const accountId = typeof body.accountId === "string" ? body.accountId : context.actorId;
+    assertAccountSelfOrAdmin(context, accountId, "creating subscription");
+    if (
+      typeof body.id !== "string" ||
+      typeof body.planId !== "string" ||
+      typeof body.planVersion !== "number"
+    ) {
+      throw new DomainError("VALIDATION_FAILED", "subscription requires id, planId, and planVersion");
+    }
+    const subId = body.id;
+    const planId = body.planId;
+    const planVersion = body.planVersion;
+    const startsAt = typeof body.startsAt === "string" ? body.startsAt : now().toISOString();
+    const created = await svc.transactInRepository(repository, context.tenantId, (active) =>
+      active.subscribe({
+        id: subId,
+        accountId,
+        planId,
+        planVersion,
+        startsAt,
+      }),
+    );
+    return { status: 201, data: { subscription: created } };
+  }
+
+  // 20c. GET /v1/commerce/subscriptions/:id
+  const getSubMatch = /^\/v1\/commerce\/subscriptions\/([A-Za-z0-9._:-]+)$/u.exec(path);
+  if (method === "GET" && getSubMatch?.[1] !== undefined && getSubMatch[1] !== "plans") {
+    const svc = createSubscriptionGiftService(input, now);
+    await svc.hydrateFromRepository(repository, context.tenantId);
+    const sub = svc.subscription(decodeURIComponent(getSubMatch[1]));
+    assertAccountSelfOrAdmin(context, sub.accountId, "reading subscription");
+    return { status: 200, data: { subscription: sub } };
+  }
+
+  // 20d. POST /v1/commerce/subscriptions/:id/transition (B27-R01 & B27-R05)
+  const transitionSubMatch = /^\/v1\/commerce\/subscriptions\/([A-Za-z0-9._:-]+)\/transition$/u.exec(path);
+  if (method === "POST" && transitionSubMatch?.[1] !== undefined) {
+    const subscriptionId = decodeURIComponent(transitionSubMatch[1]);
+    const body = requireObject(await input.readBody(), "subscription transition body");
+    const action = body.action;
+    if (typeof action !== "string") {
+      throw new DomainError("VALIDATION_FAILED", "subscription transition requires action");
+    }
+    const svc = createSubscriptionGiftService(input, now);
+    const updated = await svc.transactInRepository(repository, context.tenantId, (active) => {
+      const existing = active.subscription(subscriptionId);
+      const adminOnlyActions = new Set([
+        "trial_convert",
+        "payment_failed",
+        "payment_recovered",
+        "period_end",
+        "renew",
+        "renewal_notice",
+        "price_change_notice",
+      ]);
+      if (adminOnlyActions.has(action)) {
+        requireCatalogManagePermission(context);
+      } else {
+        assertAccountSelfOrAdmin(context, existing.accountId, "subscription transition");
+      }
+      if (action === "renewal_notice") {
+        active.renewalNotice(subscriptionId);
+        return active.subscription(subscriptionId);
+      }
+      if (action === "price_change_notice") {
+        return active.notifyPriceChange(
+          subscriptionId,
+          typeof body.newPriceSummary === "string" ? body.newPriceSummary : undefined,
+        );
+      }
+      if (
+        action !== "trial_convert" &&
+        action !== "payment_failed" &&
+        action !== "payment_recovered" &&
+        action !== "pause" &&
+        action !== "resume" &&
+        action !== "cancel" &&
+        action !== "period_end" &&
+        action !== "renew"
+      ) {
+        throw new DomainError("VALIDATION_FAILED", `unsupported subscription transition action '${action}'`);
+      }
+      return active.transition(
+        subscriptionId,
+        action,
+        typeof body.pendingPlanId === "string" ? body.pendingPlanId : undefined,
+      );
+    });
+    return { status: 200, data: { subscription: updated } };
+  }
+
+  // 20e. POST /v1/commerce/subscriptions/:id/change-plan (B27-R01 & Negative Case 2: 升级降级同时发生)
+  const changePlanMatch = /^\/v1\/commerce\/subscriptions\/([A-Za-z0-9._:-]+)\/change-plan$/u.exec(path);
+  if (method === "POST" && changePlanMatch?.[1] !== undefined) {
+    const subscriptionId = decodeURIComponent(changePlanMatch[1]);
+    const body = requireObject(await input.readBody(), "subscription change-plan body");
+    if (typeof body.targetPlanId !== "string" || typeof body.targetPlanVersion !== "number") {
+      throw new DomainError("VALIDATION_FAILED", "change-plan requires targetPlanId and targetPlanVersion");
+    }
+    const effective =
+      body.effective === undefined
+        ? undefined
+        : body.effective === "immediate" || body.effective === "next_period"
+          ? body.effective
+          : (() => {
+              throw new DomainError("VALIDATION_FAILED", "effective must be immediate or next_period");
+            })();
+    const expectedRevision =
+      body.expectedRevision === undefined
+        ? undefined
+        : typeof body.expectedRevision === "number" && Number.isSafeInteger(body.expectedRevision)
+          ? body.expectedRevision
+          : (() => {
+              throw new DomainError("VALIDATION_FAILED", "expectedRevision must be an integer");
+            })();
+    const svc = createSubscriptionGiftService(input, now);
+    const updated = await svc.transactInRepository(repository, context.tenantId, (active) => {
+      const existing = active.subscription(subscriptionId);
+      assertAccountSelfOrAdmin(context, existing.accountId, "changing subscription plan");
+      return active.changePlan(subscriptionId, body.targetPlanId as string, body.targetPlanVersion as number, effective, {
+        expectedRevision,
+      });
+    });
+    return { status: 200, data: { subscription: updated } };
+  }
+
+  // 20f. POST /v1/commerce/subscriptions/:id/cancel (B27-R05 1-step non-dark-pattern exit & Constraint 1 permanent works preserved)
+  const cancelSubMatch = /^\/v1\/commerce\/subscriptions\/([A-Za-z0-9._:-]+)\/cancel$/u.exec(path);
+  if (method === "POST" && cancelSubMatch?.[1] !== undefined) {
+    const subscriptionId = decodeURIComponent(cancelSubMatch[1]);
+    const body = requireObject(await input.readBody(), "subscription cancel body");
+    const svc = createSubscriptionGiftService(input, now);
+    const cancelled = await svc.transactInRepository(repository, context.tenantId, (active, commerceState) => {
+      const existing = active.subscription(subscriptionId);
+      assertAccountSelfOrAdmin(context, existing.accountId, "cancelling subscription");
+      return active.cancelOneClick(
+        {
+          subscriptionId,
+          accountId: existing.accountId,
+          ...(typeof body.immediate === "boolean" ? { immediate: body.immediate } : {}),
+          ...(typeof body.reason === "string" ? { reason: body.reason } : {}),
+        },
+        commerceState,
+      );
+    });
+    return { status: 200, data: cancelled };
+  }
+
+  // 20g. POST /v1/commerce/credits/grant-from-payment (B27-R02 & Negative Case 3: 支付失败但额度已发放)
+  if (path === "/v1/commerce/credits/grant-from-payment" && method === "POST") {
+    const body = requireObject(await input.readBody(), "grant credits from payment body");
+    assertPciBoundaryClean(body, "grant credits from payment body");
+    const accountId = typeof body.accountId === "string" ? body.accountId : context.actorId;
+    assertAccountSelfOrAdmin(context, accountId, "granting purchased credits");
+    if (
+      typeof body.id !== "string" ||
+      typeof body.paymentId !== "string" ||
+      typeof body.amount !== "number" ||
+      typeof body.expiryRuleDisclosedBeforePurchase !== "boolean"
+    ) {
+      throw new DomainError(
+        "VALIDATION_FAILED",
+        "grant-from-payment requires id, paymentId, amount, and expiryRuleDisclosedBeforePurchase",
+      );
+    }
+    const svc = createSubscriptionGiftService(input, now);
+    const result = await svc.transactInRepository(repository, context.tenantId, (active, commerceState) => {
+      const entry = active.grantCreditsFromPayment(commerceState, {
+        id: body.id as string,
+        tenantId: context.tenantId,
+        accountId,
+        paymentId: body.paymentId as string,
+        amount: body.amount as number,
+        ...(typeof body.expiresAt === "string" ? { expiresAt: body.expiresAt } : {}),
+        expiryRuleDisclosedBeforePurchase: body.expiryRuleDisclosedBeforePurchase as boolean,
+        ...(typeof body.statutoryNonForfeiture === "boolean"
+          ? { statutoryNonForfeiture: body.statutoryNonForfeiture }
+          : {}),
+      });
+      return { entry, balance: active.balance(accountId) };
+    });
+    return { status: 201, data: result };
+  }
+
+  // 20h. POST /v1/commerce/credits/reconcile-payment (Negative Case 3 anomaly detection & clawback)
+  if (path === "/v1/commerce/credits/reconcile-payment" && method === "POST") {
+    requireCatalogManagePermission(context);
+    const body = requireObject(await input.readBody(), "reconcile payment credits body");
+    if (
+      typeof body.accountId !== "string" ||
+      typeof body.paymentId !== "string" ||
+      typeof body.reversalEntryId !== "string"
+    ) {
+      throw new DomainError("VALIDATION_FAILED", "reconcile-payment requires accountId, paymentId, and reversalEntryId");
+    }
+    const svc = createSubscriptionGiftService(input, now);
+    const reconciled = await svc.transactInRepository(repository, context.tenantId, (active, commerceState) => {
+      const res = active.reconcilePaymentCreditGrant(commerceState, {
+        tenantId: context.tenantId,
+        accountId: body.accountId as string,
+        paymentId: body.paymentId as string,
+        reversalEntryId: body.reversalEntryId as string,
+      });
+      return { ...res, balance: active.balance(body.accountId as string) };
+    });
+    return { status: 200, data: reconciled };
+  }
+
+  // 20i. POST /v1/commerce/credits/entries (B27-R02 immutable credit ledger operations)
+  if (path === "/v1/commerce/credits/entries" && method === "POST") {
+    const body = requireObject(await input.readBody(), "credit ledger entry body");
+    assertPciBoundaryClean(body, "credit ledger entry body");
+    const accountId = typeof body.accountId === "string" ? body.accountId : context.actorId;
+    const kind = body.kind;
+    const validKinds: readonly CreditEntryKind[] = [
+      "grant",
+      "reserve",
+      "consume",
+      "release",
+      "expire",
+      "gift",
+      "refund",
+      "clawback",
+    ];
+    if (
+      typeof body.id !== "string" ||
+      typeof kind !== "string" ||
+      !(validKinds as readonly string[]).includes(kind) ||
+      typeof body.amount !== "number" ||
+      typeof body.sourceId !== "string"
+    ) {
+      throw new DomainError("VALIDATION_FAILED", "credit entry requires valid id, kind, amount, and sourceId");
+    }
+    if (["grant", "gift", "refund", "expire", "clawback"].includes(kind)) {
+      requireCatalogManagePermission(context);
+    } else {
+      assertAccountSelfOrAdmin(context, accountId, "recording credit usage");
+    }
+    const svc = createSubscriptionGiftService(input, now);
+    const result = await svc.transactInRepository(repository, context.tenantId, (active) => {
+      const entry = active.credit({
+        id: body.id as string,
+        accountId,
+        kind: kind as CreditEntryKind,
+        amount: body.amount as number,
+        ...(typeof body.reservationId === "string" ? { reservationId: body.reservationId } : {}),
+        sourceId: body.sourceId as string,
+        ...(typeof body.expiresAt === "string" ? { expiresAt: body.expiresAt } : {}),
+        ...(typeof body.expiryRuleDisclosed === "boolean" ? { expiryRuleDisclosed: body.expiryRuleDisclosed } : {}),
+        ...(typeof body.statutoryNonForfeiture === "boolean"
+          ? { statutoryNonForfeiture: body.statutoryNonForfeiture }
+          : {}),
+      });
+      return { entry, balance: active.balance(accountId) };
+    });
+    return { status: 201, data: result };
+  }
+
+  // 20j. GET /v1/commerce/credits/:accountId
+  const getCreditsMatch = /^\/v1\/commerce\/credits\/([A-Za-z0-9._:-]+)$/u.exec(path);
+  if (
+    method === "GET" &&
+    getCreditsMatch?.[1] !== undefined &&
+    !["entries", "grant-from-payment", "reconcile-payment"].includes(getCreditsMatch[1])
+  ) {
+    const accountId = decodeURIComponent(getCreditsMatch[1]);
+    assertAccountSelfOrAdmin(context, accountId, "reading credit ledger");
+    const svc = createSubscriptionGiftService(input, now);
+    await svc.hydrateFromRepository(repository, context.tenantId);
+    const integrity = svc.verifyLedgerIntegrity(accountId);
+    return {
+      status: 200,
+      data: {
+        accountId,
+        balance: svc.balance(accountId),
+        ledger: svc.ledger(accountId),
+        integrity,
+      },
+    };
+  }
+
+  // 20k. POST /v1/commerce/gifts (B27-R03 issue gift code)
+  if (path === "/v1/commerce/gifts" && method === "POST") {
+    requireCatalogManagePermission(context);
+    const body = requireObject(await input.readBody(), "issue gift body");
+    assertPciBoundaryClean(body, "issue gift body");
+    if (
+      (body.type !== "denomination" && body.type !== "sku") ||
+      !Array.isArray(body.regions) ||
+      body.regions.some((r) => typeof r !== "string") ||
+      typeof body.expiresAt !== "string" ||
+      typeof body.maximumRedemptions !== "number" ||
+      typeof body.termsVersion !== "string" ||
+      typeof body.code !== "string"
+    ) {
+      throw new DomainError("VALIDATION_FAILED", "gift issuance requires type, regions, expiresAt, maximumRedemptions, termsVersion, and code");
+    }
+    const svc = createSubscriptionGiftService(input, now);
+    const gift = await svc.transactInRepository(repository, context.tenantId, (active) =>
+      active.issueGift({
+        tenantId: context.tenantId,
+        type: body.type as "denomination" | "sku",
+        ...(typeof body.amountMinor === "number" ? { amountMinor: body.amountMinor } : {}),
+        ...(typeof body.sku === "string" ? { sku: body.sku } : {}),
+        ...(typeof body.creditAmount === "number" ? { creditAmount: body.creditAmount } : {}),
+        ...(typeof body.unlockedFeature === "string" ? { unlockedFeature: body.unlockedFeature } : {}),
+        regions: body.regions as string[],
+        expiresAt: body.expiresAt as string,
+        maximumRedemptions: body.maximumRedemptions as number,
+        ...(typeof body.recipientAccountId === "string" ? { recipientAccountId: body.recipientAccountId } : {}),
+        ...(typeof body.allowMultiplePerAccount === "boolean"
+          ? { allowMultiplePerAccount: body.allowMultiplePerAccount }
+          : {}),
+        termsVersion: body.termsVersion as string,
+        code: body.code as string,
+      }),
+    );
+    return { status: 201, data: { gift } };
+  }
+
+  // 20l. POST /v1/commerce/gifts/terms (B27-R03 display complete terms prior to redemption without leaking code in URL logs)
+  if (path === "/v1/commerce/gifts/terms" && method === "POST") {
+    const body = requireObject(await input.readBody(), "gift terms body");
+    if (typeof body.code !== "string") {
+      throw new DomainError("VALIDATION_FAILED", "gift terms lookup requires code");
+    }
+    const fingerprint =
+      typeof body.requesterFingerprint === "string" ? body.requesterFingerprint : `actor:${context.actorId}`;
+    const svc = createSubscriptionGiftService(input, now);
+    let deferredTermsError: unknown;
+    const terms = await svc.transactInRepository(repository, context.tenantId, (active) => {
+      try {
+        return active.giftTerms({
+          code: body.code as string,
+          tenantId: context.tenantId,
+          requesterFingerprint: fingerprint,
+        });
+      } catch (err) {
+        if (err instanceof CommerceError && (err.code === "NOT_FOUND" || err.code === "AUTHORIZATION")) {
+          deferredTermsError = err;
+          return undefined;
+        }
+        throw err;
+      }
+    });
+    if (deferredTermsError !== undefined) {
+      throw deferredTermsError;
+    }
+    return { status: 200, data: { terms } };
+  }
+
+  // 20m. POST /v1/commerce/gifts/redeem (B27-R03, Constraint 3 & Negative Case 1: 重复兑换礼品码)
+  if (path === "/v1/commerce/gifts/redeem" && method === "POST") {
+    const body = requireObject(await input.readBody(), "gift redeem body");
+    if (
+      typeof body.code !== "string" ||
+      typeof body.region !== "string" ||
+      typeof body.acceptedTermsVersion !== "string"
+    ) {
+      throw new DomainError("VALIDATION_FAILED", "gift redemption requires code, region, and acceptedTermsVersion");
+    }
+    const idempotencyKey = input.idempotencyKey;
+    if (idempotencyKey === undefined || idempotencyKey.length < 8) {
+      throw new DomainError("VALIDATION_FAILED", "gift redemption requires Idempotency-Key of at least 8 chars");
+    }
+    const accountId = typeof body.accountId === "string" ? body.accountId : context.actorId;
+    assertAccountSelfOrAdmin(context, accountId, "redeeming gift code");
+    const fingerprint =
+      typeof body.requesterFingerprint === "string" ? body.requesterFingerprint : `actor:${context.actorId}`;
+    const svc = createSubscriptionGiftService(input, now);
+    let deferredRedeemError: unknown;
+    const redeemed = await svc.transactInRepository(repository, context.tenantId, (active) => {
+      try {
+        const gift = active.redeemGift({
+          code: body.code as string,
+          tenantId: context.tenantId,
+          accountId,
+          region: body.region as string,
+          acceptedTermsVersion: body.acceptedTermsVersion as string,
+          requesterFingerprint: fingerprint,
+          idempotencyKey,
+          ...(typeof body.requestedFeature === "string" ? { requestedFeature: body.requestedFeature } : {}),
+          ...(typeof body.consentActive === "boolean" ? { consentActive: body.consentActive } : {}),
+          ...(typeof body.safetyPolicyAllowed === "boolean" ? { safetyPolicyAllowed: body.safetyPolicyAllowed } : {}),
+        });
+        return { gift, creditBalance: active.balance(accountId) };
+      } catch (err) {
+        // Persist anti-brute-force attempt counter in PG17 even when invalid code / terms rejection occurs
+        if (err instanceof CommerceError && (err.code === "AUTHORIZATION" || err.code === "CONFLICT")) {
+          deferredRedeemError = err;
+          return undefined;
+        }
+        throw err;
+      }
+    });
+    if (deferredRedeemError !== undefined) {
+      throw deferredRedeemError;
+    }
+    return { status: 200, data: redeemed };
+  }
+
+  // 20n. POST /v1/commerce/family-credits/limits (B27-R04 explicit holder authorization)
+  if (path === "/v1/commerce/family-credits/limits" && method === "POST") {
+    const body = requireObject(await input.readBody(), "family credit limit body");
+    const holderAccountId = typeof body.holderAccountId === "string" ? body.holderAccountId : context.actorId;
+    if (context.actorId !== holderAccountId && !isCommercePrivileged(context)) {
+      throw new DomainError("AUTH_FORBIDDEN", "only the account holder may authorize family credit limits");
+    }
+    if (
+      typeof body.memberAccountId !== "string" ||
+      typeof body.limit !== "number" ||
+      typeof body.holderAuthorized !== "boolean"
+    ) {
+      throw new DomainError(
+        "VALIDATION_FAILED",
+        "family credit limit requires memberAccountId, limit, and holderAuthorized",
+      );
+    }
+    const svc = createSubscriptionGiftService(input, now);
+    const allowance = await svc.transactInRepository(repository, context.tenantId, (active) =>
+      active.setFamilyLimit({
+        holderAccountId,
+        memberAccountId: body.memberAccountId as string,
+        limit: body.limit as number,
+        holderAuthorized: body.holderAuthorized as boolean,
+      }),
+    );
+    return { status: 200, data: { allowance } };
+  }
+
+  // 20o. POST /v1/commerce/family-credits/consume (B27-R04 member consumes within cap)
+  if (path === "/v1/commerce/family-credits/consume" && method === "POST") {
+    const body = requireObject(await input.readBody(), "family credit consume body");
+    const memberAccountId = typeof body.memberAccountId === "string" ? body.memberAccountId : context.actorId;
+    assertAccountSelfOrAdmin(context, memberAccountId, "consuming family credits");
+    if (
+      typeof body.id !== "string" ||
+      typeof body.holderAccountId !== "string" ||
+      typeof body.amount !== "number" ||
+      typeof body.sourceId !== "string"
+    ) {
+      throw new DomainError("VALIDATION_FAILED", "family credit consumption requires id, holderAccountId, amount, and sourceId");
+    }
+    const svc = createSubscriptionGiftService(input, now);
+    const consumed = await svc.transactInRepository(repository, context.tenantId, (active) =>
+      active.consumeFamilyCredit({
+        id: body.id as string,
+        holderAccountId: body.holderAccountId as string,
+        memberAccountId,
+        amount: body.amount as number,
+        sourceId: body.sourceId as string,
+      }),
+    );
+    return { status: 201, data: consumed };
+  }
+
+  // 20p. GET /v1/commerce/family-credits/:holderAccountId/members/:memberAccountId (B27-R04 payment-redacted member view)
+  const familyViewMatch =
+    /^\/v1\/commerce\/family-credits\/([A-Za-z0-9._:-]+)\/members\/([A-Za-z0-9._:-]+)$/u.exec(path);
+  if (method === "GET" && familyViewMatch?.[1] !== undefined && familyViewMatch[2] !== undefined) {
+    const holderAccountId = decodeURIComponent(familyViewMatch[1]);
+    const memberAccountId = decodeURIComponent(familyViewMatch[2]);
+    if (
+      context.actorId !== holderAccountId &&
+      context.actorId !== memberAccountId &&
+      !isCommercePrivileged(context)
+    ) {
+      throw new DomainError("AUTH_FORBIDDEN", "family credit allowance is visible only to the holder or authorized member");
+    }
+    const svc = createSubscriptionGiftService(input, now);
+    await svc.hydrateFromRepository(repository, context.tenantId);
+    return { status: 200, data: svc.familyView(holderAccountId, memberAccountId) };
+  }
+
+  // 20q. GET /v1/commerce/billing-portal/:accountId (B27-R05 transparent notices & 1-click cancel contract)
+  const portalMatch = /^\/v1\/commerce\/billing-portal\/([A-Za-z0-9._:-]+)$/u.exec(path);
+  if (method === "GET" && portalMatch?.[1] !== undefined) {
+    const accountId = decodeURIComponent(portalMatch[1]);
+    assertAccountSelfOrAdmin(context, accountId, "viewing billing portal");
+    const svc = createSubscriptionGiftService(input, now);
+    await svc.hydrateFromRepository(repository, context.tenantId);
+    return { status: 200, data: svc.billingPortalView(accountId) };
+  }
+
+  return undefined;
 }
 
 function requirePaymentService(input: CommerceHttpDispatchInput, now: () => Date): PaymentLedgerService {

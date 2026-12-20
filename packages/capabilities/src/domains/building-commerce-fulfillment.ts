@@ -169,16 +169,83 @@ function authorizeCheckout(input: JsonObject): JsonObject {
   return { checkoutId, quoteId, quoteState, paymentAuthorizationId, paymentState, quotedMinor, authorizedMinor, currency };
 }
 
+const PROHIBITED_ENTITLEMENT_FEATURES = new Set([
+  "unconsented_face_transform",
+  "minor_without_guardian",
+  "biometric_scoring",
+  "predictive_health_longevity",
+  "safety_bypass",
+  "regulated_underwriting_signal",
+]);
+
 function issueEntitlement(input: JsonObject): JsonObject {
   const entitlementId = requiredString(input, "entitlementId");
   const customerId = requiredString(input, "customerId");
   const kind = assertKnownState(requiredString(input, "kind"), ["subscription", "credit", "gift"] as const, "kind");
   const units = requireInteger(requiredNumber(input, "units", 1), "units", 1);
-  const paymentState = assertKnownState(requiredString(input, "paymentState"), ["authorized", "captured", "settled", "refunded", "unknown"] as const, "paymentState");
+  const paymentState = assertKnownState(
+    requiredString(input, "paymentState"),
+    ["authorized", "captured", "settled", "refunded", "failed", "unknown"] as const,
+    "paymentState",
+  );
   const giftBound = requiredBoolean(input, "giftBound");
-  if (!["captured", "settled"].includes(paymentState)) throw new DomainError("DEPENDENCY_UNAVAILABLE", "unpaid or unknown purchases cannot create entitlements");
-  if (kind === "gift" && giftBound) throw new DomainError("VALIDATION_FAILED", "new gifts must remain unbound until recipient claim");
-  return { entitlementId, customerId, kind, units, paymentState, giftBound };
+  if (!["captured", "settled"].includes(paymentState)) {
+    throw new DomainError("DEPENDENCY_UNAVAILABLE", "unpaid or unknown purchases cannot create entitlements");
+  }
+  if (kind === "gift" && giftBound) {
+    throw new DomainError("VALIDATION_FAILED", "new gifts must remain unbound until recipient claim");
+  }
+  const expiresAt =
+    input.expiresAt === undefined ? undefined : assertISODate(requiredString(input, "expiresAt"), "expiresAt");
+  const expiryDisclosedBeforePurchase =
+    input.expiryDisclosedBeforePurchase === undefined
+      ? undefined
+      : requiredBoolean(input, "expiryDisclosedBeforePurchase");
+  if (expiresAt !== undefined && expiryDisclosedBeforePurchase === false) {
+    throw new DomainError(
+      "VALIDATION_FAILED",
+      "CREDIT_EXPIRY_UNDISCLOSED: expiring entitlements require pre-purchase expiry rule disclosure",
+    );
+  }
+  if (input.consentActive !== undefined && requiredBoolean(input, "consentActive") === false) {
+    throw new DomainError(
+      "AUTH_FORBIDDEN",
+      "ENTITLEMENT_POLICY_PROHIBITED: gifts or entitlements cannot bypass participant consent",
+    );
+  }
+  const requestedFeature =
+    input.requestedFeature === undefined ? undefined : requiredString(input, "requestedFeature").trim().toLowerCase();
+  if (
+    requestedFeature !== undefined &&
+    (PROHIBITED_ENTITLEMENT_FEATURES.has(requestedFeature) ||
+      requestedFeature.includes("unconsented") ||
+      requestedFeature.includes("bypass") ||
+      requestedFeature.includes("biometric"))
+  ) {
+    throw new DomainError(
+      "AUTH_FORBIDDEN",
+      `ENTITLEMENT_POLICY_PROHIBITED: cannot unlock prohibited feature '${requestedFeature}'`,
+    );
+  }
+  if (
+    input.cancellationStepsRequired !== undefined &&
+    requireInteger(requiredNumber(input, "cancellationStepsRequired", 1), "cancellationStepsRequired", 1) > 1
+  ) {
+    throw new DomainError(
+      "VALIDATION_FAILED",
+      "DARK_PATTERN_PROHIBITED: subscription cancellation cannot require more than 1 self-service step",
+    );
+  }
+  return {
+    entitlementId,
+    customerId,
+    kind,
+    units,
+    paymentState,
+    giftBound,
+    ...(expiresAt === undefined ? {} : { expiresAt }),
+    ...(expiryDisclosedBeforePurchase === undefined ? {} : { expiryDisclosedBeforePurchase }),
+  };
 }
 
 const ORDER_TRANSITIONS: Readonly<Record<string, readonly string[]>> = {
