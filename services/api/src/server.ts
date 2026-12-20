@@ -64,6 +64,10 @@ import {
   handlePartnerOnboardingRequest,
   syncB32CapabilityToDurableOnboarding,
 } from "./partner-onboarding-api.js";
+import {
+  handlePartnerDeveloperControlRequest,
+  handleSignedPartnerSurfaceHttpRequest,
+} from "./partner-developer-api.js";
 import { TimelineDeliveryService } from "./timeline-delivery.js";
 import type { TimelinePhotoQualityService } from "./timeline-photo-quality.js";
 import {PhotoQualityGovernance,qualityHuman} from "./photo-quality-governance.js";
@@ -1279,6 +1283,68 @@ async function handleRequest(
       if (handled !== undefined) {
         response.setHeader("cache-control", "private, no-store");
         sendJson(response, handled.status, { data: handled.data, meta: { requestId } });
+        return;
+      }
+    }
+
+    if (path.startsWith("/v1/partners/platform")) {
+      if (/^\/v1\/partners\/platform\/v[0-9]{4}-[0-9]{2}-[0-9]{2}\//.test(path)) {
+        for (const forbidden of [
+          "x-actor-id",
+          "x-actor-role",
+          "x-actor-roles",
+          "x-role",
+          "x-roles",
+          "x-permissions",
+          "x-impersonate-actor-id",
+          "x-step-up-verified",
+        ]) {
+          if (request.headers[forbidden] !== undefined) {
+            throw new DomainError("AUTH_FORBIDDEN", `${forbidden} is server-resolved and must not be client supplied`);
+          }
+        }
+        const signedResult = await handleSignedPartnerSurfaceHttpRequest({
+          method,
+          path,
+          request,
+          requestId,
+          readRawBody: async () => (await readBody(request, bodyLimit, "application/json")).toString("utf8"),
+          runtime: options.runtime,
+          resolveRepository: (tenantId: string) =>
+            resolvePartnerRepository(options, fallbackPartnerRepository, tenantId),
+          ...(options.partnerCredentialPepper === undefined
+            ? {}
+            : { partnerCredentialPepper: options.partnerCredentialPepper }),
+          ...(options.clock === undefined ? {} : { now: options.clock }),
+        });
+        if (signedResult !== undefined) {
+          response.setHeader("cache-control", "private, no-store");
+          sendJson(response, signedResult.status, { data: signedResult.data, meta: signedResult.meta });
+          return;
+        }
+      }
+
+      const partnerContext = await authenticate(options, request, requestId, "partner_control");
+      const idempotencyKey = method === "POST" ? requireIdempotencyKey(request) : undefined;
+      const allowLoopbackWebhookHttp =
+        options.appEnvironment?.toLowerCase() === "test" || options.appEnvironment?.toLowerCase() === "development";
+      const handledControl = await handlePartnerDeveloperControlRequest({
+        method,
+        path,
+        url,
+        context: partnerContext,
+        ...(idempotencyKey === undefined ? {} : { idempotencyKey }),
+        readBody: () => readJsonBody(request, bodyLimit),
+        repository: resolvePartnerRepository(options, fallbackPartnerRepository, partnerContext.tenantId),
+        allowLoopbackWebhookHttp,
+        ...(options.clock === undefined ? {} : { now: options.clock }),
+        ...(options.partnerCredentialPepper === undefined
+          ? {}
+          : { partnerCredentialPepper: options.partnerCredentialPepper }),
+      });
+      if (handledControl !== undefined) {
+        response.setHeader("cache-control", "private, no-store");
+        sendJson(response, handledControl.status, { data: handledControl.data, meta: { requestId } });
         return;
       }
     }
