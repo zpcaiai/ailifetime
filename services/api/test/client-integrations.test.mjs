@@ -408,3 +408,94 @@ test("client integration brokers cancel unread upstream response streams on stat
   assert.equal(imageStreamCancelled, 1);
   assert.deepEqual(Buffer.from(providerChunk), snapshot);
 });
+
+test("HTTP upload broker analyzePreflightMetrics validates closed non-biometric EXIF-free preflight responses and fails closed on tampering", async () => {
+  const sourceSha256 = "1".repeat(64);
+  const canonicalSha256 = "2".repeat(64);
+  const lineageSha256 = createHash("sha256")
+    .update(`ltm-media-lineage-v1\n${sourceSha256}\n${canonicalSha256}\n`)
+    .digest("hex");
+  const validPreflight = {
+    assetId: "media-b07-1",
+    sourceSha256,
+    canonicalSha256,
+    lineageSha256,
+    byteLength: 40_960,
+    width: 768,
+    height: 960,
+    faceCount: 2,
+    malwareState: "clean",
+    contentPolicyState: "allowed",
+    scanEvidenceId: "scan-ev-1",
+    scannerProvider: "scanner-v1",
+    scanAssessedAt: new Date(Date.now() - 5_000).toISOString(),
+    mimeType: "image/jpeg",
+    metadataStripped: true,
+    magicVerified: true,
+    exifGpsRemoved: true,
+    sensitiveAppMarkersRemaining: 0,
+    perceptualDHashHex: "a1b2c3d4e5f60718",
+    resolutionScore: 1,
+    illuminationScore: 0.86,
+    motionBlurScore: 0.91,
+    occlusionScore: 0.88,
+    poseAngleScore: 0.84,
+    framingCropScore: 0.89,
+    backgroundClutterScore: 0.92,
+    overallScore: 0.89,
+    autoCropBox: {
+      x: 24,
+      y: 0,
+      width: 720,
+      height: 960,
+      targetAspectRatio: "3:4",
+    },
+    biometricSearchPerformed: false,
+    identityMatchingPerformed: false,
+  };
+
+  let responsePayload = validPreflight;
+  const calls = [];
+  const broker = new HttpResumableUploadBroker({
+    baseUrl: "https://media.example.test",
+    workloadTokenFile: tokenFile(),
+    fetch: async (url, options) => {
+      calls.push({ url: String(url), options });
+      return jsonResponse(responsePayload);
+    },
+  });
+  const context = {
+    actorId: "consumer-b07-1",
+    tenantId: "tenant-a",
+    roles: ["consumer"],
+    purpose: "age_transformation",
+    requestId: "req-b07-preflight-1",
+  };
+
+  const result = await broker.analyzePreflightMetrics(context, {
+    assetId: "media-b07-1",
+    idempotencyKey: "idem-preflight-wire-1",
+  });
+  assert.equal(calls[0].url, "https://media.example.test/v1/media/intakes/preflight-metrics");
+  assert.equal(result.assetId, "media-b07-1");
+  assert.equal(result.exifGpsRemoved, true);
+  assert.equal(result.biometricSearchPerformed, false);
+  assert.equal(result.autoCropBox.targetAspectRatio, "3:4");
+
+  for (const tampered of [
+    { ...validPreflight, biometricSearchPerformed: true },
+    { ...validPreflight, exifGpsRemoved: false },
+    { ...validPreflight, sensitiveAppMarkersRemaining: 1 },
+    { ...validPreflight, overallScore: 1.5 },
+    { ...validPreflight, raceInference: "prohibited" },
+  ]) {
+    responsePayload = tampered;
+    await assert.rejects(
+      broker.analyzePreflightMetrics(context, {
+        assetId: "media-b07-1",
+        idempotencyKey: "idem-preflight-tampered",
+      }),
+      (error) => error instanceof DomainError && error.code === "EXTERNAL_ADAPTER_UNAVAILABLE",
+    );
+  }
+});

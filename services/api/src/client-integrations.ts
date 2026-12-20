@@ -72,6 +72,10 @@ export interface ResumableUploadPort {
     readonly participantIds: readonly string[];
     readonly idempotencyKey: string;
   }): Promise<MediaIntakeProjection>;
+  analyzePreflightMetrics?(context: ActorContext, input: {
+    readonly assetId: string;
+    readonly idempotencyKey: string;
+  }): Promise<MediaPreflightMetricsProjection>;
   deleteAsset(context: ActorContext, input: {
     readonly assetId: string;
     readonly reason: string;
@@ -187,6 +191,47 @@ export interface MediaDeletionTargetReceiptProjection {
   readonly deletedVersions?: number;
   readonly deletedMarkers?: number;
   readonly verifiedAbsent?: true;
+}
+
+export interface MediaPreflightAutoCropBox {
+  readonly x: number;
+  readonly y: number;
+  readonly width: number;
+  readonly height: number;
+  readonly targetAspectRatio: "3:4";
+}
+
+export interface MediaPreflightMetricsProjection {
+  readonly assetId: string;
+  readonly sourceSha256: string;
+  readonly canonicalSha256: string;
+  readonly lineageSha256: string;
+  readonly byteLength: number;
+  readonly width: number;
+  readonly height: number;
+  readonly faceCount: number;
+  readonly malwareState: "clean";
+  readonly contentPolicyState: "allowed";
+  readonly scanEvidenceId: string;
+  readonly scannerProvider: string;
+  readonly scanAssessedAt: string;
+  readonly mimeType: "image/jpeg";
+  readonly metadataStripped: true;
+  readonly magicVerified: true;
+  readonly exifGpsRemoved: true;
+  readonly sensitiveAppMarkersRemaining: 0;
+  readonly perceptualDHashHex: string;
+  readonly resolutionScore: number;
+  readonly illuminationScore: number;
+  readonly motionBlurScore: number;
+  readonly occlusionScore: number;
+  readonly poseAngleScore: number;
+  readonly framingCropScore: number;
+  readonly backgroundClutterScore: number;
+  readonly overallScore: number;
+  readonly autoCropBox: MediaPreflightAutoCropBox;
+  readonly biometricSearchPerformed: false;
+  readonly identityMatchingPerformed: false;
 }
 
 export interface MediaIntakeProjection {
@@ -359,6 +404,130 @@ export class HttpResumableUploadBroker implements ResumableUploadPort {
       participantMapComplete: true,
       mimeType: "image/jpeg",
       metadataStripped: true,
+    };
+  }
+
+  async analyzePreflightMetrics(
+    context: ActorContext,
+    input: Parameters<NonNullable<ResumableUploadPort["analyzePreflightMetrics"]>>[1],
+  ): Promise<MediaPreflightMetricsProjection> {
+    const assetId = identifier(input.assetId, "assetId");
+    const value = await this.#broker.jsonMapped(
+      "POST",
+      "/v1/media/intakes/preflight-metrics",
+      { principal: principal(context), mediaReference: assetId },
+      input.idempotencyKey,
+      context.requestId,
+    );
+    const response = record(value, "media preflight metrics response");
+    upstreamExactKeys(
+      response,
+      [
+        "assetId",
+        "sourceSha256",
+        "canonicalSha256",
+        "lineageSha256",
+        "byteLength",
+        "width",
+        "height",
+        "faceCount",
+        "malwareState",
+        "contentPolicyState",
+        "scanEvidenceId",
+        "scannerProvider",
+        "scanAssessedAt",
+        "mimeType",
+        "metadataStripped",
+        "magicVerified",
+        "exifGpsRemoved",
+        "sensitiveAppMarkersRemaining",
+        "perceptualDHashHex",
+        "resolutionScore",
+        "illuminationScore",
+        "motionBlurScore",
+        "occlusionScore",
+        "poseAngleScore",
+        "framingCropScore",
+        "backgroundClutterScore",
+        "overallScore",
+        "autoCropBox",
+        "biometricSearchPerformed",
+        "identityMatchingPerformed",
+      ],
+      "media preflight metrics response",
+    );
+    const returnedAssetId = identifier(response.assetId, "assetId");
+    const sourceSha256 = upstreamDigest(response.sourceSha256, "sourceSha256");
+    const canonicalSha256 = upstreamDigest(response.canonicalSha256, "canonicalSha256");
+    const lineageSha256 = upstreamDigest(response.lineageSha256, "lineageSha256");
+    const expectedLineageSha256 = createHash("sha256")
+      .update(`ltm-media-lineage-v1\n${sourceSha256}\n${canonicalSha256}\n`)
+      .digest("hex");
+    if (
+      returnedAssetId !== assetId ||
+      lineageSha256 !== expectedLineageSha256 ||
+      response.mimeType !== "image/jpeg" ||
+      response.metadataStripped !== true ||
+      response.magicVerified !== true ||
+      response.exifGpsRemoved !== true ||
+      response.sensitiveAppMarkersRemaining !== 0 ||
+      response.malwareState !== "clean" ||
+      response.contentPolicyState !== "allowed" ||
+      response.biometricSearchPerformed !== false ||
+      response.identityMatchingPerformed !== false ||
+      typeof response.perceptualDHashHex !== "string" ||
+      !/^[a-f0-9]{16}$/.test(response.perceptualDHashHex)
+    ) {
+      unavailable("media broker returned invalid or unsafe preflight metrics");
+    }
+    const width = safeInteger(response.width, "width", 1, 8_192);
+    const height = safeInteger(response.height, "height", 1, 8_192);
+    const crop = record(response.autoCropBox, "autoCropBox");
+    upstreamExactKeys(crop, ["x", "y", "width", "height", "targetAspectRatio"], "autoCropBox");
+    const cropX = safeInteger(crop.x, "autoCropBox.x", 0, width - 1);
+    const cropY = safeInteger(crop.y, "autoCropBox.y", 0, height - 1);
+    const cropWidth = safeInteger(crop.width, "autoCropBox.width", 1, width);
+    const cropHeight = safeInteger(crop.height, "autoCropBox.height", 1, height);
+    if (crop.targetAspectRatio !== "3:4" || cropX + cropWidth > width || cropY + cropHeight > height) {
+      unavailable("media broker returned an out-of-bounds autoCropBox");
+    }
+    return {
+      assetId,
+      sourceSha256,
+      canonicalSha256,
+      lineageSha256,
+      byteLength: safeInteger(response.byteLength, "byteLength", 1, 25 * 1024 * 1024),
+      width,
+      height,
+      faceCount: safeInteger(response.faceCount, "faceCount", 1, 20),
+      malwareState: "clean",
+      contentPolicyState: "allowed",
+      scanEvidenceId: identifier(response.scanEvidenceId, "scanEvidenceId"),
+      scannerProvider: identifier(response.scannerProvider, "scannerProvider"),
+      scanAssessedAt: pastTimestamp(response.scanAssessedAt, "scanAssessedAt"),
+      mimeType: "image/jpeg",
+      metadataStripped: true,
+      magicVerified: true,
+      exifGpsRemoved: true,
+      sensitiveAppMarkersRemaining: 0,
+      perceptualDHashHex: response.perceptualDHashHex,
+      resolutionScore: upstreamUnitScore(response.resolutionScore, "resolutionScore"),
+      illuminationScore: upstreamUnitScore(response.illuminationScore, "illuminationScore"),
+      motionBlurScore: upstreamUnitScore(response.motionBlurScore, "motionBlurScore"),
+      occlusionScore: upstreamUnitScore(response.occlusionScore, "occlusionScore"),
+      poseAngleScore: upstreamUnitScore(response.poseAngleScore, "poseAngleScore"),
+      framingCropScore: upstreamUnitScore(response.framingCropScore, "framingCropScore"),
+      backgroundClutterScore: upstreamUnitScore(response.backgroundClutterScore, "backgroundClutterScore"),
+      overallScore: upstreamUnitScore(response.overallScore, "overallScore"),
+      autoCropBox: {
+        x: cropX,
+        y: cropY,
+        width: cropWidth,
+        height: cropHeight,
+        targetAspectRatio: "3:4",
+      },
+      biometricSearchPerformed: false,
+      identityMatchingPerformed: false,
     };
   }
 
@@ -952,6 +1121,12 @@ function header(value: string, label: string, maximum: number): string {
 function safeInteger(value: unknown, label: string, minimum: number, maximum: number): number {
   if (!Number.isSafeInteger(value) || (value as number) < minimum || (value as number) > maximum) unavailable(`${label} is invalid`);
   return value as number;
+}
+function upstreamUnitScore(value: unknown, label: string): number {
+  if (typeof value !== "number" || !Number.isFinite(value) || value < 0 || value > 1) {
+    unavailable(`${label} must be a finite unit score in [0, 1]`);
+  }
+  return value;
 }
 function futureTimestamp(value: unknown, label: string): string {
   if (typeof value !== "string" || !Number.isFinite(Date.parse(value)) || Date.parse(value) <= Date.now()) unavailable(`${label} is invalid`);

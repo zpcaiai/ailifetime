@@ -140,6 +140,18 @@ export async function handleBrokerRequest(
       return;
     }
 
+    if (method === "POST" && path === "/v1/media/intakes/preflight-metrics") {
+      const body = object(await readJson(request, options.bodyTimeoutMs), "request body");
+      exactKeys(body, ["principal", "mediaReference"], "request body");
+      const result = await options.broker.analyzeMediaPreflight(
+        normalizePrincipal(body.principal),
+        identifier(body.mediaReference, "mediaReference"),
+        idempotencyKey,
+      );
+      sendJson(response, 200, result);
+      return;
+    }
+
     const assetDeleteMatch = /^\/v1\/media\/assets\/([A-Za-z0-9][A-Za-z0-9._:-]{0,255})\/delete$/.exec(path);
     if (method === "POST" && assetDeleteMatch?.[1] !== undefined) {
       const body = object(await readJson(request, options.bodyTimeoutMs), "request body");
