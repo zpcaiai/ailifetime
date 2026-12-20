@@ -54,6 +54,12 @@ import {
 } from "./guest-acquisition.js";
 import { PhotoIntakePreflightService } from "./photo-intake-preflight.js";
 import {
+  DEFAULT_B08_MILESTONE_AGES,
+  EDITOR_PROVIDER_CAPABILITY_MATRIX,
+  EditorTemplateComposerService,
+  resolveAnchoredAgeScheme,
+} from "./editor-template-composer.js";
+import {
   handlePartnerOnboardingRequest,
   syncB32CapabilityToDurableOnboarding,
 } from "./partner-onboarding-api.js";
@@ -915,6 +921,12 @@ async function handleRequest(
         input,
         key,
       );
+      if (batchId === "B08") {
+        await new EditorTemplateComposerService({
+          runtime: options.runtime,
+          capabilityRegistry: options.capabilityRegistry,
+        }).enforceLegacyCapabilityB08(context, secured.input);
+      }
       const data = await dispatchCapability(
         options.runtime,
         options.capabilityRegistry,
@@ -1074,6 +1086,115 @@ async function handleRequest(
       if (handled !== undefined) {
         response.setHeader("cache-control", "private, no-store");
         sendJson(response, handled.status, { data: handled.data, meta: { requestId } });
+        return;
+      }
+    }
+
+    if (path.startsWith("/v1/editor/")) {
+      const editorContext = await authenticate(options, request, requestId, "age_transformation");
+      const editorService = new EditorTemplateComposerService({
+        runtime: options.runtime,
+        capabilityRegistry: options.capabilityRegistry,
+      });
+      response.setHeader("cache-control", "private, no-store");
+
+      if (method === "GET" && path === "/v1/editor/age-schemes") {
+        const currentAgeRaw = url.searchParams.get("currentAge");
+        if (currentAgeRaw === null || !/^\d{1,3}$/.test(currentAgeRaw)) {
+          throw new DomainError("VALIDATION_FAILED", "currentAge query parameter is required (0..120)");
+        }
+        const presetParam = url.searchParams.get("preset") ?? "default_12_milestones";
+        const scheme = resolveAnchoredAgeScheme({
+          currentAge: Number(currentAgeRaw),
+          preset: presetParam,
+        });
+        sendJson(response, 200, {
+          data: {
+            ...scheme,
+            defaultMilestones: [...DEFAULT_B08_MILESTONE_AGES],
+            providers: EDITOR_PROVIDER_CAPABILITY_MATRIX,
+          },
+          meta: { requestId },
+        });
+        return;
+      }
+
+      if (method === "GET" && path === "/v1/editor/templates") {
+        const includeAll = url.searchParams.get("includeAll") === "true";
+        const data = await editorService.listTemplates(editorContext, includeAll);
+        sendJson(response, 200, { data, meta: { requestId } });
+        return;
+      }
+
+      if (method === "POST" && path === "/v1/editor/templates") {
+        const key = requireIdempotencyKey(request);
+        const body = await readJsonBody(request, bodyLimit);
+        const result = await editorService.stageTemplateVersion(editorContext, body, key);
+        sendJson(response, result.status, { data: result.data, meta: { requestId } });
+        return;
+      }
+
+      const tmplActionMatch =
+        /^\/v1\/editor\/templates\/([A-Za-z0-9][A-Za-z0-9._:-]{0,127})\/versions\/(\d{1,5})\/(publish|delist)$/.exec(
+          path,
+        );
+      if (method === "POST" && tmplActionMatch !== null) {
+        const key = requireIdempotencyKey(request);
+        const body = await readJsonBody(request, bodyLimit);
+        const templateId = tmplActionMatch[1]!;
+        const version = Number(tmplActionMatch[2]!);
+        const action = tmplActionMatch[3]!;
+        const result =
+          action === "publish"
+            ? await editorService.approveAndPublishTemplateVersion(editorContext, templateId, version, body, key)
+            : await editorService.delistTemplateVersion(editorContext, templateId, version, body, key);
+        sendJson(response, result.status, { data: result.data, meta: { requestId } });
+        return;
+      }
+
+      if (method === "POST" && path === "/v1/editor/orders/pin-template") {
+        const key = requireIdempotencyKey(request);
+        const body = await readJsonBody(request, bodyLimit);
+        const result = await editorService.pinOrderTemplateVersion(editorContext, body, key);
+        sendJson(response, result.status, { data: result.data, meta: { requestId } });
+        return;
+      }
+
+      if (method === "POST" && path === "/v1/editor/compositions") {
+        const key = requireIdempotencyKey(request);
+        const body = await readJsonBody(request, bodyLimit);
+        const result = await editorService.saveCompositionDraft(editorContext, body, key);
+        sendJson(response, result.status, { data: result.data, meta: { requestId } });
+        return;
+      }
+
+      const draftSubMatch =
+        /^\/v1\/editor\/compositions\/([A-Za-z0-9][A-Za-z0-9._:-]{0,127})(?:\/(versions|preview-manifest))?$/.exec(
+          path,
+        );
+      if (method === "GET" && draftSubMatch !== null) {
+        const draftId = draftSubMatch[1]!;
+        const sub = draftSubMatch[2];
+        if (sub === "versions") {
+          const data = await editorService.listCompositionDraftVersions(editorContext, draftId);
+          sendJson(response, 200, { data, meta: { requestId } });
+          return;
+        }
+        if (sub === "preview-manifest") {
+          const data = await editorService.buildPreviewManifest(editorContext, draftId);
+          sendJson(response, 200, { data, meta: { requestId } });
+          return;
+        }
+        const versionParam = url.searchParams.get("version");
+        let parsedVersion: number | undefined;
+        if (versionParam !== null) {
+          if (!/^\d{1,5}$/.test(versionParam)) {
+            throw new DomainError("VALIDATION_FAILED", "version query parameter must be a positive integer");
+          }
+          parsedVersion = Number(versionParam);
+        }
+        const data = await editorService.resumeCompositionDraft(editorContext, draftId, parsedVersion);
+        sendJson(response, 200, { data, meta: { requestId } });
         return;
       }
     }
