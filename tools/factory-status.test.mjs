@@ -6,6 +6,11 @@ import { tmpdir } from "node:os";
 import { join, relative, resolve, sep } from "node:path";
 import test from "node:test";
 import { formatFactoryStatus, loadFactoryStatus } from "./factory-status.mjs";
+import {
+  detectWorktreeAndContractConflicts,
+  evaluateDagReadiness,
+  reclaimDisconnectedLeasePreservingWorktree,
+} from "./b50-orchestration-governor.mjs";
 
 const root = resolve(import.meta.dirname, "..");
 
@@ -260,4 +265,72 @@ test("canonical skill CLIs resolve the repository package and execute", () => {
     "skills/orchestrating-life-time-machine/scripts/orchestrate_batches.py",
     "skills/certifying-life-time-machine-release/scripts/verify_release.py",
   ]) assert.match(run(relative, "--help"), /usage:/);
+});
+
+test("B50 governor interoperates with canonical orchestrate_batches.py state and loadFactoryStatus", (testContext) => {
+  const fixture = gitFactoryFixture(testContext);
+  const temporary = fixture.repo;
+  const statePath = join(temporary, ".ai-life-time-machine/state/orchestration.json");
+  orchestrationOk(temporary, statePath, "init");
+
+  const wtB00 = addFixtureWorktree(fixture, "feat/b00-gov", "wt-b00-gov");
+  orchestrationOk(
+    temporary,
+    statePath,
+    "start",
+    "B00",
+    "--owner",
+    "agent-alpha",
+    "--worktree",
+    wtB00,
+    "--branch",
+    "feat/b00-gov",
+    "--allowed-path",
+    "docs/baseline",
+  );
+
+  // Leave uncommitted progress in wtB00 and simulate disconnected agent lease expiry
+  mkdirSync(join(wtB00, "docs/baseline"), { recursive: true });
+  writeFileSync(join(wtB00, "docs/baseline/wip.md"), "# WIP preserved across disconnect\n");
+  const rawState = JSON.parse(readFileSync(statePath, "utf8"));
+
+  // Shared OpenAPI conflict against another running batch is caught
+  rawState.batches.B00.shared_contracts = ["services/api/openapi.yaml"];
+  const conflict = detectWorktreeAndContractConflicts({
+    candidateBatchId: "B51",
+    candidateWorktree: join(fixture.sandbox, "wt-b51"),
+    candidateBranch: "feat/b51",
+    candidateAllowedPaths: ["docs/experience"],
+    candidateSharedContracts: ["services/api/openapi.yaml"],
+    activeBatches: rawState.batches,
+  });
+  assert.equal(conflict.allowed, false);
+  assert.equal(conflict.code, "UNCOORDINATED_SHARED_CONTRACT_CONFLICT");
+
+  // Expire B00 lease and reclaim via B50 governor while preserving uncommitted wip.md
+  rawState.batches.B00.lease_expires_at = "2020-01-01T00:00:00.000Z";
+  const reclaimed = reclaimDisconnectedLeasePreservingWorktree({
+    stateBatches: rawState.batches,
+    batchId: "B00",
+    nowIso: "2026-12-20T01:00:00.000Z",
+    reclaimedBy: "b50-governor",
+  });
+  rawState.batches.B00 = reclaimed.updatedBatch;
+  writeFileSync(statePath, `${JSON.stringify(rawState, null, 2)}\n`);
+
+  assert.equal(readFileSync(join(wtB00, "docs/baseline/wip.md"), "utf8"), "# WIP preserved across disconnect\n");
+  const status = loadFactoryStatus(temporary, { statePath: ".ai-life-time-machine/state/orchestration.json" });
+  assert.equal(status.factoryWorkflow.binding, "BOUND");
+  assert.ok(status.factoryWorkflow.ready.includes("B00"));
+
+  const manifestBatches = JSON.parse(
+    readFileSync(join(temporary, ".ai-life-time-machine/skill-package/manifests/batches.json"), "utf8"),
+  );
+  const dag = evaluateDagReadiness({
+    repoRoot: temporary,
+    manifestBatches,
+    stateBatches: rawState.batches,
+  });
+  assert.ok(dag.readyBatchIds.includes("B00"));
+  assert.ok(!dag.readyBatchIds.includes("B01"));
 });
