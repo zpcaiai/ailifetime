@@ -110,6 +110,8 @@ test("every production runtime uses exact pinned inputs, no tooling and a nonroo
   const patchedFiles = new Set([
     "services/api/Dockerfile",
     "services/client-integration-broker/Dockerfile",
+    "services/integration-gateway/Dockerfile",
+    "services/migrator/Dockerfile",
   ]);
   for (const file of PRODUCTION_DOCKERFILES) {
     const runtimeInput = patchedFiles.has(file)
