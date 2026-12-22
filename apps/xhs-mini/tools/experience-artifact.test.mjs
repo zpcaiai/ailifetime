@@ -29,13 +29,17 @@ function fixture(t) {
   return { root, dir, options: { xhsRoot: root, xhsAppId: appId, productionApiOrigin: apiOrigin, xhsIdentityOrigin: identityOrigin } };
 }
 
-async function readiness(t, mutate, bodyRequestId = requestId => requestId) {
+async function readiness(t, mutate, {
+  bodyRequestId = requestId => requestId,
+  cacheControl = 'no-store',
+  encodeBody = JSON.stringify,
+} = {}) {
   let calls = 0;
   const server = createServer((req, res) => {
     assert.equal(req.url, '/health/ready'); calls++; mutate();
     const requestId = req.headers['x-request-id'] ?? 'fixture-ready';
-    res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store', 'x-request-id': requestId });
-    res.end(JSON.stringify({ ready: true, requestId: bodyRequestId(requestId) }));
+    res.writeHead(200, { 'content-type': 'application/json', 'cache-control': cacheControl, 'x-request-id': requestId });
+    res.end(encodeBody({ ready: true, requestId: bodyRequestId(requestId), note: '就绪' }));
   });
   server.listen(0, '127.0.0.1'); await once(server, 'listening');
   t.after(() => new Promise(resolve => server.close(resolve)));
@@ -55,8 +59,34 @@ test('stable XHS experience binds the complete artifact without claiming certifi
 });
 
 test('XHS experience gate refuses a readiness body from an earlier probe', async t => {
-  const f = fixture(t), live = await readiness(t, () => {}, () => 'previous-probe-id');
+  const f = fixture(t), live = await readiness(t, () => {}, { bodyRequestId: () => 'previous-probe-id' });
   await assert.rejects(preflightXhsExperience(f.options, live.fetcher), { message: 'EXPERIENCE_API_NOT_READY' });
+  assert.equal(live.calls(), 1);
+});
+
+for (const [label, options] of [
+  ['quoted no-store', { cacheControl: 'private, extension="a,no-store,b"' }],
+  ['unterminated cache argument', { cacheControl: 'no-store, extension="unfinished' }],
+  ['public and no-store', { cacheControl: 'public, no-store' }],
+  ['no-store with an argument', { cacheControl: 'no-store, no-store=1' }],
+  ['malformed UTF-8', { encodeBody: body => Buffer.from(JSON.stringify({ ...body, note: '\xc3(' }), 'latin1') }],
+]) {
+  test('XHS experience rejects readiness with ' + label, async t => {
+    const f = fixture(t), live = await readiness(t, () => {}, options);
+    await assert.rejects(preflightXhsExperience(f.options, live.fetcher), { message: 'EXPERIENCE_API_NOT_READY' });
+    assert.equal(live.calls(), 1);
+  });
+}
+
+test('XHS experience accepts UTF-8 JSON and a real no-store beside quoted extension text', async t => {
+  const f = fixture(t), live = await readiness(t, () => {}, {
+    cacheControl: 'extension="before\\",public,after", No-Store',
+  });
+  const result = await preflightXhsExperience(f.options, live.fetcher);
+  assert.equal(result.status, 'EXPERIENCE_API_READY');
+  assert.equal(result.readiness.responseSha256, createHash('sha256').update(JSON.stringify({
+    ready: true, requestId: result.readiness.requestId, note: '就绪',
+  })).digest('hex'));
   assert.equal(live.calls(), 1);
 });
 
