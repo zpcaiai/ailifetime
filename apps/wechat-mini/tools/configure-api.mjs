@@ -135,9 +135,16 @@ export async function probeApiReadiness(apiOrigin, fetcher = globalThis.fetch) {
      if (bytes > maxBytes) throw Error("API_NOT_READY");
      chunks.push(result.value);
    }
-   const readiness = JSON.parse(Buffer.concat(chunks, bytes).toString("utf8"));
+   const responseBytes = Buffer.concat(chunks, bytes);
+   const readiness = JSON.parse(responseBytes.toString("utf8"));
    if (readiness?.ready !== true || readiness.requestId !== requestId) throw Error("API_NOT_READY");
-   return Object.freeze({ apiOrigin: endpoint.origin, httpStatus: response.status, checkedAt: new Date().toISOString() });
+   return Object.freeze({
+     apiOrigin: endpoint.origin,
+     httpStatus: response.status,
+     checkedAt: new Date().toISOString(),
+     requestId,
+     responseSha256: createHash("sha256").update(responseBytes).digest("hex"),
+   });
  } catch {
    throw Error("EXPERIENCE_API_NOT_READY");
  } finally {

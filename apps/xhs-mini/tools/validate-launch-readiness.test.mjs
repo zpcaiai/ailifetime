@@ -404,13 +404,16 @@ async function verifyCompiledPhotoHistory(dir) {
 async function verifyExperienceReadiness(options, origin, t) {
   let ready = false;
   const requests = [];
+  let observedResponse;
   const server = createServer((request, response) => {
     requests.push(request.url);
     const requestId = request.headers["x-request-id"] ?? "fixture-ready";
     response.writeHead(ready ? 200 : 503, {
       "content-type": "application/json", "cache-control": "no-store", "x-request-id": requestId,
     });
-    response.end(JSON.stringify({ ready, requestId }));
+    const bytes = Buffer.from(JSON.stringify({ ready, requestId }, null, 2) + "\n");
+    observedResponse = { requestId, bytes };
+    response.end(bytes);
   });
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
@@ -428,6 +431,9 @@ async function verifyExperienceReadiness(options, origin, t) {
   assert.match(report.apiSha256, /^[a-f0-9]{64}$/);
   assert.equal(report.readiness.apiOrigin, origin);
   assert.equal(report.readiness.httpStatus, 200);
+  assert.equal(report.readiness.requestId, observedResponse.requestId);
+  assert.equal(report.readiness.responseSha256, createHash("sha256").update(observedResponse.bytes).digest("hex"));
+  assert.equal(Object.hasOwn(report.readiness, "body"), false);
   assert.deepEqual(requests, ["/health/ready", "/health/ready"]);
 
   const page = join(options.xhsRoot, "dist/build/mp-xhs/pages/studio/index.xhsml");

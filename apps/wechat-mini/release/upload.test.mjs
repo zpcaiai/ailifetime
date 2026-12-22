@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { createServer } from "node:http";
+import { createHash } from "node:crypto";
 import { once } from "node:events";
 import { runRelease, validateReleaseEnvironment } from "./upload.mjs";
 import { configureApi } from "../tools/configure-api.mjs";
@@ -33,6 +34,7 @@ test("WeChat experience codes require live readiness from the exact configured A
   const value = fixture(context);
   configureApi({ project: value.root, apiBaseUrl: "https://api.product.cn" });
   const requests = [];
+  const freshReplies = [];
   let reply = { status: 503, body: '{"ready":false,"reason":"private diagnostic"}' };
   const server = createServer((request, response) => {
     requests.push({ path: request.url, method: request.method, auth: request.headers.authorization });
@@ -43,7 +45,13 @@ test("WeChat experience codes require live readiness from the exact configured A
       "x-request-id": requestId,
       ...(reply.headers ?? {}),
     });
-    response.end(reply.fresh ? JSON.stringify({ ready: true, requestId }) : reply.body);
+    if (reply.fresh) {
+      const bytes = Buffer.from(JSON.stringify({ ready: true, requestId }, null, 2) + "\n");
+      freshReplies.push({ requestId, bytes });
+      response.end(bytes);
+    } else {
+      response.end(reply.body);
+    }
   });
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
@@ -91,6 +99,9 @@ test("WeChat experience codes require live readiness from the exact configured A
   assert.equal(result.providerOperation, "preview_completed");
   assert.equal(result.apiReadiness.apiOrigin, "https://api.product.cn");
   assert.equal(result.apiReadiness.httpStatus, 200);
+  assert.equal(result.apiReadiness.requestId, freshReplies[1].requestId);
+  assert.equal(result.apiReadiness.responseSha256, createHash("sha256").update(freshReplies[1].bytes).digest("hex"));
+  assert.equal(Object.hasOwn(result.apiReadiness, "body"), false);
   assert.equal(previews, 1);
   assert.equal(projects, 1);
   assert.equal(requests.length, 8);
