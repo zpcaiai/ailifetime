@@ -135,13 +135,24 @@ test("WeChat experience gate never dispatches on a cached or uncorrelated readin
   const server = createServer((request, response) => {
     const requestId = request.headers["x-request-id"] ?? "fixture-ready";
     seen.push(requestId);
+    const policies = {
+      cacheable: "public, max-age=300",
+      "quoted-no-store": 'private, extension="before,no-store,after"',
+      "malformed-policy": 'no-store, extension="unclosed',
+      "public-conflict": "public, no-store",
+      fresh: 'private, extension="before,public,after", No-Store',
+    };
     response.writeHead(200, {
       "content-type": "application/json",
-      "cache-control": scenario === "cacheable" ? "public, max-age=300" : "private, no-store",
+      "cache-control": policies[scenario] ?? "private, no-store",
       "x-request-id": scenario === "wrong-header" ? "previous-probe-id" : requestId,
     });
     const bodyId = scenario === "wrong-body" ? "previous-probe-id" : requestId;
-    response.end(JSON.stringify({ ready: true, requestId: bodyId }));
+    if (scenario === "invalid-utf8") {
+      response.end(Buffer.from(JSON.stringify({ ready: true, requestId: bodyId, note: "\xc3(" }), "latin1"));
+    } else {
+      response.end(JSON.stringify({ ready: true, requestId: bodyId, note: "就绪" }));
+    }
   });
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
@@ -152,15 +163,16 @@ test("WeChat experience gate never dispatches on a cached or uncorrelated readin
     ci: { Project: class {}, preview: async () => { previews++; } },
     fetch: (url, options) => fetch(`http://127.0.0.1:${server.address().port}${url.pathname}`, options),
   };
-  for (scenario of ["cacheable", "wrong-header", "wrong-body"]) {
+  for (scenario of ["cacheable", "wrong-header", "wrong-body", "quoted-no-store", "malformed-policy",
+    "public-conflict", "invalid-utf8"]) {
     await assert.rejects(runRelease("preview", value.env, dependencies), { message: "EXPERIENCE_API_NOT_READY" });
     assert.equal(previews, 0);
   }
   scenario = "fresh";
   assert.equal((await runRelease("preview", value.env, dependencies)).providerOperation, "preview_completed");
   assert.equal(previews, 1);
-  assert.equal(seen.length, 4);
-  assert.equal(new Set(seen).size, 4);
+  assert.equal(seen.length, 8);
+  assert.equal(new Set(seen).size, seen.length);
   assert.ok(seen.every(value => /^miniapp-ready-[a-f0-9-]{36}$/.test(value)));
 });
 

@@ -105,6 +105,24 @@ export function readVerifiedApiConfiguration(project, expectedAppId) {
  }
 }
 
+function disallowsReadinessCaching(header) {
+  if (header === null) return false;
+  // Consume each complete directive, including quoted arguments with escaped characters.
+  const directive = /[ \t]*(?:,|([!#$%&'*+.^_\x60|~0-9A-Za-z-]+)(?:=([!#$%&'*+.^_\x60|~0-9A-Za-z-]+|"(?:[^"\\\r\n]|\\[^\r\n])*"))?[ \t]*(?:,|$))/y;
+  let noStore = false;
+  while (directive.lastIndex < header.length) {
+    const match = directive.exec(header);
+    if (!match) return false;
+    const name = match[1]?.toLowerCase();
+    if (name === "public") return false;
+    if (name === "no-store") {
+      if (match[2] !== undefined) return false;
+      noStore = true;
+    }
+  }
+  return noStore;
+}
+
 export async function probeApiReadiness(apiOrigin, fetcher = globalThis.fetch) {
  const endpoint = new URL("/health/ready", origin(apiOrigin));
  const requestId = `miniapp-ready-${randomUUID()}`;
@@ -119,12 +137,9 @@ export async function probeApiReadiness(apiOrigin, fetcher = globalThis.fetch) {
      signal: AbortSignal.timeout(5_000),
    });
    body = response.body?.getReader();
-   const cacheDirectives = (response.headers.get("cache-control") ?? "")
-     .split(",").map(value => value.trim().toLowerCase());
    if (response.status !== 200 || !body ||
        response.headers.get("x-request-id") !== requestId ||
-       !cacheDirectives.includes("no-store") ||
-       cacheDirectives.some(value => value.split("=", 1)[0].trim() === "public") ||
+       !disallowsReadinessCaching(response.headers.get("cache-control")) ||
        !/^application\/json(?:\s*;|$)/i.test(response.headers.get("content-type") ?? "")) {
      throw Error("API_NOT_READY");
    }
@@ -136,7 +151,7 @@ export async function probeApiReadiness(apiOrigin, fetcher = globalThis.fetch) {
      chunks.push(result.value);
    }
    const responseBytes = Buffer.concat(chunks, bytes);
-   const readiness = JSON.parse(responseBytes.toString("utf8"));
+   const readiness = JSON.parse(new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(responseBytes));
    if (readiness?.ready !== true || readiness.requestId !== requestId) throw Error("API_NOT_READY");
    return Object.freeze({
      apiOrigin: endpoint.origin,
