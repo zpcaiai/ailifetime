@@ -1,13 +1,18 @@
-import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, realpathSync } from "node:fs";
+import { closeSync, constants, fstatSync, lstatSync, mkdtempSync, openSync, readSync, realpathSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
-import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
-import { execFileSync } from "node:child_process";
+import { execFileSync, fork } from "node:child_process";
 import { probeApiReadiness, readVerifiedApiConfiguration } from "../tools/configure-api.mjs";
 
 const RELEASE_ROOT = dirname(fileURLToPath(import.meta.url));
 const PROJECT_ROOT = resolve(RELEASE_ROOT, "..");
 const RELEASE_IGNORED_DIRECTORIES = ["node_modules", "dist", "release", "tools"];
+const PREVIEW_WORKER = "--preview-worker";
+const PREVIEW_MAX_BYTES = 2 * 1024 * 1024;
+const PNG_SIGNATURE = Buffer.from("89504e470d0a1a0a", "hex");
+const PNG_END = Buffer.from("0000000049454e44ae426082", "hex");
 
 export function validateReleaseEnvironment(environment = process.env, options = {}) {
   let projectRoot;
@@ -70,9 +75,16 @@ export async function runRelease(mode, environment = process.env, dependencies =
     throw new Error("RELEASE_PROVIDER_INITIALIZATION_FAILED");
   }
   assertReleaseSource(config, git, commit, apiConfigurationSha256, privateKeyIdentity);
+  if (mode === "preview" && dependencies.onPreviewDispatch) {
+    await dependencies.onPreviewDispatch(attempt);
+    assertReleaseSource(config, git, commit, apiConfigurationSha256, privateKeyIdentity);
+  }
   try {
     if (mode === "preview") {
-      await ci.preview({ project, desc: config.description, setting: secureSetting(), qrcodeFormat: "terminal", pagePath: "pages/home/index", searchQuery: "releaseCandidate=1" });
+      const qrcode = dependencies.previewImagePath === undefined
+        ? { qrcodeFormat: "terminal" }
+        : { qrcodeFormat: "image", qrcodeOutputDest: dependencies.previewImagePath };
+      await ci.preview({ project, desc: config.description, setting: secureSetting(), ...qrcode, pagePath: "pages/home/index", searchQuery: "releaseCandidate=1" });
     } else {
       await ci.upload({ project, version: config.version, desc: config.description, setting: secureSetting(), robot: 1 });
     }
@@ -169,15 +181,129 @@ function readSigningKeyIdentity(path) {
 
 function secureSetting() { return { es6: true, es7: true, minify: true, codeProtect: true, autoPrefixWXSS: true, minifyWXML: true, minifyWXSS: true, minifyJS: true }; }
 
+function cliError(error) {
+  if (error?.code === "RELEASE_CONTEXT_REQUIRES_RECONCILIATION" && error.requiresReconciliation === true) {
+    const { code, requiresReconciliation, mode, appid, version, commit, apiConfigurationSha256, apiReadiness, providerOperation } = error;
+    return JSON.stringify({ code, requiresReconciliation, mode, appid, version, commit, apiConfigurationSha256, apiReadiness, providerOperation });
+  }
+  return error instanceof Error ? error.message : "WECHAT_RELEASE_FAILED";
+}
+
+async function runPreviewWorker(previewImagePath) {
+  if (!process.send || typeof previewImagePath !== "string" || !isAbsolute(previewImagePath)) {
+    throw new Error("RELEASE_PREVIEW_WORKER_UNAVAILABLE");
+  }
+  const send = message => new Promise((resolve, reject) => {
+    process.send(message, error => error ? reject(error) : resolve());
+  });
+  try {
+    const receipt = await runRelease("preview", process.env, {
+      previewImagePath,
+      onPreviewDispatch: attempt => send({ type: "attempt", attempt }),
+    });
+    await send({ type: "result", receipt });
+  } catch (error) {
+    process.exitCode = 1;
+    await send({ type: "failure", error: cliError(error) });
+  } finally {
+    process.disconnect();
+  }
+}
+
+function receivePreview(stagedPath) {
+  return new Promise((resolve, reject) => {
+    const child = fork(fileURLToPath(import.meta.url), [PREVIEW_WORKER, stagedPath], {
+      stdio: ["ignore", "ignore", "ignore", "ipc"],
+    });
+    let attempt;
+    let outcome;
+    child.on("message", message => {
+      if (message?.type === "attempt") attempt = message.attempt;
+      else outcome = message;
+    });
+    const interrupted = () => reject(attempt
+      ? releaseReconciliationError(attempt, "interrupted")
+      : new Error("RELEASE_PREVIEW_WORKER_UNAVAILABLE"));
+    child.once("error", interrupted);
+    child.once("close", code => {
+      if (code === 0 && attempt && outcome?.type === "result" &&
+          outcome.receipt?.providerOperation === "preview_completed" &&
+          outcome.receipt.commit === attempt.commit &&
+          outcome.receipt.apiReadiness?.requestId === attempt.apiReadiness?.requestId) {
+        resolve({ attempt, receipt: outcome.receipt });
+      } else if (code === 1 && outcome?.type === "failure" && typeof outcome.error === "string") {
+        reject(new Error(outcome.error));
+      } else {
+        interrupted();
+      }
+    });
+  });
+}
+
+function readPreviewImage(stagedPath) {
+  const descriptor = openSync(stagedPath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const before = fstatSync(descriptor, { bigint: true });
+    if (!before.isFile() || before.size < 5n || before.size > BigInt(PREVIEW_MAX_BYTES)) {
+      throw new Error("RELEASE_PREVIEW_IMAGE_INVALID");
+    }
+    const buffer = Buffer.alloc(Number(before.size) + 1);
+    let offset = 0;
+    while (offset < buffer.length) {
+      const count = readSync(descriptor, buffer, offset, buffer.length - offset, offset);
+      if (count === 0) break;
+      offset += count;
+    }
+    const after = fstatSync(descriptor, { bigint: true });
+    const current = lstatSync(stagedPath, { bigint: true });
+    const same = state => ["dev", "ino", "mode", "size", "mtimeNs", "ctimeNs"].every(field => state[field] === before[field]);
+    if (BigInt(offset) !== before.size || !same(after) || !same(current)) {
+      throw new Error("RELEASE_PREVIEW_IMAGE_INVALID");
+    }
+    const bytes = buffer.subarray(0, offset);
+    if (bytes.length > PNG_SIGNATURE.length + PNG_END.length &&
+        bytes.subarray(0, PNG_SIGNATURE.length).equals(PNG_SIGNATURE) && bytes.subarray(-PNG_END.length).equals(PNG_END)) {
+      return { bytes, filename: "preview.png", mediaType: "image/png" };
+    }
+    if (bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff && bytes.at(-2) === 0xff && bytes.at(-1) === 0xd9) {
+      return { bytes, filename: "preview.jpg", mediaType: "image/jpeg" };
+    }
+    throw new Error("RELEASE_PREVIEW_IMAGE_INVALID");
+  } finally {
+    closeSync(descriptor);
+  }
+}
+
+async function deliverCliPreview() {
+  const directory = mkdtempSync(join(tmpdir(), "ltm-wechat-preview-"));
+  const stagedPath = join(directory, "pending-image");
+  let published = false;
+  try {
+    const { attempt, receipt } = await receivePreview(stagedPath);
+    try {
+      const { bytes, filename, mediaType } = readPreviewImage(stagedPath);
+      const path = join(directory, filename);
+      unlinkSync(stagedPath);
+      writeFileSync(path, bytes, { flag: "wx", mode: 0o600 });
+      published = true;
+      return { ...receipt, previewImage: { path, mediaType, byteLength: bytes.length,
+        sha256: createHash("sha256").update(bytes).digest("hex") } };
+    } catch {
+      throw releaseReconciliationError(attempt, "returned");
+    }
+  } finally {
+    if (!published) rmSync(directory, { recursive: true, force: true });
+  }
+}
+
 if (process.argv[1] && realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url))) {
   const mode = process.argv[2];
-  runRelease(mode).then((result) => process.stdout.write(`${JSON.stringify(result)}\n`)).catch((error) => {
-    if (error?.code === "RELEASE_CONTEXT_REQUIRES_RECONCILIATION" && error.requiresReconciliation === true) {
-      const { code, requiresReconciliation, mode, appid, version, commit, apiConfigurationSha256, apiReadiness, providerOperation } = error;
-      process.stderr.write(`${JSON.stringify({ code, requiresReconciliation, mode, appid, version, commit, apiConfigurationSha256, apiReadiness, providerOperation })}\n`);
-    } else {
-      process.stderr.write(`${error instanceof Error ? error.message : "WECHAT_RELEASE_FAILED"}\n`);
-    }
+  const operation = mode === PREVIEW_WORKER ? runPreviewWorker(process.argv[3])
+    : mode === "preview" ? deliverCliPreview() : runRelease(mode);
+  operation.then(result => {
+    if (result) process.stdout.write(JSON.stringify(result) + "\n");
+  }).catch(error => {
+    process.stderr.write(cliError(error) + "\n");
     process.exitCode = 1;
   });
 }

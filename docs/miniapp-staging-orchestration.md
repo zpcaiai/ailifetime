@@ -44,6 +44,11 @@ python3 skills/certifying-life-time-machine-release/scripts/verify_release.py \
 HTTPS 实测 200 且 `ready:true` 后才发体验码，再进行双端真机验收。支付等收单开通。
 Git 交付仍经功能分支和 PR；真实治理检查、必需测试与 CODEOWNERS 审查齐备后才能合并。
 
+微信 CLI 使用 `pnpm --dir apps/wechat-mini/release preview`。成功回执的
+`previewImage.path` 指向当前用户私有临时目录里的扫码文件，并附格式、字节数和
+SHA-256。扫码时打开该文件，结束联调后删除临时目录。若收到
+`RELEASE_CONTEXT_REQUIRES_RECONCILIATION`，先按回执确认本次平台操作终态，再决定是否重新生成。
+
 独立身份服务的 Preview 配置清单使用以下命令。输入为该身份项目当前分支适用的变量
 名称 JSON 数组，包含全局 Preview 和本分支覆盖；不要只取分支专属覆盖，也不要导出值：
 
