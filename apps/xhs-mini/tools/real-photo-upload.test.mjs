@@ -46,7 +46,7 @@ function platform(path, declaredSize) {
 
 function load(xhs) {
   const exports = {};
-  runInNewContext(program, { exports, xhs, ArrayBuffer, Uint8Array });
+  runInNewContext(program, { exports, xhs, ArrayBuffer, Uint8Array, setTimeout, clearTimeout });
   return exports.chooseAndUploadXhsPhoto;
 }
 
@@ -672,7 +672,7 @@ const sessionApiCode = ts.transpileModule(sessionDeclarations.map(node => node.g
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
 }).outputText;
 
-async function uploadOutcomeFixture(t) {
+async function uploadOutcomeFixture(t, timers = { setTimeout, clearTimeout }) {
   const directory = mkdtempSync(join(tmpdir(), 'xhs-upload-outcome-'));
   const original = join(directory, 'synthetic.jpg');
   const jpeg = createRequire(new URL('../../../services/client-integration-broker/package.json', import.meta.url))('jpeg-js');
@@ -731,7 +731,7 @@ async function uploadOutcomeFixture(t) {
     return result;
   };
   const upload = {};
-  runInNewContext(program, { exports: upload, xhs: native, Error, ArrayBuffer, Uint8Array });
+  runInNewContext(program, { exports: upload, xhs: native, Error, ArrayBuffer, Uint8Array, ...timers });
   const sessionApi = {};
   runInNewContext(sessionApiCode, { exports: sessionApi, Error, currentAccessToken: null, currentSessionGeneration: {},
     requestForCapturedMiniSession: () => request });
@@ -770,6 +770,22 @@ async function uploadOutcomeFixture(t) {
   return { state, rows, ui, props, hooks, bytes, original,
     run: () => upload.chooseAndUploadXhsPhoto(request, 'owned-operation', () => state.current),
     remountStudio() { hooks.unmount(); return mountStudio(); },
+    holdNativeRead(stage) {
+      const imageInfo = stage === 'source-info' || stage === 'compressed-info';
+      const port = imageInfo ? native : filesystem;
+      const name = imageInfo ? 'getImageInfo' : stage === 'file-info' ? 'getFileInfo' : 'readFile';
+      const normal = port[name];
+      return new Promise(entered => {
+        port[name] = input => {
+          if (imageInfo && (input.src === original) !== (stage === 'source-info')) {
+            normal.call(port, input);
+            return;
+          }
+          port[name] = normal;
+          normal.call(port, { ...input, success: value => entered(() => input.success(value)) });
+        };
+      });
+    },
     holdCompletion() {
       let entered, release;
       const ready = new Promise(resolve => { entered = resolve; });
@@ -785,6 +801,38 @@ async function uploadOutcomeFixture(t) {
     reinstallSession() { sessionApi.setAccessToken('synthetic-consumer'); },
     assertLocalCleanup() { assert.deepEqual(readdirSync(directory), ['synthetic.jpg']); assert.deepEqual(readFileSync(original), bytes); },
   };
+}
+
+for (const stage of ['source-info', 'compressed-info', 'file-info', 'read-bytes']) {
+  test(`XHS ${stage} deadline releases upload and ignores the late native read`, async t => {
+    const deadlines = new Map();
+    const f = await uploadOutcomeFixture(t, {
+      setTimeout(callback, delay) {
+        const token = Symbol();
+        deadlines.set(token, { callback, delay });
+        return token;
+      },
+      clearTimeout(token) { deadlines.delete(token); },
+    });
+    const entered = f.holdNativeRead(stage);
+    const pending = f.run();
+    const releaseLate = await entered;
+    await new Promise(setImmediate);
+    assert.equal(deadlines.size, 1, 'the stalled read must have a bounded callback deadline');
+    const [[token, { callback, delay }]] = deadlines;
+    assert.equal(delay, 30_000);
+    const rejection = assert.rejects(pending, { message: 'PHOTO_NATIVE_READ_TIMEOUT' });
+    deadlines.delete(token);
+    callback();
+    await rejection;
+    f.assertLocalCleanup();
+    assert.equal(f.rows.length, 0, 'timeout must precede any broker request');
+    releaseLate();
+    assert.equal((await f.run()).assetId, 'synthetic-asset');
+    assert.deepEqual(f.rows.map(row => row.path), ['/v1/uploads', '/v1/uploads/owned-upload/chunks', '/v1/uploads/owned-upload/complete']);
+    f.assertLocalCleanup();
+    assert.equal(deadlines.size, 0);
+  });
 }
 
 function assertUnknownUpload(error, message, uploadId) {

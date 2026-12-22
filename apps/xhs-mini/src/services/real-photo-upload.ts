@@ -34,6 +34,14 @@ function call<Options, Result>(fn: Call<Options, Result>, options: Options): Pro
   }));
 }
 
+function readNativePhoto<Options, Result>(fn: Call<Options, Result>, options: Options): Promise<Result> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const deadline = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error('PHOTO_NATIVE_READ_TIMEOUT')), 30_000);
+  });
+  return Promise.race([call(fn, options), deadline]).finally(() => clearTimeout(timer));
+}
+
 function live(isCurrent: () => boolean) {
   if (!isCurrent()) throw new Error('PHOTO_UPLOAD_CANCELLED');
 }
@@ -94,7 +102,7 @@ async function chooseAndUpload(request: PhotoRequest, operationKey: string,
   live(isCurrent);
   const selected = picked?.tempFilePaths?.[0];
   if (typeof selected !== 'string' || !selected) throw new Error('PHOTO_SOURCE_INVALID');
-  const original = await call(xhs.getImageInfo.bind(xhs), { src: selected });
+  const original = await readNativePhoto(xhs.getImageInfo.bind(xhs), { src: selected });
   live(isCurrent);
   if (!Number.isSafeInteger(original?.width) || !Number.isSafeInteger(original?.height) ||
       original.width < 1 || original.height < 1 || original.width > 65535 || original.height > 65535) {
@@ -136,8 +144,8 @@ async function uploadCopy(request: PhotoRequest, operationKey: string,
   const { fs, filePath } = owned;
   live(isCurrent);
   const [info, file] = await Promise.all([
-    call(getImageInfo, { src: filePath }),
-    call(fs.getFileInfo.bind(fs), { filePath, digestAlgorithm: 'sha256' as const }),
+    readNativePhoto(getImageInfo, { src: filePath }),
+    readNativePhoto(fs.getFileInfo.bind(fs), { filePath, digestAlgorithm: 'sha256' as const }),
   ]);
   if (!['jpeg', 'jpg'].includes(info?.type?.toLowerCase()) ||
       !Number.isInteger(info.width) || !Number.isInteger(info.height) || info.width < 512 || info.height < 512) {
@@ -153,7 +161,7 @@ async function uploadCopy(request: PhotoRequest, operationKey: string,
   if (pendingDigests?.has(digest)) {
     throw uploadReconciliationError(new Error('PHOTO_UPLOAD_RECONCILIATION_REQUIRED'));
   }
-  const read = await call(fs.readFile.bind(fs), { filePath, position: 0, length: file.size });
+  const read = await readNativePhoto(fs.readFile.bind(fs), { filePath, position: 0, length: file.size });
   const length = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, 'byteLength')?.get?.call(read?.data);
   if (length !== file.size) throw new Error('PHOTO_READ_LENGTH_INVALID');
   const view = new Uint8Array(read.data);

@@ -90,7 +90,7 @@ async function fixture(t) {
     compressImage(i) { state.compressions++; fs.copyFileSync(original, clean); hold('compress', () => i.success({ tempFilePath: clean })); },
     getFileSystemManager: () => filesystem };
   const upload = {}, generation = {};
-  runInNewContext(compile(text('services/real-photo-upload.ts')), { exports: upload, xhs: native, Error, ArrayBuffer, Uint8Array });
+  runInNewContext(compile(text('services/real-photo-upload.ts')), { exports: upload, xhs: native, Error, ArrayBuffer, Uint8Array, setTimeout, clearTimeout });
   runInNewContext(compile(text('services/real-photo-generation.ts')), { exports: generation, Error });
   const ports = {
     vue: { defineComponent: value => value, ref: value => ({ value }), watch: (_source, hook) => { hooks.watch = hook; },
