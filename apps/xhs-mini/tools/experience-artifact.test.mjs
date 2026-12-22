@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { execFileSync } from 'node:child_process';
-import { cpSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
 import { tmpdir } from 'node:os';
@@ -59,6 +59,79 @@ test('stable XHS experience binds the complete artifact without claiming certifi
   assert.equal(second.identityOrigin, first.identityOrigin);
   assert.match(first.artifactSha256, /^[a-f0-9]{64}$/); assert.equal(first.artifactSha256, second.artifactSha256);
   assert.equal(first.apiSha256, second.apiSha256); assert.equal(live.calls(), 2);
+  assert.equal(Object.hasOwn(first, 'artifact'), false);
+});
+
+test('XHS hands off the full verified snapshot independently of the build tree', async t => {
+  const f = fixture(t), live = await readiness(t, () => {});
+  const assets = join(f.dir, 'assets');
+  mkdirSync(join(assets, 'empty'), { recursive: true });
+  const payload = Buffer.from([0, 0x7f, 0xff, 0x23]);
+  writeFileSync(join(assets, 'synthetic.bin'), payload);
+  const before = await preflightXhsExperience(f.options, live.fetcher);
+  const report = await preflightXhsExperience({ ...f.options, exportArtifact: true }, live.fetcher);
+  assert.ok(report.artifact?.path);
+  const handoffRoot = dirname(dirname(dirname(report.artifact.path)));
+  t.after(() => rmSync(handoffRoot, { recursive: true, force: true }));
+  assert.notEqual(report.artifact.path, f.dir);
+  assert.equal(report.artifact.sha256, before.artifactSha256);
+  assert.equal(report.artifact.sha256, report.artifactSha256);
+  assert.equal(report.artifact.files, 10);
+  assert.equal(statSync(handoffRoot).mode & 0o777, 0o700);
+  assert.equal(statSync(report.artifact.path).mode & 0o777, 0o700);
+  assert.equal(statSync(join(report.artifact.path, 'assets/synthetic.bin')).mode & 0o777, 0o600);
+  assert.deepEqual(readdirSync(join(report.artifact.path, 'assets/empty')), []);
+  writeFileSync(join(assets, 'synthetic.bin'), 'replacement local source');
+  assert.deepEqual(readFileSync(join(report.artifact.path, 'assets/synthetic.bin')), payload);
+  const readback = await preflightXhsExperience({ ...f.options, xhsRoot: handoffRoot }, live.fetcher);
+  assert.equal(readback.artifactSha256, report.artifactSha256);
+  assert.equal(live.calls(), 3);
+});
+
+function experienceCliFixture(t, responseStatus) {
+  const f = fixture(t);
+  const xhs = join(f.root, 'cli/apps/xhs-mini');
+  const wechat = join(f.root, 'cli/apps/wechat-mini');
+  const handoffs = join(f.root, 'handoffs');
+  mkdirSync(join(xhs, 'tools'), { recursive: true });
+  mkdirSync(join(wechat, 'tools'), { recursive: true });
+  mkdirSync(handoffs);
+  cpSync(f.dir, join(xhs, 'dist/build/mp-xhs'), { recursive: true });
+  const script = join(xhs, 'tools/validate-launch-readiness.mjs');
+  cpSync(new URL('./validate-launch-readiness.mjs', import.meta.url), script);
+  for (const name of ['validate-miniprogram.mjs', 'configure-api.mjs']) {
+    cpSync(new URL('../../wechat-mini/tools/' + name, import.meta.url), join(wechat, 'tools', name));
+  }
+  const preload = 'globalThis.fetch=async(_url,request)=>{const status=Number(process.env.FIXTURE_READY_STATUS),requestId=request.headers["x-request-id"];return new Response(JSON.stringify({ready:status===200,requestId}),{status,headers:{"content-type":"application/json","cache-control":"no-store","x-request-id":requestId}});};';
+  const child = spawnSync(process.execPath, ['--import', 'data:text/javascript,' + encodeURIComponent(preload), script, '--experience'], {
+    env: { ...process.env, TMPDIR: handoffs, FIXTURE_READY_STATUS: String(responseStatus),
+      LTM_XHS_APP_ID: f.options.xhsAppId, LTM_PRODUCTION_API_ORIGIN: f.options.productionApiOrigin,
+      LTM_XHS_IDENTITY_ORIGIN: f.options.xhsIdentityOrigin },
+    encoding: 'utf8', timeout: 10_000,
+  });
+  assert.equal(child.signal, null);
+  return { child, f, handoffs };
+}
+
+test('XHS --experience publishes the private developer-tools import path', t => {
+  const { child, f, handoffs } = experienceCliFixture(t, 200);
+  assert.equal(child.status, 0, child.stderr);
+  assert.equal(child.stderr, '');
+  const report = JSON.parse(child.stdout);
+  assert.ok(report.artifact?.path?.startsWith(realpathSync(handoffs) + '/'));
+  assert.equal(report.artifact.sha256, report.artifactSha256);
+  assert.equal(report.readiness.httpStatus, 200);
+  assert.equal(report.identityReadiness, 'NOT_RUN');
+  assert.deepEqual(readFileSync(join(report.artifact.path, 'project.config.json')), readFileSync(join(f.dir, 'project.config.json')));
+  assert.equal(readdirSync(handoffs).length, 1);
+});
+
+test('XHS --experience creates no import when the API does not return ready', t => {
+  const { child, handoffs } = experienceCliFixture(t, 503);
+  assert.equal(child.status, 1);
+  assert.equal(child.stdout, '');
+  assert.equal(child.stderr.trim(), 'EXPERIENCE_API_NOT_READY');
+  assert.deepEqual(readdirSync(handoffs), []);
 });
 
 test('XHS experience rejects an identity origin that differs from the enrolled origin', async t => {

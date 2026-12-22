@@ -54,7 +54,9 @@ LTM_XHS_APP_ID="$VITE_XHS_MINI_APPID" \
   node apps/xhs-mini/tools/validate-launch-readiness.mjs --experience
 ```
 
-收到 `EXPERIENCE_API_READY` 后，用本次核对的产物生成体验码。预检要求实际 `GET /health/ready` 返回 HTTP 200 和 JSON `ready: true`。正式上线还需完成官方登录、逐人授权、照片上传、生成、分享撤销与删除的真机验收。相册下单还需确认平台开通的交易能力，并验证支付、退款、对账及履约。
+预检要求实际 `GET /health/ready` 返回 HTTP 200 和 JSON `ready: true`。收到 `EXPERIENCE_API_READY` 后，在小红书开发者工具中导入回执中的 `artifact.path` 并生成体验码。该私有临时副本包含本次验证的完整编译文件，回执记录读回复核后的摘要、文件数和字节数。联调结束后可清理该副本的 `ltm-xhs-experience-*` 临时目录。
+
+正式上线还需完成官方登录、逐人授权、照片上传、生成、分享撤销与删除的真机验收。相册下单还需确认平台开通的交易能力，并验证支付、退款、对账及履约。
 
 ### 小红书自定义交易组件
 

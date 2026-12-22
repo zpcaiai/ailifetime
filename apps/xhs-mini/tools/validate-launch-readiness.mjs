@@ -1,5 +1,6 @@
-import { closeSync, constants, existsSync, fstatSync, lstatSync, openSync, opendirSync, readSync, readFileSync, realpathSync } from "node:fs";
+import { closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, opendirSync, readSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
+import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { validateMiniProgram } from "../../wechat-mini/tools/validate-miniprogram.mjs";
@@ -106,7 +107,7 @@ function directoryIdentity(state) {
   return `${state.dev}:${state.ino}:${state.mode}`;
 }
 
-function compiledArtifactSnapshot(projectRoot, platform, { experience = false } = {}) {
+function compiledArtifactSnapshot(projectRoot, platform, { experience = false, retainAll = false } = {}) {
   try {
     if (!Number.isInteger(constants.O_NOFOLLOW) || !Number.isInteger(constants.O_NONBLOCK)) {
       throw new Error("Artifact descriptor flags unavailable");
@@ -150,7 +151,7 @@ function compiledArtifactSnapshot(projectRoot, platform, { experience = false } 
         const encoded = Buffer.from(name, "utf8");
         hash.update(state.isDirectory() ? "D" : "F").update(`${encoded.length}:`).update(encoded);
         if (state.isDirectory()) {
-          directories.push({ path, state });
+          directories.push({ path, state, name });
           stack.push({ path, name, depth: current.depth + 1 });
           continue;
         }
@@ -177,7 +178,7 @@ function compiledArtifactSnapshot(projectRoot, platform, { experience = false } 
           const content = bytes.subarray(0, offset);
           hash.update(`${offset}:`).update(content);
           fileNames.add(name);
-          if (CAPTURED_BUILD_FILES.has(name)) files.set(name, content);
+          if (retainAll || CAPTURED_BUILD_FILES.has(name)) files.set(name, content);
         } finally {
           closeSync(descriptor);
         }
@@ -192,7 +193,8 @@ function compiledArtifactSnapshot(projectRoot, platform, { experience = false } 
       }
     }
     return { root, directoryBinding: layout.map(directory => directory.identity).join("/"),
-      sha256: hash.digest("hex"), files, fileNames, totalBytes };
+      sha256: hash.digest("hex"), files, fileNames, totalBytes,
+      ...(retainAll ? { directoryNames: directories.slice(1).map(directory => directory.name) } : {}) };
   } catch (error) {
     if (!experience && error instanceof LaunchReadinessError) throw error;
     fail(experience ? "EXPERIENCE_ARTIFACT_UNSAFE" : "COMPILED_ARTIFACT_UNSAFE",
@@ -202,6 +204,32 @@ function compiledArtifactSnapshot(projectRoot, platform, { experience = false } 
 
 function sameExperienceArtifact(before, after) {
   return before.root === after.root && before.directoryBinding === after.directoryBinding && before.sha256 === after.sha256;
+}
+
+function exportExperienceArtifact(snapshot) {
+  let temporaryRoot;
+  try {
+    temporaryRoot = mkdtempSync(join(tmpdir(), "ltm-xhs-experience-"));
+    const importRoot = join(temporaryRoot, "dist", "build", "mp-xhs");
+    mkdirSync(importRoot, { recursive: true, mode: 0o700 });
+    for (const name of snapshot.directoryNames) {
+      mkdirSync(join(importRoot, name), { mode: 0o700 });
+    }
+    for (const [name, content] of snapshot.files) {
+      writeFileSync(join(importRoot, name), content, { flag: "wx", mode: 0o600 });
+    }
+    const verifiedCopy = compiledArtifactSnapshot(temporaryRoot, "mp-xhs", { experience: true });
+    if (verifiedCopy.sha256 !== snapshot.sha256) throw new Error("Import copy digest mismatch");
+    return Object.freeze({
+      path: verifiedCopy.root,
+      sha256: verifiedCopy.sha256,
+      files: verifiedCopy.fileNames.size,
+      totalBytes: verifiedCopy.totalBytes,
+    });
+  } catch {
+    if (temporaryRoot) rmSync(temporaryRoot, { recursive: true, force: true });
+    fail("EXPERIENCE_ARTIFACT_EXPORT_FAILED", "the verified import copy could not be created");
+  }
 }
 
 function validateCompiledXhsPages(snapshot) {
@@ -240,7 +268,8 @@ function validateCompiledBundleContract(bundleLabel, snapshot) {
 
 export async function preflightXhsExperience(options = {}, fetcher = globalThis.fetch) {
   const root = options.xhsRoot ?? XHS_MINI_ROOT;
-  const capture = () => compiledArtifactSnapshot(root, "mp-xhs", { experience: true });
+  const exportArtifact = options.exportArtifact === true;
+  const capture = (retainAll = false) => compiledArtifactSnapshot(root, "mp-xhs", { experience: true, retainAll });
   const before = capture();
   const candidate = validateXhsReleaseArtifact(capturedJson(before, "project.config.json"), options, before);
   validateCompiledXhsPages(before);
@@ -249,11 +278,12 @@ export async function preflightXhsExperience(options = {}, fetcher = globalThis.
     fail("EXPERIENCE_ARTIFACT_CHANGED", "the compiled artifact changed during configuration validation");
   }
   const readiness = await probeApiReadiness(candidate.apiOrigin, fetcher);
-  const after = capture();
+  const after = capture(exportArtifact);
   if (!sameExperienceArtifact(before, after)) {
     fail("EXPERIENCE_ARTIFACT_CHANGED", "the compiled artifact changed during the readiness check");
   }
   validateXhsReleaseArtifact(capturedJson(after, "project.config.json"), options, after);
+  const artifact = exportArtifact ? exportExperienceArtifact(after) : undefined;
   return Object.freeze({
     status: "EXPERIENCE_API_READY",
     platformRelease: "NOT_CERTIFIED",
@@ -263,6 +293,7 @@ export async function preflightXhsExperience(options = {}, fetcher = globalThis.
     apiSha256: candidate.apiSha256,
     artifactSha256: before.sha256,
     readiness,
+    ...(artifact ? { artifact } : {}),
   });
 }
 
@@ -360,7 +391,9 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     const releaseFlag = process.argv.includes("--release");
     const experienceFlag = process.argv.includes("--experience");
     if (releaseFlag && experienceFlag) fail("VALIDATION_MODE_INVALID", "select one validation mode");
-    const report = experienceFlag ? await preflightXhsExperience() : validateDualMiniProgramLaunchReadiness({ release: releaseFlag });
+    const report = experienceFlag
+      ? await preflightXhsExperience({ exportArtifact: true })
+      : validateDualMiniProgramLaunchReadiness({ release: releaseFlag });
     process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
   } catch (error) {
     process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);
