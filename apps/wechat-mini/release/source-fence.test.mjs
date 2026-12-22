@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import {createHash} from 'node:crypto';
 import {chmodSync,copyFileSync,mkdirSync,mkdtempSync,readFileSync,rmSync,writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
@@ -56,7 +57,13 @@ for(const mode of ['preview','upload'])for(const kind of ['dirty','api'])test(`$
  await assert.rejects(runRelease(mode,f.env,{projectRoot:f.root,ci:p.ci,fetch:readyResponse}),error=>{
   assert.equal(error.message,'RELEASE_CONTEXT_REQUIRES_RECONCILIATION');
   assert.equal(error.requiresReconciliation,true);assert.equal(error.providerOperation,mode+'_returned_unverified');
-  assert.equal(error.commit,f.commit);assert.equal(error.mode,mode);assert.equal(error.appid,f.env.LTM_WECHAT_APP_ID);assert.equal(error.version,f.env.LTM_WECHAT_VERSION);return true;
+  assert.equal(error.commit,f.commit);assert.equal(error.mode,mode);assert.equal(error.appid,f.env.LTM_WECHAT_APP_ID);assert.equal(error.version,f.env.LTM_WECHAT_VERSION);
+  if(mode==='preview'){
+   assert.match(error.apiReadiness?.requestId??'',/^miniapp-ready-[a-f0-9-]{36}$/);
+   const body=JSON.stringify({ready:true,requestId:error.apiReadiness.requestId});
+   assert.equal(error.apiReadiness.responseSha256,createHash('sha256').update(body).digest('hex'));
+  }else assert.equal(Object.hasOwn(error,'apiReadiness'),false);
+  return true;
  });
  assert.equal(p.calls.operation,1);
 });
