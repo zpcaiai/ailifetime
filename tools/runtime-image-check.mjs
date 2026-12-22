@@ -19,14 +19,15 @@ async function probe({ key, cert, script }) {
   const fs = await import("node:fs");
   const crypto = await import("node:crypto");
   await test("native runtime retains patched crypto, nonroot identity and truthful package metadata", () => {
-    a.equal(process.versions.node, "26.15.0"); a.equal(process.versions.openssl, "4.0.4");
+    a.equal(process.versions.node, "26.15.1"); a.equal(process.versions.openssl, "4.0.4");
     a.equal(process.getuid(), 10001); a.equal(process.getgid(), 10001); a.ok(process.pid > 0);
     for (const path of ["/bin/sh", "/bin/bash", "/usr/bin/busybox", "/usr/bin/npm", "/usr/bin/npx", "/usr/bin/pnpm", "/usr/bin/corepack", "/usr/bin/apk", "/sbin/apk", "/usr/bin/apt", "/usr/bin/dpkg"]) a.equal(fs.existsSync(path), false, path);
     a.throws(() => fs.writeFileSync("/rootfs-write-check", "forbidden"));
     a.ok(fs.readFileSync("/etc/ssl/certs/ca-certificates.crt", "utf8").includes("BEGIN CERTIFICATE"));
     const packages = fs.readFileSync("/lib/apk/db/installed", "utf8");
-    a.match(packages, /\nP:nodejs-26\nV:26\.15\.0-r0\n/);
-    a.match(packages, /\nP:openssl-4\.0-libssl\nV:4\.0\.4-r4\n/);
+    a.match(packages, /\nP:nodejs-26\nV:26\.15\.1-r0\n/);
+    a.match(packages, /\nP:glibc-2\.44\nV:2\.44-r39\n/);
+    a.match(packages, /\nP:openssl-4\.0-libssl\nV:4\.0\.4-r6\n/);
     a.doesNotMatch(packages, /\nP:(?:busybox|npm-12|node-gyp|apk-tools)\n/);
     if (script) a.ok(fs.statSync(script).isFile(), script);
     console.log(JSON.stringify({ containerPid: process.pid, versions: process.versions, packageDbSha256: crypto.createHash("sha256").update(packages).digest("hex") }));
