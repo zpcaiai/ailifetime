@@ -54,8 +54,30 @@ test('stable XHS experience binds the complete artifact without claiming certifi
   const first = await preflightXhsExperience(f.options, live.fetcher);
   const second = await preflightXhsExperience(f.options, live.fetcher);
   assert.equal(first.status, 'EXPERIENCE_API_READY'); assert.equal(first.platformRelease, 'NOT_CERTIFIED');
+  assert.equal(first.identityOrigin, f.options.xhsIdentityOrigin);
+  assert.equal(first.identityReadiness, 'NOT_RUN');
+  assert.equal(second.identityOrigin, first.identityOrigin);
   assert.match(first.artifactSha256, /^[a-f0-9]{64}$/); assert.equal(first.artifactSha256, second.artifactSha256);
   assert.equal(first.apiSha256, second.apiSha256); assert.equal(live.calls(), 2);
+});
+
+test('XHS experience rejects an identity origin that differs from the enrolled origin', async t => {
+  const f = fixture(t), live = await readiness(t, () => {});
+  const configuration = { ...f.options, xhsIdentityOrigin: 'https://different.product.cn' };
+  await assert.rejects(preflightXhsExperience(configuration, live.fetcher), {
+    code: 'PRODUCTION_XHS_ARTIFACT_CONFIG_MISMATCH',
+  });
+  assert.equal(live.calls(), 0);
+});
+
+test('XHS experience rejects a changed identity origin during the API probe', async t => {
+  const f = fixture(t), live = await readiness(t, () => {
+    f.options.xhsIdentityOrigin = 'https://different.product.cn';
+  });
+  await assert.rejects(preflightXhsExperience(f.options, live.fetcher), {
+    code: 'PRODUCTION_XHS_ARTIFACT_CONFIG_MISMATCH',
+  });
+  assert.equal(live.calls(), 1);
 });
 
 test('XHS experience gate refuses a readiness body from an earlier probe', async t => {

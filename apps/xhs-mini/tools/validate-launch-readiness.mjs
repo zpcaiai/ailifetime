@@ -98,7 +98,7 @@ function validateXhsReleaseArtifact(project, options, snapshot) {
     fail("PRODUCTION_XHS_IDENTITY_ORIGIN_REQUIRED", "provide the enrolled identity broker HTTPS origin");
   }
   const apiSha256 = validateArtifactBinding(snapshot, appId, apiOrigin, identityOrigin);
-  return { appId, apiOrigin, apiSha256 };
+  return { appId, apiOrigin, identityOrigin, apiSha256 };
 }
 
 function directoryIdentity(state) {
@@ -258,6 +258,8 @@ export async function preflightXhsExperience(options = {}, fetcher = globalThis.
     status: "EXPERIENCE_API_READY",
     platformRelease: "NOT_CERTIFIED",
     appId: candidate.appId,
+    identityOrigin: candidate.identityOrigin,
+    identityReadiness: "NOT_RUN",
     apiSha256: candidate.apiSha256,
     artifactSha256: before.sha256,
     readiness,
