@@ -1,6 +1,6 @@
-FROM cgr.dev/chainguard/node:latest@sha256:a449e368255849f02b2c526bfdcbd3c144696e580f3ca2cdc77d43766f9d7db2 AS runtime-base
+FROM cgr.dev/chainguard/node:latest@sha256:9be8f1228797c783f2f6ea80692b3bb9897eb6872cedda432fa2fc3af5c9c962 AS runtime-base
 
-FROM cgr.dev/chainguard/node:latest-dev@sha256:d8d07c3a2f262b5fd411f326c4e00addc63a0a347ad2fcb51cac85ba975600de AS build
+FROM cgr.dev/chainguard/node:latest-dev@sha256:6d1871318cfdb895583da8a0dd64d3453719f3d102d665f9d7928f61c0b5b735 AS build
 USER 0
 
 ENV PNPM_HOME=/pnpm
@@ -24,7 +24,7 @@ RUN find /runtime/workers -type d \( -name test -o -name tests -o -name __tests_
     && test -z "$(find /runtime/workers -type f \( -name '*.test.js' -o -name '*.test.cjs' -o -name '*.test.mjs' -o -name '*.spec.js' -o -name '*.spec.cjs' -o -name '*.spec.mjs' -o -name '*.d.ts' -o -name '*.d.ts.map' -o -name '*.js.map' -o -name '*.tsbuildinfo' \) -print -quit)" \
     && test -z "$(find /runtime/workers/node_modules/.pnpm -mindepth 1 -maxdepth 1 -type d \( -name '@types+*' -o -name 'typescript@*' -o -name 'tsx@*' \) -print -quit)"
 
-FROM cgr.dev/chainguard/node:latest-dev@sha256:d8d07c3a2f262b5fd411f326c4e00addc63a0a347ad2fcb51cac85ba975600de AS runtime-root
+FROM cgr.dev/chainguard/node:latest-dev@sha256:6d1871318cfdb895583da8a0dd64d3453719f3d102d665f9d7928f61c0b5b735 AS runtime-root
 USER 0
 COPY --from=runtime-base / /runtime-root/
 RUN apk --root /runtime-root --no-network --no-scripts del npm-12 node-gyp busybox \
