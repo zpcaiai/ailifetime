@@ -6,6 +6,7 @@ const CHUNK_BYTES = 5 * 1024 * 1024;
 // Stay below the default serverless ingress ceiling. All native-client uploads
 // fit one final S3 part; the server's non-final multipart minimum stays intact.
 const MAX_BYTES = 4 * 1024 * 1024;
+const NATIVE_READ_TIMEOUT_MS = 30_000;
 const IDENTIFIER = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}$/;
 const SHA256 = /^[a-f0-9]{64}$/;
 
@@ -124,17 +125,15 @@ function uploadReconciliationError(error, uploadId) {
   return result;
 }
 
-function imageInfo(src) { return call(wx.getImageInfo, { src }); }
-function fileStat(path) {
-  return new Promise((resolve, reject) => wx.getFileSystemManager().stat({
-    path,
-    success: (value) => {
-      const size = value && value.stats && value.stats.size;
-      if (!Number.isSafeInteger(size)) reject(new Error("MEDIA_STAT_INVALID"));
-      else resolve({ size });
-    },
-    fail: () => reject(new Error("MEDIA_STAT_FAILED")),
-  }));
+function imageInfo(src) {
+  return readNative(wx.getImageInfo, { src }, "MEDIA_OPERATION_FAILED");
+}
+async function fileStat(path) {
+  const filesystem = wx.getFileSystemManager();
+  const value = await readNative(filesystem.stat.bind(filesystem), { path }, "MEDIA_STAT_FAILED");
+  const size = value?.stats?.size;
+  if (!Number.isSafeInteger(size)) throw new Error("MEDIA_STAT_INVALID");
+  return { size };
 }
 async function fileSha256(path, size) {
   const filesystem = wx.getFileSystemManager();
@@ -149,12 +148,36 @@ async function fileSha256(path, size) {
   return hasher.digestHex();
 }
 function call(fn, options) { return new Promise((resolve, reject) => fn({ ...options, success: resolve, fail: () => reject(new Error("MEDIA_OPERATION_FAILED")) })); }
-function readChunk(filesystem, filePath, position, length) { return new Promise((resolve, reject) => filesystem.readFile({ filePath, position, length, success: (value) => {
+
+// Only read-only native operations can time out here. The picker and compression
+// must report their results so the page can account for any generated file.
+function readNative(read, options, failureCode) {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    let timer;
+    const finish = (settle, value) => {
+      if (settled) return;
+      settled = true;
+      if (timer !== undefined) clearTimeout(timer);
+      settle(value);
+    };
+    read({ ...options,
+      success: value => finish(resolve, value),
+      fail: () => finish(reject, new Error(failureCode)),
+    });
+    if (!settled) {
+      timer = setTimeout(() => finish(reject, new Error("MEDIA_NATIVE_READ_TIMEOUT")), NATIVE_READ_TIMEOUT_MS);
+    }
+  });
+}
+
+async function readChunk(filesystem, filePath, position, length) {
+  const value = await readNative(filesystem.readFile.bind(filesystem), { filePath, position, length }, "MEDIA_READ_FAILED");
   try {
     const size = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, "byteLength").get.call(value.data);
     if (size !== length) throw new Error("INVALID_LENGTH");
-    resolve(value.data);
-  } catch { reject(new Error("MEDIA_READ_LENGTH_MISMATCH")); }
-}, fail: () => reject(new Error("MEDIA_READ_FAILED")) })); }
+    return value.data;
+  } catch { throw new Error("MEDIA_READ_LENGTH_MISMATCH"); }
+}
 
 module.exports = { preflight, sanitize, resumableUpload, CHUNK_BYTES, MAX_BYTES };

@@ -7,7 +7,7 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {runInNewContext} from 'node:vm';
 import {createHash} from 'node:crypto';
-function load(file,env){const module={exports:{}};runInNewContext(readFileSync(new URL('../miniprogram/services/'+file,import.meta.url),'utf8'),{module,ArrayBuffer,Uint8Array,...env});return module.exports;}
+function load(file,env){const module={exports:{}};runInNewContext(readFileSync(new URL('../miniprogram/services/'+file,import.meta.url),'utf8'),{module,ArrayBuffer,Uint8Array,setTimeout,clearTimeout,...env});return module.exports;}
 test('actual HTTP/file upload accepts native-realm bytes and cancels after final chunk without completion',async()=>{
  const dir=mkdtempSync(join(tmpdir(),'ltm-upload-lifecycle-'));const path=join(dir,'image.jpg'),bytes=Buffer.from([1,2,3,4]);writeFileSync(path,bytes);
  let signal={cancelled:false},cancelAfterChunk=false,spoof=false;const calls=[],received=[];

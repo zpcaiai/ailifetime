@@ -58,7 +58,7 @@ function nativeCapture(t) {
  const session=sessionModule.exports;
  const owner={actorId:'owner',tenantId:'tenant',accessToken:'synthetic-capture-session-token',roles:['consumer'],purpose:'age_transformation',expiresAt:new Date(Date.now()+3600000).toISOString()};session.set(owner);
  runInNewContext(readFileSync(new URL('../miniprogram/services/sha256.js',import.meta.url),'utf8'),{module:shaModule,ArrayBuffer,Uint8Array});
- runInNewContext(readFileSync(new URL('../miniprogram/services/upload.js',import.meta.url),'utf8'),{module:uploadModule,wx,ArrayBuffer,Uint8Array,require:name=>{
+ runInNewContext(readFileSync(new URL('../miniprogram/services/upload.js',import.meta.url),'utf8'),{module:uploadModule,wx,ArrayBuffer,Uint8Array,setTimeout,clearTimeout,require:name=>{
   if(name==='./sha256')return shaModule.exports;
   assert.equal(name,'./api');return{boundRequestForPurpose:()=>{assert.fail('selection must not start an upload');}};
  }});

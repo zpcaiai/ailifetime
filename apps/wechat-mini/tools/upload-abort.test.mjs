@@ -20,14 +20,20 @@ function load(relative, environment) {
   return module.exports;
 }
 
-async function fixture(t) {
+async function fixture(t, timers = { setTimeout, clearTimeout }) {
   const dir = mkdtempSync(join(tmpdir(), 'wechat-abort-')), path = join(dir, 'synthetic.jpg');
   writeFileSync(path, photo);
   const calls = [], navigations = [], copies = [];
   const state = { read: 'ok', chunk: 'ok', cancel: 'ok', complete: 'ok', create: 'ok', resume: false, selected: path };
   const signal = { cancelled: false }, app = { globalData: {} };
   const file = { path, size: photo.length, digest: createHash('sha256').update(photo).digest('hex'), digestAlgorithm: 'sha256' };
-  let pause;
+  let pause, nativeRead;
+  function deliverRead(stage, input, value) {
+    if (nativeRead?.stage !== stage) { input.success(value); return; }
+    const held = nativeRead;
+    nativeRead = undefined;
+    held.enter(() => input.success(value));
+  }
   const server = createServer(async (req, res) => {
     const parts = []; for await (const part of req) parts.push(part);
     const body = Buffer.concat(parts);
@@ -61,7 +67,8 @@ async function fixture(t) {
     getAccountInfoSync: () => ({ miniProgram: { envVersion: 'develop' } }),
     getRandomValues: input => queueMicrotask(() => input.success({ randomValues: randomFillSync(new Uint8Array(input.length)).buffer })), removeStorageSync() {},
     chooseMedia: input => input.success({ tempFiles: [{ tempFilePath: state.selected }] }),
-    getImageInfo: input => input.success({ type: 'jpeg', width: 512, height: 512 }),
+    getImageInfo: input => deliverRead(copies.includes(input.src) ? 'compressed-info' : 'source-info',
+      input, { type: 'jpeg', width: 512, height: 512 }),
     compressImage(input) {
       const copy = join(dir, `private-${copies.length}.jpg`);
       copyFileSync(input.src, copy);
@@ -72,7 +79,7 @@ async function fixture(t) {
       if (state.read === 'filesystem') throw new Error('MEDIA_FILESYSTEM_FAILED');
       return {
         unlinkSync,
-        stat: input => input.success({ stats: statSync(input.path) }),
+        stat: input => deliverRead('file-stat', input, { stats: statSync(input.path) }),
         readFile(input) {
           reads++;
           if (state.read === 'fail') { input.fail(); return; }
@@ -80,7 +87,7 @@ async function fixture(t) {
           if (state.read === 'length') bytes = bytes.subarray(1);
           if (state.read === 'cancel') { signal.cancelled = true; activePage?.cancel(); }
           if (state.read === 'switch') session.set({ ...owner, actorId: 'replacement' });
-          input.success({ data: Uint8Array.from(bytes).buffer });
+          deliverRead('read-bytes', input, { data: Uint8Array.from(bytes).buffer });
         },
       };
     },
@@ -100,7 +107,7 @@ async function fixture(t) {
   session = load('services/session.js', { wx, getApp: () => app }); session.set(owner);
   const api = load('services/api.js', { wx, require: () => session });
   const sha = load('services/sha256.js', {});
-  const upload = load('services/upload.js', { wx, require: name => name === './api' ? api : sha });
+  const upload = load('services/upload.js', { wx, ...timers, require: name => name === './api' ? api : sha });
   return { state, signal, calls, file, upload, wx, session, navigations, get reads() { return reads; },
     async run(progress = () => {}) { return upload.resumableUpload(file, progress, signal); },
     page({ throughPicker = false } = {}) {
@@ -126,6 +133,7 @@ async function fixture(t) {
       pause = { suffix, enter, resume };
       return { ready, release };
     },
+    holdNativeRead(stage) { return new Promise(enter => { nativeRead = { stage, enter }; }); },
     selectDifferentPhoto() {
       const alternate = join(dir, 'alternate.jpg');
       const jpegBytes = jpeg.encode({ data: Buffer.alloc(512 * 512 * 4, 63), width: 512, height: 512 }, 80).data;
@@ -140,6 +148,85 @@ async function fixture(t) {
 }
 const routes = f => f.calls.map(call => call.route);
 function assertBound(f) { for (const call of f.calls) { assert.equal(call.token, 'Bearer synthetic-upload-owner-token'); assert.equal(call.purpose, 'age_transformation'); } }
+
+function readDeadline() {
+  const timers = new Map();
+  return {
+    environment: {
+      setTimeout(callback, delay) {
+        const id = Symbol();
+        timers.set(id, { callback, delay });
+        return id;
+      },
+      clearTimeout(id) { timers.delete(id); },
+    },
+    expire() {
+      assert.equal(timers.size, 1, 'stalled native read must have a deadline');
+      const [[id, { callback, delay }]] = timers;
+      assert.equal(delay, 30_000);
+      timers.delete(id);
+      callback();
+    },
+    assertIdle() { assert.equal(timers.size, 0); },
+  };
+}
+
+for (const stage of ['source-info', 'compressed-info', 'file-stat', 'read-bytes']) {
+  test(`capture ${stage} timeout clears selection and permits a fresh preflight`, async t => {
+    const deadline = readDeadline();
+    const f = await fixture(t, deadline.environment);
+    const page = f.page({ throughPicker: true });
+    const entered = f.holdNativeRead(stage);
+    const pending = page.choose();
+    const releaseLate = await entered;
+    deadline.expire();
+    await pending;
+    assert.equal(page.data.choosing, false);
+    assert.equal(page.file, null);
+    f.assertLocalCleanup();
+    assert.deepEqual(routes(f), []);
+    releaseLate();
+    await page.choose();
+    assert.equal(page.file.digest, f.file.digest);
+    assert.deepEqual(routes(f), []);
+    deadline.assertIdle();
+    page.onUnload();
+    f.assertLocalCleanup();
+  });
+}
+
+for (const cancel of ['ok', 'network']) {
+  test(`upload read timeout sends only cancel and respects the ${cancel} abort result`, async t => {
+    const deadline = readDeadline();
+    const f = await fixture(t, deadline.environment);
+    f.state.cancel = cancel;
+    const page = f.page({ throughPicker: true });
+    await page.choose();
+    const selected = page.file.path;
+    const entered = f.holdNativeRead('read-bytes');
+    const pending = page.upload();
+    const releaseLate = await entered;
+    assert.deepEqual(routes(f), ['/v1/uploads']);
+    deadline.expire();
+    await pending;
+    assert.deepEqual(routes(f), ['/v1/uploads', '/v1/uploads/owned-upload/cancel']);
+    assert.equal(page.data.busy, false);
+    assert.equal(f.session.pendingPhotoUploadDigests().has(f.file.digest), cancel === 'network');
+    assert.deepEqual(f.navigations, []);
+    assert.deepEqual(readFileSync(selected), photo);
+    releaseLate();
+    await page.upload();
+    const retry = cancel === 'ok'
+      ? ['/v1/uploads', '/v1/uploads/owned-upload/chunks', '/v1/uploads/owned-upload/complete']
+      : [];
+    assert.deepEqual(routes(f), ['/v1/uploads', '/v1/uploads/owned-upload/cancel', ...retry]);
+    assert.equal(f.navigations.length, cancel === 'ok' ? 1 : 0);
+    assertBound(f);
+    deadline.assertIdle();
+    page.onUnload();
+    f.assertLocalCleanup();
+  });
+}
 
 for (const [read, message] of [['fail', 'MEDIA_READ_FAILED'], ['length', 'MEDIA_READ_LENGTH_MISMATCH'], ['filesystem', 'MEDIA_FILESYSTEM_FAILED']]) {
   test(`known upload aborts once after local ${read} failure`, async t => {
