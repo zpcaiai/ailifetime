@@ -69,6 +69,7 @@ import {
   handleSignedPartnerSurfaceHttpRequest,
 } from "./partner-developer-api.js";
 import { handlePartnerSettlementRequest } from "./partner-settlement-api.js";
+import { handleGenerationJobRequest } from "./generation-job-api.js";
 import { TimelineDeliveryService } from "./timeline-delivery.js";
 import type { TimelinePhotoQualityService } from "./timeline-photo-quality.js";
 import {PhotoQualityGovernance,qualityHuman} from "./photo-quality-governance.js";
@@ -1284,6 +1285,28 @@ async function handleRequest(
       if (handled !== undefined) {
         response.setHeader("cache-control", "private, no-store");
         sendJson(response, handled.status, { data: handled.data, meta: { requestId } });
+        return;
+      }
+    }
+
+    if (path === "/v1/generation/jobs" || path.startsWith("/v1/generation/jobs/")) {
+      const jobContext = await authenticate(options, request, requestId, "age_transformation");
+      const jobIdempotencyKey = method === "POST" ? requireIdempotencyKey(request) : undefined;
+      const handledJob = await handleGenerationJobRequest({
+        method,
+        path,
+        url,
+        context: jobContext,
+        ...(jobIdempotencyKey === undefined ? {} : { idempotencyKey: jobIdempotencyKey }),
+        readBody: () => readJsonBody(request, bodyLimit),
+        runtime: options.runtime,
+        commerceRepository: resolveCommerceRepository(options, fallbackCommerceRepository, jobContext.tenantId),
+        ...(options.paymentWebhookSecret === undefined ? {} : { paymentWebhookSecret: options.paymentWebhookSecret }),
+        ...(options.clock === undefined ? {} : { now: options.clock }),
+      });
+      if (handledJob !== undefined) {
+        response.setHeader("cache-control", "private, no-store");
+        sendJson(response, handledJob.status, { data: handledJob.data, meta: { requestId } });
         return;
       }
     }
