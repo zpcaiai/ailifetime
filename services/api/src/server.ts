@@ -68,6 +68,7 @@ import {
   handlePartnerDeveloperControlRequest,
   handleSignedPartnerSurfaceHttpRequest,
 } from "./partner-developer-api.js";
+import { handlePartnerSettlementRequest } from "./partner-settlement-api.js";
 import { TimelineDeliveryService } from "./timeline-delivery.js";
 import type { TimelinePhotoQualityService } from "./timeline-photo-quality.js";
 import {PhotoQualityGovernance,qualityHuman} from "./photo-quality-governance.js";
@@ -1283,6 +1284,26 @@ async function handleRequest(
       if (handled !== undefined) {
         response.setHeader("cache-control", "private, no-store");
         sendJson(response, handled.status, { data: handled.data, meta: { requestId } });
+        return;
+      }
+    }
+
+    if (path.startsWith("/v1/partners/settlement")) {
+      const settlementContext = await authenticate(options, request, requestId, "partner_control");
+      const idempotencyKey = method === "POST" ? requireIdempotencyKey(request) : undefined;
+      const handledSettlement = await handlePartnerSettlementRequest({
+        method,
+        path,
+        url,
+        context: settlementContext,
+        ...(idempotencyKey === undefined ? {} : { idempotencyKey }),
+        readBody: () => readJsonBody(request, bodyLimit),
+        repository: resolvePartnerRepository(options, fallbackPartnerRepository, settlementContext.tenantId),
+        ...(options.clock === undefined ? {} : { now: options.clock }),
+      });
+      if (handledSettlement !== undefined) {
+        response.setHeader("cache-control", "private, no-store");
+        sendJson(response, handledSettlement.status, { data: handledSettlement.data, meta: { requestId } });
         return;
       }
     }

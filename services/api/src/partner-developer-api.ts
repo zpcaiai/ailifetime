@@ -116,7 +116,7 @@ function requirePlatformIdempotencyKey(value: string | undefined): string {
   return value.trim();
 }
 
-function mapPartnerPlatformError(error: unknown): never {
+export function mapPartnerPlatformError(error: unknown): never {
   if (error instanceof DomainError) throw error;
   if (error instanceof PartnerError) {
     if (/CREDENTIAL_PEPPER_UNCONFIGURED/.test(error.message)) {
@@ -196,7 +196,7 @@ function requireInternalPlatformDeprecationAuthority(context: ActorContext): voi
   }
 }
 
-async function assertPartnerOwnedByTenant(
+export async function assertPartnerOwnedByTenant(
   repository: PartnerSettlementRepository,
   partnerId: string,
   tenantId: string,
