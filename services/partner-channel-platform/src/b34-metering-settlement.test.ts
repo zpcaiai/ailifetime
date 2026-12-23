@@ -522,3 +522,48 @@ test("B34-R02 contract money fields and rates must be integers", async () => {
   await assert.rejects(() => service.publishContract(contract({ tiers: [{ throughUnits: 5, perUnitMinor: 1.5 }] })), /invalid/);
   await assert.rejects(() => service.publishContract(contract({ channelCommissionBasisPoints: 10.5 })), /invalid/);
 });
+
+test("B34-R04 applied adjustments and late refunds reach the partner only as generic categories, never with usage ids or finance free text", async () => {
+  const { service } = fresh();
+  await service.publishContract(contract({ detailGranularity: "summary" }));
+  await service.ingest(usage());
+  await service.settle(request());
+  await service.lock(PARTNER, "statement-b34", (await service.accountingExport(PARTNER, "statement-b34")).sha256);
+  const late = usage({ id: "usage-secret-late", orderId: "order-secret-late", quantity: 2, revenueMinor: 200 });
+  await service.lateEvent(late, "statement-b34", "reopen");
+  await service.approveAdjustment(PARTNER, "late-usage:usage-secret-late", "approver-1");
+  await service.approveAdjustment(PARTNER, "late-usage:usage-secret-late", "approver-2");
+  await service.applyAdjustment(PARTNER, "late-usage:usage-secret-late", "release-operator");
+  await service.proposeAdjustment(PARTNER, { id: "manual-1", statementId: "statement-b34", amountMinor: 25, reason: "goodwill for order-777 at store-9", attachmentSha256: sha256("att"), proposedBy: "operator-secret" });
+  await service.approveAdjustment(PARTNER, "manual-1", "approver-1");
+  await service.approveAdjustment(PARTNER, "manual-1", "approver-2");
+  await service.applyAdjustment(PARTNER, "manual-1", "release-operator-2");
+  const exportDigest = (await service.accountingExport(PARTNER, "statement-b34")).sha256;
+  await service.lock(PARTNER, "statement-b34", exportDigest);
+  await service.lateRefund({ id: "late-refund-order-555", partnerId: PARTNER, statementId: "statement-b34", orderId: "order-555", amountMinor: 10, currency: "CNY", reason: "return of order-555", mode: "next_period" });
+
+  const view = await service.partnerStatementView("statement-b34", PARTNER);
+  assert.deepEqual(view.appliedAdjustments.map((item) => ({ ...item })), [
+    { ref: "adjustment-1", category: "late_usage", amountMinor: 200 },
+    { ref: "adjustment-2", category: "manual_adjustment", amountMinor: 25 },
+  ]);
+  assert.deepEqual(view.lateRefunds.map((item) => ({ ...item })), [{ ref: "late-refund-1", amountMinor: 10, currency: "CNY", mode: "next_period", targetPeriod: "2026-09" }]);
+  const artifact = await service.statementArtifact("statement-b34", PARTNER);
+  for (const body of [JSON.stringify(view), artifact.body]) {
+    for (const leaked of ["usage-secret-late", "order-secret-late", "order-555", "order-777", "store-9", "operator-secret", "late-usage:", "late-refund:", "goodwill"]) assert.ok(!body.includes(leaked), `partner projection leaked ${leaked}`);
+  }
+  const internal = await service.statementView("statement-b34", PARTNER);
+  assert.ok(internal.adjustments.some((item) => item.reason.includes("order-777")), "finance keeps the full reason");
+});
+
+test("B34-R05 a reopen-mode late event replays safely while the statement is still reopened, and a different mode is rejected", async () => {
+  const { service } = fresh();
+  await lockedAugust(service);
+  const late = usage({ id: "usage-late", orderId: "order-late", quantity: 2, revenueMinor: 200 });
+  await service.lateEvent(late, "statement-b34", "reopen");
+  assert.equal((await service.statementView("statement-b34", PARTNER)).statement.state, "reopened");
+  await service.lateEvent(late, "statement-b34", "reopen");
+  assert.equal((await service.statementView("statement-b34", PARTNER)).adjustments.filter((item) => item.id === "late-usage:usage-late").length, 1);
+  await assert.rejects(() => service.lateEvent(late, "statement-b34", "next_period"), /different payload or mode/);
+  await assert.rejects(() => service.lateEvent({ ...late, id: "usage-late-2", orderId: "order-late-2" }, "statement-b34", "reopen"), /matching locked statement/);
+});
