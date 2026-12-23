@@ -179,3 +179,158 @@ test("B34-R05 lock accepts only the server-generated balanced accounting export,
   await assert.rejects(() => service.lock(PARTNER, "statement-b34", adjusted.sha256), /state is invalid/);
   await assert.rejects(() => service.accountingExport("another-partner", "statement-b34"), /outside partner scope/);
 });
+
+async function lockedAugust(service: PartnerMeteringSettlement): Promise<void> {
+  await service.publishContract(contract());
+  await service.ingest(usage());
+  await service.settle(request());
+  const digest = (await service.accountingExport(PARTNER, "statement-b34")).sha256;
+  await service.lock(PARTNER, "statement-b34", digest);
+}
+
+test("B34-R03 settlement reconciles paid orders against usage and raises explainable anomalies for every kind of difference", async () => {
+  const clean = fresh();
+  await clean.service.publishContract(contract());
+  await clean.service.ingest(usage());
+  const reconciled = await clean.service.settle(
+    request({
+      printMinor: 300,
+      paidOrders: [
+        { orderId: "order-1", currency: "CNY", paidMinor: 400 },
+        { orderId: "print-1", currency: "CNY", paidMinor: 300, kind: "print" },
+      ],
+    }),
+  );
+  assert.deepEqual([...reconciled.anomalies], []);
+
+  const dirty = fresh();
+  await dirty.service.publishContract(contract());
+  await dirty.service.ingest(usage());
+  await dirty.service.ingest(usage({ id: "usage-2", orderId: "order-2" }));
+  const result = await dirty.service.settle(
+    request({
+      paymentsMinor: 500,
+      paidOrders: [
+        { orderId: "order-1", currency: "CNY", paidMinor: 400 },
+        { orderId: "order-1", currency: "CNY", paidMinor: 400 },
+        { orderId: "order-3", currency: "CNY", paidMinor: 100 },
+        { orderId: "order-4", currency: "EUR", paidMinor: 900 },
+      ],
+    }),
+  );
+  assert.deepEqual(
+    [...result.anomalies].sort(),
+    [
+      "duplicate_paid_order:order-1",
+      "order_currency_mismatch:order-4",
+      "paid_order_without_usage:order-3",
+      "payment_usage_difference:-300",
+      "usage_without_paid_order:order-2",
+    ].sort(),
+  );
+
+  const refunds = fresh();
+  await refunds.service.publishContract(contract());
+  await refunds.service.ingest(usage());
+  const overRefunded = await refunds.service.settle(
+    request({ refundsMinor: 500, chargebacksMinor: 1_000, paidOrders: [{ orderId: "order-1", currency: "CNY", paidMinor: 400, refundedMinor: 500 }] }),
+  ).catch((error: unknown) => error);
+  assert.match(String((overRefunded as Error).message), /negative/, "a refund plus chargeback larger than the charge must never produce a negative statement");
+  const bounded = await refunds.service.settle(
+    request({ statementId: "statement-refund", refundsMinor: 500, paidOrders: [{ orderId: "order-1", currency: "CNY", paidMinor: 400, refundedMinor: 500 }] }),
+  );
+  assert.deepEqual(
+    [...bounded.anomalies].sort(),
+    ["order_refund_exceeds_payment:order-1", "refunds_exceed_payments"].sort(),
+  );
+  await assert.rejects(() => refunds.service.settle(request({ statementId: "statement-bad-order", paidOrders: [{ orderId: "", currency: "CNY", paidMinor: 1 }] })), /paid order is invalid/);
+  await assert.rejects(() => refunds.service.settle(request({ statementId: "statement-bad-amount", paidOrders: [{ orderId: "o", currency: "CNY", paidMinor: -1 }] })), /paid order is invalid/);
+  const chargebackHeavy = await refunds.service.settle(request({ statementId: "statement-cb", chargebacksMinor: 500 }));
+  assert.ok(chargebackHeavy.anomalies.includes("chargebacks_exceed_payments"));
+});
+
+test("B34-R05 a refund arriving after lock is carried into the first unsettled period and never rewrites the locked statement", async () => {
+  const { service } = fresh();
+  await lockedAugust(service);
+  const before = await service.statementArtifact("statement-b34", PARTNER);
+  const refund = { id: "late-refund-1", partnerId: PARTNER, statementId: "statement-b34", orderId: "order-1", amountMinor: 150, currency: "CNY", reason: "customer return approved after settlement", mode: "next_period" as const };
+  await assert.rejects(() => service.lateRefund({ ...refund, id: "lr-unlocked", statementId: "missing" }), /outside partner scope/);
+  await assert.rejects(() => service.lateRefund({ ...refund, currency: "EUR" }), /currency/);
+  await assert.rejects(() => service.lateRefund({ ...refund, amountMinor: 0 }), /invalid/);
+  await assert.rejects(() => service.lateRefund({ ...refund, reason: " " }), /invalid/);
+  const recorded = await service.lateRefund(refund);
+  assert.equal(recorded.targetPeriod, "2026-09");
+  assert.deepEqual(await service.lateRefund(refund), recorded, "same id and payload is idempotent");
+  await assert.rejects(() => service.lateRefund({ ...refund, amountMinor: 151 }), /reused/);
+  assert.equal((await service.statementArtifact("statement-b34", PARTNER)).sha256, before.sha256, "the locked statement is byte-for-byte unchanged");
+
+  const september = await service.settle(request({ statementId: "statement-sep", period: "2026-09", paymentsMinor: 0 }));
+  assert.equal(september.statement.breakdown.carriedRefundsMinor, 150);
+  assert.equal(september.statement.amountMinor, 1_000 - 150);
+  assert.deepEqual([...september.anomalies], []);
+
+  const second = await service.lateRefund({ ...refund, id: "late-refund-2", amountMinor: 20 });
+  assert.equal(second.targetPeriod, "2026-10", "a period that already has a statement is skipped");
+  const october = await service.settle(request({ statementId: "statement-oct", period: "2026-10", paymentsMinor: 0 }));
+  assert.equal(october.statement.breakdown.carriedRefundsMinor, 20);
+  assert.equal(october.statement.amountMinor, 1_000 - 20);
+
+  const draft = fresh();
+  await draft.service.publishContract(contract());
+  await draft.service.ingest(usage());
+  await draft.service.settle(request());
+  await assert.rejects(() => draft.service.lateRefund(refund), /LATE_REFUND_REQUIRES_LOCKED_STATEMENT/);
+});
+
+test("B34-R05 reopen-mode late refund requires a two-person adjustment before the statement can be locked again", async () => {
+  const { service } = fresh();
+  await lockedAugust(service);
+  const refund = { id: "late-refund-r", partnerId: PARTNER, statementId: "statement-b34", orderId: "order-1", amountMinor: 100, currency: "CNY", reason: "chargeback reversal confirmed late", mode: "reopen" as const };
+  await assert.rejects(() => service.lateRefund({ ...refund, amountMinor: 5_000 }), /LATE_REFUND_EXCEEDS_STATEMENT/);
+  const recorded = await service.lateRefund(refund);
+  assert.equal(recorded.adjustmentId, "late-refund:late-refund-r");
+  const reopened = JSON.parse((await service.statementArtifact("statement-b34", PARTNER)).body) as { statement: { state: string; amountMinor: number } };
+  assert.equal(reopened.statement.state, "reopened");
+  assert.equal(reopened.statement.amountMinor, 1_400);
+
+  const pendingDigest = (await service.accountingExport(PARTNER, "statement-b34")).sha256;
+  await assert.rejects(() => service.lock(PARTNER, "statement-b34", pendingDigest), /state is invalid/);
+  await assert.rejects(() => service.applyAdjustment(PARTNER, "late-refund:late-refund-r", "release-operator"), /two-person/);
+  await service.approveAdjustment(PARTNER, "late-refund:late-refund-r", "approver-1");
+  await service.approveAdjustment(PARTNER, "late-refund:late-refund-r", "approver-2");
+  const applied = await service.applyAdjustment(PARTNER, "late-refund:late-refund-r", "release-operator");
+  assert.equal(applied.amountMinor, 1_300);
+
+  const exported = await service.accountingExport(PARTNER, "statement-b34");
+  assert.equal(exported.lines.find((line) => line.account === "settlement_adjustment")?.debitMinor, 100);
+  assert.equal(exported.lines.find((line) => line.account === "partner_settlement_receivable")?.debitMinor, 1_300);
+  const relocked = await service.lock(PARTNER, "statement-b34", exported.sha256);
+  assert.equal(relocked.state, "locked");
+  assert.equal(relocked.amountMinor, 1_300);
+});
+
+test("B34-R04 partner statement detail is projected to the contract-allowed granularity and never leaks finer data", async () => {
+  async function scenario(granularity: RateContract["detailGranularity"]) {
+    const { service } = fresh();
+    await service.publishContract(contract(granularity === undefined ? {} : { detailGranularity: granularity }));
+    await service.ingest(usage());
+    await service.ingest(usage({ id: "usage-2", storeId: "store-2", sku: "frame", orderId: "order-2", quantity: 1, revenueMinor: 100 }));
+    await service.ingest(usage({ id: "usage-3", storeId: "store-1", sku: "artwork", orderId: "order-3", quantity: 2, revenueMinor: 200 }));
+    await service.settle(request({ paymentsMinor: 700 }));
+    return { detail: await service.detail("statement-b34", PARTNER), artifact: await service.statementArtifact("statement-b34", PARTNER) };
+  }
+  const order = await scenario(undefined);
+  assert.equal(order.detail.length, 3);
+  assert.deepEqual(order.detail.map((row) => row.orderId), ["order-1", "order-2", "order-3"]);
+  const sku = await scenario("sku");
+  assert.deepEqual(sku.detail.map((row) => [row.sku, row.unit, row.quantity]), [["artwork", "generation", 6], ["frame", "generation", 1]]);
+  assert.ok(sku.detail.every((row) => row.orderId === undefined && row.storeId === undefined));
+  assert.ok(!sku.artifact.body.includes("order-1"));
+  const store = await scenario("store");
+  assert.deepEqual(store.detail.map((row) => [row.storeId, row.quantity]), [["store-1", 6], ["store-2", 1]]);
+  assert.ok(store.detail.every((row) => row.sku === undefined && row.orderId === undefined));
+  const summary = await scenario("summary");
+  assert.deepEqual(summary.detail, [{ quantity: 7 }]);
+  for (const leaked of ["order-1", "order-2", "store-1", "store-2", "frame"]) assert.ok(!summary.artifact.body.includes(leaked), `summary artifact must not leak ${leaked}`);
+  await assert.rejects(() => fresh().service.publishContract(contract({ detailGranularity: "raw" as never })), /invalid/);
+});

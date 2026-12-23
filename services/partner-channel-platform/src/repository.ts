@@ -1,6 +1,7 @@
 import { PartnerError, stableJson } from "./common.js";
 import type {
   AnomalyDecision,
+  LateRefund,
   PartnerDeveloperPlatformDurableState,
   RateContract,
   SettlementAdjustment,
@@ -21,6 +22,7 @@ export interface PartnerSettlementState {
   readonly anomalyDecisions: Record<string, Record<string, AnomalyDecision>>;
   readonly adjustments: Record<string, SettlementAdjustment>;
   readonly disputes: Record<string, SettlementDispute>;
+  lateRefunds?: Record<string, LateRefund>;
   tenancyControlPlane?: PartnerTenantDurableState;
   onboardingControlPlane?: PartnerOnboardingDurableState;
   developerPlatformControlPlane?: PartnerDeveloperPlatformDurableState;
