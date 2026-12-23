@@ -10,7 +10,7 @@ import {
   type UsageEvent,
 } from "@ltm/partner-channel-platform";
 import { DomainError, hasPermission, type ActorContext } from "@ltm/core";
-import { assertPartnerOwnedByTenant, mapPartnerPlatformError } from "./partner-developer-api.js";
+import { assertPartnerEnrolledInTenant, mapPartnerPlatformError } from "./partner-developer-api.js";
 
 const ID = "[A-Za-z0-9][A-Za-z0-9._:-]{0,199}";
 const STATEMENT_ROUTE = new RegExp(
@@ -22,6 +22,7 @@ const ADJUSTMENT_ROUTE = new RegExp(`^/v1/partners/settlement/adjustments/(${ID}
 
 const FINANCE_ROLES = ["finance_operator", "platform_admin"];
 const PARTNER_READ_ROLES = ["partner_admin", "finance_operator", "platform_admin", "auditor"];
+const INTERNAL_READ_ROLES = ["finance_operator", "platform_admin", "auditor"];
 const BLOCKED_ROLES = ["consumer", "anonymous_guest", "guest", "studio_operator"];
 
 function hasAnyRole(context: ActorContext, roles: readonly string[]): boolean {
@@ -36,7 +37,7 @@ function requireNotConsumer(context: ActorContext): void {
 
 function requireFinance(context: ActorContext): void {
   requireNotConsumer(context);
-  if (!hasAnyRole(context, FINANCE_ROLES) && !hasPermission(context, "partner.settlement.manage")) {
+  if (!hasAnyRole(context, FINANCE_ROLES) && !(hasPermission(context, "partner.settlement.manage") && !hasAnyRole(context, ["partner_admin", "partner_employee"]))) {
     throw new DomainError("AUTH_FORBIDDEN", "Operation requires internal finance_operator or platform_admin authority");
   }
 }
@@ -168,14 +169,16 @@ function parsePaidOrders(value: unknown): readonly PaidOrderRecord[] | undefined
   });
 }
 
-async function claimPartnerRow(repository: PartnerSettlementRepository, partnerId: string, tenantId: string): Promise<void> {
-  await repository.transaction(partnerId, (state) => {
-    const cp = (state.developerPlatformControlPlane ??= emptyPartnerDeveloperPlatformState());
-    if (cp.ownerTenantId === undefined) cp.ownerTenantId = tenantId;
-    else if (cp.ownerTenantId !== tenantId) {
-      throw new DomainError("AUTH_FORBIDDEN", `CROSS_TENANT_PARTNER_ACCESS_FORBIDDEN: partnerId '${partnerId}' is bound to another tenant`);
-    }
-  });
+/**
+ * Settlement rows are stored under a tenant-qualified key. Partner ids are only unique inside a tenant hierarchy,
+ * so the raw partner id must never address shared storage: another tenant can neither read, write nor squat it.
+ */
+function tenantScopedRepository(inner: PartnerSettlementRepository, tenantId: string): PartnerSettlementRepository {
+  const rowKey = (partnerId: string): string => `b34:${sha256(`${tenantId}\u0000${partnerId}`)}`;
+  return {
+    transaction: (partnerId, work) => inner.transaction(rowKey(partnerId), work),
+    read: (partnerId, work) => inner.read(rowKey(partnerId), work),
+  };
 }
 
 type HttpResult = Readonly<{ status: number; data: unknown }>;
@@ -215,7 +218,9 @@ export async function handlePartnerSettlementRequest(input: {
   const { method, path, context, repository } = input;
   if (!path.startsWith("/v1/partners/settlement")) return undefined;
   const clock = input.now ?? (() => new Date());
-  const service = new PartnerMeteringSettlement(repository, clock);
+  const scoped = tenantScopedRepository(repository, context.tenantId);
+  const service = new PartnerMeteringSettlement(scoped, clock);
+  const internalReader = hasAnyRole(context, INTERNAL_READ_ROLES);
 
   function requireKey(): string {
     const key = input.idempotencyKey;
@@ -226,14 +231,13 @@ export async function handlePartnerSettlementRequest(input: {
   }
 
   async function guarded(partnerId: string): Promise<void> {
-    await assertPartnerOwnedByTenant(repository, partnerId, context.tenantId);
+    await assertPartnerEnrolledInTenant(repository, partnerId, context.tenantId);
   }
 
   async function mutate(partnerId: string, body: unknown, execute: () => Promise<HttpResult>): Promise<HttpResult> {
     const key = requireKey();
     await guarded(partnerId);
-    await claimPartnerRow(repository, partnerId, context.tenantId);
-    return idempotent(repository, { partnerId, tenantId: context.tenantId, key, method, path, body, now: clock }, execute);
+    return idempotent(scoped, { partnerId, tenantId: context.tenantId, key, method, path, body, now: clock }, execute);
   }
 
   function readPartnerQuery(): string {
@@ -298,9 +302,9 @@ export async function handlePartnerSettlementRequest(input: {
         requirePartnerRead(context);
         const partnerId = readPartnerQuery();
         await guarded(partnerId);
-        if (action === undefined) return { status: 200, data: await service.statementView(statementId, partnerId) };
+        if (action === undefined) return { status: 200, data: internalReader ? await service.statementView(statementId, partnerId) : await service.partnerStatementView(statementId, partnerId) };
         if (action === "detail") return { status: 200, data: { detail: await service.detail(statementId, partnerId) } };
-        if (action === "artifact") return { status: 200, data: await service.statementArtifact(statementId, partnerId) };
+        if (action === "artifact") return { status: 200, data: await service.statementArtifact(statementId, partnerId, internalReader ? "internal" : "partner") };
         if (action === "accounting-export") {
           requireFinance(context);
           return { status: 200, data: await service.accountingExport(partnerId, statementId) };
@@ -315,7 +319,7 @@ export async function handlePartnerSettlementRequest(input: {
           const partnerId = partnerIdFrom(body);
           return await mutate(partnerId, body, async () => {
             const id = str(body, "id", 200);
-            const existing = (await service.statementView(statementId, partnerId)).disputes.find((item) => item.id === id);
+            const existing = (await service.partnerStatementView(statementId, partnerId)).disputes.find((item) => item.id === id);
             const reason = str(body, "reason", 2000);
             const attachmentSha256 = str(body, "attachmentSha256", 64);
             if (existing !== undefined) {
@@ -326,7 +330,8 @@ export async function handlePartnerSettlementRequest(input: {
           });
         }
 
-        requireFinance(context);
+        if (action === "late-events") requireIngest(context);
+        else requireFinance(context);
         const body = plainObject(await input.readBody(), `${action} body`);
         const partnerId = partnerIdFrom(body);
 
@@ -369,7 +374,6 @@ export async function handlePartnerSettlementRequest(input: {
         }
 
         if (action === "late-events") {
-          requireIngest(context);
           const lateBody = body;
           const event = parseUsage(lateBody, ["mode"]);
           const mode = str(lateBody, "mode", 16);

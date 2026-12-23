@@ -25,6 +25,7 @@ const TOKENS = {
   consumerA: "b34-pg-consumer-a-token-00000007",
   partnerAdminB: "b34-pg-partner-admin-b-token-0008",
   financeB: "b34-pg-finance-b-token-000000009",
+  partnerAdminPermA: "b34-pg-partner-admin-perm-a-token-10",
 };
 
 test(
@@ -65,6 +66,7 @@ test(
       actor(TOKENS.consumerA, "consumer-a", tenantA, ["consumer"]),
       actor(TOKENS.partnerAdminB, "partner-admin-b", tenantB, ["partner_admin"], { permissions: ["partner.tenant.manage"] }),
       actor(TOKENS.financeB, "finance-b-1", tenantB, ["finance_operator"]),
+      actor(TOKENS.partnerAdminPermA, "partner-admin-perm-a", tenantA, ["partner_admin"], { permissions: ["partner.settlement.manage"] }),
     ]);
 
     const startServer = () =>
@@ -99,6 +101,7 @@ test(
       return { status: res.status, json: await res.json() };
     }
     const S = "/v1/partners/settlement";
+    const rowKey = (tenantId, partnerId) => `b34:${sha256Hex(`${tenantId}\u0000${partnerId}`)}`;
     const q = (partnerId) => `?partnerId=${partnerId}`;
 
     // 0. Consumers and anonymous callers are barred outright.
@@ -136,6 +139,7 @@ test(
 
     // 2. Rate contracts: role gate, idempotency, immutable/ordered versions, month boundaries.
     assert.equal((await api("POST", `${S}/contracts`, { token: TOKENS.partnerAdminA, body: v1 })).status, 403, "partners cannot publish their own rates");
+    assert.equal((await api("POST", `${S}/contracts`, { token: TOKENS.partnerAdminPermA, body: v1 })).status, 403, "a partner_admin holding the settlement permission still cannot act as finance");
     const published = await api("POST", `${S}/contracts`, { token: TOKENS.financeA1, body: v1, idem: "idem-b34-contract-v1" });
     assert.equal(published.status, 201);
     const replayedContract = await api("POST", `${S}/contracts`, { token: TOKENS.financeA1, body: v1, idem: "idem-b34-contract-v1" });
@@ -226,6 +230,11 @@ test(
     assert.equal(settleReplay.status, 200);
     assert.equal(settleReplay.json.data.statement.artifactSha256, settled.json.data.statement.artifactSha256);
 
+    // 4b. Usage can no longer be written into a settled period; history is a snapshot.
+    const afterSettle = await api("POST", `${S}/usage`, { token: TOKENS.serviceA, body: usage({ id: "usage-after-settle", orderId: "order-after", occurredAt: "2026-08-20T00:00:00.000Z" }) });
+    assert.equal(afterSettle.status, 409);
+    assert.match(afterSettle.json.error.message, /USAGE_PERIOD_ALREADY_SETTLED/);
+
     // 5. Partner-visible detail follows the contract granularity (sku) and never leaks orders or stores.
     const detail = await api("GET", `${S}/statements/statement-aug/detail${q(partnerA)}`, { token: TOKENS.partnerAdminA });
     assert.equal(detail.status, 200);
@@ -235,6 +244,16 @@ test(
     assert.equal(artifact.status, 200);
     assert.ok(!artifact.json.data.body.includes("order-1") && !artifact.json.data.body.includes("store-1"));
     assert.equal(artifact.json.data.sha256, sha256Hex(artifact.json.data.body));
+    const partnerView = await api("GET", `${S}/statements/statement-aug${q(partnerA)}`, { token: TOKENS.partnerAdminA });
+    assert.equal(partnerView.status, 200);
+    assert.deepEqual(partnerView.json.data.anomalyCodes, [{ code: "usage_currency_mismatch", count: 1 }]);
+    for (const leaked of ["order-1", "order-2", "order-eur", "usage-1", "usage-eur", "store-1", "usageEventIds", "anomalies"]) assert.ok(!JSON.stringify(partnerView.json.data).includes(leaked), `partner view leaked ${leaked}`);
+    const financeView = await api("GET", `${S}/statements/statement-aug${q(partnerA)}`, { token: TOKENS.financeA1 });
+    assert.deepEqual(financeView.json.data.anomalies, ["usage_currency_mismatch:usage-eur"]);
+    assert.equal(financeView.json.data.statement.usageEventIds.length, 2);
+    const financeArtifact = await api("GET", `${S}/statements/statement-aug/artifact${q(partnerA)}`, { token: TOKENS.financeA1 });
+    assert.ok(financeArtifact.json.data.body.includes("usage-eur"));
+    assert.notEqual(financeArtifact.json.data.sha256, artifact.json.data.sha256);
     assert.equal((await api("GET", `${S}/statements/statement-aug/accounting-export${q(partnerA)}`, { token: TOKENS.partnerAdminA })).status, 403, "partners cannot read internal accounting exports");
     assert.equal((await api("GET", `${S}/statements/statement-aug/detail`, { token: TOKENS.partnerAdminA })).status, 422);
 
@@ -269,7 +288,7 @@ test(
     const stale = await api("GET", `${S}/statements/statement-aug/accounting-export${q(partnerA)}`, { token: TOKENS.financeA1 });
     assert.equal((await api("POST", `${S}/statements/statement-aug/anomalies/propose`, { token: TOKENS.financeA1, body: proposal })).status, 201);
     assert.equal((await api("POST", `${S}/statements/statement-aug/anomalies/confirm`, { token: TOKENS.financeA1, body: { partnerId: partnerA, anomaly: proposal.anomaly } })).status, 403, "the proposer cannot confirm");
-    const pendingView = await api("GET", `${S}/statements/statement-aug${q(partnerA)}`, { token: TOKENS.partnerAdminA });
+    const pendingView = await api("GET", `${S}/statements/statement-aug${q(partnerA)}`, { token: TOKENS.financeA1 });
     assert.equal(pendingView.json.data.pendingAnomalyDecisions.length, 1);
     assert.equal((await api("POST", `${S}/statements/statement-aug/lock`, { token: TOKENS.financeA1, body: { partnerId: partnerA, accountingExportSha256: stale.json.data.sha256 } })).status, 422);
     assert.equal((await api("POST", `${S}/statements/statement-aug/anomalies/confirm`, { token: TOKENS.financeA2, body: { partnerId: partnerA, anomaly: proposal.anomaly } })).status, 200);
@@ -298,12 +317,23 @@ test(
     assert.equal(recorded.status, 201);
     assert.equal(recorded.json.data.refund.targetPeriod, "2026-09");
     assert.equal((await api("GET", `${S}/statements/statement-aug/artifact${q(partnerA)}`, { token: TOKENS.partnerAdminA })).json.data.sha256, lockedArtifactSha, "the locked statement is unchanged");
+    const lateUsage = usage({ id: "usage-late", orderId: "order-late", quantity: 2, costMinor: 40, revenueMinor: 200, mode: "next_period" });
+    assert.equal((await api("POST", `${S}/statements/statement-aug/late-events`, { token: TOKENS.partnerAdminA, body: { ...lateUsage } })).status, 403);
+    assert.equal((await api("POST", `${S}/statements/statement-aug/late-events`, { token: TOKENS.serviceA, body: { ...lateUsage, currency: "EUR" } })).status, 422);
+    assert.equal((await api("POST", `${S}/statements/statement-aug/late-events`, { token: TOKENS.serviceA, body: lateUsage, idem: "idem-b34-late-usage" })).status, 201);
+    assert.equal((await api("POST", `${S}/statements/statement-aug/late-events`, { token: TOKENS.serviceA, body: lateUsage, idem: "idem-b34-late-usage" })).status, 200);
+    assert.equal((await api("GET", `${S}/statements/statement-aug/artifact${q(partnerA)}`, { token: TOKENS.partnerAdminA })).json.data.sha256, lockedArtifactSha, "late usage must not alter the locked statement");
     const septemberOnV1 = await api("POST", `${S}/statements`, { token: TOKENS.financeA1, body: { ...settlement, statementId: "statement-sep-v1", period: "2026-09", paymentsMinor: 0, printMinor: 0, paidOrders: [] } });
     assert.equal(septemberOnV1.status, 409, "a rate version cannot straddle a month boundary");
-    const september = await api("POST", `${S}/statements`, { token: TOKENS.financeA1, body: { ...settlement, statementId: "statement-sep", period: "2026-09", contractVersion: 2, paymentsMinor: 0, printMinor: 0, paidOrders: [] } });
+    const september = await api("POST", `${S}/statements`, { token: TOKENS.financeA1, body: { ...settlement, statementId: "statement-sep", period: "2026-09", contractVersion: 2, paymentsMinor: 200, printMinor: 0, paidOrders: [{ orderId: "order-late", currency: "CNY", paidMinor: 200 }] } });
     assert.equal(september.status, 201);
+    assert.deepEqual(september.json.data.anomalies, []);
     assert.equal(september.json.data.statement.breakdown.carriedRefundsMinor, 150);
-    assert.equal(september.json.data.statement.amountMinor, 2_000 - 150);
+    // 2000 SaaS (v2) + 2 late units * 100 + 10% commission on 200 - 150 carried refund
+    assert.equal(september.json.data.statement.amountMinor, 2_000 + 200 + 20 - 150);
+    assert.equal(september.json.data.statement.breakdown.usageChargeMinor, 200);
+    const septemberDetail = await api("GET", `${S}/statements/statement-sep/detail${q(partnerA)}`, { token: TOKENS.partnerAdminA });
+    assert.deepEqual(septemberDetail.json.data.detail.map((row) => [row.sku, row.quantity]), [["artwork", 2]]);
 
     // 10. Cross-tenant isolation: tenant B can neither read nor write tenant A's partner, even after enrolling its own partner.
     assert.equal((await api("GET", `${S}/statements/statement-aug${q(partnerA)}`, { token: TOKENS.partnerAdminB })).status, 403);
@@ -316,6 +346,13 @@ test(
     assert.equal((await api("POST", `${S}/contracts`, { token: TOKENS.financeA1, body: { ...v1, partnerId: partnerB, id: "contract-a-in-b" } })).status, 403, "tenant A cannot write into tenant B's partner");
     assert.equal((await api("GET", `${S}/statements/statement-aug/artifact${q(partnerA)}`, { token: TOKENS.partnerAdminA })).json.data.sha256, lockedArtifactSha);
 
+    // 10b. Partner ids are only unique inside a hierarchy: tenant B enrolling a node with tenant A's partner id cannot squat or read A's data.
+    assert.equal((await api("POST", "/v1/partners/tenants/nodes", { token: TOKENS.partnerAdminB, body: { id: partnerA, kind: "partner", roles: ["partner_admin"], dataDomains: ["orders"], active: true } })).status, 201);
+    assert.equal((await api("POST", `${S}/contracts`, { token: TOKENS.financeB, body: { ...v1, partnerId: partnerA, id: "contract-squat" } })).status, 201, "B writes only into its own tenant-scoped row");
+    assert.equal((await api("GET", `${S}/statements/statement-aug${q(partnerA)}`, { token: TOKENS.financeB })).status, 403, "B cannot see A's statements even with a colliding partner id");
+    assert.equal((await api("GET", `${S}/statements/statement-aug${q(partnerA)}`, { token: TOKENS.financeA1 })).status, 200, "A is unaffected by B's colliding enrollment");
+    assert.equal((await api("POST", `${S}/contracts`, { token: TOKENS.financeA1, body: { ...v1, version: 3, effectiveFrom: "2026-11-01T00:00:00.000Z" } })).status, 201, "A can still manage its own rate contracts");
+
     // 11. Durability across restart + PostgreSQL FORCE RLS.
     server.closeAllConnections?.();
     await new Promise((resolve) => server.close(resolve));
@@ -327,18 +364,19 @@ test(
     assert.equal(restored.json.data.statement.state, "locked");
     assert.equal(restored.json.data.statement.amountMinor, 1_550);
     assert.equal(restored.json.data.lateRefunds.length, 1);
+    assert.equal(restored.json.data.statement.usageEventIds, undefined, "partner view never exposes usage ids");
     assert.equal((await api("GET", `${S}/statements/statement-aug/accounting-export${q(partnerA)}`, { token: TOKENS.financeA1 })).json.data.sha256, finalExport.json.data.sha256);
 
     const client = await pool.connect();
     try {
       await client.query("BEGIN READ ONLY");
-      await client.query("SELECT set_config('app.partner_id', $1, true)", [partnerA]);
-      const own = await client.query("SELECT count(*)::int AS n FROM ltm.partner_usage_events WHERE partner_id = $1", [partnerA]);
-      assert.equal(own.rows[0].n, 3);
+      await client.query("SELECT set_config('app.partner_id', $1, true)", [rowKey(tenantA, partnerA)]);
+      const own = await client.query("SELECT count(*)::int AS n FROM ltm.partner_usage_events WHERE partner_id = $1", [rowKey(tenantA, partnerA)]);
+      assert.equal(own.rows[0].n, 4, "three billed-period events plus the carried late event");
       await client.query("COMMIT");
       await client.query("BEGIN READ ONLY");
-      await client.query("SELECT set_config('app.partner_id', $1, true)", [partnerB]);
-      const foreign = await client.query("SELECT count(*)::int AS n FROM ltm.partner_usage_events WHERE partner_id = $1", [partnerA]);
+      await client.query("SELECT set_config('app.partner_id', $1, true)", [rowKey(tenantB, partnerB)]);
+      const foreign = await client.query("SELECT count(*)::int AS n FROM ltm.partner_usage_events WHERE partner_id = $1", [rowKey(tenantA, partnerA)]);
       assert.equal(foreign.rows[0].n, 0, "FORCE RLS must hide another partner's usage events");
       await client.query("COMMIT");
     } finally {

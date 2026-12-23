@@ -176,7 +176,8 @@ test("B34-R05 lock accepts only the server-generated balanced accounting export,
   const locked = await service.lock(PARTNER, "statement-b34", adjusted.sha256);
   assert.equal(locked.state, "locked");
   assert.equal((await service.accountingExport(PARTNER, "statement-b34")).sha256, adjusted.sha256);
-  await assert.rejects(() => service.lock(PARTNER, "statement-b34", adjusted.sha256), /state is invalid/);
+  assert.equal((await service.lock(PARTNER, "statement-b34", adjusted.sha256)).state, "locked", "a retry with the same digest replays the lock");
+  await assert.rejects(() => service.lock(PARTNER, "statement-b34", sha256("different-export")), /state is invalid/);
   await assert.rejects(() => service.accountingExport("another-partner", "statement-b34"), /outside partner scope/);
 });
 
@@ -390,4 +391,134 @@ test("B34-R03 anomaly decisions need a proposal and an independent confirmation 
   assert.notEqual(digest, stillBlocked);
   assert.equal((await service.lock(PARTNER, "statement-b34", digest)).state, "locked");
   await assert.rejects(() => service.statementView("statement-b34", "other-partner"), /outside partner scope/);
+});
+
+test("B34-R05 usage can never be written into an already settled period and the locked artifact is an immutable snapshot", async () => {
+  const { service } = fresh();
+  await lockedAugust(service);
+  const before = await service.statementArtifact("statement-b34", PARTNER);
+  const beforeDetail = await service.detail("statement-b34", PARTNER);
+  await assert.rejects(() => service.ingest(usage({ id: "usage-after-lock", orderId: "order-late" })), /USAGE_PERIOD_ALREADY_SETTLED/);
+  await assert.rejects(() => service.ingestOnce(usage({ id: "usage-after-lock-2", orderId: "order-late-2" })), /USAGE_PERIOD_ALREADY_SETTLED/);
+  assert.equal((await service.statementArtifact("statement-b34", PARTNER)).sha256, before.sha256);
+  assert.deepEqual(await service.detail("statement-b34", PARTNER), beforeDetail);
+
+  const draft = fresh();
+  await draft.service.publishContract(contract());
+  await draft.service.ingest(usage());
+  await draft.service.settle(request());
+  await assert.rejects(() => draft.service.ingest(usage({ id: "usage-after-draft", orderId: "order-late" })), /USAGE_PERIOD_ALREADY_SETTLED/);
+});
+
+test("B34-R05 next_period late usage is billed once in the first unsettled period and never alters the locked statement", async () => {
+  const { service } = fresh();
+  await lockedAugust(service);
+  const before = await service.statementArtifact("statement-b34", PARTNER);
+  const late = usage({ id: "usage-late", orderId: "order-late", quantity: 2, revenueMinor: 200 });
+  await assert.rejects(() => service.lateEvent({ ...late, currency: "EUR" }, "statement-b34", "next_period"), /currency/);
+  await assert.rejects(() => service.lateEvent({ ...late, occurredAt: "2026-09-02T00:00:00.000Z" }, "statement-b34", "next_period"), /statement period/);
+  await service.lateEvent(late, "statement-b34", "next_period");
+  await service.lateEvent(late, "statement-b34", "next_period");
+  await assert.rejects(() => service.lateEvent({ ...late, quantity: 3 }, "statement-b34", "next_period"), /IDEMPOTENCY_KEY_PAYLOAD_MISMATCH/);
+  assert.equal(await service.allocationPeriod(PARTNER, "usage-late"), "2026-09");
+  assert.equal((await service.statementArtifact("statement-b34", PARTNER)).sha256, before.sha256);
+
+  const september = await service.settle(request({ statementId: "statement-sep", period: "2026-09", paymentsMinor: 200 }));
+  assert.equal(september.statement.breakdown.usageChargeMinor, 200);
+  assert.deepEqual([...september.statement.usageEventIds], ["usage-late"]);
+
+  const second = fresh();
+  await lockedAugust(second.service);
+  await second.service.settle(request({ statementId: "statement-sep-early", period: "2026-09", paymentsMinor: 0 }));
+  await second.service.lateEvent(late, "statement-b34", "next_period");
+  assert.equal(await second.service.allocationPeriod(PARTNER, "usage-late"), "2026-10", "a period that already has a statement is skipped");
+});
+
+test("B34-R05 reopen-mode late usage bills exactly the marginal charge through a two-person adjustment before re-lock", async () => {
+  const { service } = fresh();
+  await lockedAugust(service);
+  const late = usage({ id: "usage-late", orderId: "order-late", quantity: 2, revenueMinor: 200 });
+  await service.lateEvent(late, "statement-b34", "reopen");
+  const view = await service.statementView("statement-b34", PARTNER);
+  assert.equal(view.statement.state, "reopened");
+  assert.deepEqual([...view.statement.usageEventIds], ["usage-1", "usage-late"]);
+  const adjustment = view.adjustments.find((item) => item.id === "late-usage:usage-late");
+  assert.equal(adjustment?.amountMinor, 200, "two more units at 100 each");
+  assert.equal(adjustment?.state, "proposed");
+
+  const blockedDigest = (await service.accountingExport(PARTNER, "statement-b34")).sha256;
+  await assert.rejects(() => service.lock(PARTNER, "statement-b34", blockedDigest), /state is invalid/);
+  await service.approveAdjustment(PARTNER, "late-usage:usage-late", "approver-1");
+  await service.approveAdjustment(PARTNER, "late-usage:usage-late", "approver-2");
+  const applied = await service.applyAdjustment(PARTNER, "late-usage:usage-late", "release-operator");
+  assert.equal(applied.amountMinor, 1_600);
+  const exported = await service.accountingExport(PARTNER, "statement-b34");
+  assert.equal(exported.lines.find((line) => line.account === "settlement_adjustment")?.creditMinor, 200);
+  assert.equal((await service.lock(PARTNER, "statement-b34", exported.sha256)).state, "locked");
+  const lockedArtifact = (await service.statementArtifact("statement-b34", PARTNER)).sha256;
+  await service.lateEvent(late, "statement-b34", "reopen");
+  const afterReplay = await service.statementView("statement-b34", PARTNER);
+  assert.equal(afterReplay.statement.state, "locked", "replaying an already-billed late event must not reopen the locked statement");
+  assert.equal((await service.statementArtifact("statement-b34", PARTNER)).sha256, lockedArtifact);
+  await assert.rejects(() => service.lateEvent({ ...late, id: "usage-bogus", orderId: "order-bogus" }, "statement-b34", "bogus" as never), /late usage mode/);
+});
+
+test("B34 retried control actions replay instead of failing, so a lost ledger write cannot strand a statement", async () => {
+  const { service } = fresh();
+  await service.publishContract(contract());
+  await service.ingest(usage());
+  await service.ingest(usage({ id: "usage-eur", orderId: "order-eur", currency: "EUR" }));
+  await service.settle(request());
+  const adjustment = { id: "adj-replay", statementId: "statement-b34", amountMinor: 50, reason: "correction", attachmentSha256: sha256("att"), proposedBy: "operator-1" };
+  await service.proposeAdjustment(PARTNER, adjustment);
+  await service.proposeAdjustment(PARTNER, adjustment);
+  await assert.rejects(() => service.proposeAdjustment(PARTNER, { ...adjustment, amountMinor: 51 }), /adjustment/);
+  assert.deepEqual([...(await service.approveAdjustment(PARTNER, "adj-replay", "approver-1"))], ["approver-1"]);
+  assert.deepEqual([...(await service.approveAdjustment(PARTNER, "adj-replay", "approver-1"))], ["approver-1"]);
+  await service.approveAdjustment(PARTNER, "adj-replay", "approver-2");
+  const applied = await service.applyAdjustment(PARTNER, "adj-replay", "release-operator");
+  assert.equal((await service.applyAdjustment(PARTNER, "adj-replay", "release-operator")).amountMinor, applied.amountMinor);
+  await assert.rejects(() => service.applyAdjustment(PARTNER, "adj-replay", "someone-else"), /two-person/);
+
+  const anomaly = "usage_currency_mismatch:usage-eur";
+  const proposal = { statementId: "statement-b34", anomaly, decision: "resolved" as const, reason: "separate contract", evidenceSha256: sha256("ev"), proposedBy: "finance-1" };
+  const first = await service.proposeAnomalyDecision(PARTNER, proposal);
+  assert.deepEqual(await service.proposeAnomalyDecision(PARTNER, proposal), first);
+  const decision = await service.confirmAnomalyDecision(PARTNER, { statementId: "statement-b34", anomaly, confirmedBy: "risk-1" });
+  assert.deepEqual(await service.confirmAnomalyDecision(PARTNER, { statementId: "statement-b34", anomaly, confirmedBy: "risk-1" }), decision);
+  await assert.rejects(() => service.confirmAnomalyDecision(PARTNER, { statementId: "statement-b34", anomaly, confirmedBy: "risk-2" }), /pending proposal/);
+
+  const digest = (await service.accountingExport(PARTNER, "statement-b34")).sha256;
+  const locked = await service.lock(PARTNER, "statement-b34", digest);
+  assert.deepEqual(await service.lock(PARTNER, "statement-b34", digest), locked);
+});
+
+test("B34-R04 partner projections never expose usage ids, order ids, anomaly detail or internal approvers", async () => {
+  const { service } = fresh();
+  await service.publishContract(contract({ detailGranularity: "summary" }));
+  await service.ingest(usage());
+  await service.ingest(usage({ id: "usage-2", orderId: "order-2" }));
+  const result = await service.settle(request({ paymentsMinor: 800, paidOrders: [{ orderId: "order-1", currency: "CNY", paidMinor: 400 }, { orderId: "order-9", currency: "CNY", paidMinor: 400 }] }));
+  assert.ok(result.anomalies.some((anomaly) => anomaly.includes("order-")), "internal anomalies are explainable with identifiers");
+  await service.proposeAdjustment(PARTNER, { id: "adj-view", statementId: "statement-b34", amountMinor: 10, reason: "goodwill", attachmentSha256: sha256("a"), proposedBy: "operator-secret" });
+
+  const partner = await service.partnerStatementView("statement-b34", PARTNER);
+  const artifact = await service.statementArtifact("statement-b34", PARTNER);
+  for (const body of [JSON.stringify(partner), artifact.body]) {
+    for (const leaked of ["order-1", "order-2", "order-9", "usage-1", "usage-2", "store-1", "operator-secret", "usageEventIds"]) assert.ok(!body.includes(leaked), `partner projection leaked ${leaked}`);
+  }
+  assert.ok(partner.anomalyCodes.length > 0);
+  assert.equal(partner.appliedAdjustments.length, 0, "unapplied adjustments are internal");
+  assert.ok(partner.statement.contract.detailGranularity === "summary");
+  const internal = await service.statementArtifact("statement-b34", PARTNER, "internal");
+  assert.ok(internal.body.includes("order-9"), "finance keeps the full explainable artifact");
+  assert.notEqual(internal.sha256, artifact.sha256);
+});
+
+test("B34-R02 contract money fields and rates must be integers", async () => {
+  const { service } = fresh();
+  await assert.rejects(() => service.publishContract(contract({ saasMinor: 10.5 })), /invalid/);
+  await assert.rejects(() => service.publishContract(contract({ perUnitMinor: 0.5 })), /invalid/);
+  await assert.rejects(() => service.publishContract(contract({ tiers: [{ throughUnits: 5, perUnitMinor: 1.5 }] })), /invalid/);
+  await assert.rejects(() => service.publishContract(contract({ channelCommissionBasisPoints: 10.5 })), /invalid/);
 });

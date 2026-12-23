@@ -263,6 +263,15 @@ export async function assertPartnerOwnedByTenant(
     }
   });
 
+  await assertPartnerEnrolledInTenant(repository, partnerId, tenantId);
+}
+
+/** A partner id is usable by a tenant only when it is enrolled in that tenant's own hierarchy (or equals the tenant id). */
+export async function assertPartnerEnrolledInTenant(
+  repository: PartnerSettlementRepository,
+  partnerId: string,
+  tenantId: string,
+): Promise<void> {
   if (partnerId !== tenantId) {
     const enrolledInTenant = await repository.read(tenantId, (state) => {
       const hasPartnerNode =
