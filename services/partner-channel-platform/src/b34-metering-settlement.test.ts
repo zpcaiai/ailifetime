@@ -334,3 +334,59 @@ test("B34-R04 partner statement detail is projected to the contract-allowed gran
   for (const leaked of ["order-1", "order-2", "store-1", "store-2", "frame"]) assert.ok(!summary.artifact.body.includes(leaked), `summary artifact must not leak ${leaked}`);
   await assert.rejects(() => fresh().service.publishContract(contract({ detailGranularity: "raw" as never })), /invalid/);
 });
+
+test("B34 natural-key idempotent ingest and contract publication replay identical payloads and reject divergent ones", async () => {
+  const { service } = fresh();
+  const contractValue = contract();
+  const published = await service.publishContractOnce(contractValue);
+  assert.equal(published.replayed, false);
+  assert.equal((await service.publishContractOnce(contractValue)).replayed, true);
+  await assert.rejects(() => service.publishContractOnce(contract({ saasMinor: 999 })), /IDEMPOTENCY_KEY_PAYLOAD_MISMATCH/);
+
+  const first = await service.ingestOnce(usage());
+  assert.equal(first.replayed, false);
+  const replay = await service.ingestOnce(usage());
+  assert.equal(replay.replayed, true);
+  assert.equal(replay.event.eventSha256, first.event.eventSha256, "a replay must not append a second chained event");
+  await assert.rejects(() => service.ingestOnce(usage({ quantity: 5 })), /IDEMPOTENCY_KEY_PAYLOAD_MISMATCH/);
+  const second = await service.ingestOnce(usage({ id: "usage-2", orderId: "order-2" }));
+  assert.equal(second.event.previousSha256, first.event.eventSha256);
+});
+
+test("B34-R03 anomaly decisions need a proposal and an independent confirmation by a different actor, and bind into the locked export", async () => {
+  const { service } = fresh();
+  await service.publishContract(contract());
+  await service.ingest(usage());
+  await service.ingest(usage({ id: "usage-eur", orderId: "order-eur", currency: "EUR" }));
+  const settled = await service.settle(request());
+  const anomaly = settled.anomalies[0] as string;
+  assert.equal(anomaly, "usage_currency_mismatch:usage-eur");
+  const base = { statementId: "statement-b34", anomaly, decision: "resolved" as const, reason: "separate EUR contract", evidenceSha256: sha256("evidence") };
+
+  await assert.rejects(() => service.confirmAnomalyDecision(PARTNER, { statementId: "statement-b34", anomaly, confirmedBy: "finance-2" }), /pending proposal/);
+  await assert.rejects(() => service.proposeAnomalyDecision(PARTNER, { ...base, proposedBy: " " }), /lacks scope/);
+  await assert.rejects(() => service.proposeAnomalyDecision(PARTNER, { ...base, proposedBy: "finance-1", anomaly: "not_an_anomaly" }), /lacks scope/);
+  await assert.rejects(() => service.proposeAnomalyDecision(PARTNER, { ...base, proposedBy: "finance-1", decision: "waived" }), /lacks scope/);
+  await assert.rejects(() => service.proposeAnomalyDecision(PARTNER, { ...base, proposedBy: "finance-1", decision: "waived", waiverExpiresAt: "2026-01-01T00:00:00.000Z" }), /lacks scope/);
+  const pending = await service.proposeAnomalyDecision(PARTNER, { ...base, proposedBy: "finance-1" });
+  assert.equal(pending.proposedBy, "finance-1");
+  await assert.rejects(() => service.proposeAnomalyDecision(PARTNER, { ...base, proposedBy: "finance-3" }), /already awaiting/);
+  await assert.rejects(() => service.confirmAnomalyDecision(PARTNER, { statementId: "statement-b34", anomaly, confirmedBy: "finance-1" }), /independent second approver/);
+
+  const view = await service.statementView("statement-b34", PARTNER);
+  assert.equal(view.pendingAnomalyDecisions.length, 1);
+  assert.deepEqual(view.anomalyDecisions, {});
+  const stillBlocked = (await service.accountingExport(PARTNER, "statement-b34")).sha256;
+  await assert.rejects(() => service.lock(PARTNER, "statement-b34", stillBlocked), /anomaly/);
+
+  const decision = await service.confirmAnomalyDecision(PARTNER, { statementId: "statement-b34", anomaly, confirmedBy: "risk-1" });
+  assert.deepEqual([...decision.decidedBy], ["finance-1", "risk-1"]);
+  const after = await service.statementView("statement-b34", PARTNER);
+  assert.equal(after.pendingAnomalyDecisions.length, 0);
+  assert.equal(after.anomalyDecisions[anomaly]?.decision, "resolved");
+  await assert.rejects(() => service.confirmAnomalyDecision(PARTNER, { statementId: "statement-b34", anomaly, confirmedBy: "risk-2" }), /pending proposal/);
+  const digest = (await service.accountingExport(PARTNER, "statement-b34")).sha256;
+  assert.notEqual(digest, stillBlocked);
+  assert.equal((await service.lock(PARTNER, "statement-b34", digest)).state, "locked");
+  await assert.rejects(() => service.statementView("statement-b34", "other-partner"), /outside partner scope/);
+});

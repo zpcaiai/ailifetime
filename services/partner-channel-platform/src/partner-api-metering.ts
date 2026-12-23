@@ -1655,6 +1655,8 @@ export class PartnerWebhookQueue {
 }
 
 export interface UsageEvent { readonly id: string; readonly partnerId: string; readonly storeId: string; readonly customerPseudonym: string; readonly sku: string; readonly model: string; readonly unit: string; readonly quantity: number; readonly costMinor: number; readonly revenueMinor: number; readonly orderId: string; readonly currency: string; readonly occurredAt: string; readonly previousSha256: string; readonly eventSha256: string; }
+export interface PendingAnomalyDecision { readonly statementId: string; readonly anomaly: string; readonly decision: "resolved" | "waived"; readonly reason: string; readonly evidenceSha256: string; readonly waiverExpiresAt?: string; readonly proposedBy: string; readonly proposedAt: string }
+export interface StatementView { readonly statement: SettlementStatement; readonly anomalies: readonly string[]; readonly anomalyDecisions: Readonly<Record<string, AnomalyDecision>>; readonly pendingAnomalyDecisions: readonly PendingAnomalyDecision[]; readonly disputes: readonly SettlementDispute[]; readonly adjustments: readonly SettlementAdjustment[]; readonly lateRefunds: readonly LateRefund[] }
 export type DetailGranularity = "summary" | "store" | "sku" | "order";
 export interface PaidOrderRecord { readonly orderId: string; readonly currency: string; readonly paidMinor: number; readonly refundedMinor?: number; readonly kind?: "digital" | "print" }
 export interface LateRefund { readonly id: string; readonly partnerId: string; readonly statementId: string; readonly orderId: string; readonly amountMinor: number; readonly currency: string; readonly reason: string; readonly mode: "next_period" | "reopen"; readonly targetPeriod?: string; readonly appliedStatementId?: string; readonly adjustmentId?: string }
@@ -1708,6 +1710,48 @@ export class PartnerMeteringSettlement {
 
   /** Server-generated balanced accounting export; lock() accepts only this exact digest, never a caller-asserted one. */
   async accountingExport(partnerId: string, statementId: string): Promise<Readonly<{ mediaType: "application/json"; body: string; sha256: string; lines: readonly AccountingExportLine[] }>> { return this.repository.read(partnerId, (state) => buildAccountingExport(state, requiredStatement(state, statementId, partnerId))); }
+
+  /** Natural-key idempotent ingest: the same event id with an identical payload replays; a different payload is rejected. */
+  async ingestOnce(input: Omit<UsageEvent, "previousSha256" | "eventSha256">): Promise<Readonly<{ event: UsageEvent; replayed: boolean }>> {
+    return this.repository.transaction(input.partnerId, (state) => {
+      const prior = state.usage.find((item) => item.id === input.id);
+      if (prior !== undefined) { const { previousSha256: _previous, eventSha256: _digest, ...stored } = prior; if (stableJson(stored) !== stableJson(input)) throw new PartnerError("CONFLICT", "IDEMPOTENCY_KEY_PAYLOAD_MISMATCH: usage event id was reused with a different payload"); return Object.freeze({ event: prior, replayed: true }); }
+      return Object.freeze({ event: ingestState(state, input), replayed: false });
+    });
+  }
+
+  async publishContractOnce(value: RateContract): Promise<Readonly<{ contract: RateContract; replayed: boolean }>> {
+    const prior = await this.repository.read(value.partnerId, (state) => state.contracts[`${value.id}:${value.version}`]);
+    if (prior !== undefined) { if (stableJson(prior) !== stableJson(value)) throw new PartnerError("CONFLICT", "IDEMPOTENCY_KEY_PAYLOAD_MISMATCH: rate contract version was reused with a different payload"); return Object.freeze({ contract: prior, replayed: true }); }
+    await this.publishContract(value);
+    return Object.freeze({ contract: value, replayed: false });
+  }
+
+  /** Two-person anomaly decision, step 1: the first authenticated actor records the proposal. */
+  async proposeAnomalyDecision(partnerId: string, input: { readonly statementId: string; readonly anomaly: string; readonly decision: "resolved" | "waived"; readonly reason: string; readonly evidenceSha256: string; readonly waiverExpiresAt?: string; readonly proposedBy: string }): Promise<PendingAnomalyDecision> {
+    return this.repository.transaction(partnerId, (state) => {
+      const statement = requiredStatement(state, input.statementId, partnerId); const key = `${input.statementId}::${input.anomaly}`; state.pendingAnomalyDecisions ??= {};
+      if (statement.state === "locked" || !(state.settlementAnomalies[input.statementId] ?? []).includes(input.anomaly) || state.anomalyDecisions[input.statementId]?.[input.anomaly] !== undefined || input.proposedBy.trim() === "" || input.reason.trim() === "" || !digest(input.evidenceSha256) || (input.decision !== "resolved" && input.decision !== "waived") || (input.decision === "waived" && (input.waiverExpiresAt === undefined || !strictUtc(input.waiverExpiresAt) || input.waiverExpiresAt <= this.now().toISOString())) || (input.decision === "resolved" && input.waiverExpiresAt !== undefined)) throw new PartnerError("AUTHORIZATION", "anomaly decision lacks scope, evidence, or active waiver");
+      if (state.pendingAnomalyDecisions[key] !== undefined) throw new PartnerError("CONFLICT", "an anomaly decision proposal is already awaiting independent confirmation");
+      const value: PendingAnomalyDecision = Object.freeze({ statementId: input.statementId, anomaly: input.anomaly, decision: input.decision, reason: input.reason, evidenceSha256: input.evidenceSha256, ...(input.waiverExpiresAt === undefined ? {} : { waiverExpiresAt: input.waiverExpiresAt }), proposedBy: input.proposedBy, proposedAt: this.now().toISOString() });
+      state.pendingAnomalyDecisions[key] = value; return value;
+    });
+  }
+
+  /** Step 2: a different authenticated actor confirms; only then does the decision become effective. */
+  async confirmAnomalyDecision(partnerId: string, input: { readonly statementId: string; readonly anomaly: string; readonly confirmedBy: string }): Promise<AnomalyDecision> {
+    return this.repository.transaction(partnerId, (state) => {
+      const statement = requiredStatement(state, input.statementId, partnerId); const key = `${input.statementId}::${input.anomaly}`; const pending = state.pendingAnomalyDecisions?.[key];
+      if (pending === undefined || statement.state === "locked" || input.confirmedBy.trim() === "" || input.confirmedBy === pending.proposedBy || state.anomalyDecisions[input.statementId]?.[input.anomaly] !== undefined || (pending.decision === "waived" && (pending.waiverExpiresAt === undefined || pending.waiverExpiresAt <= this.now().toISOString()))) throw new PartnerError("AUTHORIZATION", "anomaly decision confirmation requires a pending proposal and an independent second approver");
+      const decidedBy: readonly [string, string] = Object.freeze([pending.proposedBy, input.confirmedBy]);
+      const value: AnomalyDecision = Object.freeze({ statementId: pending.statementId, anomaly: pending.anomaly, decision: pending.decision, decidedBy, reason: pending.reason, evidenceSha256: pending.evidenceSha256, decidedAt: this.now().toISOString(), ...(pending.waiverExpiresAt === undefined ? {} : { waiverExpiresAt: pending.waiverExpiresAt }) });
+      (state.anomalyDecisions[input.statementId] ??= {})[input.anomaly] = value; delete state.pendingAnomalyDecisions![key]; return value;
+    });
+  }
+
+  async statementView(statementId: string, partnerId: string): Promise<StatementView> {
+    return this.repository.read(partnerId, (state) => { const statement = requiredStatement(state, statementId, partnerId); return Object.freeze({ statement, anomalies: state.settlementAnomalies[statementId] ?? [], anomalyDecisions: state.anomalyDecisions[statementId] ?? {}, pendingAnomalyDecisions: Object.values(state.pendingAnomalyDecisions ?? {}).filter((item) => item.statementId === statementId), disputes: Object.values(state.disputes).filter((item) => item.statementId === statementId), adjustments: Object.values(state.adjustments).filter((item) => item.statementId === statementId), lateRefunds: Object.values(state.lateRefunds ?? {}).filter((item) => item.statementId === statementId) }); });
+  }
 
   /** Refund arriving after lock: carried into the first unsettled later period, or reopens the statement behind a mandatory two-person adjustment. History is never rewritten silently. */
   async lateRefund(input: Omit<LateRefund, "targetPeriod" | "appliedStatementId" | "adjustmentId">): Promise<LateRefund> {
