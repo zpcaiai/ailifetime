@@ -1791,7 +1791,7 @@ function buildAccountingExport(state: Readonly<PartnerSettlementState>, statemen
   return Object.freeze({ mediaType: "application/json" as const, body, sha256: sha256(body), lines });
 }
 function projectDetail(state: Readonly<PartnerSettlementState>, statement: SettlementStatement): readonly StatementDetailRow[] {
-  const events = state.usage.filter((item) => item.partnerId === statement.partnerId && periodFor(state, item) === statement.period); const granularity = statement.contract.detailGranularity;
+  const events = state.usage.filter((item) => item.partnerId === statement.partnerId && periodFor(state, item) === statement.period && item.currency === statement.currency); const granularity = statement.contract.detailGranularity;
   if (granularity === "order") return Object.freeze(events.map(({ storeId, sku, unit, quantity, orderId }) => Object.freeze({ storeId, sku, unit, quantity, orderId })));
   const buckets = new Map<string, { storeId?: string; sku?: string; unit?: string; quantity: number }>();
   for (const event of events) { const key = granularity === "summary" ? "all" : granularity === "store" ? event.storeId : `${event.sku}\u0000${event.unit}`; const bucket = buckets.get(key) ?? (granularity === "summary" ? { quantity: 0 } : granularity === "store" ? { storeId: event.storeId, quantity: 0 } : { sku: event.sku, unit: event.unit, quantity: 0 }); bucket.quantity += event.quantity; buckets.set(key, bucket); }

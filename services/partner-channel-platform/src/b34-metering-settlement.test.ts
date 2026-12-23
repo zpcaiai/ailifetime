@@ -316,11 +316,12 @@ test("B34-R04 partner statement detail is projected to the contract-allowed gran
     await service.ingest(usage());
     await service.ingest(usage({ id: "usage-2", storeId: "store-2", sku: "frame", orderId: "order-2", quantity: 1, revenueMinor: 100 }));
     await service.ingest(usage({ id: "usage-3", storeId: "store-1", sku: "artwork", orderId: "order-3", quantity: 2, revenueMinor: 200 }));
+    await service.ingest(usage({ id: "usage-foreign", storeId: "store-1", sku: "artwork", orderId: "order-foreign", currency: "EUR", quantity: 50, revenueMinor: 5_000 }));
     await service.settle(request({ paymentsMinor: 700 }));
     return { detail: await service.detail("statement-b34", PARTNER), artifact: await service.statementArtifact("statement-b34", PARTNER) };
   }
   const order = await scenario(undefined);
-  assert.equal(order.detail.length, 3);
+  assert.equal(order.detail.length, 3, "foreign-currency usage that was excluded from billing must not appear in partner detail");
   assert.deepEqual(order.detail.map((row) => row.orderId), ["order-1", "order-2", "order-3"]);
   const sku = await scenario("sku");
   assert.deepEqual(sku.detail.map((row) => [row.sku, row.unit, row.quantity]), [["artwork", "generation", 6], ["frame", "generation", 1]]);
