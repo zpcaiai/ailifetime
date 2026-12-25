@@ -47,7 +47,7 @@ test("B09-R01 jobs start queued holding the whole reservation and follow only th
   assert.deepEqual({ ...job.reservation }, { kind: "credit", reference: "reservation-1", units: 3, committedUnits: 0, heldUnits: 3, releasedUnits: 0 });
   assert.throws(() => applyJobCommand(job, { type: "preflight_passed" }, worker(at(1))), /preflight_passed requires state preflight/);
   assert.throws(() => applyJobCommand(job, { type: "generation_finished" }, worker(at(1))), /requires state running/);
-  assert.throws(() => applyJobCommand(job, { type: "quality_result", passedNodeIds: [], rejectedNodeIds: [] }, worker(at(1))), /requires state quality_review/);
+  assert.throws(() => applyJobCommand(job, { type: "quality_result", passedNodeIds: [], rejectedNodeIds: [] }, worker(at(1))), /requires state quality-review/);
   assert.throws(() => applyJobCommand(job, { type: "retry_failed" }, consumer(at(1))), /requires state partial/);
 
   const preflight = applyJobCommand(job, { type: "begin_preflight" }, worker(at(0)));
@@ -60,9 +60,15 @@ test("B09-R01 happy path commits every unit exactly when quality passes and reac
   let job = running();
   for (const id of ["age-10", "age-35", "age-60"]) job = complete(job, id);
   job = applyJobCommand(job, { type: "generation_finished" }, worker(at(5)));
-  assert.equal(job.state, "quality_review");
+  assert.equal(job.state, "quality-review");
   assert.equal(job.reservation.committedUnits, 0, "nothing is charged before quality review");
+  assert.equal(jobProgress(job).percent, 50, "quality-review never reports 100 before quality verification passes");
   job = applyJobCommand(job, { type: "quality_result", passedNodeIds: ["age-10", "age-35", "age-60"], rejectedNodeIds: [] }, worker(at(6)));
+  assert.equal(
+    applyJobCommand(job, { type: "quality_result", passedNodeIds: ["age-10", "age-35", "age-60"], rejectedNodeIds: [] }, worker(at(7))),
+    job,
+    "duplicate quality_result replay is idempotent",
+  );
   assert.equal(job.state, "ready");
   assert.equal(job.milestone, "complete");
   assert.equal(job.reservation.committedUnits, 3);
@@ -70,7 +76,7 @@ test("B09-R01 happy path commits every unit exactly when quality passes and reac
   assert.deepEqual([...job.compensationIntents], []);
   assert.equal(jobProgress(job).percent, 100);
   assert.throws(() => applyJobCommand(job, { type: "cancel" }, consumer(at(7))), /ready job cannot be cancelled/);
-  assert.deepEqual(job.events.map((e) => e.to), ["queued", "preflight", "running", "running", "running", "running", "quality_review", "ready"]);
+  assert.deepEqual(job.events.map((e) => e.to), ["queued", "preflight", "running", "running", "running", "running", "quality-review", "ready"]);
   assert.deepEqual(job.events.map((e) => e.seq), [1, 2, 3, 4, 5, 6, 7, 8]);
 });
 
@@ -96,11 +102,25 @@ test("B09-R03 progress comes only from real node results; unknown stays null and
   job = applyJobCommand(job, { type: "preflight_passed" }, worker(at(1)));
   assert.equal(jobProgress(job).percent, 0);
   job = complete(job, "age-10");
-  assert.deepEqual({ ...jobProgress(job) }, { milestone: "provider_started", milestoneIndex: 2, milestonesTotal: 6, completedNodes: 1, failedNodes: 0, totalNodes: 3, percent: 33 });
+  assert.deepEqual(
+    { ...jobProgress(job) },
+    {
+      milestone: "provider_started",
+      milestoneIndex: 2,
+      milestonesTotal: 6,
+      completedNodes: 1,
+      deliveredNodes: 0,
+      failedNodes: 0,
+      totalNodes: 3,
+      percent: 16,
+    },
+  );
   job = fail(job, "age-35");
   assert.equal(jobProgress(job).failedNodes, 1);
-  assert.equal(jobProgress(job).percent, 33, "a failed node never counts as progress");
+  assert.equal(jobProgress(job).percent, 16, "a failed node never counts as progress");
   const view = projectJobView(job, "owner");
+  assert.equal(view.nodes.find((n) => n.nodeId === "age-10").status, "awaiting_quality");
+  assert.equal(view.nodes.find((n) => n.nodeId === "age-10").delivered, false);
   assert.equal(view.pollAfterMs, 3_000);
   assert.equal(view.deepLink, "/jobs/job-1");
   assert.equal(view.canCancel, true);
@@ -145,7 +165,7 @@ test("B09-R04 partial delivery commits delivered nodes, holds failed ones, and s
 
   let again = complete(retrying, "age-60", 8);
   again = applyJobCommand(again, { type: "generation_finished" }, worker(at(9)));
-  assert.equal(again.state, "quality_review");
+  assert.equal(again.state, "quality-review");
   assert.throws(() => applyJobCommand(again, { type: "quality_result", passedNodeIds: ["age-10"], rejectedNodeIds: [] }, worker(at(10))), /awaiting review exactly once/);
   assert.throws(() => applyJobCommand(again, { type: "quality_result", passedNodeIds: ["age-60", "age-10"], rejectedNodeIds: [] }, worker(at(10))), /awaiting review exactly once/);
   const done = applyJobCommand(again, { type: "quality_result", passedNodeIds: ["age-60"], rejectedNodeIds: [] }, worker(at(10)));
@@ -217,6 +237,8 @@ test("B09-R04 retry_job after total failure needs a fresh reservation and respec
   for (const id of ["age-10", "age-35", "age-60"]) current = fail(current, id, "PROVIDER_ERROR", 30);
   current = applyJobCommand(current, { type: "generation_finished" }, worker(at(31)));
   assert.throws(() => applyJobCommand(current, { type: "retry_job", reservationReference: "reservation-final" }, consumer(at(32))), /RETRY_LIMIT/);
+  const retentionPassed = new Date(T0.getTime() + 31 * 86_400_000);
+  assert.throws(() => applyJobCommand(job, { type: "retry_job", reservationReference: "reservation-late" }, consumer(retentionPassed)), /retention window has ended/);
 });
 
 test("B09-R04 cancel is safe in every in-flight state, settles consistently, and never refunds delivered work", () => {
@@ -258,13 +280,19 @@ test("B09-R04 provider timeouts are compensated: partial outputs are reviewed, e
 
   const someDone = complete(stalled, "age-10");
   const reviewed = applyJobCommand(someDone, { type: "timeout" }, worker(at(31)));
-  assert.equal(reviewed.state, "quality_review");
+  assert.equal(reviewed.state, "quality-review");
   assert.deepEqual(reviewed.nodes.map((n) => n.status), ["completed", "failed", "failed"]);
+  const stalledQr = applyJobCommand(reviewed, { type: "timeout" }, worker(at(40)));
+  assert.equal(stalledQr.state, "failed", "quality-review stall past grace deadline fails and releases held units");
+  assert.equal(stalledQr.reservation.releasedUnits, 3);
+  assert.equal(applyJobCommand(stalledQr, { type: "timeout" }, worker(at(41))), stalledQr, "duplicate timeout replay is idempotent");
+
   const partial = applyJobCommand(reviewed, { type: "quality_result", passedNodeIds: ["age-10"], rejectedNodeIds: [] }, worker(at(32)));
   assert.equal(partial.state, "partial");
   assert.deepEqual({ committed: partial.reservation.committedUnits, held: partial.reservation.heldUnits }, { committed: 1, held: 2 });
 
-  assert.throws(() => applyJobCommand(partial, { type: "timeout" }, worker(at(40))), /not applicable/);
+  const afterPartial = applyJobCommand(partial, { type: "retry_failed", nodeIds: ["age-35"] }, consumer(at(33)));
+  assert.throws(() => applyJobCommand(afterPartial, { type: "timeout" }, worker(at(34))), /deadline has not passed/);
   assert.throws(() => applyJobCommand(applyJobCommand(newJob(), { type: "begin_preflight" }, worker(at(0))), { type: "preflight_passed" }, worker(at(31))), /deadline has passed/);
 });
 

@@ -660,6 +660,9 @@ function callerMutableCollection(value: unknown): string {
   if (collection.startsWith("media.quality-") || collection.startsWith("media.qsample.")) {
     throw new DomainError("AUTH_FORBIDDEN", "Quality state is server-managed");
   }
+  if (collection === "generation.job-workflows" || collection === "generation.job-actions") {
+    throw new DomainError("AUTH_FORBIDDEN", "Generation job workflows are server-managed; use /v1/generation/jobs");
+  }
   if (collection === "media.intake-results") {
     throw new DomainError(
       "AUTH_FORBIDDEN",
@@ -679,6 +682,9 @@ function callerReadableCollection(value: unknown): string {
   const collection = string(value, "input.collection", 80);
   if ((collection.startsWith("media.quality-") && collection !== "media.quality-decisions") || collection.startsWith("media.qsample.")) {
     throw new DomainError("AUTH_FORBIDDEN", "Use the minimized quality operations API");
+  }
+  if (collection === "generation.job-workflows" || collection === "generation.job-actions") {
+    throw new DomainError("AUTH_FORBIDDEN", "Use the minimized generation jobs API");
   }
   if (collection === RIGHTS_REQUEST_COLLECTION) {
     throw new DomainError(

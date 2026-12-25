@@ -8,7 +8,7 @@ import { DomainError, canonicalJson } from "@ltm/core";
  * carries a reservation settlement that is checked by `assertJobConsistent` after each transition.
  */
 
-export const GENERATION_JOB_STATES = ["queued", "preflight", "running", "quality_review", "ready", "partial", "failed", "cancelled", "expired"] as const;
+export const GENERATION_JOB_STATES = ["queued", "preflight", "running", "quality-review", "ready", "partial", "failed", "cancelled", "expired"] as const;
 export type GenerationJobState = (typeof GENERATION_JOB_STATES)[number];
 export const JOB_MILESTONES = ["accepted", "inputs_verified", "provider_started", "outputs_received", "quality_checked", "complete"] as const;
 export type JobMilestone = (typeof JOB_MILESTONES)[number];
@@ -19,8 +19,8 @@ const MAX_EVENTS = 200;
 const TRANSITIONS: Readonly<Record<GenerationJobState, readonly GenerationJobState[]>> = Object.freeze({
   queued: ["preflight", "cancelled", "failed", "expired"],
   preflight: ["running", "failed", "cancelled", "expired"],
-  running: ["quality_review", "partial", "failed", "cancelled", "expired"],
-  quality_review: ["ready", "partial", "failed", "cancelled", "expired"],
+  running: ["quality-review", "partial", "failed", "cancelled", "expired"],
+  "quality-review": ["ready", "partial", "failed", "cancelled", "expired"],
   ready: ["expired"],
   partial: ["running", "cancelled", "expired"],
   failed: ["queued", "expired"],
@@ -209,7 +209,7 @@ export function assertJobConsistent(job: GenerationJob): void {
   if (job.state === "partial" && (c.delivered === 0 || c.failed === 0 || c.pending !== 0 || r.heldUnits !== c.failed)) broken("partial job must commit exactly the delivered nodes and hold exactly the failed nodes");
   if ((job.state === "failed" || job.state === "cancelled" || job.state === "expired") && r.heldUnits !== 0) broken("terminal job must not hold reserved units");
   if (job.state === "failed" && r.committedUnits !== 0) broken("failed job must not commit units");
-  if ((job.state === "queued" || job.state === "preflight" || job.state === "running" || job.state === "quality_review") && r.releasedUnits !== 0) broken("in-flight job must hold every undelivered unit and release nothing");
+  if ((job.state === "queued" || job.state === "preflight" || job.state === "running" || job.state === "quality-review") && r.releasedUnits !== 0) broken("in-flight job must hold every undelivered unit and release nothing");
 }
 
 function release(job: GenerationJob, reason: string, now: Date): { reservation: JobReservation; intents: readonly CompensationIntent[] } {
@@ -257,7 +257,12 @@ function pastDeadline(job: GenerationJob, now: Date): boolean {
 function finishGeneration(job: GenerationJob, nodes: readonly JobNode[], reason: string, actorKind: ActorKind, now: Date): GenerationJob {
   const view = { ...job, nodes } as GenerationJob;
   const c = counts(view);
-  if (c.awaitingReview > 0) return transitionTo(job, "quality_review", { milestone: "outputs_received", nodes }, `${reason}:outputs_received`, actorKind, now);
+  if (c.awaitingReview > 0) {
+    const qrDeadline = new Date(
+      Math.min(Date.parse(job.retentionUntil), Math.max(Date.parse(job.deadlineAt), now.getTime() + 5 * 60_000)),
+    ).toISOString();
+    return transitionTo(job, "quality-review", { milestone: "outputs_received", nodes, deadlineAt: qrDeadline }, `${reason}:outputs_received`, actorKind, now);
+  }
   const r = job.reservation;
   if (c.delivered > 0) {
     return transitionTo(job, "partial", { milestone: "outputs_received", nodes, reservation: Object.freeze({ ...r, committedUnits: c.delivered, heldUnits: r.units - r.releasedUnits - c.delivered }) }, `${reason}:partial_delivery`, actorKind, now);
@@ -273,11 +278,11 @@ export function applyJobCommand(job: GenerationJob, command: JobCommand, ctx: { 
   const c = counts(job);
   switch (command.type) {
     case "begin_preflight":
-      if (job.state === "preflight") return job;
+      if (job.state === "preflight" || job.state === "running" || job.state === "quality-review" || job.state === "ready" || job.state === "partial") return job;
       return transitionTo(job, "preflight", {}, "preflight_started", actorKind, now);
 
     case "preflight_passed":
-      if (job.state === "running" && job.milestone === "provider_started") return job;
+      if (job.state === "running" || job.state === "quality-review" || job.state === "ready" || job.state === "partial") return job;
       if (job.state !== "preflight") conflict(`preflight_passed requires state preflight, not ${job.state}`);
       if (pastDeadline(job, now)) conflict("job deadline has passed; apply timeout instead");
       return transitionTo(job, "running", { milestone: "provider_started" }, "inputs_verified", actorKind, now);
@@ -320,14 +325,27 @@ export function applyJobCommand(job: GenerationJob, command: JobCommand, ctx: { 
     }
 
     case "generation_finished": {
-      if (job.state === "quality_review" || job.state === "failed" || job.state === "partial") return job;
+      if (job.state === "quality-review" || job.state === "failed" || job.state === "partial" || job.state === "ready") return job;
       if (job.state !== "running") conflict(`generation_finished requires state running, not ${job.state}`);
       if (c.pending > 0) conflict("generation cannot finish while nodes are still pending");
       return finishGeneration(job, job.nodes, "generation_finished", actorKind, now);
     }
 
     case "quality_result": {
-      if (job.state !== "quality_review") conflict(`quality_result requires state quality_review, not ${job.state}`);
+      if (job.state === "ready" || job.state === "partial" || job.state === "failed") {
+        const passedReplay = new Set(command.passedNodeIds);
+        const rejectedReplay = new Set(command.rejectedNodeIds);
+        const replayMatches =
+          passedReplay.size + rejectedReplay.size > 0 &&
+          new Set([...command.passedNodeIds, ...command.rejectedNodeIds]).size ===
+            command.passedNodeIds.length + command.rejectedNodeIds.length &&
+          [...passedReplay].every((id) => job.nodes.some((n) => n.nodeId === id && n.delivered === true)) &&
+          [...rejectedReplay].every((id) =>
+            job.nodes.some((n) => n.nodeId === id && n.status === "failed" && n.userErrorCode === "QUALITY_REJECTED"),
+          );
+        if (replayMatches) return job;
+      }
+      if (job.state !== "quality-review") conflict(`quality_result requires state quality-review, not ${job.state}`);
       const review = job.nodes.filter((n) => n.status === "completed" && n.delivered !== true).map((n) => n.nodeId);
       const decided = [...command.passedNodeIds, ...command.rejectedNodeIds];
       if (new Set(decided).size !== decided.length || decided.length !== review.length || !review.every((id) => decided.includes(id))) {
@@ -357,7 +375,7 @@ export function applyJobCommand(job: GenerationJob, command: JobCommand, ctx: { 
 
     case "cancel": {
       if (job.state === "cancelled") return job;
-      if (!(["queued", "preflight", "running", "quality_review", "partial"] as readonly GenerationJobState[]).includes(job.state)) conflict(`a ${job.state} job cannot be cancelled`);
+      if (!(["queued", "preflight", "running", "quality-review", "partial"] as readonly GenerationJobState[]).includes(job.state)) conflict(`a ${job.state} job cannot be cancelled`);
       const settled = release(job, "cancelled_by_user", now);
       return transitionTo(job, "cancelled", { reservation: settled.reservation, compensationIntents: settled.intents }, "cancelled_by_user", actorKind, now);
     }
@@ -378,18 +396,30 @@ export function applyJobCommand(job: GenerationJob, command: JobCommand, ctx: { 
 
     case "retry_job": {
       if (job.state !== "failed") conflict(`retry_job requires state failed, not ${job.state}`);
+      if (now.toISOString() >= job.retentionUntil) conflict("the job retention window has ended");
       if (command.reservationReference.trim() === "" || command.reservationReference === job.reservation.reference) invalid("retry_job requires a fresh reservation reference");
       const exhausted = job.nodes.filter((n) => n.attempts >= MAX_NODE_ATTEMPTS);
       if (exhausted.length > 0) conflict(`RETRY_LIMIT: nodes ${exhausted.map((n) => n.nodeId).join(", ")} reached ${MAX_NODE_ATTEMPTS} attempts`);
       const nodes = Object.freeze(job.nodes.map((n) => Object.freeze({ nodeId: n.nodeId, targetAge: n.targetAge, status: "pending" as const, attempts: n.attempts + 1 })));
       const reservation: JobReservation = Object.freeze({ kind: job.reservation.kind, reference: command.reservationReference, units: nodes.length, committedUnits: 0, heldUnits: nodes.length, releasedUnits: 0 });
-      const deadlineAt = new Date(now.getTime() + 30 * 60_000).toISOString();
+      const deadlineAt = new Date(Math.min(Date.parse(job.retentionUntil), now.getTime() + 30 * 60_000)).toISOString();
       return transitionTo(job, "queued", { milestone: "accepted", nodes, reservation, deadlineAt, clearError: true }, "retry_job", actorKind, now);
     }
 
     case "timeout": {
-      if (!(["queued", "preflight", "running"] as readonly GenerationJobState[]).includes(job.state)) conflict(`timeout is not applicable to a ${job.state} job`);
+      if ((job.state === "failed" || job.state === "partial") && job.events.at(-1)?.reason.startsWith("timeout")) return job;
+      if (!(["queued", "preflight", "running", "quality-review"] as readonly GenerationJobState[]).includes(job.state)) conflict(`timeout is not applicable to a ${job.state} job`);
       if (!pastDeadline(job, now)) invalid("the job deadline has not passed");
+      if (job.state === "quality-review") {
+        const nodes = Object.freeze(
+          job.nodes.map((n) => {
+            if (n.delivered === true) return n;
+            const { providerOperationId: _discarded, ...rest } = n;
+            return Object.freeze({ ...rest, status: "failed" as const, userErrorCode: "QUALITY_REVIEW_TIMEOUT" });
+          }),
+        );
+        return finishGeneration(job, nodes, "timeout", actorKind, now);
+      }
       const nodes = Object.freeze(job.nodes.map((n) => (n.status === "pending" ? Object.freeze({ ...n, status: "failed" as const, userErrorCode: "PROVIDER_TIMEOUT" }) : n)));
       if (job.state === "running") return finishGeneration(job, nodes, "timeout", actorKind, now);
       const settled = release(job, "timeout", now);
@@ -411,23 +441,32 @@ export interface JobProgress {
   readonly milestoneIndex: number;
   readonly milestonesTotal: number;
   readonly completedNodes: number;
+  readonly deliveredNodes: number;
   readonly failedNodes: number;
   readonly totalNodes: number;
-  /** null while no real work has produced a measurable result; never an estimated or animated value. */
+  /** null while no real work has produced a measurable result; never reaches 100 before quality passes ('ready'). */
   readonly percent: number | null;
 }
 
 export function jobProgress(job: GenerationJob): JobProgress {
   const c = counts(job);
-  const measurable = job.state === "running" || job.state === "quality_review" || job.state === "partial" || job.state === "ready";
+  let percent: number | null = null;
+  if (job.state === "ready") {
+    percent = 100;
+  } else if (job.state === "partial") {
+    percent = Math.floor((c.delivered / job.nodes.length) * 100);
+  } else if (job.state === "running" || job.state === "quality-review") {
+    percent = Math.min(99, Math.floor(((c.completed + c.delivered) / (job.nodes.length * 2)) * 100));
+  }
   return Object.freeze({
     milestone: job.milestone,
     milestoneIndex: JOB_MILESTONES.indexOf(job.milestone),
     milestonesTotal: JOB_MILESTONES.length,
     completedNodes: c.completed,
+    deliveredNodes: c.delivered,
     failedNodes: c.failed,
     totalNodes: job.nodes.length,
-    percent: job.state === "ready" ? 100 : measurable ? Math.floor((c.completed / job.nodes.length) * 100) : null,
+    percent,
   });
 }
 
@@ -435,7 +474,7 @@ function pollAfterMs(state: GenerationJobState): number | null {
   switch (state) {
     case "queued":
     case "preflight":
-    case "quality_review":
+    case "quality-review":
       return 2_000;
     case "running":
       return 3_000;
@@ -452,11 +491,25 @@ export function projectJobView(job: GenerationJob, audience: "owner" | "support"
     state: job.state,
     milestone: job.milestone,
     progress: jobProgress(job),
-    nodes: job.nodes.map((n) => ({ nodeId: n.nodeId, targetAge: n.targetAge, status: n.status, attempts: n.attempts, ...(n.userErrorCode === undefined ? {} : { userErrorCode: n.userErrorCode }) })),
+    nodes: job.nodes.map((n) => ({
+      nodeId: n.nodeId,
+      targetAge: n.targetAge,
+      status:
+        n.delivered === true
+          ? "completed"
+          : job.state === "cancelled"
+            ? "cancelled"
+            : n.status === "completed"
+              ? "awaiting_quality"
+              : n.status,
+      delivered: n.delivered === true,
+      attempts: n.attempts,
+      ...(n.userErrorCode === undefined ? {} : { userErrorCode: n.userErrorCode }),
+    })),
     ...(job.userErrorCode === undefined ? {} : { userErrorCode: job.userErrorCode }),
     deepLink: `/jobs/${job.id}`,
     pollAfterMs: pollAfterMs(job.state),
-    canCancel: (["queued", "preflight", "running", "quality_review", "partial"] as readonly GenerationJobState[]).includes(job.state),
+    canCancel: (["queued", "preflight", "running", "quality-review", "partial"] as readonly GenerationJobState[]).includes(job.state),
     canRetry: job.state === "partial" || job.state === "failed",
     deadlineAt: job.deadlineAt,
     retentionUntil: job.retentionUntil,
