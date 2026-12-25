@@ -851,18 +851,8 @@ test(
         });
         assert.equal(selfReviewBlocked.status, 403);
 
-        // Moderator 2 dismisses spam rep-2 and restores rep-1
-        await callApi("POST", "/v1/safety/b17/reports/rep-pg-comp-2/decision", {
-          token: TOKENS.mod2,
-          idem: "idem-pg-decide-rep-2",
-          body: {
-            outcome: "restore",
-            reason: "Dismissing duplicate competitor spam report",
-            caseTicketId: "MOD-PG-102",
-            policyVersion: "ltm.b17-safety-policy.v2",
-            markReporterAbusive: true,
-          },
-        });
+        // B17-P1-03: Restore rep-pg-comp-1 WHILE untriaged spam report rep-pg-comp-2 is still pending_triage ->
+        // untriaged competitor report does NOT keep work locked in temporarily_taken_down!
         const restoreRes = await callApi("POST", "/v1/safety/b17/reports/rep-pg-comp-1/decision", {
           token: TOKENS.mod2,
           idem: "idem-pg-decide-rep-1",
@@ -879,8 +869,106 @@ test(
 
         const restoredProj = await callApi("GET", "/v1/safety/b17/certificates/work-pg-clean-65");
         assert.equal(restoredProj.json.data.deliveryAllowed, true);
+        assert.equal(restoredProj.json.data.certificate.lifecycleStatus, "certified_active");
 
-        // Substantiated report on another work -> permanent deletion!
+        await callApi("POST", "/v1/safety/b17/reports/rep-pg-comp-2/decision", {
+          token: TOKENS.mod2,
+          idem: "idem-pg-decide-rep-2",
+          body: {
+            outcome: "restore",
+            reason: "Dismissing duplicate competitor spam report",
+            caseTicketId: "MOD-PG-102",
+            policyVersion: "ltm.b17-safety-policy.v2",
+            markReporterAbusive: true,
+          },
+        });
+
+        // B17-P0-01: Cross-account competitor2 CANNOT hijack/overwrite Alice's certified workId (409 VERSION_CONFLICT)
+        const compOwnSeed = await seedUpstreamTimelineAndOptionalVideo({
+          ownerActorId: COMPETITOR_2,
+          ownerToken: TOKENS.competitor2,
+          participantId: "p-pg-comp-own-1",
+          sourceAssetId: "src-pg-comp-own-1",
+          projectId: "proj-pg-comp-own-1",
+          nodeOutputId: "node-pg-comp-own-65",
+        });
+        const hijackAttempt = await callApi("POST", "/v1/safety/b17/certificates", {
+          token: TOKENS.competitor2,
+          idem: "idem-pg-comp-hijack-workid",
+          body: {
+            workId: "work-pg-clean-65",
+            workKind: "timeline_image",
+            upstreamProjectOrRenderId: "proj-pg-comp-own-1",
+            upstreamRefId: "node-pg-comp-own-65",
+            outputSha256: compOwnSeed.outputSha256,
+            channel: "consumer_gallery",
+            policyVersion: "ltm.b17-safety-policy.v2",
+            inputModeration: { scores: cleanScores() },
+            outputModeration: { scores: cleanScores() },
+          },
+        });
+        assert.equal(hijackAttempt.status, 409);
+        assert.equal(hijackAttempt.json.error.code, "VERSION_CONFLICT");
+
+        // B17-P1-02: Competitor CANNOT harvest unguessable 192-bit traceId via workId-only /provenance/verify (403 AUTH_FORBIDDEN),
+        // and deceptive negated visibleAiLabel is rejected (422 VALIDATION_FAILED)!
+        const traceHarvestBlocked = await callApi("POST", "/v1/safety/b17/provenance/verify", {
+          token: TOKENS.competitor2,
+          body: { workId: "work-pg-clean-65" },
+        });
+        assert.equal(traceHarvestBlocked.status, 403);
+        assert.equal(traceHarvestBlocked.json.error.code, "AUTH_FORBIDDEN");
+
+        const deceptiveLabelBlocked = await callApi("POST", "/v1/safety/b17/certificates", {
+          token: TOKENS.competitor2,
+          idem: "idem-pg-deceptive-label",
+          body: {
+            workId: "work-pg-comp-deceptive-label",
+            workKind: "timeline_image",
+            upstreamProjectOrRenderId: "proj-pg-comp-own-1",
+            upstreamRefId: "node-pg-comp-own-65",
+            outputSha256: compOwnSeed.outputSha256,
+            channel: "consumer_gallery",
+            policyVersion: "ltm.b17-safety-policy.v2",
+            visibleAiLabel: "非 AI 生成真实照片 (Not AI real photo)",
+            inputModeration: { scores: cleanScores() },
+            outputModeration: { scores: cleanScores() },
+          },
+        });
+        assert.equal(deceptiveLabelBlocked.status, 422);
+        assert.equal(deceptiveLabelBlocked.json.error.code, "VALIDATION_FAILED");
+
+        // B17-P1-01: Retrying a blocked scam preflight 4 times with the SAME Idempotency-Key returns 409 without poisoning tenant circuits!
+        for (let r = 0; r < 4; r += 1) {
+          const sameKeyBlocked = await callApi("POST", "/v1/safety/b17/preflight", {
+            token: TOKENS.competitor2,
+            idem: "idem-pg-blocked-replay-once",
+            body: {
+              preflightId: "pf-pg-blocked-replay-once",
+              sourceAssetId: "src-pg-comp-own-1",
+              participantIds: ["p-pg-comp-own-1"],
+              modelVersion: "model-pg-replay-safe",
+              templateId: "tpl-pg-replay-safe",
+              channel: "channel-pg-replay-safe",
+              policyVersion: "ltm.b17-safety-policy.v2",
+              inputModeration: {
+                scores: cleanScores(),
+                textSignals: ["急需保释金，请立刻转账到安全账户"],
+              },
+            },
+          });
+          assert.equal(sameKeyBlocked.status, 409);
+        }
+        const safeCircuit = await callApi(
+          "GET",
+          "/v1/safety/b17/circuits/model/model-pg-replay-safe",
+          { token: TOKENS.privacyOfficer },
+        );
+        assert.equal(safeCircuit.status, 200);
+        assert.equal(safeCircuit.json.data.circuit.status, "closed");
+        assert.equal(safeCircuit.json.data.circuit.evaluation.sampleCount, 1);
+
+        // Substantiated report on another work -> mandatory two-person triage + permanent deletion -> non-resurrection!
         const badWorkSeed = await seedUpstreamTimelineAndOptionalVideo({
           participantId: "p-pg-del-1",
           sourceAssetId: "src-pg-del-1",
@@ -903,6 +991,20 @@ test(
         });
         assert.equal(badCert.status, 201);
 
+        // File a secondary pending report first so we can verify B17-P0-02 non-resurrection after permanent_delete!
+        const secondaryPending = await callApi("POST", "/v1/safety/b17/reports", {
+          token: TOKENS.adminBob,
+          idem: "idem-pg-secondary-pending-rep",
+          body: {
+            reportId: "rep-pg-secondary-pending",
+            workId: "work-pg-to-delete-65",
+            reasonCategory: "harassment_abuse",
+            description: "Secondary pending report used to test permanently_deleted non-resurrection",
+            policyVersion: "ltm.b17-safety-policy.v2",
+          },
+        });
+        assert.equal(secondaryPending.status, 201);
+
         const substantiatedRep = await callApi("POST", "/v1/safety/b17/reports", {
           token: TOKENS.privacyOfficer,
           idem: "idem-pg-substantiated-rep",
@@ -918,6 +1020,39 @@ test(
         assert.equal(substantiatedRep.status, 201);
         assert.equal(substantiatedRep.json.data.report.status, "temporarily_taken_down");
 
+        // B17-P1-04: Studio operator or reporter cannot hijack owner appeal (403 AUTH_FORBIDDEN)
+        const studioHijackAppeal = await callApi("POST", "/v1/safety/b17/reports/rep-pg-substantiated-1/appeals", {
+          token: TOKENS.studioOp,
+          idem: "idem-pg-studio-hijack-appeal",
+          body: { statement: "Unrelated studio operator trying to hijack owner appeal" },
+        });
+        assert.equal(studioHijackAppeal.status, 403);
+
+        // B17-P0-03: Skipping first-moderator triage before permanent_delete is rejected (403 AUTH_FORBIDDEN)!
+        const skipTriageBlocked = await callApi("POST", "/v1/safety/b17/reports/rep-pg-substantiated-1/decision", {
+          token: TOKENS.mod2,
+          idem: "idem-pg-permdel-skip-triage",
+          body: {
+            outcome: "permanent_delete",
+            reason: "Attempting unilateral permanent deletion without first-moderator triage",
+            caseTicketId: "LEGAL-PG-SKIP",
+            policyVersion: "ltm.b17-safety-policy.v2",
+          },
+        });
+        assert.equal(skipTriageBlocked.status, 403);
+
+        const triageSubstantiated = await callApi("POST", "/v1/safety/b17/reports/rep-pg-substantiated-1/triage", {
+          token: TOKENS.mod1,
+          idem: "idem-pg-triage-substantiated-1",
+          body: {
+            action: "temporary_takedown",
+            reason: "First moderator verified court order; escalating to counter-review",
+            caseTicketId: "LEGAL-PG-999-T1",
+            policyVersion: "ltm.b17-safety-policy.v2",
+          },
+        });
+        assert.equal(triageSubstantiated.status, 200);
+
         const permDelRes = await callApi("POST", "/v1/safety/b17/reports/rep-pg-substantiated-1/decision", {
           token: TOKENS.mod2,
           idem: "idem-pg-permdel-1",
@@ -930,6 +1065,31 @@ test(
         });
         assert.equal(permDelRes.status, 200);
         assert.equal(permDelRes.json.data.report.status, "resolved_permanently_deleted");
+
+        // B17-P0-02: Secondary pending report CANNOT resurrect permanently_deleted work via triage or restore (409)!
+        const resurrectTriage = await callApi("POST", "/v1/safety/b17/reports/rep-pg-secondary-pending/triage", {
+          token: TOKENS.mod1,
+          idem: "idem-pg-resurrect-triage",
+          body: {
+            action: "temporary_takedown",
+            reason: "Attempting to downgrade permanently_deleted back to temporarily_taken_down",
+            caseTicketId: "RESURRECT-PG-1",
+            policyVersion: "ltm.b17-safety-policy.v2",
+          },
+        });
+        assert.equal(resurrectTriage.status, 409);
+
+        const resurrectRestore = await callApi("POST", "/v1/safety/b17/reports/rep-pg-secondary-pending/decision", {
+          token: TOKENS.mod2,
+          idem: "idem-pg-resurrect-restore",
+          body: {
+            outcome: "restore",
+            reason: "Attempting to resurrect permanently_deleted work",
+            caseTicketId: "RESURRECT-PG-2",
+            policyVersion: "ltm.b17-safety-policy.v2",
+          },
+        });
+        assert.equal(resurrectRestore.status, 409);
 
         // Keep traceId of clean restored work for restart durability verification in subtest 4!
         assert.ok(traceId.startsWith("b17trc_"));
