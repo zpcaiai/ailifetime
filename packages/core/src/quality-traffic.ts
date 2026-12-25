@@ -36,12 +36,13 @@ export async function listQualityRecords(runtime:LifeTimeMachineRuntimePort,acto
 export async function assertQualityTrafficAllowed(runtime:LifeTimeMachineRuntimePort,actor:ActorContext,plan:JsonObject):Promise<void> {
  const template=qualityTemplate(plan),people=plan.participantIds;
  if(!Array.isArray(people)||people.length<1||people.length>8)throw new DomainError("VALIDATION_FAILED","quality traffic participant plan is invalid");
- const provider=typeof plan.provider==="string"&&plan.provider.trim()!==""?plan.provider:"generation-engine";
+ const explicitProvider=typeof plan.provider==="string"&&plan.provider.trim()!==""?plan.provider:undefined;
+ const coreProvider=explicitProvider??"generation-engine";
  const modelVersion=typeof plan.modelVersion==="string"&&plan.modelVersion.trim()!==""?plan.modelVersion:undefined;
  const ageActor:ActorContext=actor.purpose==="quality_assurance"?{...actor,purpose:"age_transformation"}:actor;
  for(const record of await listQualityRecords(runtime,ageActor,QUALITY_CONTROLS)){
   const context=record.data.context as JsonObject|undefined;
-  if(!context||context.provider!==provider||context.templateId!==template||context.subjectMode!==(people.length===2?"couple":people.length===1?"single":"multi")||context.operation!==(plan.wardrobePolicy?"wardrobe":"age"))continue;
+  if(!context||context.provider!==coreProvider||context.templateId!==template||context.subjectMode!==(people.length===2?"couple":people.length===1?"single":"multi")||context.operation!==(plan.wardrobePolicy?"wardrobe":"age"))continue;
   if(modelVersion!==undefined&&typeof record.data.modelVersion==="string"&&record.data.modelVersion!==modelVersion)continue;
   if(record.data.state==="stopped")throw new DomainError("PROCESSING_RESTRICTED","quality regression stopped this model/template traffic");
   if(record.data.state!=="active")throw new DomainError("DEPENDENCY_UNAVAILABLE","unknown quality traffic state");
@@ -51,7 +52,7 @@ export async function assertQualityTrafficAllowed(runtime:LifeTimeMachineRuntime
  for(const record of await listQualityRecords(runtime,qaActor,B15_QUALITY_TRAFFIC_CONTROLS)){
   const d=record.data;
   if(d.templateId!==template)continue;
-  if(typeof d.provider==="string"&&d.provider!==provider)continue;
+  if(explicitProvider!==undefined&&typeof d.provider==="string"&&d.provider!==explicitProvider)continue;
   if(typeof d.subjectMode==="string"&&d.subjectMode!==b15SubjectMode)continue;
   if(modelVersion!==undefined&&typeof d.modelVersion==="string"&&d.modelVersion!==modelVersion)continue;
   if(d.state==="stopped")throw new DomainError("PROCESSING_RESTRICTED","quality regression stopped this model/template traffic");

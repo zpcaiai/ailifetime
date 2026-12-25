@@ -21,9 +21,10 @@ test("SQL persisted quality latch survives restart and isolates template, operat
   await assert.rejects(assertQualityTrafficAllowed(runtime,actor,plan),{code:"DEPENDENCY_UNAVAILABLE"});
   runtime.updateRecord(actor,{collection:QUALITY_CONTROLS,id:"control",expectedVersion:old.version+1,idempotencyKey:"resume",data:{...old.data,state:"active"}});
   await assertQualityTrafficAllowed(runtime,actor,plan);
-  // B15 stratified regression stop stored under quality_assurance purpose blocks age_transformation generation callers and multi-person (1..8) plans
-  const b15Single=runtime.createRecord(qaActor,{collection:B15_QUALITY_TRAFFIC_CONTROLS,id:"b15-single",processingPurpose:"quality_assurance",ownerActorId:null,idempotencyKey:"b15-single",data:{state:"stopped",provider:"generation-engine",templateId:"template",subjectMode:"single",modelVersion:"scorer-v2"}}).value;
+  // B15 stratified regression stop stored under quality_assurance purpose blocks provider-neutral B14 plans AND explicit matching provider plans while allowing explicit alternate providers
+  const b15Single=runtime.createRecord(qaActor,{collection:B15_QUALITY_TRAFFIC_CONTROLS,id:"b15-single",processingPurpose:"quality_assurance",ownerActorId:null,idempotencyKey:"b15-single",data:{state:"stopped",provider:"provider-primary",templateId:"template",subjectMode:"single",modelVersion:"scorer-v2"}}).value;
   await assert.rejects(assertQualityTrafficAllowed(runtime,actor,plan),{code:"PROCESSING_RESTRICTED"});
+  await assertQualityTrafficAllowed(runtime,actor,{...plan,provider:"provider-backup-a"});
   await assertQualityTrafficAllowed(runtime,actor,{...plan,participantIds:["u1","u2","u3"]});
   runtime.createRecord(qaActor,{collection:B15_QUALITY_TRAFFIC_CONTROLS,id:"b15-multi",processingPurpose:"quality_assurance",ownerActorId:null,idempotencyKey:"b15-multi",data:{state:"stopped",provider:"generation-engine",templateId:"template",subjectMode:"multi",modelVersion:"scorer-v2"}});
   await assert.rejects(assertQualityTrafficAllowed(runtime,actor,{...plan,participantIds:["u1","u2","u3"]}),{code:"PROCESSING_RESTRICTED"});
