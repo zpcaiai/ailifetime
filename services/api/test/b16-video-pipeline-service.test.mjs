@@ -516,8 +516,46 @@ test("B16VideoAudioCaptionPipelineService: retryable 4-stage pipeline, 4 derivat
     assert.equal(replayPartial.job.status, "partial_failed_retryable");
 
     await expectDomainCode(
-      service.createRenderJob(actors.consumer, { renderId: "r-conflict", projectId: seeded.projectId }, "idem-b16-exec-attempt-1"),
+      service.createRenderJob(
+        actors.consumer,
+        { renderId: "r-conflict", projectId: seeded.projectId },
+        "idem-b16-create-render-001",
+      ),
       "IDEMPOTENCY_CONFLICT",
+    );
+    await expectDomainCode(
+      service.executeOrRetryStages(
+        actors.worker2,
+        "render-job-001",
+        { workerId: "media-worker-2" },
+        "idem-b16-exec-attempt-1",
+      ),
+      "IDEMPOTENCY_CONFLICT",
+    );
+
+    // B16-P0-02: Other consumer replaying Alice's exact payload + Idempotency-Key gets AUTH_FORBIDDEN (zero job leak, zero key poisoning)
+    await expectDomainCode(
+      service.createRenderJob(
+        actors.otherConsumer,
+        {
+          renderId: "render-job-001",
+          projectId: seeded.projectId,
+        },
+        "idem-b16-create-render-001",
+      ),
+      "AUTH_FORBIDDEN",
+    );
+    // Unprivileged / wrong-owner attempt with a fresh key does NOT poison Alice's subsequent use of that key!
+    await expectDomainCode(
+      service.createRenderJob(
+        actors.otherConsumer,
+        {
+          renderId: "render-poison-attempt",
+          projectId: seeded.projectId,
+        },
+        "idem-b16-shared-key-unpoisoned",
+      ),
+      "AUTH_FORBIDDEN",
     );
 
     // Attempt 2: skips transcode/captions/audio_mix and executes ONLY mux_package!
@@ -732,6 +770,212 @@ test("B16VideoAudioCaptionPipelineService: retryable 4-stage pipeline, 4 derivat
     );
     await expectDomainCode(
       service.getDerivativeArtifact(actors.consumer, "render-job-001", "hd_download"),
+      "PROCESSING_RESTRICTED",
+    );
+    // B16-P0-02: Replaying idempotency key after B05 deletion must NOT resurrect deleted media or cached derivatives!
+    await expectDomainCode(
+      service.executeOrRetryStages(
+        actors.worker2,
+        "render-job-001",
+        { workerId: "media-worker-2" },
+        "idem-b16-exec-attempt-2",
+      ),
+      "PROCESSING_RESTRICTED",
+    );
+
+    // B16-P1-01, B16-P1-02, B16-P1-04, B16-P2-03, B16-P2-04 regressions on minor project + standalone guardian & studio_operator:
+    const standaloneGuardian = {
+      actorId: actors.guardian.actorId,
+      tenantId: actors.guardian.tenantId,
+      roles: ["guardian"],
+      guardianVerified: true,
+      permissions: ["record:create", "record:read"],
+      purpose: "age_transformation",
+      requestId: "req-standalone-guardian",
+      stepUp: true,
+    };
+    const studioOperator = {
+      actorId: "studio-op-1",
+      tenantId: actors.consumer.tenantId,
+      roles: ["studio_operator"],
+      guardianVerified: true,
+      permissions: ["record:create", "record:read"],
+      purpose: "age_transformation",
+      requestId: "req-studio-op-1",
+      stepUp: true,
+    };
+
+    // B16-P1-02: Spoofed keyframe nodeId or probe identitySimilarity > B14 server ceiling (0.92) fails closed
+    await expectDomainCode(
+      service.createRenderJob(
+        standaloneGuardian,
+        {
+          renderId: "render-minor-spoof-nodeid",
+          projectId: minorSeed.projectId,
+          renderGraph: {
+            keyframes: [
+              { nodeId: "forged-node-a", targetAge: 6 },
+              { nodeId: "forged-node-b", targetAge: 10 },
+            ],
+          },
+          audioCaptionConfig: {
+            captionTracks: [{ locale: "zh-CN", cues: [{ startMs: 0, endMs: 2500, text: "童年故事" }] }],
+          },
+        },
+        "idem-minor-spoof-nodeid",
+      ),
+      "VALIDATION_FAILED",
+    );
+    await expectDomainCode(
+      service.createRenderJob(
+        standaloneGuardian,
+        {
+          renderId: "render-minor-inflated-probe",
+          projectId: minorSeed.projectId,
+          renderGraph: {
+            continuityProbes: [
+              {
+                fromNodeId: "age-6",
+                toNodeId: "age-10",
+                identitySimilarity: 0.99,
+                flickerScore: 0.05,
+                opticalFlowDiscontinuity: 0.05,
+                shotJumpScore: 0.05,
+              },
+            ],
+          },
+          audioCaptionConfig: {
+            captionTracks: [{ locale: "zh-CN", cues: [{ startMs: 0, endMs: 2500, text: "童年故事" }] }],
+          },
+        },
+        "idem-minor-inflated-probe",
+      ),
+      "PROCESSING_RESTRICTED",
+    );
+
+    // Clear B15 quality traffic stop before creating & executing minor studio job
+    const qctrlCurr = await runtime.getRecord(
+      { ...actors.worker1, roles: ["service_account", "platform_admin"], permissions: ["*"] },
+      QUALITY_CONTROLS,
+      "qctrl-stop-b16-1",
+    );
+    await runtime.updateRecord(
+      { ...actors.worker1, roles: ["service_account", "platform_admin"], permissions: ["*"] },
+      {
+        collection: QUALITY_CONTROLS,
+        id: "qctrl-stop-b16-1",
+        expectedVersion: qctrlCurr.version,
+        data: { ...qctrlCurr.data, state: "active" },
+        idempotencyKey: "idem-qctrl-resume-unit-1",
+      },
+    );
+
+    // B16-P1-04: Standalone guardian creates minor job, SQL envelope persists containsMinor === true, and studio_operator can read studio_screen derivative!
+    const minorJob = await service.createRenderJob(
+      standaloneGuardian,
+      {
+        renderId: "render-minor-studio-01",
+        projectId: minorSeed.projectId,
+        profiles: ["studio_screen", "print_qr_card"],
+        audioCaptionConfig: {
+          deliveryTerritory: "CN",
+          music: { enabled: true, musicLicenseId: "lic-bgm-warm-01", templateCategory: "child_lullaby" },
+          captionTracks: [{ locale: "zh-CN", cues: [{ startMs: 0, endMs: 2500, text: "童年故事（AI示意）" }] }],
+        },
+      },
+      "idem-minor-studio-01",
+    );
+    assert.equal(minorJob.containsMinor, true);
+    const minorRawEnv = await runtime.getRecord(
+      { ...actors.worker1, roles: ["service_account", "platform_admin"], permissions: ["*"], guardianVerified: true },
+      "media.b16-render-jobs",
+      "render-minor-studio-01",
+    );
+    assert.equal(minorRawEnv.containsMinor, true);
+
+    const minorExec = await service.executeOrRetryStages(
+      actors.worker1,
+      "render-minor-studio-01",
+      {},
+      "idem-minor-studio-exec-01",
+    );
+    assert.equal(minorExec.job.published, true);
+    const studioDeriv = await service.getDerivativeArtifact(
+      studioOperator,
+      "render-minor-studio-01",
+      "studio_screen",
+    );
+    assert.equal(studioDeriv.profileId, "studio_screen");
+
+    // B16-P2-03: Terminal stage failure sets job.status === "failed_terminal"
+    await service.createRenderJob(
+      standaloneGuardian,
+      {
+        renderId: "render-minor-terminal-fail",
+        projectId: minorSeed.projectId,
+        profiles: ["mobile_share"],
+        audioCaptionConfig: {
+          captionTracks: [{ locale: "zh-CN", cues: [{ startMs: 0, endMs: 2500, text: "童年故事（AI示意）" }] }],
+        },
+      },
+      "idem-minor-term-create",
+    );
+    const termRes = await service.executeOrRetryStages(
+      actors.worker1,
+      "render-minor-terminal-fail",
+      {
+        stageOutcomes: {
+          transcode: { outcome: "terminal_failure", errorCode: "CORRUPT_CODEC", errorMessage: "Permanent codec profile error" },
+        },
+      },
+      "idem-minor-term-exec",
+    );
+    assert.equal(termRes.job.status, "failed_terminal");
+
+    // B16-P1-01 & B16-P2-04: Revoking music license AFTER publication immediately blocks projection/derivatives/QR, and license cannot be un-revoked!
+    await service.registerLicensedAsset(
+      actors.admin,
+      {
+        licenseId: "lic-bgm-warm-01",
+        assetType: "music",
+        assetRefId: "bgm-warm-piano-01",
+        assetSha256: b16Sha256("bgm-warm-piano-01"),
+        copyrightHolder: "LTM Sound Studio",
+        licenseKind: "royalty_free_platform",
+        allowedTerritories: ["CN", "HK", "SG"],
+        validFrom: "2026-01-01T00:00:00Z",
+        expiresAt: "2026-08-20T18:00:00Z",
+        ageRating: "all_ages",
+        revoked: true,
+      },
+      "idem-b16-lic-warm-revoke",
+    );
+    await expectDomainCode(
+      service.getRenderJobProjection(standaloneGuardian, "render-minor-studio-01"),
+      "PROCESSING_RESTRICTED",
+    );
+    await expectDomainCode(
+      service.getDerivativeArtifact(studioOperator, "render-minor-studio-01", "studio_screen"),
+      "PROCESSING_RESTRICTED",
+    );
+    await expectDomainCode(
+      service.registerLicensedAsset(
+        actors.admin,
+        {
+          licenseId: "lic-bgm-warm-01",
+          assetType: "music",
+          assetRefId: "bgm-warm-piano-01",
+          assetSha256: b16Sha256("bgm-warm-piano-01"),
+          copyrightHolder: "LTM Sound Studio",
+          licenseKind: "royalty_free_platform",
+          allowedTerritories: ["CN", "HK", "SG"],
+          validFrom: "2026-01-01T00:00:00Z",
+          expiresAt: "2026-08-20T18:00:00Z",
+          ageRating: "all_ages",
+          revoked: false,
+        },
+        "idem-b16-lic-warm-unrevoke-blocked",
+      ),
       "PROCESSING_RESTRICTED",
     );
   });

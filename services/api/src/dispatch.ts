@@ -205,6 +205,12 @@ export async function dispatchCapability(
     });
   }
   const input = jsonObject(inputValue ?? {}, "input") as Record<string, CapabilityJsonValue>;
+  if (batchId === "B16") {
+    throw new DomainError(
+      "AUTH_FORBIDDEN",
+      "B16 video/audio/caption render pipeline is server-managed; use /v1/media/b16/render-jobs",
+    );
+  }
   if (batchId === "B87") {
     assertNotB87ReservedLedgerNamespace(
       input.sourceType,
@@ -764,7 +770,7 @@ function callerReadableCollection(value: unknown): string {
   if (collection.startsWith("finance.b87-")) {
     throw new DomainError("AUTH_FORBIDDEN", "Use the governed B87 double-entry subledger API (/v1/finance/b87)");
   }
-  if (collection.startsWith("media.b16-")) {
+  if (collection.startsWith("media.b16-") || collection === "media.video-render-commands") {
     throw new DomainError(
       "AUTH_FORBIDDEN",
       "Use the governed B16 video/audio/caption pipeline API (/v1/media/b16)",

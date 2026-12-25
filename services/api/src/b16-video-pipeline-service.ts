@@ -113,6 +113,7 @@ export interface B16RenderJobRecord {
     | "queued"
     | "in_progress"
     | "partial_failed_retryable"
+    | "failed_terminal"
     | "published"
     | "revoked"
     | "aborted";
@@ -239,19 +240,22 @@ function assertHumanCatalogAdmin(actor: ActorContext, now: Date, label: string):
   assertFreshStepUpWindow(actor, now, label);
 }
 
+const B16_OWNER_PORTAL_ROLES = new Set(["consumer", "guardian", "household_admin"]);
+
 function assertWorkerOrStepUpAdmin(actor: ActorContext, now: Date, label: string): void {
   assertAgeTransformationPurpose(actor);
-  if (actor.roles.includes("consumer") || actor.identityKind === "anonymous_guest") {
-    throw new DomainError("AUTH_FORBIDDEN", `Consumers cannot invoke ${label}`);
+  if (
+    actor.identityKind === "anonymous_guest" ||
+    (!actor.roles.includes("service_account") &&
+      !actor.roles.some((r) => r === "platform_admin" || r === "moderator"))
+  ) {
+    throw new DomainError("AUTH_FORBIDDEN", `${label} requires a media worker service_account or step-up admin`);
   }
   if (!hasPermission(actor, "record:update")) {
     throw new DomainError("AUTH_FORBIDDEN", `${label} requires explicit record:update permission`);
   }
   if (actor.roles.includes("service_account")) {
     return;
-  }
-  if (!actor.roles.some((r) => r === "platform_admin" || r === "moderator")) {
-    throw new DomainError("AUTH_FORBIDDEN", `${label} requires a media worker service_account or step-up admin`);
   }
   assertFreshStepUpWindow(actor, now, label);
 }
@@ -260,12 +264,6 @@ function assertJobCreatorAuthority(actor: ActorContext, ownerActorId: string, no
   assertAgeTransformationPurpose(actor);
   if (actor.identityKind === "anonymous_guest") {
     throw new DomainError("AUTH_FORBIDDEN", "Anonymous guests cannot create B16 video render jobs");
-  }
-  if (actor.roles.includes("consumer")) {
-    if (actor.actorId !== ownerActorId) {
-      throw new DomainError("AUTH_FORBIDDEN", "Consumers can only create B16 render jobs for their own projects");
-    }
-    return;
   }
   if (actor.roles.includes("service_account")) {
     if (!hasPermission(actor, "record:create")) {
@@ -282,6 +280,12 @@ function assertJobCreatorAuthority(actor: ActorContext, ownerActorId: string, no
     }
     return;
   }
+  if (actor.roles.some((r) => B16_OWNER_PORTAL_ROLES.has(r))) {
+    if (actor.actorId !== ownerActorId) {
+      throw new DomainError("AUTH_FORBIDDEN", "Callers can only create B16 render jobs for their own projects");
+    }
+    return;
+  }
   throw new DomainError("AUTH_FORBIDDEN", "Actor is not authorized to create B16 render jobs");
 }
 
@@ -290,16 +294,18 @@ function assertJobReaderAuthority(actor: ActorContext, ownerActorId: string): vo
   if (actor.identityKind === "anonymous_guest") {
     throw new DomainError("AUTH_FORBIDDEN", "Anonymous guests cannot read B16 render jobs");
   }
-  if (actor.roles.includes("consumer")) {
+  if (
+    actor.roles.some((r) =>
+      ["platform_admin", "auditor", "moderator", "service_account", "studio_operator"].includes(r),
+    ) &&
+    hasPermission(actor, "record:read")
+  ) {
+    return;
+  }
+  if (actor.roles.some((r) => B16_OWNER_PORTAL_ROLES.has(r))) {
     if (actor.actorId !== ownerActorId) {
       throw new DomainError("AUTH_FORBIDDEN", "B16 render job belongs to another account");
     }
-    return;
-  }
-  if (
-    actor.roles.some((r) => ["platform_admin", "auditor", "moderator", "service_account"].includes(r)) &&
-    hasPermission(actor, "record:read")
-  ) {
     return;
   }
   throw new DomainError("AUTH_FORBIDDEN", "Actor lacks record:read authority for B16 render job");
@@ -330,16 +336,19 @@ export class B16VideoAudioCaptionPipelineService {
   }
 
   /**
-   * Tenant-wide operation-bound idempotency (`(tenantId, idempotencyKey)`):
-   * - Same `Idempotency-Key` + same `operation` + same `requestPayload` -> exact replay across workers/callers.
-   * - Same `Idempotency-Key` + different `operation` OR different `requestPayload` -> `409 IDEMPOTENCY_CONFLICT`.
+   * Pre-authorized, actor-scoped operation-bound idempotency (`(tenantId, actorScope, idempotencyKey)`):
+   * - Callers MUST be authenticated & authorized BEFORE claiming `B16_ACTIONS_COLLECTION`.
+   * - Replaying a completed action runs `onReplayVerify` so revoked consent, deleted B05 media,
+   *   stopped B15 quality controls, or expired/revoked copyright licenses are NEVER resurrected.
    */
   private async runIdempotentAction<T>(
     sys: ActorContext,
+    actorScope: string,
     operation: string,
     idempotencyKey: string,
     requestPayload: unknown,
     execute: () => Promise<T>,
+    onReplayVerify?: (cachedResult: T) => Promise<void>,
   ): Promise<T> {
     if (typeof idempotencyKey !== "string" || idempotencyKey.trim().length < 8 || idempotencyKey.length > 200) {
       throw new DomainError(
@@ -348,10 +357,18 @@ export class B16VideoAudioCaptionPipelineService {
       );
     }
     const cleanKey = idempotencyKey.trim();
-    const actionId = `b16act_${b16Sha256(`${sys.tenantId}\u0000${cleanKey}`).slice(0, 44)}`;
-    const fingerprint = b16Sha256({ operation, requestPayload });
+    const actionId = `b16act_${b16Sha256(`${sys.tenantId}\u0000${actorScope}\u0000${cleanKey}`).slice(0, 44)}`;
+    const fingerprint = b16Sha256({ actorScope, operation, requestPayload });
     const claimNonce = randomUUID().replace(/-/gu, "").slice(0, 12);
     let ownsClaim = false;
+
+    const verifyAndReturnReplay = async (rawResult: unknown): Promise<T> => {
+      const typed = rawResult as T;
+      if (onReplayVerify !== undefined) {
+        await onReplayVerify(typed);
+      }
+      return typed;
+    };
 
     const existing = await tryGetRecord(this.runtime, sys, B16_ACTIONS_COLLECTION, actionId);
     if (existing !== undefined) {
@@ -362,7 +379,7 @@ export class B16VideoAudioCaptionPipelineService {
         );
       }
       if (existing.data.status === "completed") {
-        return existing.data.result as unknown as T;
+        return verifyAndReturnReplay(existing.data.result);
       }
       if (existing.data.status === "failed_rolled_back") {
         try {
@@ -408,7 +425,7 @@ export class B16VideoAudioCaptionPipelineService {
             );
           }
           if (current.data.status === "completed") {
-            return current.data.result as unknown as T;
+            return verifyAndReturnReplay(current.data.result);
           }
           if (current.data.status === "failed_rolled_back") {
             throw new DomainError("VERSION_CONFLICT", "Concurrent B16 mutation rolled back; retry request");
@@ -418,7 +435,7 @@ export class B16VideoAudioCaptionPipelineService {
       }
       const finalEnv = await tryGetRecord(this.runtime, sys, B16_ACTIONS_COLLECTION, actionId);
       if (finalEnv?.data.status === "completed" && finalEnv.data.fingerprint === fingerprint) {
-        return finalEnv.data.result as unknown as T;
+        return verifyAndReturnReplay(finalEnv.data.result);
       }
       throw new DomainError("VERSION_CONFLICT", "B16 operation is in flight; retry shortly");
     }
@@ -470,43 +487,67 @@ export class B16VideoAudioCaptionPipelineService {
     const parsed = parseB16LicensedAssetInput(rawInput);
     const sys = b16SystemActor(actor.tenantId, actor.requestId);
 
-    return this.runIdempotentAction(sys, "b16.registerLicensedAsset", idempotencyKey, parsed, async () => {
-      const existing = await tryGetRecord(this.runtime, sys, B16_LICENSES_COLLECTION, parsed.licenseId);
-      if (existing === undefined) {
-        await this.runtime.createRecord(sys, {
-          collection: B16_LICENSES_COLLECTION,
-          id: parsed.licenseId,
-          processingPurpose: "age_transformation",
-          ownerActorId: null,
-          participantIds: [],
-          data: parsed as unknown as JsonObject,
-          idempotencyKey: `b16-lic-create:${parsed.licenseId}:${b16Sha256(parsed).slice(0, 24)}`,
+    return this.runIdempotentAction(
+      sys,
+      `actor:${actor.actorId}`,
+      "b16.registerLicensedAsset",
+      idempotencyKey,
+      parsed,
+      async () => {
+        const existing = await tryGetRecord(this.runtime, sys, B16_LICENSES_COLLECTION, parsed.licenseId);
+        if (existing === undefined) {
+          await this.runtime.createRecord(sys, {
+            collection: B16_LICENSES_COLLECTION,
+            id: parsed.licenseId,
+            processingPurpose: "age_transformation",
+            ownerActorId: null,
+            participantIds: [],
+            data: parsed as unknown as JsonObject,
+            idempotencyKey: `b16-lic-create:${parsed.licenseId}:${b16Sha256(parsed).slice(0, 24)}`,
+          });
+        } else {
+          if ((existing.data as unknown as B16LicensedAssetRecord).revoked === true && parsed.revoked !== true) {
+            throw new DomainError(
+              "PROCESSING_RESTRICTED",
+              `LICENSE_REVOCATION_IRREVERSIBLE: revoked B16 licensed asset '${parsed.licenseId}' cannot be un-revoked; register a new licenseId`,
+            );
+          }
+          await this.runtime.updateRecord(sys, {
+            collection: B16_LICENSES_COLLECTION,
+            id: parsed.licenseId,
+            expectedVersion: existing.version,
+            data: parsed as unknown as JsonObject,
+            idempotencyKey: `b16-lic-upd:${parsed.licenseId}:${existing.version}:${b16Sha256(parsed).slice(0, 24)}`,
+          });
+        }
+        await this.runtime.appendAudit(sys, {
+          action: "media.b16.license_registered",
+          resourceType: "b16_licensed_asset",
+          resourceId: parsed.licenseId,
+          details: {
+            assetType: parsed.assetType,
+            licenseKind: parsed.licenseKind,
+            allowedTerritories: [...parsed.allowedTerritories],
+            expiresAt: parsed.expiresAt,
+            ageRating: parsed.ageRating,
+            revoked: parsed.revoked,
+            actorId: actor.actorId,
+          },
         });
-      } else {
-        await this.runtime.updateRecord(sys, {
-          collection: B16_LICENSES_COLLECTION,
-          id: parsed.licenseId,
-          expectedVersion: existing.version,
-          data: parsed as unknown as JsonObject,
-          idempotencyKey: `b16-lic-upd:${parsed.licenseId}:${existing.version}:${b16Sha256(parsed).slice(0, 24)}`,
-        });
-      }
-      await this.runtime.appendAudit(sys, {
-        action: "media.b16.license_registered",
-        resourceType: "b16_licensed_asset",
-        resourceId: parsed.licenseId,
-        details: {
-          assetType: parsed.assetType,
-          licenseKind: parsed.licenseKind,
-          allowedTerritories: [...parsed.allowedTerritories],
-          expiresAt: parsed.expiresAt,
-          ageRating: parsed.ageRating,
-          revoked: parsed.revoked,
-          actorId: actor.actorId,
-        },
-      });
-      return parsed;
-    });
+        return parsed;
+      },
+      async (cachedLicense) => {
+        if (!cachedLicense.revoked) {
+          const liveEnv = await tryGetRecord(this.runtime, sys, B16_LICENSES_COLLECTION, cachedLicense.licenseId);
+          if (liveEnv !== undefined && (liveEnv.data as unknown as B16LicensedAssetRecord).revoked === true) {
+            throw new DomainError(
+              "PROCESSING_RESTRICTED",
+              `LICENSE_REVOKED: B16 licensed asset '${cachedLicense.licenseId}' has been revoked`,
+            );
+          }
+        }
+      },
+    );
   }
 
   async getLicensedAsset(actor: ActorContext, licenseIdValue: string): Promise<B16LicensedAssetRecord> {
@@ -670,6 +711,49 @@ export class B16VideoAudioCaptionPipelineService {
     return { containsMinor, sourceSha256 };
   }
 
+  private async verifyLiveAssetLicenses(
+    sys: ActorContext,
+    job: Pick<B16RenderJobRecord, "requiredLicenseIds" | "audioCaptionManifest" | "containsMinor">,
+    at: Date,
+  ): Promise<void> {
+    if (job.requiredLicenseIds.length === 0) return;
+    const currentLicenses = new Map<string, B16LicensedAssetRecord>();
+    for (const licId of job.requiredLicenseIds) {
+      const licEnv = await tryGetRecord(this.runtime, sys, B16_LICENSES_COLLECTION, licId);
+      if (licEnv !== undefined) {
+        currentLicenses.set(licId, licEnv.data as unknown as B16LicensedAssetRecord);
+      }
+    }
+    validateB16AssetRightsManifest({
+      requiredLicenseIds: job.requiredLicenseIds,
+      registeredLicenses: currentLicenses,
+      deliveryTerritory: job.audioCaptionManifest.deliveryTerritory,
+      containsMinor: job.containsMinor,
+      now: at,
+    });
+  }
+
+  private async verifyLiveJobAndLicenses(
+    sys: ActorContext,
+    job: B16RenderJobRecord,
+    at: Date,
+    checkTrafficStop: boolean,
+  ): Promise<void> {
+    await this.verifyLiveMediaAndConsents({
+      sys,
+      sourceAssetId: job.sourceAssetId,
+      expectedOwnerActorId: job.ownerActorId,
+      participantIds: job.participantIds,
+      voiceCloning: job.audioCaptionManifest.narration.voiceCloning,
+      voiceConsentId: job.audioCaptionManifest.narration.voiceConsentId,
+      templateId: job.templateId,
+      modelVersion: job.modelVersion,
+      provider: job.provider,
+      checkTrafficStop,
+    });
+    await this.verifyLiveAssetLicenses(sys, job, at);
+  }
+
   /**
    * Verifies every requested keyframe against the persisted B14 timeline project and its
    * publishable `TIMELINE_NODE_OUTPUTS_COLLECTION` records (`publishable === true`, matching `outputAssetId` & `outputSha256`).
@@ -723,6 +807,8 @@ export class B16VideoAudioCaptionPipelineService {
     }
 
     const verifiedKeyframes: Array<Record<string, unknown>> = [];
+    const seenAges = new Set<number>();
+    const b14IdentityByNodeId = new Map<string, number>();
     let resolvedModelVersion = "seedream-v2";
 
     if (rawKeyframesInput !== undefined) {
@@ -735,6 +821,11 @@ export class B16VideoAudioCaptionPipelineService {
         if (typeof targetAge !== "number" || !Number.isInteger(targetAge) || targetAge < 0 || targetAge > 100) {
           throw new DomainError("VALIDATION_FAILED", `keyframes[${i}].targetAge must be an integer in [0, 100]`);
         }
+        if (seenAges.has(targetAge)) {
+          throw new DomainError("VALIDATION_FAILED", `Duplicate targetAge '${targetAge}' in renderGraph.keyframes`);
+        }
+        seenAges.add(targetAge);
+
         const stateObj = nodeStates[String(targetAge)];
         if (stateObj === null || typeof stateObj !== "object" || Array.isArray(stateObj)) {
           throw new DomainError(
@@ -743,6 +834,13 @@ export class B16VideoAudioCaptionPipelineService {
           );
         }
         const st = stateObj as Record<string, unknown>;
+        const canonicalNodeId = String(st.nodeId ?? `age-${targetAge}`);
+        if (kf.nodeId !== undefined && kf.nodeId !== canonicalNodeId) {
+          throw new DomainError(
+            "VALIDATION_FAILED",
+            `keyframes[${i}].nodeId ('${String(kf.nodeId)}') must match canonical B14 nodeId '${canonicalNodeId}'`,
+          );
+        }
         if (st.published !== true || st.status !== "ready" || typeof st.latestOutputRecordId !== "string") {
           throw new DomainError(
             "PROCESSING_RESTRICTED",
@@ -764,6 +862,15 @@ export class B16VideoAudioCaptionPipelineService {
         if (typeof outEnv.data.modelVersion === "string") {
           resolvedModelVersion = outEnv.data.modelVersion;
         }
+        const qScores =
+          outEnv.data.qualityScores !== null &&
+          typeof outEnv.data.qualityScores === "object" &&
+          !Array.isArray(outEnv.data.qualityScores)
+            ? (outEnv.data.qualityScores as Record<string, unknown>)
+            : {};
+        if (typeof qScores.identitySimilarity === "number" && Number.isFinite(qScores.identitySimilarity)) {
+          b14IdentityByNodeId.set(canonicalNodeId, qScores.identitySimilarity);
+        }
         const actualAssetId = String(outEnv.data.outputAssetId);
         const actualSha256 = String(outEnv.data.outputSha256);
         if (kf.outputAssetId !== undefined && kf.outputAssetId !== actualAssetId) {
@@ -780,7 +887,7 @@ export class B16VideoAudioCaptionPipelineService {
         }
         verifiedKeyframes.push({
           ...kf,
-          nodeId: kf.nodeId ?? String(st.nodeId ?? `age-${targetAge}`),
+          nodeId: canonicalNodeId,
           targetAge,
           outputAssetId: actualAssetId,
           outputSha256: actualSha256,
@@ -799,6 +906,9 @@ export class B16VideoAudioCaptionPipelineService {
           `B14 project '${projectId}' requires at least 2 published age nodes to render a B16 video`,
         );
       }
+      if (new Set(candidateAges).size !== candidateAges.length) {
+        throw new DomainError("VALIDATION_FAILED", "renderGraph.targetAges must not contain duplicate ages");
+      }
       for (const targetAge of candidateAges) {
         const stateObj = nodeStates[String(targetAge)];
         if (stateObj === null || typeof stateObj !== "object" || Array.isArray(stateObj)) {
@@ -808,6 +918,7 @@ export class B16VideoAudioCaptionPipelineService {
           );
         }
         const st = stateObj as Record<string, unknown>;
+        const canonicalNodeId = String(st.nodeId ?? `age-${targetAge}`);
         if (st.published !== true || st.status !== "ready" || typeof st.latestOutputRecordId !== "string") {
           throw new DomainError(
             "PROCESSING_RESTRICTED",
@@ -829,12 +940,49 @@ export class B16VideoAudioCaptionPipelineService {
         if (typeof outEnv.data.modelVersion === "string") {
           resolvedModelVersion = outEnv.data.modelVersion;
         }
+        const qScores =
+          outEnv.data.qualityScores !== null &&
+          typeof outEnv.data.qualityScores === "object" &&
+          !Array.isArray(outEnv.data.qualityScores)
+            ? (outEnv.data.qualityScores as Record<string, unknown>)
+            : {};
+        if (typeof qScores.identitySimilarity === "number" && Number.isFinite(qScores.identitySimilarity)) {
+          b14IdentityByNodeId.set(canonicalNodeId, qScores.identitySimilarity);
+        }
         verifiedKeyframes.push({
-          nodeId: String(st.nodeId ?? `age-${targetAge}`),
+          nodeId: canonicalNodeId,
           targetAge,
           outputAssetId: String(outEnv.data.outputAssetId),
           outputSha256: String(outEnv.data.outputSha256),
         });
+      }
+    }
+
+    // B16-P1-02: Cross-check continuityProbes against canonical B14 node IDs and server-verified B14 identitySimilarity!
+    if (Array.isArray(rawRenderGraph.continuityProbes)) {
+      const validNodeIds = new Set(verifiedKeyframes.map((k) => String(k.nodeId)));
+      for (let i = 0; i < rawRenderGraph.continuityProbes.length; i += 1) {
+        const probe = asPlainObject(rawRenderGraph.continuityProbes[i], `continuityProbes[${i}]`);
+        const fromId = requireIdentifier(probe.fromNodeId, `continuityProbes[${i}].fromNodeId`, 80);
+        const toId = requireIdentifier(probe.toNodeId, `continuityProbes[${i}].toNodeId`, 80);
+        if (!validNodeIds.has(fromId) || !validNodeIds.has(toId) || fromId === toId) {
+          throw new DomainError(
+            "VALIDATION_FAILED",
+            `continuityProbes[${i}] references unknown or identical keyframe nodeId ('${fromId}' -> '${toId}')`,
+          );
+        }
+        if (typeof probe.identitySimilarity === "number") {
+          const serverMaxIdSim = Math.min(
+            b14IdentityByNodeId.get(fromId) ?? 1,
+            b14IdentityByNodeId.get(toId) ?? 1,
+          );
+          if (probe.identitySimilarity > serverMaxIdSim + 1e-6) {
+            throw new DomainError(
+              "PROCESSING_RESTRICTED",
+              `CLIENT_CONTINUITY_INFLATION_FORBIDDEN: continuityProbes[${i}].identitySimilarity (${probe.identitySimilarity}) exceeds server-verified B14 node ceiling (${serverMaxIdSim})`,
+            );
+          }
+        }
       }
     }
 
@@ -891,6 +1039,16 @@ export class B16VideoAudioCaptionPipelineService {
     const rawAudioObj = asPlainObject(obj.audioCaptionConfig ?? {}, "audioCaptionConfig");
 
     const sys = b16SystemActor(actor.tenantId, actor.requestId);
+    // B16-P0-02: Authenticate & verify project ownership BEFORE claiming B16_ACTIONS_COLLECTION!
+    if (actor.identityKind === "anonymous_guest") {
+      throw new DomainError("AUTH_FORBIDDEN", "Anonymous guests cannot create B16 video render jobs");
+    }
+    const projectPrecheck = await tryGetRecord(this.runtime, sys, TIMELINE_PROJECTS_COLLECTION, projectId);
+    if (projectPrecheck === undefined || projectPrecheck.ownerActorId === null) {
+      throw new DomainError("RESOURCE_NOT_FOUND", `B14 timeline project '${projectId}' was not found`);
+    }
+    assertJobCreatorAuthority(actor, projectPrecheck.ownerActorId, now);
+
     const requestEnvelope = {
       renderId,
       projectId,
@@ -900,14 +1058,20 @@ export class B16VideoAudioCaptionPipelineService {
       audioCaptionConfig: rawAudioObj,
     };
 
-    return this.runIdempotentAction(sys, "b16.createRenderJob", idempotencyKey, requestEnvelope, async () => {
-      const preExisting = await tryGetRecord(this.runtime, sys, B16_RENDER_JOBS_COLLECTION, renderId);
-      if (preExisting !== undefined && (preExisting.data as unknown as B16RenderJobRecord).status !== "aborted") {
-        throw new DomainError("VERSION_CONFLICT", `B16 render job '${renderId}' already exists`);
-      }
+    return this.runIdempotentAction(
+      sys,
+      `actor:${actor.actorId}`,
+      "b16.createRenderJob",
+      idempotencyKey,
+      requestEnvelope,
+      async () => {
+        const preExisting = await tryGetRecord(this.runtime, sys, B16_RENDER_JOBS_COLLECTION, renderId);
+        if (preExisting !== undefined && (preExisting.data as unknown as B16RenderJobRecord).status !== "aborted") {
+          throw new DomainError("VERSION_CONFLICT", `B16 render job '${renderId}' already exists`);
+        }
 
-      const b14Resolved = await this.resolveVerifiedB14Keyframes(sys, projectId, rawGraphObj);
-      assertJobCreatorAuthority(actor, b14Resolved.ownerActorId, now);
+        const b14Resolved = await this.resolveVerifiedB14Keyframes(sys, projectId, rawGraphObj);
+        assertJobCreatorAuthority(actor, b14Resolved.ownerActorId, now);
 
       const compiledGraph = compileB16RenderGraph(b14Resolved.enrichedRenderGraphInput);
       const { map: licenseMap } = await this.fetchRegisteredLicensesById(sys, rawAudioObj);
@@ -950,7 +1114,12 @@ export class B16VideoAudioCaptionPipelineService {
           now,
         });
       }
-      if (effectiveContainsMinor && actor.roles.includes("consumer") && actor.guardianVerified !== true) {
+      if (
+        effectiveContainsMinor &&
+        !actor.roles.includes("service_account") &&
+        !actor.roles.includes("platform_admin") &&
+        actor.guardianVerified !== true
+      ) {
         throw new DomainError(
           "GUARDIAN_VERIFICATION_REQUIRED",
           "Minor B16 video render job creation requires verified guardian authority",
@@ -998,6 +1167,7 @@ export class B16VideoAudioCaptionPipelineService {
           processingPurpose: "age_transformation",
           ownerActorId: b14Resolved.ownerActorId,
           participantIds: [],
+          containsMinor: jobRecord.containsMinor,
           data: jobRecord as unknown as JsonObject,
           idempotencyKey: `b16-job-create:${renderId}`,
         });
@@ -1008,6 +1178,7 @@ export class B16VideoAudioCaptionPipelineService {
           expectedVersion: preExisting.version,
           ownerActorId: b14Resolved.ownerActorId,
           participantIds: [],
+          containsMinor: jobRecord.containsMinor,
           data: jobRecord as unknown as JsonObject,
           idempotencyKey: `b16-job-reclaim:${renderId}:${preExisting.version}`,
         });
@@ -1030,6 +1201,9 @@ export class B16VideoAudioCaptionPipelineService {
       });
 
       return jobRecord;
+    },
+    async (replayedJob) => {
+      await this.verifyLiveJobAndLicenses(sys, replayedJob, this.clock(), true);
     });
   }
 
@@ -1082,43 +1256,28 @@ export class B16VideoAudioCaptionPipelineService {
     const sys = b16SystemActor(actor.tenantId, actor.requestId);
     const requestEnvelope = { renderId, workerId, stages: targetStages, stageOutcomes: outcomesObj };
 
-    return this.runIdempotentAction(sys, "b16.executeOrRetryStages", idempotencyKey, requestEnvelope, async () => {
-      let jobEnv = await tryGetRecord(this.runtime, sys, B16_RENDER_JOBS_COLLECTION, renderId);
-      if (jobEnv === undefined || (jobEnv.data as unknown as B16RenderJobRecord).status === "aborted") {
-        throw new DomainError("RESOURCE_NOT_FOUND", `B16 render job '${renderId}' was not found`);
-      }
-      let job = jobEnv.data as unknown as B16RenderJobRecord;
-
-      // Re-verify live B05 deletion, B04 age_transformation + voice_cloning consents, B15 traffic stop, and live license expiry!
-      await this.verifyLiveMediaAndConsents({
-        sys,
-        sourceAssetId: job.sourceAssetId,
-        expectedOwnerActorId: job.ownerActorId,
-        participantIds: job.participantIds,
-        voiceCloning: job.audioCaptionManifest.narration.voiceCloning,
-        voiceConsentId: job.audioCaptionManifest.narration.voiceConsentId,
-        templateId: job.templateId,
-        modelVersion: job.modelVersion,
-        provider: job.provider,
-        checkTrafficStop: true,
-      });
-
-      if (job.requiredLicenseIds.length > 0) {
-        const currentLicenses = new Map<string, B16LicensedAssetRecord>();
-        for (const licId of job.requiredLicenseIds) {
-          const licEnv = await tryGetRecord(this.runtime, sys, B16_LICENSES_COLLECTION, licId);
-          if (licEnv !== undefined) {
-            currentLicenses.set(licId, licEnv.data as unknown as B16LicensedAssetRecord);
-          }
+    return this.runIdempotentAction(
+      sys,
+      "worker_fleet",
+      "b16.executeOrRetryStages",
+      idempotencyKey,
+      requestEnvelope,
+      async () => {
+        let jobEnv = await tryGetRecord(this.runtime, sys, B16_RENDER_JOBS_COLLECTION, renderId);
+        if (jobEnv === undefined || (jobEnv.data as unknown as B16RenderJobRecord).status === "aborted") {
+          throw new DomainError("RESOURCE_NOT_FOUND", `B16 render job '${renderId}' was not found`);
         }
-        validateB16AssetRightsManifest({
-          requiredLicenseIds: job.requiredLicenseIds,
-          registeredLicenses: currentLicenses,
-          deliveryTerritory: job.audioCaptionManifest.deliveryTerritory,
-          containsMinor: job.containsMinor,
-          now,
-        });
-      }
+        let job = jobEnv.data as unknown as B16RenderJobRecord;
+
+        // Re-verify live B05 deletion, B04 age_transformation + voice_cloning consents, B15 traffic stop, and live license expiry!
+        await this.verifyLiveJobAndLicenses(sys, job, now, true);
+
+        if (job.status === "failed_terminal") {
+          throw new DomainError(
+            "PROCESSING_RESTRICTED",
+            `STAGE_RETRY_BUDGET_EXHAUSTED: B16 render job '${renderId}' is terminally blocked and cannot be retried`,
+          );
+        }
 
       if (job.status === "published") {
         const existingDerivatives = await this.loadDerivatives(sys, job.derivativeIds);
@@ -1233,11 +1392,17 @@ export class B16VideoAudioCaptionPipelineService {
       const updatedAt = this.clock().toISOString();
 
       if (!allCompleted) {
-        // Negative Case 3: Persist partial stage checkpoints WITHOUT publishing master or derivatives!
+        // Negative Case 3 & B16-P2-03: Persist partial stage checkpoints WITHOUT publishing master or derivatives!
+        const nextPartialStatus =
+          failedStage === null
+            ? "in_progress"
+            : failedStage.status === "blocked_terminal"
+              ? "failed_terminal"
+              : "partial_failed_retryable";
         const partialJob: B16RenderJobRecord = Object.freeze({
           ...job,
           stageCheckpoints: Object.freeze(checkpoints),
-          status: failedStage !== null ? "partial_failed_retryable" : "in_progress",
+          status: nextPartialStatus,
           published: false,
           masterAsset: null,
           derivativeIds: Object.freeze([]),
@@ -1249,6 +1414,7 @@ export class B16VideoAudioCaptionPipelineService {
           expectedVersion: jobEnv.version,
           ownerActorId: job.ownerActorId,
           participantIds: [],
+          containsMinor: job.containsMinor,
           data: partialJob as unknown as JsonObject,
           idempotencyKey: `b16-job-partial:${renderId}:${jobEnv.version}:${b16Sha256(checkpoints).slice(0, 16)}`,
         });
@@ -1361,6 +1527,7 @@ export class B16VideoAudioCaptionPipelineService {
               processingPurpose: "age_transformation",
               ownerActorId: job.ownerActorId,
               participantIds: [],
+              containsMinor: job.containsMinor,
               data: qrDoc,
               idempotencyKey: `b16-qr:${qrTokenId}`,
             });
@@ -1407,6 +1574,7 @@ export class B16VideoAudioCaptionPipelineService {
             processingPurpose: "age_transformation",
             ownerActorId: job.ownerActorId,
             participantIds: [],
+            containsMinor: job.containsMinor,
             data: derivRecord as unknown as JsonObject,
             idempotencyKey: `b16-deriv:${derivativeId}`,
           });
@@ -1433,6 +1601,7 @@ export class B16VideoAudioCaptionPipelineService {
         expectedVersion: jobEnv.version,
         ownerActorId: job.ownerActorId,
         participantIds: [],
+        containsMinor: job.containsMinor,
         data: publishedJob as unknown as JsonObject,
         idempotencyKey: `b16-job-publish:${renderId}:${jobEnv.version}`,
       });
@@ -1458,6 +1627,9 @@ export class B16VideoAudioCaptionPipelineService {
         executedStages: Object.freeze(executedStages),
         skippedCompletedStages: Object.freeze(skippedCompletedStages),
       });
+    },
+    async (replayedExecution) => {
+      await this.verifyLiveJobAndLicenses(sys, replayedExecution.job, this.clock(), true);
     });
   }
 
@@ -1482,19 +1654,8 @@ export class B16VideoAudioCaptionPipelineService {
     const job = env.data as unknown as B16RenderJobRecord;
     assertJobReaderAuthority(actor, job.ownerActorId);
 
-    // Enforce live B05 deletion & B04 consent (including voice_cloning withdrawal cascade!)
-    await this.verifyLiveMediaAndConsents({
-      sys,
-      sourceAssetId: job.sourceAssetId,
-      expectedOwnerActorId: job.ownerActorId,
-      participantIds: job.participantIds,
-      voiceCloning: job.audioCaptionManifest.narration.voiceCloning,
-      voiceConsentId: job.audioCaptionManifest.narration.voiceConsentId,
-      templateId: job.templateId,
-      modelVersion: job.modelVersion,
-      provider: job.provider,
-      checkTrafficStop: false,
-    });
+    // Enforce live B05 deletion, live B04 consent (including voice_cloning withdrawal cascade!), AND live license expiry/revocation (B16-P1-01)!
+    await this.verifyLiveJobAndLicenses(sys, job, this.clock(), false);
 
     const derivatives = job.published ? await this.loadDerivatives(sys, job.derivativeIds) : Object.freeze([]);
     return Object.freeze({ job, derivatives });
