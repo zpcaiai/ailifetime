@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { LifeTimeMachineRuntime } from "@ltm/core";
+import { LifeTimeMachineRuntime, QUALITY_CONTROLS } from "@ltm/core";
 import {
   B15_QUALITY_DIMENSIONS,
   b15Sha256,
@@ -226,10 +226,75 @@ test("B15-R04: routes localized defects to local_repair and identity failures ac
   );
   assert.equal(afterAlt.totalCostMinorSpent, 190);
   assert.equal(afterAlt.recommendedPath, null);
+  assert.equal(afterAlt.state, "exhausted_rejected");
 
-  // Next dispatch hits cumulative cap and transitions case to exhausted_rejected
+  // Next dispatch hits cumulative cap and rejects with REMEDIATION_CAP_EXCEEDED
   await assert.rejects(
     () => svc.dispatchRemediationAttempt(worker, { caseId: "case-id-drift", path: "local_repair" }, "idem-over-cap"),
+    /REMEDIATION_CAP_EXCEEDED/,
+  );
+
+  // Aesthetic case whose budget is exhausted by local_repair transitions to exhausted_rejected and blocks human_review bypass
+  const reviewer = {
+    actorId: "mod-cap-check",
+    tenantId: "tenant-b15-s231",
+    roles: ["moderator"],
+    permissions: ["*"],
+    purpose: "quality_assurance",
+    requestId: "req-r04-rev",
+    stepUp: true,
+  };
+  await svc.evaluateAndRoute(
+    worker,
+    {
+      caseId: "case-aes-tight-budget",
+      sample: makeSample("aes-tight", {
+        imageScores: {
+          pose: 0.9,
+          background: 0.89,
+          artifacts: 0.92,
+          handsTeethEyes: 0.91,
+          clarity: 0.9,
+          aestheticUsability: 0.74,
+        },
+      }),
+      budgetPolicy: makeBudget({
+        maxTotalAttempts: 1,
+        maxTotalCostMinor: 40,
+        paths: {
+          auto_retry: { maxAttempts: 0, maxCostMinor: 0, unitCostMinor: 50 },
+          alternate_provider: { maxAttempts: 0, maxCostMinor: 0, unitCostMinor: 90, alternateProviders: ["provider-backup-a"] },
+          local_repair: { maxAttempts: 1, maxCostMinor: 40, unitCostMinor: 40 },
+          human_review: { maxAttempts: 1, maxCostMinor: 30, unitCostMinor: 30 },
+        },
+      }),
+      profiles: [profile],
+    },
+    "idem-aes-tight-eval",
+  );
+  const afterLocalExhaust = await svc.dispatchRemediationAttempt(
+    worker,
+    { caseId: "case-aes-tight-budget", path: "local_repair" },
+    "idem-aes-tight-local",
+  );
+  assert.equal(afterLocalExhaust.state, "exhausted_rejected");
+  await svc.recordReviewPreview(reviewer, "case-aes-tight-budget");
+  const verTight = runtime.getRecord(worker, "media.quality-b15-remediations", "case-aes-tight-budget").version;
+  await assert.rejects(
+    () =>
+      svc.decideHumanReview(
+        reviewer,
+        "case-aes-tight-budget",
+        {
+          action: "propose",
+          decision: "approve",
+          expectedVersion: verTight,
+          reason: "Attempting human review after total budget was spent",
+          ticket: "QA-CAP-1",
+          confirmNoIdentityDrift: true,
+        },
+        "idem-aes-tight-bypass",
+      ),
     /REMEDIATION_CAP_EXCEEDED/,
   );
 });
@@ -428,6 +493,8 @@ test("Constraint 2, Negative Case 3 & B15-R05: anti-download review headers, rev
     "idem-bob-confirm",
   );
   assert.equal(approved.state, "human_approved");
+  assert.equal(approved.totalAttemptsUsed, 1);
+  assert.equal(approved.totalCostMinorSpent, 30);
 
   // B15-R05 Publish Gate records every dimension, modelVersion, and overrideReason
   const gate = await svc.evaluatePublishGate(
@@ -500,6 +567,46 @@ test("Constraint 2, Negative Case 3 & B15-R05: anti-download review headers, rev
     /PUBLISH_GATE_BLOCKED/,
   );
 
+  // P0-1a: Reusing existing published gateId ('gate-aes-1') for unpublishable 'case-critical-drift' MUST reject with PUBLISH_GATE_COLLISION
+  await assert.rejects(
+    () => svc.evaluatePublishGate(worker, { gateId: "gate-aes-1", caseId: "case-critical-drift" }, "idem-gate-collision"),
+    /PUBLISH_GATE_COLLISION/,
+  );
+
+  // P0-1b: Duplicate caseId with different Idempotency-Key and failing outputAssetId rejects BEFORE polluting/tripping traffic window!
+  const beforeDupCtrl = (await svc.listTrafficControls(reviewerA))[0];
+  await assert.rejects(
+    () =>
+      svc.evaluateAndRoute(
+        worker,
+        {
+          caseId: "case-critical-drift",
+          sample: {
+            ...makeSample("dup-pollute", {
+              outputAssetId: "out-dup-pollute",
+              outputSha256: b15Sha256("pixels:dup-pollute"),
+              imageScores: {
+                pose: 0.9,
+                background: 0.89,
+                artifacts: 0.5,
+                handsTeethEyes: 0.9,
+                clarity: 0.9,
+                aestheticUsability: 0.88,
+              },
+            }),
+            tenantId,
+          },
+          budgetPolicy: makeBudget(),
+          profiles: [profile],
+        },
+        "idem-dup-case-pollute",
+      ),
+    { code: "VERSION_CONFLICT" },
+  );
+  const afterDupCtrl = (await svc.listTrafficControls(reviewerA))[0];
+  assert.equal(afterDupCtrl.sampleCount, beforeDupCtrl.sampleCount);
+  assert.equal(afterDupCtrl.state, "active");
+
   // B15-R05: 3rd failed observation in window of 3 (failureRate 3/3 >= 0.66) automatically stops model/template traffic!
   const thirdObs = await svc.evaluateAndRoute(
     worker,
@@ -569,4 +676,42 @@ test("Constraint 2, Negative Case 3 & B15-R05: anti-download review headers, rev
   );
   assert.equal(resConf.state, "active");
   assert.equal(resConf.epoch, 1);
+
+  // Cross-check P1-2: A stopped record in @ltm/core QUALITY_CONTROLS also blocks QualityRemediationAndGateService
+  runtime.createRecord(
+    { ...worker, purpose: "age_transformation", requestId: "req-core-ctrl" },
+    {
+      collection: QUALITY_CONTROLS,
+      id: "core-stop-1",
+      processingPurpose: "age_transformation",
+      ownerActorId: null,
+      participantIds: [],
+      data: {
+        state: "stopped",
+        modelVersion: "scorer-v2.4.0",
+        context: {
+          provider: "provider-primary",
+          templateId: "classic-timeline",
+          channel: "web",
+          subjectMode: "single",
+          operation: "age",
+        },
+      },
+      idempotencyKey: "core-stop-1",
+    },
+  );
+  await assert.rejects(
+    () =>
+      svc.evaluateAndRoute(
+        worker,
+        {
+          caseId: "case-blocked-by-core-stop",
+          sample: { ...makeSample("core-stop"), tenantId },
+          budgetPolicy: makeBudget(),
+          profiles: [profile],
+        },
+        "idem-blocked-core-stop",
+      ),
+    /QUALITY_REGRESSION_TRAFFIC_STOPPED/,
+  );
 });

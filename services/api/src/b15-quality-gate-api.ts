@@ -401,7 +401,18 @@ export async function handleB15QualityGateRequest(
   // ---- 4. Minimized anti-download human review workbench -------------------------------------------------
   if (method === "GET" && path === "/v1/quality/b15/reviews") {
     requireHumanQualityOperator(context, "Listing B15 human review queue");
-    const reviews = await gate.listMinimizedReviews(context);
+    const reviews = await gate.listMinimizedReviews(context, async (c) => {
+      try {
+        await assertRuntimeAssetAndConsent(
+          c.sampleMeta.sourceAssetId,
+          c.ownerActorId,
+          c.sampleMeta.participantIds,
+        );
+        return true;
+      } catch {
+        return false;
+      }
+    });
     return { status: 200, data: { reviews } };
   }
 
@@ -427,7 +438,7 @@ export async function handleB15QualityGateRequest(
         ["action", "decision", "expectedVersion", "reason", "ticket", "confirmNoIdentityDrift"],
         "review decision body",
       );
-      if (body.action !== "retract" && body.decision === "approve") {
+      if (body.action !== "retract") {
         await assertCaseAssetAndConsent(caseId);
       }
       const review = await gate.decideHumanReview(context, caseId, body, key);

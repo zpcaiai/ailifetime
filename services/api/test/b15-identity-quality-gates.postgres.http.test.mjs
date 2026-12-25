@@ -497,7 +497,7 @@ test(
     assert.ok([403, 409, 422].includes(wrongPurposeConsent.status));
     assert.match(wrongPurposeConsent.json.error.message, /GOLDEN_SET_SEPARATE_CONSENT_REQUIRED/);
 
-    // Consumer1 self-grants golden consent; Consumer2 self-grants short-retention golden consent
+    // Consumer1 self-grants golden consent; Consumer2 colliding on 'gc-consumer-1' is rejected without leaking Consumer1's record
     assert.equal(
       (
         await api("/v1/quality/b15/datasets/golden-consents", {
@@ -514,6 +514,33 @@ test(
       ).status,
       201,
     );
+    const c2CollideConsent = await api("/v1/quality/b15/datasets/golden-consents", {
+      method: "POST",
+      token: TOKENS.consumer2,
+      idem: "gconsent-c2-collide-c1",
+      body: {
+        id: "gc-consumer-1",
+        participantIds: [CONSUMER_2],
+        purpose: "golden_set_evaluation",
+        retentionUntil: new Date(nowMs + 95 * 86_400_000).toISOString(),
+      },
+    });
+    assert.equal(c2CollideConsent.status, 409);
+    assert.equal(c2CollideConsent.json.data, undefined);
+    // Reusing Consumer1's Idempotency-Key with a different golden consent ID fails with 409 IDEMPOTENCY_CONFLICT
+    const c1IdemConflict = await api("/v1/quality/b15/datasets/golden-consents", {
+      method: "POST",
+      token: TOKENS.consumer1,
+      idem: "gconsent-c1-idem",
+      body: {
+        id: "gc-consumer-1-other",
+        participantIds: [CONSUMER_1],
+        purpose: "golden_set_evaluation",
+        retentionUntil: new Date(nowMs + 90 * 86_400_000).toISOString(),
+      },
+    });
+    assert.equal(c1IdemConflict.status, 409);
+    assert.equal(c1IdemConflict.json.error.code, "IDEMPOTENCY_CONFLICT");
     assert.equal(
       (
         await api("/v1/quality/b15/datasets/golden-consents", {
@@ -558,7 +585,7 @@ test(
       lowQualityInput: "high_clarity",
     };
 
-    // Register Consumer1's golden sample + Consumer2's short-retention golden sample
+    // Register TWO sibling golden samples for Consumer1 + Consumer2's short-retention golden sample
     assert.equal(
       (
         await api("/v1/quality/b15/datasets/samples", {
@@ -571,6 +598,23 @@ test(
             expectedOutcome: "pass",
             tags: baseTags,
             sample: buildSample("golden-src-c1", "gc1"),
+          },
+        })
+      ).status,
+      201,
+    );
+    assert.equal(
+      (
+        await api("/v1/quality/b15/datasets/samples", {
+          method: "POST",
+          idem: "sample-c1-sibling-idem",
+          body: {
+            id: "golden-c1-sibling",
+            datasetKind: "authorized_golden",
+            goldenConsentId: "gc-consumer-1",
+            expectedOutcome: "pass",
+            tags: baseTags,
+            sample: buildSample("golden-src-c1-sib", "gc1-sib"),
           },
         })
       ).status,
@@ -626,6 +670,20 @@ test(
     assert.equal(selfOptOut.status, 200);
     assert.equal(selfOptOut.json.data.sample.status, "opted_out");
     assert.equal(selfOptOut.json.data.sample.sample, null);
+    // Re-granting withdrawn golden consent 'gc-consumer-1' fails closed with CONSENT_WITHDRAWN
+    const resurrectGc = await api("/v1/quality/b15/datasets/golden-consents", {
+      method: "POST",
+      token: TOKENS.consumer1,
+      idem: "gconsent-c1-resurrect",
+      body: {
+        id: "gc-consumer-1",
+        participantIds: [CONSUMER_1],
+        purpose: "golden_set_evaluation",
+        retentionUntil: new Date(nowMs + 100 * 86_400_000).toISOString(),
+      },
+    });
+    assert.ok([403, 409].includes(resurrectGc.status));
+    assert.equal(resurrectGc.json.error.code, "CONSENT_WITHDRAWN");
 
     // Populate full 8-axis golden + synthetic coverage matrix
     const suiteMatrix = [
@@ -748,6 +806,7 @@ test(
     assert.equal(evalSuiteOk.json.data.report.passed, true);
     assert.equal(evalSuiteOk.json.data.report.coverage.complete, true);
     assert.ok(evalSuiteOk.json.data.report.excludedExpiredOrWithdrawnIds.includes("golden-c1-optout"));
+    assert.ok(evalSuiteOk.json.data.report.excludedExpiredOrWithdrawnIds.includes("golden-c1-sibling"));
     assert.ok(evalSuiteOk.json.data.report.excludedExpiredOrWithdrawnIds.includes("golden-c2-expiring"));
 
     // Negative Case 2 over HTTP: Child-to-senior age classifier systematic bias trips bias guard
@@ -804,6 +863,47 @@ test(
     });
     assert.equal(embedAttempt.status, 409);
     assert.match(embedAttempt.json.error.message, /CROSS_USER_BIOMETRIC_PROHIBITED/);
+
+    // P2-1: Unlisted/custom biometric field fails closed with 422 VALIDATION_FAILED
+    const customBiometricAttempt = await api("/v1/quality/b15/evaluations", {
+      method: "POST",
+      token: TOKENS.worker,
+      idem: "eval-custom-arcface-reject",
+      body: {
+        caseId: "case-custom-arcface",
+        ownerActorId: CONSUMER_1,
+        sample: { ...buildSample(assetSingle, "custom-arcface"), arcfaceDescriptor: [0.15, -0.42] },
+        budgetPolicy: makeBudget(),
+      },
+    });
+    assert.equal(customBiometricAttempt.status, 422);
+    assert.match(customBiometricAttempt.json.error.message, /Unexpected field 'arcfaceDescriptor'/);
+
+    // P2-3: Generic /v1/commands and /v1/queries fencing on media.quality-b15-* collections
+    for (const fencedCol of [
+      "media.quality-b15-calibrations",
+      "media.quality-b15-golden-consents",
+      "media.quality-b15-remediations",
+      "media.quality-b15-publish-gates",
+      "media.quality-b15-traffic-controls",
+    ]) {
+      const cmdRes = await api("/v1/commands", {
+        method: "POST",
+        token: TOKENS.adminBob,
+        idem: `fence-cmd-${fencedCol}`,
+        body: {
+          command: "record.create",
+          input: { collection: fencedCol, id: "forged-1", data: { forged: true } },
+        },
+      });
+      assert.equal(cmdRes.status, 403, `Expected /v1/commands create on ${fencedCol} to be fenced (got ${cmdRes.status})`);
+      const qryRes = await api("/v1/queries", {
+        method: "POST",
+        token: TOKENS.adminBob,
+        body: { query: "record.list", input: { collection: fencedCol, limit: 10 } },
+      });
+      assert.equal(qryRes.status, 403, `Expected /v1/queries list on ${fencedCol} to be fenced (got ${qryRes.status})`);
+    }
 
     // Multi-person evaluation uses per-person minimum (person 2 drifted -> fails identity)
     const multiEval = await api("/v1/quality/b15/evaluations", {
@@ -882,6 +982,7 @@ test(
     });
     assert.equal(altStep.status, 200);
     assert.equal(altStep.json.data.remediationCase.totalCostMinorSpent, 190);
+    assert.equal(altStep.json.data.remediationCase.state, "exhausted_rejected");
     const overCap = await api("/v1/quality/b15/remediations/case-overbeauty/dispatch", {
       method: "POST",
       token: TOKENS.worker,
@@ -1062,8 +1163,84 @@ test(
       assert.equal(typeof gateData.thresholds[dim], "number");
     }
 
-    // ---- 5. Consent withdrawal & deleted source asset block B15 evaluation --------------------------
+    // P0-1 & P2-3 over PG17 HTTP:
+    // 1) Reusing Idempotency-Key 'pubgate-aes-1' for a different caseId returns 409 IDEMPOTENCY_CONFLICT
+    const pubGateIdemConflict = await api("/v1/quality/b15/publish-gates", {
+      method: "POST",
+      token: TOKENS.worker,
+      idem: "pubgate-aes-1",
+      body: { gateId: "pgate-aes-1", caseId: "case-overbeauty" },
+    });
+    assert.equal(pubGateIdemConflict.status, 409);
+    assert.equal(pubGateIdemConflict.json.error.code, "IDEMPOTENCY_CONFLICT");
+
+    // 2) Reusing gateId 'pgate-aes-1' with a NEW Idempotency-Key for unpublishable 'case-overbeauty' returns 409 PUBLISH_GATE_COLLISION (never 201!)
+    const pubGateCollision = await api("/v1/quality/b15/publish-gates", {
+      method: "POST",
+      token: TOKENS.worker,
+      idem: "pubgate-collision-attempt",
+      body: { gateId: "pgate-aes-1", caseId: "case-overbeauty" },
+    });
+    assert.equal(pubGateCollision.status, 409);
+    assert.match(pubGateCollision.json.error.message, /PUBLISH_GATE_COLLISION/);
+
+    // 3) Duplicate caseId evaluation returns 409 VERSION_CONFLICT without polluting traffic controls
+    const ctrlsBeforeDup = (await api("/v1/quality/b15/traffic-controls", { token: TOKENS.modAlice })).json.data.controls;
+    const primaryCtrlBefore = ctrlsBeforeDup.find((c) => c.templateId === "classic-timeline" && c.subjectMode === "single");
+    const dupCaseEval = await api("/v1/quality/b15/evaluations", {
+      method: "POST",
+      token: TOKENS.worker,
+      idem: "eval-dup-case-pollute-attempt",
+      body: {
+        caseId: "case-overbeauty",
+        ownerActorId: CONSUMER_1,
+        sample: buildSample(assetSingle, "dup-pollute-new-pixels", {
+          imageScores: {
+            pose: 0.5,
+            background: 0.5,
+            artifacts: 0.5,
+            handsTeethEyes: 0.5,
+            clarity: 0.5,
+            aestheticUsability: 0.5,
+          },
+        }),
+        budgetPolicy: makeBudget(),
+      },
+    });
+    assert.equal(dupCaseEval.status, 409);
+    const ctrlsAfterDup = (await api("/v1/quality/b15/traffic-controls", { token: TOKENS.modAlice })).json.data.controls;
+    const primaryCtrlAfter = ctrlsAfterDup.find((c) => c.templateId === "classic-timeline" && c.subjectMode === "single");
+    assert.equal(primaryCtrlAfter.sampleCount, primaryCtrlBefore.sampleCount);
+
+    // ---- 5. Consent withdrawal & deleted source asset block B15 evaluation AND filter review queue ---
     const { assetId: assetRevoke, qaConsents: revokeConsents } = await seedConsentedPhoto(CONSUMER_1);
+    // Create a pending review case BEFORE withdrawing consent, then verify withdrawal hides it from GET /v1/quality/b15/reviews
+    const preWithdrawReview = await api("/v1/quality/b15/evaluations", {
+      method: "POST",
+      token: TOKENS.worker,
+      idem: "eval-pre-withdraw-queue",
+      body: {
+        caseId: "case-queue-withdraw-filter",
+        ownerActorId: CONSUMER_1,
+        sample: buildSample(assetRevoke, "queue-withdraw", {
+          imageScores: {
+            pose: 0.91,
+            background: 0.9,
+            artifacts: 0.92,
+            handsTeethEyes: 0.92,
+            clarity: 0.91,
+            aestheticUsability: 0.73,
+          },
+        }),
+        budgetPolicy: makeBudget(),
+      },
+    });
+    assert.equal(preWithdrawReview.status, 201);
+    assert.ok(
+      (await api("/v1/quality/b15/reviews", { token: TOKENS.modAlice })).json.data.reviews.some(
+        (r) => r.caseId === "case-queue-withdraw-filter",
+      ),
+    );
     await runtime.withdrawConsent(
       {
         actorId: CONSUMER_1,
@@ -1078,6 +1255,13 @@ test(
         reason: "Withdrew quality assurance consent",
         idempotencyKey: "idem-withdraw-b15-qa",
       },
+    );
+    assert.equal(
+      (await api("/v1/quality/b15/reviews", { token: TOKENS.modAlice })).json.data.reviews.some(
+        (r) => r.caseId === "case-queue-withdraw-filter",
+      ),
+      false,
+      "Withdrawn quality_assurance consent must immediately remove pending case from review queue",
     );
     const evalRevoked = await api("/v1/quality/b15/evaluations", {
       method: "POST",
@@ -1126,6 +1310,26 @@ test(
     });
     assert.equal(evalDeleted.status, 409);
     assert.match(evalDeleted.json.error.message, /SOURCE_ASSET_DELETED/);
+
+    // Dataset registration also rejects B05-deleted media
+    const dsDeleted = await api("/v1/quality/b15/datasets/samples", {
+      method: "POST",
+      idem: "reg-deleted-sample-1",
+      body: {
+        id: "s-deleted-asset",
+        datasetKind: "synthetic",
+        syntheticGeneratorId: "synth-face-rig-v2",
+        expectedOutcome: "pass",
+        tags: baseTags,
+        sample: buildSample(assetDeleted, "ds-del", {
+          participants: [
+            { participantId: "syn-del-1", sourceAgeYears: 25, estimatedAgeYears: 35, ageConfidence: 0.9, identity: 0.9, facialDrift: 0.9 },
+          ],
+        }),
+      },
+    });
+    assert.equal(dsDeleted.status, 409);
+    assert.match(dsDeleted.json.error.message, /SOURCE_ASSET_DELETED/);
 
     // ---- 6. B15-R05 Auto Regression Traffic Stop + Full PG17 Pool Restart + Two-Person Resume -------
     for (const idx of [1, 2]) {
@@ -1182,6 +1386,26 @@ test(
     });
     assert.equal(blockedAfterRestart.status, 409);
     assert.match(blockedAfterRestart.json.error.message, /QUALITY_REGRESSION_TRAFFIC_STOPPED/);
+
+    // P1-2 over PG17 HTTP: B15 regression stop on 'canary-stop-template' ALSO blocks B14 AgeTimelineOrchestratorService (/v1/timelines/projects)!
+    const blockedB14Timeline = await api("/v1/timelines/projects", {
+      method: "POST",
+      token: TOKENS.consumer1,
+      purpose: "age_transformation",
+      idem: "b14-proj-blocked-by-b15-stop",
+      body: {
+        projectId: "proj-b14-blocked-canary",
+        sourceAssetId: assetSingle,
+        participantIds: [CONSUMER_1],
+        currentAge: 28,
+        targetAges: [35, 50],
+        seed: "seed-canary-stop-test",
+        promptPolicyVersion: "prompt-v1",
+        templateId: "canary-stop-template",
+      },
+    });
+    assert.equal(blockedB14Timeline.status, 409, JSON.stringify(blockedB14Timeline.json));
+    assert.equal(blockedB14Timeline.json.error.code, "PROCESSING_RESTRICTED");
 
     const ctrls = (await api("/v1/quality/b15/traffic-controls", { token: TOKENS.modAlice })).json.data.controls;
     const stoppedCtrl = ctrls.find((c) => c.templateId === "canary-stop-template");
@@ -1240,5 +1464,24 @@ test(
     assert.equal(nativeGate.status, 201);
     assert.equal(nativeGate.json.data.publishGate.overridden, false);
     assert.equal(nativeGate.json.data.publishGate.overrideReason, null);
+
+    // And B14 AgeTimelineOrchestratorService (/v1/timelines/projects) succeeds again for 'canary-stop-template' after B15 traffic resume!
+    const resumedB14Timeline = await api("/v1/timelines/projects", {
+      method: "POST",
+      token: TOKENS.consumer1,
+      purpose: "age_transformation",
+      idem: "b14-proj-allowed-after-b15-resume",
+      body: {
+        projectId: "proj-b14-resumed-canary",
+        sourceAssetId: assetSingle,
+        participantIds: [CONSUMER_1],
+        currentAge: 28,
+        targetAges: [35, 50],
+        seed: "seed-canary-resume-test",
+        promptPolicyVersion: "prompt-v1",
+        templateId: "canary-stop-template",
+      },
+    });
+    assert.equal(resumedB14Timeline.status, 201, JSON.stringify(resumedB14Timeline.json));
   },
 );
