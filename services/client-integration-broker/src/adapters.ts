@@ -52,6 +52,21 @@ const IDEMPOTENCY_RESULT_TTL_MS = 7 * 24 * 60 * 60_000;
 const UPLOAD_STATE_TTL_MS = 25 * 60 * 60_000;
 const UPLOAD_LEASE_TTL_MS = 60_000;
 const UPLOAD_LEASE_RENEWAL_MS = 20_000;
+const ASSET_SCAN_CONTINUATION_TTL_MS = 60 * 60_000;
+const MAX_ASSET_SCAN_KEYS = 10_000;
+const MAX_ASSET_SCAN_CONTINUATION_BYTES = 2 * 1024 * 1024;
+const MAX_REDIS_SCAN_CURSOR = 18_446_744_073_709_551_615n;
+
+function normalizeRedisScanCursor(value: unknown): string | undefined {
+  if (typeof value !== "string" || !/^\d{1,32}$/.test(value)) return undefined;
+  const cursor = BigInt(value);
+  return cursor <= MAX_REDIS_SCAN_CURSOR ? cursor.toString() : undefined;
+}
+
+interface RedisAssetScanPage {
+  readonly cursor: string;
+  readonly keys: readonly string[];
+}
 
 interface RedisClientPort {
   readonly isReady: boolean;
@@ -61,10 +76,7 @@ interface RedisClientPort {
     readonly condition?: "NX";
   }): Promise<string | null>;
   del(key: string): Promise<number>;
-  scan(cursor: string, options: { readonly MATCH: string; readonly COUNT: number }): Promise<{
-    readonly cursor: string;
-    readonly keys: readonly string[];
-  }>;
+  scan(cursor: string, options: { readonly MATCH: string; readonly COUNT: number }): Promise<RedisAssetScanPage>;
   eval(script: string, options: { readonly keys: readonly string[]; readonly arguments: readonly string[] }): Promise<unknown>;
   ping(): Promise<string>;
   close(): Promise<void>;
@@ -263,18 +275,14 @@ export class RedisBrokerStore implements IdempotencyStore, UploadStateStore, Med
   }
 
   async getAsset(mediaReference: string): Promise<MediaAssetRecord | undefined> {
+    let key: string;
     let value: string | null;
-    try { value = await this.client.get(this.#assetKey(identifier(mediaReference, "mediaReference"))); }
-    catch { throw dependency("Redis media asset registry is unavailable"); }
-    if (value === null) return undefined;
     try {
-      const asset = JSON.parse(value) as MediaAssetRecord;
-      validateMediaAssetRecord(asset);
-      return asset;
-    } catch (error) {
-      if (error instanceof BrokerError && error.code === "DEPENDENCY_UNAVAILABLE") throw error;
-      throw dependency("stored media asset is invalid", false);
+      key = this.#assetKey(identifier(mediaReference, "mediaReference"));
+      value = await this.client.get(key);
     }
+    catch { throw dependency("Redis media asset registry is unavailable"); }
+    return value === null ? undefined : this.#storedAsset(value, key);
   }
 
   async listAssets(input: { readonly cursor?: string; readonly limit: number }): Promise<{
@@ -283,23 +291,38 @@ export class RedisBrokerStore implements IdempotencyStore, UploadStateStore, Med
   }> {
     const limit = safeInteger(input.limit, "asset inventory limit", 1, 1_000);
     const cursor = input.cursor ?? "0";
-    if (!/^\d{1,32}$/.test(cursor)) throw validation("asset inventory cursor is invalid");
-    let result: { readonly cursor: string; readonly keys: readonly string[] };
-    try {
-      result = await this.client.scan(cursor, { MATCH: `${this.#prefix}:asset:*`, COUNT: limit });
-    } catch { throw dependency("Redis media asset inventory is unavailable"); }
-    if (!/^\d{1,32}$/.test(result.cursor) || result.keys.length > limit) throw dependency("Redis media asset inventory response is invalid", false);
-    const assets: MediaAssetRecord[] = [];
+    const continuation = /^p([A-Za-z0-9_-]{22})\.([1-9]\d{0,3})$/.exec(cursor);
+    const scanCursor = continuation === null ? normalizeRedisScanCursor(cursor) : "0";
+    if (scanCursor === undefined) throw validation("asset inventory cursor is invalid");
+    const continuationId = continuation?.[1];
+    const offset = Number(continuation?.[2] ?? "0");
+    const keyPrefix = this.#assetKeyPrefix();
+    const result = await this.#assetScanPage(scanCursor, limit, continuationId);
+    const nextScanCursor = normalizeRedisScanCursor(result?.cursor);
+    if (nextScanCursor === undefined || nextScanCursor !== result.cursor ||
+        !Array.isArray(result.keys) || result.keys.length > MAX_ASSET_SCAN_KEYS) {
+      throw dependency("Redis media asset inventory response is invalid", false);
+    }
+    if (continuationId !== undefined && offset >= result.keys.length) throw validation("asset inventory cursor is invalid");
     for (const key of result.keys) {
+      if (typeof key !== "string" || !key.startsWith(keyPrefix) || !/^[a-f0-9]{64}$/.test(key.slice(keyPrefix.length))) {
+        throw dependency("Redis media asset inventory key is invalid", false);
+      }
+    }
+    const end = offset + limit;
+    const assets: MediaAssetRecord[] = [];
+    for (const key of result.keys.slice(offset, end)) {
       let raw: string | null;
       try { raw = await this.client.get(key); }
       catch { throw dependency("Redis media asset inventory is unavailable"); }
       if (raw === null) continue;
-      let asset: MediaAssetRecord;
-      try { asset = JSON.parse(raw) as MediaAssetRecord; }
-      catch { throw dependency("stored media asset is invalid", false); }
-      validateMediaAssetRecord(asset);
-      assets.push(asset);
+      assets.push(this.#storedAsset(raw, key));
+    }
+    // Redis COUNT is a work hint. Keep its batch intact and resume at a bounded offset
+    // before exposing the Redis cursor, including when Redis has already returned zero.
+    if (end < result.keys.length) {
+      const id = continuationId ?? await this.#saveAssetScanPage(result);
+      return { assets, cursor: `p${id}.${end}` };
     }
     return { assets, ...(result.cursor === "0" ? {} : { cursor: result.cursor }) };
   }
@@ -374,8 +397,49 @@ export class RedisBrokerStore implements IdempotencyStore, UploadStateStore, Med
     } catch { throw dependency("stored idempotency state is invalid", false); }
   }
 
+  #storedAsset(raw: string, key: string): MediaAssetRecord {
+    let asset: MediaAssetRecord;
+    try { asset = JSON.parse(raw) as MediaAssetRecord; }
+    catch { throw dependency("stored media asset is invalid", false); }
+    validateMediaAssetRecord(asset);
+    if (this.#assetKey(asset.mediaReference) !== key) {
+      throw dependency("stored media asset key binding is invalid", false);
+    }
+    return asset;
+  }
+
+  async #assetScanPage(cursor: string, limit: number, continuationId: string | undefined): Promise<RedisAssetScanPage> {
+    let stored: string | null;
+    try {
+      if (continuationId === undefined) {
+        return await this.client.scan(cursor, { MATCH: `${this.#assetKeyPrefix()}*`, COUNT: limit });
+      }
+      stored = await this.client.get(this.#assetScanKey(continuationId));
+    } catch { throw dependency("Redis media asset inventory is unavailable"); }
+    if (stored === null || stored.length > MAX_ASSET_SCAN_CONTINUATION_BYTES || this.#assetScanDigest(stored) !== continuationId) {
+      throw dependency("Redis media asset inventory continuation is invalid or expired", false);
+    }
+    try { return JSON.parse(stored) as RedisAssetScanPage; }
+    catch { throw dependency("Redis media asset inventory continuation is invalid or expired", false); }
+  }
+
+  async #saveAssetScanPage({ cursor, keys }: RedisAssetScanPage): Promise<string> {
+    const stored = JSON.stringify({ cursor, keys });
+    const id = this.#assetScanDigest(stored);
+    try {
+      const saved = await this.client.set(this.#assetScanKey(id), stored, {
+        expiration: { type: "PX", value: ASSET_SCAN_CONTINUATION_TTL_MS },
+      });
+      if (saved !== "OK") throw new Error("Redis did not store the inventory continuation");
+    } catch { throw dependency("Redis media asset inventory is unavailable"); }
+    return id;
+  }
+
+  #assetScanDigest(raw: string): string { return Buffer.from(sha256(raw).slice(0, 32), "hex").toString("base64url"); }
+  #assetScanKey(id: string): string { return `${this.#prefix}:asset-scan:${id}`; }
   #uploadKey(uploadId: string): string { return `${this.#prefix}:upload:${sha256(uploadId)}`; }
-  #assetKey(mediaReference: string): string { return `${this.#prefix}:asset:${sha256(mediaReference)}`; }
+  #assetKeyPrefix(): string { return `${this.#prefix}:asset:`; }
+  #assetKey(mediaReference: string): string { return `${this.#assetKeyPrefix()}${sha256(mediaReference)}`; }
 }
 
 export class OfficialWechatCodeExchange implements WechatCodeExchangePort {
@@ -449,7 +513,10 @@ export class HttpsEnterpriseIdentityProvider implements EnterpriseIdentityPort {
 
   async revokeSession(input: Parameters<EnterpriseIdentityPort["revokeSession"]>[0]): Promise<void> {
     const response = await this.#request("/v1/wechat/sessions/revoke", {}, input.idempotencyKey, input.requestId, input.accessToken);
-    if (response.status !== 204) throw dependency("enterprise IdP returned an invalid revoke response", false);
+    if (response.status !== 204) {
+      await this.#discardResponse(response);
+      throw dependency("enterprise IdP returned an invalid revoke response", false);
+    }
   }
 
   async readiness(): Promise<boolean> {
@@ -459,7 +526,10 @@ export class HttpsEnterpriseIdentityProvider implements EnterpriseIdentityPort {
         method: "GET", redirect: "error", signal: AbortSignal.timeout(this.timeoutMs),
         headers: { accept: "application/json", authorization: `Bearer ${this.credential.read()}` },
       });
-      if (!response.ok) return false;
+      if (!response.ok) {
+        await this.#discardResponse(response);
+        return false;
+      }
       const value = object(await boundedResponseJson(response), "IdP readiness response");
       return value.ready === true;
     } catch { return false; }
@@ -467,12 +537,20 @@ export class HttpsEnterpriseIdentityProvider implements EnterpriseIdentityPort {
 
   async #session(path: string, body: object, key: string, requestId: string, subjectToken?: string): Promise<SessionProjection> {
     const response = await this.#request(path, body, key, requestId, subjectToken);
-    if (!response.ok) throw dependency("enterprise IdP rejected the session request", response.status >= 500);
+    if (!response.ok) {
+      await this.#discardResponse(response);
+      throw dependency("enterprise IdP rejected the session request", response.status >= 500);
+    }
     const value = object(await boundedResponseJson(response), "IdP session response");
     exactKeys(value, ["session"], "IdP session response");
     const session = object(value.session, "IdP session");
     exactKeys(session, ["accessToken", "expiresAt", "tenantId", "actorId", "roles", "purpose"], "IdP session");
     return validateSession(session as unknown as SessionProjection);
+  }
+
+  async #discardResponse(response: Response): Promise<void> {
+    try { await response.body?.cancel(); }
+    catch { throw dependency("enterprise IdP response body could not be released"); }
   }
 
   #request(path: string, body: object, key: string, requestId: string, subjectToken?: string): Promise<Response> {
@@ -655,7 +733,14 @@ export class AwsS3MultipartObjectStore implements MultipartObjectStore {
   }> {
     const locator = deletionLocator(input);
     const inventory = await this.#versionInventory(locator, input.maximumObjects);
-    for (const version of inventory.versions) {
+    // A current object can be missing from ListObjectVersions. Check it before any deletion.
+    const versionedKeys = new Set(inventory.versions.map(({ key }) => key));
+    const currentOnlyKeys = inventory.currentKeys.filter((key) => !versionedKeys.has(key));
+    const objectsToCheck = [
+      ...inventory.versions,
+      ...currentOnlyKeys.map((key) => ({ key, versionId: undefined })),
+    ];
+    for (const version of objectsToCheck) {
       const hold = await this.#objectLock(locator, version.key, version.versionId);
       if (hold !== undefined) {
         return {
@@ -678,23 +763,9 @@ export class AwsS3MultipartObjectStore implements MultipartObjectStore {
       await this.#deleteVersion(marker.key, marker.versionId);
       deletedMarkers += 1;
     }
-    // An unversioned current object may not appear in ListObjectVersions.
-    for (const key of inventory.currentKeys) {
-      if (!inventory.versions.some((entry) => entry.key === key)) {
-        const hold = await this.#objectLock(locator, key, undefined);
-        if (hold !== undefined) {
-          return {
-            state: "held",
-            deletedVersions,
-            deletedMarkers,
-            verifiedAbsent: false,
-            evidenceSha256: sha256(JSON.stringify({ locator, key, hold, deletedVersions, deletedMarkers })),
-            hold,
-          };
-        }
-        await this.#deleteVersion(key, undefined);
-        deletedVersions += 1;
-      }
+    for (const key of currentOnlyKeys) {
+      await this.#deleteVersion(key, undefined);
+      deletedVersions += 1;
     }
     const verification = await this.verifyAbsent(input);
     if (!verification.absent) throw dependency("S3 deletion verification found a surviving version or delete marker");
@@ -731,7 +802,8 @@ export class AwsS3MultipartObjectStore implements MultipartObjectStore {
   async listObjectKeys(input: Parameters<MultipartObjectStore["listObjectKeys"]>[0]): Promise<readonly string[]> {
     const prefix = objectPrefix(input.prefix);
     const maximum = safeInteger(input.maximumObjects, "maximumObjects", 1, 10_000);
-    const keys: string[] = [];
+    const keys = new Set<string>();
+    const seenTokens = new Set<string>();
     let continuationToken: string | undefined;
     do {
       let output;
@@ -739,18 +811,26 @@ export class AwsS3MultipartObjectStore implements MultipartObjectStore {
         output = await this.#client.send(new ListObjectsV2Command({
           Bucket: this.bucket,
           Prefix: prefix,
-          MaxKeys: Math.min(1_000, maximum - keys.length + 1),
+          MaxKeys: Math.min(1_000, maximum - keys.size + 1),
           ...(continuationToken === undefined ? {} : { ContinuationToken: continuationToken }),
         }), this.#requestOptions());
       } catch { throw dependency("S3 object inventory failed"); }
       for (const item of output.Contents ?? []) {
-        if (item.Key !== undefined) keys.push(objectKey(item.Key));
-        if (keys.length > maximum) throw dependency("S3 object inventory exceeded its fail-closed bound", false);
+        const key = inventoryObjectKey(item.Key, prefix);
+        if (keys.has(key)) throw dependency("S3 object inventory contains a duplicate key", false);
+        keys.add(key);
+        if (keys.size > maximum) throw dependency("S3 object inventory exceeded its fail-closed bound", false);
       }
-      continuationToken = output.IsTruncated === true ? output.NextContinuationToken : undefined;
-      if (output.IsTruncated === true && continuationToken === undefined) throw dependency("S3 object inventory pagination is invalid", false);
+      if (output.IsTruncated !== true) break;
+      continuationToken = output.NextContinuationToken;
+      if (!continuationToken || seenTokens.has(continuationToken)) {
+        throw dependency("S3 object inventory pagination did not advance", false);
+      }
+      // Reserve one final request for the terminal page even at the object limit.
+      if (seenTokens.size >= maximum) throw dependency("S3 object inventory pagination exceeded its fail-closed bound", false);
+      seenTokens.add(continuationToken);
     } while (continuationToken !== undefined);
-    return keys;
+    return [...keys];
   }
 
   async readiness(): Promise<boolean> {
@@ -768,13 +848,14 @@ export class AwsS3MultipartObjectStore implements MultipartObjectStore {
     locator: { readonly objectKey?: string; readonly prefix?: string },
     maximum: number,
   ): Promise<{
-    readonly versions: readonly { readonly key: string; readonly versionId?: string }[];
-    readonly markers: readonly { readonly key: string; readonly versionId?: string }[];
+    readonly versions: readonly { readonly key: string; readonly versionId: string }[];
+    readonly markers: readonly { readonly key: string; readonly versionId: string }[];
     readonly currentKeys: readonly string[];
   }> {
     const prefix = locator.objectKey ?? locator.prefix ?? "";
-    const versions: Array<{ key: string; versionId?: string }> = [];
-    const markers: Array<{ key: string; versionId?: string }> = [];
+    const versions: Array<{ key: string; versionId: string }> = [];
+    const markers: Array<{ key: string; versionId: string }> = [];
+    const versionIdentities = new Set<string>();
     let observedEntries = 0;
     let keyMarker: string | undefined;
     let versionIdMarker: string | undefined;
@@ -792,13 +873,17 @@ export class AwsS3MultipartObjectStore implements MultipartObjectStore {
       } catch { throw dependency("S3 version inventory failed"); }
       observedEntries += (output.Versions?.length ?? 0) + (output.DeleteMarkers?.length ?? 0);
       if (observedEntries > maximum) throw dependency("S3 version inventory exceeded its fail-closed bound", false);
-      for (const item of output.Versions ?? []) {
-        if (item.Key === undefined || (locator.objectKey !== undefined && item.Key !== locator.objectKey)) continue;
-        versions.push({ key: objectKey(item.Key), ...(item.VersionId === undefined ? {} : { versionId: bounded(item.VersionId, "S3 version ID", 1_024) }) });
-      }
-      for (const item of output.DeleteMarkers ?? []) {
-        if (item.Key === undefined || (locator.objectKey !== undefined && item.Key !== locator.objectKey)) continue;
-        markers.push({ key: objectKey(item.Key), ...(item.VersionId === undefined ? {} : { versionId: bounded(item.VersionId, "S3 version ID", 1_024) }) });
+      const groupedEntries = [[output.Versions, versions], [output.DeleteMarkers, markers]] as const;
+      for (const [listed, accepted] of groupedEntries) {
+        for (const item of listed ?? []) {
+          const key = inventoryObjectKey(item.Key, prefix);
+          if (locator.objectKey !== undefined && key !== locator.objectKey) continue;
+          const versionId = inventoryVersionId(item.VersionId);
+          const identity = JSON.stringify([key, versionId]);
+          if (versionIdentities.has(identity)) throw dependency("S3 version inventory contains a duplicate object version", false);
+          versionIdentities.add(identity);
+          accepted.push({ key, versionId });
+        }
       }
       keyMarker = output.IsTruncated === true ? output.NextKeyMarker : undefined;
       versionIdMarker = output.IsTruncated === true ? output.NextVersionIdMarker : undefined;
@@ -806,6 +891,7 @@ export class AwsS3MultipartObjectStore implements MultipartObjectStore {
       if (keyMarker !== undefined) {
         const paginationState = `${keyMarker}\n${versionIdMarker ?? ""}`;
         if (paginationStates.has(paginationState)) throw dependency("S3 version inventory pagination did not advance", false);
+        if (paginationStates.size >= maximum) throw dependency("S3 version inventory pagination exceeded its fail-closed bound", false);
         paginationStates.add(paginationState);
       }
     } while (keyMarker !== undefined);
@@ -832,7 +918,11 @@ export class AwsS3MultipartObjectStore implements MultipartObjectStore {
     } catch (error) {
       if (!awsObjectLockNotConfigured(error)) throw dependency("S3 Object Lock verification failed");
     }
-    if (legalHold?.LegalHold?.Status === "ON") return { reason: "legal-hold" };
+    const holdStatus = legalHold?.LegalHold?.Status;
+    if (holdStatus === "ON") return { reason: "legal-hold" };
+    if (holdStatus !== undefined && holdStatus !== "OFF") {
+      throw dependency("S3 legal hold response status is invalid", false);
+    }
     let retention;
     try {
       retention = await this.#client.send(new GetObjectRetentionCommand({
@@ -841,9 +931,15 @@ export class AwsS3MultipartObjectStore implements MultipartObjectStore {
     } catch (error) {
       if (!awsObjectLockNotConfigured(error)) throw dependency("S3 Object Lock verification failed");
     }
-    const retainUntil = retention?.Retention?.RetainUntilDate;
-    if (retainUntil !== undefined && retainUntil.getTime() > Date.now()) {
-      return { reason: "retention", expiresAt: retainUntil.toISOString() };
+    const retentionMode = retention?.Retention?.Mode;
+    const retainUntil = retention?.Retention?.RetainUntilDate?.getTime();
+    if ((retentionMode !== undefined &&
+        (retainUntil === undefined || (retentionMode !== "GOVERNANCE" && retentionMode !== "COMPLIANCE"))) ||
+        (retainUntil !== undefined && !Number.isFinite(retainUntil))) {
+      throw dependency("S3 retention response is invalid", false);
+    }
+    if (retainUntil !== undefined && retainUntil > Date.now()) {
+      return { reason: "retention", expiresAt: new Date(retainUntil).toISOString() };
     }
     if (locator.objectKey === undefined && !key.startsWith(locator.prefix ?? "")) throw dependency("S3 Object Lock result escaped its prefix", false);
     return undefined;
@@ -974,17 +1070,51 @@ async function boundedFetchJson(fetchTransport: typeof fetch, url: URL, init: Re
   let response: Response;
   try { response = await fetchTransport(url, init); }
   catch { throw dependency("WeChat code exchange is unreachable"); }
-  if (!response.ok) throw dependency("WeChat code exchange failed", response.status >= 500);
+  if (!response.ok) {
+    await discardDependencyResponse(response);
+    throw dependency("WeChat code exchange failed", response.status >= 500);
+  }
   return boundedResponseJson(response);
+}
+
+async function discardDependencyResponse(response: Response): Promise<void> {
+  try { await response.body?.cancel(); }
+  catch { throw dependency("dependency response body could not be released"); }
 }
 
 async function boundedResponseJson(response: Response): Promise<unknown> {
   const length = response.headers.get("content-length");
-  if (length !== null && (!/^\d+$/.test(length) || Number(length) > MAX_JSON_RESPONSE_BYTES)) throw dependency("dependency response is too large", false);
-  const bytes = new Uint8Array(await response.arrayBuffer());
-  if (bytes.byteLength < 1 || bytes.byteLength > MAX_JSON_RESPONSE_BYTES) throw dependency("dependency response size is invalid", false);
-  try { return JSON.parse(Buffer.from(bytes).toString("utf8")) as unknown; }
-  catch { throw dependency("dependency returned invalid JSON", false); }
+  if (length !== null && (!/^\d+$/.test(length) || Number(length) > MAX_JSON_RESPONSE_BYTES)) {
+    await discardDependencyResponse(response);
+    throw dependency("dependency response is too large", false);
+  }
+  if (!response.body) throw dependency("dependency response size is invalid", false);
+  const reader = response.body.getReader();
+  const bytes = Buffer.alloc(MAX_JSON_RESPONSE_BYTES);
+  let size = 0;
+  let terminal = false;
+  try {
+    while (true) {
+      let item: ReadableStreamReadResult<Uint8Array>;
+      try { item = await reader.read(); }
+      catch {
+        terminal = true; // An errored stream has already terminated; cancel would rethrow its private cause.
+        throw dependency("dependency response could not be read");
+      }
+      if (item.done) { terminal = true; break; }
+      if (item.value.byteLength > MAX_JSON_RESPONSE_BYTES - size) throw dependency("dependency response size is invalid", false);
+      bytes.set(item.value, size);
+      size += item.value.byteLength;
+    }
+    if (size < 1) throw dependency("dependency response size is invalid", false);
+    try { return JSON.parse(bytes.toString("utf8", 0, size)) as unknown; }
+    catch { throw dependency("dependency returned invalid JSON", false); }
+  } finally {
+    bytes.fill(0);
+    try { if (!terminal) await reader.cancel(); }
+    catch { throw dependency("dependency response body could not be released"); }
+    finally { reader.releaseLock(); }
+  }
 }
 
 function objectKey(value: string): string {
@@ -992,6 +1122,21 @@ function objectKey(value: string): string {
     throw validation("S3 object key is invalid");
   }
   return value;
+}
+
+function inventoryObjectKey(value: string | undefined, prefix: string): string {
+  if (value === undefined || !value.startsWith(prefix)) {
+    throw dependency("S3 inventory response is outside the requested prefix", false);
+  }
+  return objectKey(value);
+}
+
+function inventoryVersionId(value: string | undefined): string {
+  try {
+    return bounded(value, "S3 version ID", 1_024);
+  } catch {
+    throw dependency("S3 version inventory contains an invalid version ID", false);
+  }
 }
 
 function objectPrefix(value: string): string {

@@ -118,9 +118,64 @@ export class QualityGateService{
 
 export interface VideoRenderGraph{readonly id:string;readonly keyframeIds:readonly string[];readonly transition:"interpolate"|"fade";readonly cameraMotion:"none"|"pan"|"zoom";readonly durationSeconds:number;readonly coverAssetId:string;readonly endingCard:string;readonly brandId:string;readonly aiLabel:string;readonly narration?:Readonly<{voiceId:string;voiceClone:boolean;consentId?:string}>;readonly musicAssetId?:string;readonly captionTrackIds:readonly string[];readonly locales:readonly string[];readonly outputs:readonly("mobile_share"|"hd_download"|"studio_screen"|"print_qr")[];readonly masterAssetId:string;readonly licenses:readonly {assetId:string;licenseId:string;regions:readonly string[]}[];}
 export interface VideoRenderer{render(graph:VideoRenderGraph,idempotencyKey:string):Promise<{readonly artifactId:string;readonly identityScore:number;readonly flicker:number;readonly opticalFlow:number;readonly cutShock:number}>;}
-export class VideoPipelineService{
-  readonly #renders=new Map<string,{fingerprint:string;artifactId:string;graph:VideoRenderGraph}>();constructor(readonly renderer:VideoRenderer){}
-  async render(graph:VideoRenderGraph,idempotencyKey:string,region:string):Promise<Readonly<{artifactId:string;transition:VideoRenderGraph["transition"];masterAssetId:string}>>{required(graph.id,"video graph id");required(idempotencyKey,"video idempotencyKey");unique(graph.keyframeIds,"video keyframes");unique(graph.captionTrackIds,"caption tracks");unique(graph.locales,"video locales");unique(graph.outputs,"video outputs");if(!/AI|人工智能/iu.test(graph.aiLabel))throw new ExperienceError("POLICY_BLOCKED","video requires a visible AI label");if(graph.narration?.voiceClone===true&&graph.narration.consentId===undefined)throw new ExperienceError("CONSENT_REQUIRED","voice cloning requires separate consent");if(graph.licenses.some((license)=>!license.regions.includes(region)))throw new ExperienceError("POLICY_BLOCKED","video asset license does not cover the target region");const key=idempotencyKey;const fingerprint=digest(graph);const prior=this.#renders.get(key);if(prior!==undefined){if(prior.fingerprint!==fingerprint)throw new ExperienceError("CONFLICT","video idempotency key was reused");return Object.freeze({artifactId:prior.artifactId,transition:prior.graph.transition,masterAssetId:prior.graph.masterAssetId});}let rendered=await this.renderer.render(graph,key);let appliedGraph=graph;if(rendered.identityScore<.75||rendered.flicker>.2||rendered.opticalFlow>.3||rendered.cutShock>.3){appliedGraph=Object.freeze({...clone(graph),transition:"fade" as const,cameraMotion:"none" as const});rendered=await this.renderer.render(appliedGraph,`${key}:safe-fade`);if(rendered.identityScore<.75||rendered.flicker>.2)throw new ExperienceError("POLICY_BLOCKED","safe fade rendering still failed identity or flicker gates");}this.#renders.set(key,{fingerprint,artifactId:rendered.artifactId,graph:appliedGraph});return Object.freeze({artifactId:rendered.artifactId,transition:appliedGraph.transition,masterAssetId:graph.masterAssetId});}
+function passesVideoQuality(rendered: Awaited<ReturnType<VideoRenderer["render"]>>): boolean {
+  return rendered.identityScore >= .75 && rendered.identityScore <= 1
+    && rendered.flicker >= 0 && rendered.flicker <= .2
+    && rendered.opticalFlow >= 0 && rendered.opticalFlow <= .3
+    && rendered.cutShock >= 0 && rendered.cutShock <= .3;
+}
+
+export class VideoPipelineService {
+  readonly #renders = new Map<string, { fingerprint: string; artifactId: string; graph: VideoRenderGraph }>();
+
+  constructor(readonly renderer: VideoRenderer) {}
+
+  async render(graph: VideoRenderGraph, idempotencyKey: string, region: string): Promise<Readonly<{
+    artifactId: string;
+    transition: VideoRenderGraph["transition"];
+    masterAssetId: string;
+  }>> {
+    required(graph.id, "video graph id");
+    required(idempotencyKey, "video idempotencyKey");
+    unique(graph.keyframeIds, "video keyframes");
+    unique(graph.captionTrackIds, "caption tracks");
+    unique(graph.locales, "video locales");
+    unique(graph.outputs, "video outputs");
+    if (!/AI|人工智能/iu.test(graph.aiLabel)) {
+      throw new ExperienceError("POLICY_BLOCKED", "video requires a visible AI label");
+    }
+    if (graph.narration?.voiceClone === true && graph.narration.consentId === undefined) {
+      throw new ExperienceError("CONSENT_REQUIRED", "voice cloning requires separate consent");
+    }
+    if (graph.licenses.some((license) => !license.regions.includes(region))) {
+      throw new ExperienceError("POLICY_BLOCKED", "video asset license does not cover the target region");
+    }
+
+    const fingerprint = digest(graph);
+    const prior = this.#renders.get(idempotencyKey);
+    if (prior !== undefined) {
+      if (prior.fingerprint !== fingerprint) {
+        throw new ExperienceError("CONFLICT", "video idempotency key was reused");
+      }
+      return Object.freeze({
+        artifactId: prior.artifactId, transition: prior.graph.transition, masterAssetId: prior.graph.masterAssetId,
+      });
+    }
+
+    let rendered = await this.renderer.render(graph, idempotencyKey);
+    let appliedGraph = graph;
+    if (!passesVideoQuality(rendered)) {
+      appliedGraph = Object.freeze({ ...clone(graph), transition: "fade", cameraMotion: "none" });
+      rendered = await this.renderer.render(appliedGraph, `${idempotencyKey}:safe-fade`);
+      if (!passesVideoQuality(rendered)) {
+        throw new ExperienceError("POLICY_BLOCKED", "safe fade rendering still failed video quality gates");
+      }
+    }
+    this.#renders.set(idempotencyKey, { fingerprint, artifactId: rendered.artifactId, graph: appliedGraph });
+    return Object.freeze({
+      artifactId: rendered.artifactId, transition: appliedGraph.transition, masterAssetId: graph.masterAssetId,
+    });
+  }
 }
 
 export type SafetyCategory="nonconsensual_intimate"|"sexualized_minor"|"violence"|"hate"|"fraud"|"public_figure_impersonation"|"rights_dispute";
