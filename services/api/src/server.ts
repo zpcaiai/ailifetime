@@ -73,6 +73,7 @@ import { handleGenerationJobRequest } from "./generation-job-api.js";
 import { handleB15QualityGateRequest } from "./b15-quality-gate-api.js";
 import { handleB16VideoPipelineRequest } from "./b16-video-pipeline-api.js";
 import { handleB17SafetyProvenanceRequest } from "./b17-safety-provenance-api.js";
+import { handleB18CostQuotaCacheRequest } from "./b18-cost-quota-cache-api.js";
 import { handleB87DoubleEntryLedgerRequest } from "./b87-double-entry-ledger-api.js";
 import { TimelineDeliveryService } from "./timeline-delivery.js";
 import type { TimelinePhotoQualityService } from "./timeline-photo-quality.js";
@@ -1366,6 +1367,35 @@ async function handleRequest(
           }
         }
         sendJson(response, handledB17.status, { data: handledB17.data, meta: { requestId } });
+        return;
+      }
+    }
+
+    if (path === "/v1/cost/b18" || path.startsWith("/v1/cost/b18/")) {
+      const b18RequiresIdempotency =
+        method === "POST" &&
+        path !== "/v1/cost/b18/cache/lookup" &&
+        path !== "/v1/cost/b18/routes/select";
+      const b18Context = await authenticate(options, request, requestId, "age_transformation");
+      const b18IdempotencyKey = b18RequiresIdempotency ? requireIdempotencyKey(request) : undefined;
+      const handledB18 = await handleB18CostQuotaCacheRequest({
+        method,
+        path,
+        url,
+        context: b18Context,
+        ...(b18IdempotencyKey === undefined ? {} : { idempotencyKey: b18IdempotencyKey }),
+        readBody: () => readJsonBody(request, bodyLimit),
+        runtime: options.runtime,
+        ...(options.clock === undefined ? {} : { now: options.clock }),
+      });
+      if (handledB18 !== undefined) {
+        response.setHeader("cache-control", "private, no-store");
+        if (handledB18.headers !== undefined) {
+          for (const [headerName, headerVal] of Object.entries(handledB18.headers)) {
+            response.setHeader(headerName, headerVal);
+          }
+        }
+        sendJson(response, handledB18.status, { data: handledB18.data, meta: { requestId } });
         return;
       }
     }
