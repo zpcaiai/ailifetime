@@ -659,6 +659,12 @@ export class FinanceOperationsEngine {
     const existingReversal = this.#repository.listEvents(actor.tenantId, "finance.journal").find((event) => event.payload.reversalOf === input.originalEntryId);
     if (existingReversal !== undefined) conflict("journal entry was already reversed");
     const occurredAt = exactUtc(input.occurredAt, "occurredAt");
+    if (Date.parse(occurredAt) < Date.parse(original.state.occurredAt)) {
+      throw new CommercialOperationsError(
+        "VALIDATION_FAILED",
+        "reversal occurredAt cannot precede the original journal occurredAt",
+      );
+    }
     const { postingPeriod, adjustmentOfPeriod } = this.#resolvePostingPeriod(
       actor,
       original.state.legalEntityId,
@@ -693,6 +699,48 @@ export class FinanceOperationsEngine {
         softCloseApprovals: input.softCloseApprovals ?? null,
       },
       run: () => {
+        if (this.#repository.get(actor.tenantId, "finance.journal", state.entryId) !== undefined) {
+          conflict("reversal entryId already exists and posted journals are immutable");
+        }
+        const effectiveBusinessKind =
+          original.state.businessEventKind ??
+          (original.state.eventKind === "adjustment" ? null : original.state.eventKind);
+        if (effectiveBusinessKind === "payment") {
+          const paymentRef = original.state.paymentReference ?? original.state.sourceReference;
+          const currencyCode = original.state.lines[0]?.currency ?? "CNY";
+          const entryDebitMinor = original.state.lines.reduce((sum, line) => sum + line.debitMinor, 0);
+          const { netPaymentMinor } = this.#netUnreversedPostedPayment(
+            actor.tenantId,
+            original.state.legalEntityId,
+            currencyCode,
+            paymentRef,
+          );
+          const remainingNetPaymentMinor = netPaymentMinor - entryDebitMinor;
+          const activeRefundsMinor = this.#cumulativeActiveRefundJournalsMinor(
+            actor.tenantId,
+            original.state.legalEntityId,
+            paymentRef,
+          );
+          let refundCallbacksMinor = 0;
+          for (const cbEvent of this.#repository.listEvents(actor.tenantId, "finance.rawPaymentCallback")) {
+            if (cbEvent.eventType !== "finance.rawPaymentCallbackRecorded") continue;
+            const cb = cbEvent.payload as unknown as RawPaymentCallbackState;
+            if (
+              cb.legalEntityId === original.state.legalEntityId &&
+              cb.callbackType === "refund_settled" &&
+              cb.parentPaymentReference === paymentRef
+            ) {
+              refundCallbacksMinor += cb.amountMinor;
+            }
+          }
+          if (remainingNetPaymentMinor < activeRefundsMinor || remainingNetPaymentMinor < refundCallbacksMinor) {
+            throw new CommercialOperationsError(
+              "STATE_TRANSITION_INVALID",
+              `cannot reverse payment '${paymentRef}' while active refunds (${activeRefundsMinor}) or settled refund callbacks (${refundCallbacksMinor}) exceed remaining net payment (${remainingNetPaymentMinor})`,
+              { paymentRef, remainingNetPaymentMinor, activeRefundsMinor, refundCallbacksMinor },
+            );
+          }
+        }
         this.#repository.put({
           tenantId: actor.tenantId,
           aggregateType: "finance.journal",
@@ -900,7 +948,16 @@ export class FinanceOperationsEngine {
     });
   }
 
-  trialBalance(tenantId: string, legalEntityId: string, currencyCode: string, throughPeriod?: string): Readonly<JsonObject> {
+  trialBalance(
+    tenantId: string,
+    legalEntityIdValue: string,
+    currencyCodeValue: string,
+    throughPeriod?: string,
+  ): Readonly<JsonObject> {
+    const legalEntityId = identifier(legalEntityIdValue, "legalEntityId");
+    const currencyCode = currency(currencyCodeValue);
+    currencyMinorExponent(currencyCode);
+    if (throughPeriod !== undefined) validPeriod(throughPeriod);
     const balances = new Map<string, number>();
     let debits = 0;
     let credits = 0;

@@ -524,7 +524,35 @@ test("B87 industrial subledger: decimal minor-unit precision, compound splits, n
       idempotencyKey: "jrnl-ref-1001-b-idem",
     });
 
-    // 2. Reversed payment CANNOT be refunded (B87-F03)
+    // 2. Reversed payment CANNOT be refunded (B87-F03), AND out-of-order payment->refund->reverse(payment) MUST fail closed (B87-P2-01)
+    expectCode(
+      () =>
+        f.finance.reverseJournal(f.reviewer, {
+          entryId: "jrnl-pay-1001-illegal-rev",
+          originalEntryId: "jrnl-pay-1001",
+          reason: "attempt out-of-order payment reversal while refunds are active",
+          occurredAt: "2026-08-08T09:50:00Z",
+          idempotencyKey: "jrnl-pay-1001-illegal-rev-idem",
+        }),
+      "STATE_TRANSITION_INVALID",
+    );
+
+    // Backdated reversal (occurredAt < original.occurredAt) and invalid trialBalance throughPeriod MUST fail closed (B87-P2-04)
+    expectCode(
+      () =>
+        f.finance.reverseJournal(f.reviewer, {
+          entryId: "jrnl-vendor-backdated-rev",
+          originalEntryId: "jrnl-vendor-1001",
+          reason: "attempt backdated reversal before original journal",
+          occurredAt: "2026-08-05T00:00:00Z",
+          idempotencyKey: "jrnl-vendor-backdated-rev-idem",
+        }),
+      "VALIDATION_FAILED",
+    );
+    expectCode(
+      () => f.finance.trialBalance("tenant-a", "entity-cn", "CNY", "2026-13"),
+      "VALIDATION_FAILED",
+    );
     f.finance.recordPaymentCallback(f.actor, {
       callbackId: "cb-pay-rev-test",
       legalEntityId: "entity-cn",
