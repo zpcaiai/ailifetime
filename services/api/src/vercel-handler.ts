@@ -59,6 +59,7 @@ export function vercelRuntimeEnvironment(environment: NodeJS.ProcessEnv): NodeJS
   if (environment.VERCEL_ENV === "preview" && environment.LTM_VERCEL_PREVIEW_PROFILE === "staging") {
     env.APP_ENV = "staging";
     env.DATABASE_URL = environment.LTM_MINIAPP_PREVIEW_DATABASE_URL;
+    env.LTM_CONSUMER_GUEST_TENANT_ID = environment.LTM_MINIAPP_PREVIEW_CONSUMER_GUEST_TENANT_ID;
     for (const field of photoStorageFields) {
       env[`LTM_PHOTO_S3_${field}`] = environment[`LTM_MINIAPP_PREVIEW_PHOTO_S3_${field}`];
     }
@@ -150,6 +151,7 @@ export function createVercelHandler(environment: NodeJS.ProcessEnv,productRoot: 
       const photoQuality=scoring===undefined?undefined:new TimelinePhotoQualityService(runtime,registry,artifacts,scoring.scorer,scoring.policies,scoring.channel);
       const server=createApiServer({runtime,authenticator:configuration.authenticator,capabilityRegistry:registry,externalBusinessEventReducerRegistry,
         appEnvironment:configuration.appEnvironment,clientIntegrations:configuration.clientIntegrations,timelineArtifacts:artifacts,domainRuntime:domain,staticDirectory:null,
+        ...(configuration.consumerGuestTenantId===undefined?{}:{consumerGuestTenantId:configuration.consumerGuestTenantId}),
         ...(photoQuality===undefined?{}:{photoQuality}),
         ...(seedream===undefined?{}:{seedream:seedream.generation,seedreamReadiness:seedream.readiness}),
         ...(configuration.metricsTokenSha256?{metricsTokenSha256:configuration.metricsTokenSha256}:{})});

@@ -2,7 +2,13 @@ import { createHash, verify } from "node:crypto";
 
 export class OrchestrationError extends Error {
   constructor(
-    readonly code: "VALIDATION_FAILED" | "NO_ELIGIBLE_PROVIDER" | "BUDGET_EXCEEDED" | "CONFLICT" | "DEPENDENCY_FAILED" | "AUTHORIZATION_FAILED",
+    readonly code:
+      | "VALIDATION_FAILED"
+      | "NO_ELIGIBLE_PROVIDER"
+      | "BUDGET_EXCEEDED"
+      | "CONFLICT"
+      | "DEPENDENCY_FAILED"
+      | "AUTHORIZATION_FAILED",
     message: string,
   ) {
     super(message);
@@ -10,18 +16,44 @@ export class OrchestrationError extends Error {
   }
 }
 
+export type ProviderQualityTier = "preview" | "standard" | "hd" | "print";
+export type ProviderPriceUnit = "minor_unit";
+export type ProviderBillingUnit =
+  | "image"
+  | "video_second"
+  | "1k_tokens"
+  | "moderation_call"
+  | "deletion_call";
+
+const QUALITY_TIERS = new Set<ProviderQualityTier>(["preview", "standard", "hd", "print"]);
+const BILLING_UNITS = new Set<ProviderBillingUnit>([
+  "image",
+  "video_second",
+  "1k_tokens",
+  "moderation_call",
+  "deletion_call",
+]);
+
 export interface ProviderDefinition {
   readonly id: string;
   readonly version: string;
   readonly capabilities: readonly string[];
   readonly regions: readonly string[];
+  readonly dataResidencyZone?: string;
   readonly allowedForMinors: boolean;
   readonly dataCategories: readonly string[];
   readonly allowedPurposes: readonly string[];
   readonly retentionDays: number;
   readonly trainingUseAllowed: boolean;
+  readonly productTrainingFeatureEnabled?: boolean;
   readonly supportsDeletion: boolean;
   readonly costPerUnitMinor: number;
+  readonly priceUnit?: ProviderPriceUnit | string;
+  readonly currency?: string;
+  readonly billingUnit?: ProviderBillingUnit | string;
+  readonly supportedTemplates?: readonly string[];
+  readonly qualityTiers?: readonly ProviderQualityTier[];
+  readonly experimentGroups?: readonly string[];
   readonly maximumConcurrency: number;
   readonly canaryBasisPoints: number;
   readonly healthAuthority: string;
@@ -51,10 +83,15 @@ export interface RouteRequest {
   readonly subjectId: string;
   readonly capability: string;
   readonly region: string;
+  readonly dataResidencyZone?: string;
+  readonly templateId?: string;
+  readonly qualityTier?: ProviderQualityTier;
+  readonly experimentGroup?: string;
   readonly participantMinor: boolean;
   readonly dataCategories: readonly string[];
   readonly consentPurposes: readonly string[];
   readonly requiredPurposes: readonly string[];
+  readonly independentRevocableTrainingConsent?: boolean;
   readonly units: number;
   readonly maxCostMinor: number;
   readonly maximumRetentionDays: number;
@@ -65,9 +102,13 @@ export interface RouteRequest {
 export interface ProviderRoute {
   readonly providerId: string;
   readonly providerVersion: string;
+  readonly selectedRegion?: string;
   readonly estimatedCostMinor: number;
   readonly reason: string;
   readonly healthArtifactSha256: string;
+  readonly templateId?: string;
+  readonly qualityTier?: ProviderQualityTier;
+  readonly experimentGroup?: string;
 }
 
 interface Runtime {
@@ -88,6 +129,37 @@ export class ProviderControlPlane {
   ) {}
 
   register(definition: ProviderDefinition, dailyBudgetMinor: number): void {
+    if (definition.priceUnit !== undefined && definition.priceUnit !== "minor_unit") {
+      throw new OrchestrationError(
+        "VALIDATION_FAILED",
+        "provider priceUnit must be minor_unit (integer minor currency units); major currency units are forbidden",
+      );
+    }
+    if (definition.currency !== undefined && !/^[A-Z]{3}$/u.test(definition.currency)) {
+      throw new OrchestrationError("VALIDATION_FAILED", "provider currency must be an ISO-4217 3-letter uppercase code");
+    }
+    if (
+      definition.billingUnit !== undefined &&
+      !BILLING_UNITS.has(definition.billingUnit as ProviderBillingUnit)
+    ) {
+      throw new OrchestrationError("VALIDATION_FAILED", "provider billingUnit is invalid");
+    }
+    if (
+      (definition.supportedTemplates !== undefined &&
+        (definition.supportedTemplates.length === 0 ||
+          definition.supportedTemplates.some((item) => item.trim() === ""))) ||
+      (definition.qualityTiers !== undefined &&
+        (definition.qualityTiers.length === 0 ||
+          definition.qualityTiers.some((tier) => !QUALITY_TIERS.has(tier)))) ||
+      (definition.experimentGroups !== undefined &&
+        (definition.experimentGroups.length === 0 ||
+          definition.experimentGroups.some((group) => group.trim() === "")))
+    ) {
+      throw new OrchestrationError(
+        "VALIDATION_FAILED",
+        "provider supportedTemplates, qualityTiers, or experimentGroups configuration is invalid",
+      );
+    }
     if (
       !/^[a-z][a-z0-9-]+$/u.test(definition.id)
       || definition.capabilities.length === 0
@@ -123,35 +195,46 @@ export class ProviderControlPlane {
     });
   }
 
+  getDefinition(providerId: string): ProviderDefinition | undefined {
+    const runtime = this.#providers.get(providerId);
+    return runtime === undefined ? undefined : structuredClone(runtime.definition);
+  }
+
   async refresh(): Promise<readonly ProviderHealth[]> {
-    const health = await Promise.all([...this.#providers.values()].map(async (runtime) => {
-      const value = await this.probe.probe(runtime.definition);
-      const signedPayload = providerHealthPayload(value);
-      const signature = decodeBase64Url(value.signature);
-      const validSignature = value.authority === runtime.definition.healthAuthority
-        && value.keyId === runtime.definition.healthKeyId
-        && verify(null, Buffer.from(signedPayload), runtime.definition.healthPublicKeyPem, signature);
-      if (
-        value.providerId !== runtime.definition.id
-        || value.authority.trim() === ""
-        || value.keyId.trim() === ""
-        || !strictUtc(value.observedAt)
-        || !Number.isFinite(value.errorRate)
-        || value.errorRate < 0
-        || value.errorRate > 1
-        || !Number.isFinite(value.p95LatencyMs)
-        || value.p95LatencyMs < 0
-        || !Number.isSafeInteger(value.capacityAvailable)
-        || value.capacityAvailable < 0
-        || !/^[a-f0-9]{64}$/u.test(value.artifactSha256)
-        || value.artifactSha256 !== sha256(signedPayload)
-        || !validSignature
-      ) {
-        throw new OrchestrationError("DEPENDENCY_FAILED", "provider health probe returned an invalid signed observation");
-      }
-      runtime.health = Object.freeze(structuredClone(value));
-      return runtime.health;
-    }));
+    const health = await Promise.all(
+      [...this.#providers.values()].map(async (runtime) => {
+        const value = await this.probe.probe(runtime.definition);
+        const signedPayload = providerHealthPayload(value);
+        const signature = decodeBase64Url(value.signature);
+        const validSignature =
+          value.authority === runtime.definition.healthAuthority
+          && value.keyId === runtime.definition.healthKeyId
+          && verify(null, Buffer.from(signedPayload), runtime.definition.healthPublicKeyPem, signature);
+        if (
+          value.providerId !== runtime.definition.id
+          || value.authority.trim() === ""
+          || value.keyId.trim() === ""
+          || !strictUtc(value.observedAt)
+          || !Number.isFinite(value.errorRate)
+          || value.errorRate < 0
+          || value.errorRate > 1
+          || !Number.isFinite(value.p95LatencyMs)
+          || value.p95LatencyMs < 0
+          || !Number.isSafeInteger(value.capacityAvailable)
+          || value.capacityAvailable < 0
+          || !/^[a-f0-9]{64}$/u.test(value.artifactSha256)
+          || value.artifactSha256 !== sha256(signedPayload)
+          || !validSignature
+        ) {
+          throw new OrchestrationError(
+            "DEPENDENCY_FAILED",
+            "provider health probe returned an invalid signed observation",
+          );
+        }
+        runtime.health = Object.freeze(structuredClone(value));
+        return runtime.health;
+      }),
+    );
     return Object.freeze(health);
   }
 
@@ -159,6 +242,10 @@ export class ProviderControlPlane {
     if (
       request.tenantId.trim() === ""
       || request.subjectId.trim() === ""
+      || request.region.trim() === ""
+      || (request.templateId !== undefined && request.templateId.trim() === "")
+      || (request.qualityTier !== undefined && !QUALITY_TIERS.has(request.qualityTier))
+      || (request.experimentGroup !== undefined && request.experimentGroup.trim() === "")
       || !Number.isSafeInteger(request.units)
       || request.units < 1
       || !Number.isSafeInteger(request.maxCostMinor)
@@ -167,36 +254,78 @@ export class ProviderControlPlane {
       || request.maximumRetentionDays < 0
       || request.requiredPurposes.some((purpose) => !request.consentPurposes.includes(purpose))
     ) {
-      throw new OrchestrationError("VALIDATION_FAILED", "route identity, units, budget, retention, or purpose grants are invalid");
+      throw new OrchestrationError(
+        "VALIDATION_FAILED",
+        "route identity, template, quality, units, budget, retention, or purpose grants are invalid",
+      );
     }
     const excluded = new Set(request.excludeProviderIds ?? []);
-    const eligible = [...this.#providers.values()].filter((runtime) => {
-      this.#rollDay(runtime);
-      const health = runtime.health;
-      const circuitOpen = runtime.failures.filter((time) => time > this.now().getTime() - 60_000).length >= 3;
-      const estimate = runtime.definition.costPerUnitMinor * request.units;
-      return !excluded.has(runtime.definition.id)
-        && health !== undefined
-        && health.state !== "unavailable"
-        && Date.parse(health.observedAt) > this.now().getTime() - 120_000
-        && Date.parse(health.observedAt) <= this.now().getTime() + 5_000
-        && runtime.definition.capabilities.includes(request.capability)
-        && runtime.definition.regions.includes(request.region)
-        && (!request.participantMinor || runtime.definition.allowedForMinors)
-        && request.dataCategories.every((category) => runtime.definition.dataCategories.includes(category))
-        && request.requiredPurposes.every((purpose) => runtime.definition.allowedPurposes.includes(purpose))
-        && runtime.definition.retentionDays <= request.maximumRetentionDays
-        && !runtime.definition.trainingUseAllowed
-        && runtime.definition.supportsDeletion
-        && !circuitOpen
-        && runtime.active < Math.min(runtime.definition.maximumConcurrency, health.capacityAvailable)
-        && estimate <= request.maxCostMinor
-        && runtime.spentDay.minor + estimate <= runtime.dailyBudgetMinor
-        && canaryAllows(runtime.definition.canaryBasisPoints, request.requestId);
-    }).sort((left, right) => score(left) - score(right));
+    const eligible = [...this.#providers.values()]
+      .filter((runtime) => {
+        this.#rollDay(runtime);
+        const health = runtime.health;
+        const circuitOpen = runtime.failures.filter((time) => time > this.now().getTime() - 60_000).length >= 3;
+        const estimate = runtime.definition.costPerUnitMinor * request.units;
+        const trainingPermitted =
+          !runtime.definition.trainingUseAllowed
+          || (runtime.definition.productTrainingFeatureEnabled === true
+            && request.independentRevocableTrainingConsent === true
+            && request.consentPurposes.includes("model_training"));
+        const residencyMatches =
+          runtime.definition.regions.includes(request.region)
+          && (request.dataResidencyZone === undefined
+            || (runtime.definition.dataResidencyZone ?? request.region) === request.dataResidencyZone);
+        const templateMatches =
+          request.templateId === undefined
+          || runtime.definition.supportedTemplates === undefined
+          || runtime.definition.supportedTemplates.includes(request.templateId);
+        const qualityMatches =
+          request.qualityTier === undefined
+          || runtime.definition.qualityTiers === undefined
+          || runtime.definition.qualityTiers.includes(request.qualityTier);
+        const experimentMatches =
+          request.experimentGroup === undefined
+          || runtime.definition.experimentGroups === undefined
+          || runtime.definition.experimentGroups.includes(request.experimentGroup);
+        const canarySeed =
+          request.experimentGroup === undefined
+            ? request.requestId
+            : `${request.experimentGroup}:${request.subjectId}:${request.requestId}`;
+
+        return (
+          !excluded.has(runtime.definition.id)
+          && health !== undefined
+          && health.state !== "unavailable"
+          && Date.parse(health.observedAt) > this.now().getTime() - 120_000
+          && Date.parse(health.observedAt) <= this.now().getTime() + 5_000
+          && runtime.definition.capabilities.includes(request.capability)
+          && residencyMatches
+          && templateMatches
+          && qualityMatches
+          && experimentMatches
+          && (!request.participantMinor || runtime.definition.allowedForMinors)
+          && request.dataCategories.every((category) => runtime.definition.dataCategories.includes(category))
+          && request.requiredPurposes.every((purpose) => runtime.definition.allowedPurposes.includes(purpose))
+          && runtime.definition.retentionDays <= request.maximumRetentionDays
+          && trainingPermitted
+          && runtime.definition.supportsDeletion
+          && !circuitOpen
+          && runtime.active < Math.min(runtime.definition.maximumConcurrency, health.capacityAvailable)
+          && estimate <= request.maxCostMinor
+          && runtime.spentDay.minor + estimate <= runtime.dailyBudgetMinor
+          && canaryAllows(runtime.definition.canaryBasisPoints, canarySeed)
+        );
+      })
+      .sort((left, right) => {
+        const diff = score(left) - score(right);
+        return diff !== 0 ? diff : left.definition.id.localeCompare(right.definition.id);
+      });
     const selected = eligible[0];
     if (selected === undefined) {
-      throw new OrchestrationError("NO_ELIGIBLE_PROVIDER", "no healthy provider satisfies region, consent, minor safety, data, retention, canary, capacity, circuit, latency, and budget constraints");
+      throw new OrchestrationError(
+        "NO_ELIGIBLE_PROVIDER",
+        "no healthy provider satisfies region, residency, template, quality, experiment, consent, minor safety, data, retention, canary, capacity, circuit, latency, and budget constraints",
+      );
     }
     const estimatedCostMinor = selected.definition.costPerUnitMinor * request.units;
     selected.active += 1;
@@ -204,9 +333,13 @@ export class ProviderControlPlane {
     return Object.freeze({
       providerId: selected.definition.id,
       providerVersion: selected.definition.version,
+      selectedRegion: request.region,
       estimatedCostMinor,
       reason: "signed_health_budget_consent_residency_route",
       healthArtifactSha256: (selected.health as ProviderHealth).artifactSha256,
+      ...(request.templateId === undefined ? {} : { templateId: request.templateId }),
+      ...(request.qualityTier === undefined ? {} : { qualityTier: request.qualityTier }),
+      ...(request.experimentGroup === undefined ? {} : { experimentGroup: request.experimentGroup }),
     });
   }
 
@@ -227,7 +360,9 @@ export class ProviderControlPlane {
 
 export function providerHealthPayload(value: Omit<ProviderHealth, "signature" | "artifactSha256">): string;
 export function providerHealthPayload(value: ProviderHealth): string;
-export function providerHealthPayload(value: ProviderHealth | Omit<ProviderHealth, "signature" | "artifactSha256">): string {
+export function providerHealthPayload(
+  value: ProviderHealth | Omit<ProviderHealth, "signature" | "artifactSha256">,
+): string {
   return JSON.stringify({
     authority: value.authority,
     capacityAvailable: value.capacityAvailable,
@@ -241,9 +376,11 @@ export function providerHealthPayload(value: ProviderHealth | Omit<ProviderHealt
 }
 
 function score(runtime: Runtime): number {
-  return (runtime.health?.p95LatencyMs ?? Number.MAX_SAFE_INTEGER)
+  return (
+    (runtime.health?.p95LatencyMs ?? Number.MAX_SAFE_INTEGER)
     + runtime.definition.costPerUnitMinor * 10
-    + (runtime.health?.errorRate ?? 1) * 10_000;
+    + (runtime.health?.errorRate ?? 1) * 10_000
+  );
 }
 
 function canaryAllows(basisPoints: number, requestId: string): boolean {
@@ -258,8 +395,7 @@ function sha256(value: string): string {
 }
 
 function strictUtc(value: string): boolean {
-  return /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/u.test(value)
-    && new Date(value).toISOString() === value;
+  return /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/u.test(value) && new Date(value).toISOString() === value;
 }
 
 function decodeBase64Url(value: string): Buffer {
