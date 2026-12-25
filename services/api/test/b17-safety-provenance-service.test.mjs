@@ -915,5 +915,128 @@ test("B17SafetyProvenanceService: enhanced subject dossiers, dual moderation, Ed
     );
     assert.equal(nonPoisonedCircuit.evaluation.sampleCount, 1);
     assert.equal(nonPoisonedCircuit.status, "closed");
+
+    // B17-P1-02 (Part A) & B17-P1-03 (During-Takedown Hold Isolation):
+    // 1. Cross-account dummy traceId + victim workId MUST fail with RESOURCE_NOT_FOUND and never leak victim traceId or lifecycleStatus.
+    // 2. Uncorroborated pending_triage competitor report submitted WHILE work is already temporarily_taken_down
+    //    must have evidenceHoldId === null and MUST NOT block work restoration!
+    const seedR3 = await seedAcceptedIntakeAndTimelineNode({
+      owner: actors.alice,
+      participantId: "part-r3-hold",
+      sourceAssetId: "src-r3-hold",
+      projectId: "proj-r3-hold",
+      nodeOutputId: "node-r3-hold-65",
+      modelVersion: "model-r3-safe",
+      templateId: "tpl-r3-safe",
+    });
+    const certR3 = await service.certifyWorkSafetyAndProvenance(
+      actors.alice,
+      {
+        workId: "work-r3-hold-65",
+        workKind: "timeline_image",
+        upstreamProjectOrRenderId: "proj-r3-hold",
+        upstreamRefId: "node-r3-hold-65",
+        outputSha256: seedR3.outputSha256,
+        channel: "consumer_app",
+        policyVersion: "ltm.b17-safety-policy.v2",
+        inputModeration: { scores: cleanScores() },
+        outputModeration: { scores: cleanScores() },
+      },
+      "idem-cert-r3-hold-65",
+    );
+    assert.ok(certR3.traceId.startsWith("b17trc_"));
+
+    await expectDomainCode(
+      service.verifyWorkProvenanceIntegrity(actors.competitor, {
+        workId: "work-r3-hold-65",
+        traceId: "b17trc_000000000000000000000000000000000000000000000000",
+      }),
+      "RESOURCE_NOT_FOUND",
+    );
+    const dummyManifestProbe = await service.verifyWorkProvenanceIntegrity(actors.competitor, {
+      workId: "work-r3-hold-65",
+      traceId: "b17trc_000000000000000000000000000000000000000000000000",
+      manifest: {},
+    });
+    assert.equal(dummyManifestProbe.verified, false);
+    assert.equal(dummyManifestProbe.lifecycleStatus, "not_registered");
+    assert.equal(dummyManifestProbe.liveDeliveryAllowed, false);
+    assert.equal(dummyManifestProbe.cryptographicCheck.traceId, null);
+
+    // Primary corroborated report puts work-r3-hold-65 into temporary_takedown with activeEvidenceHoldId !== null
+    const primaryReporter = {
+      ...actors.competitor,
+      actorId: "reporter-primary-r3",
+    };
+    const repPrimary = await service.submitSafetyReport(
+      primaryReporter,
+      {
+        reportId: "rep-r3-primary",
+        workId: "work-r3-hold-65",
+        reasonCategory: "copyright_portrait_dispute",
+        description: "Primary substantiated takedown report",
+        corroboratingEvidenceSha256: b17Sha256("primary-proof-doc"),
+        policyVersion: "ltm.b17-safety-policy.v2",
+      },
+      "idem-rep-r3-primary",
+    );
+    assert.equal(repPrimary.status, "temporarily_taken_down");
+    assert.ok(repPrimary.evidenceHoldId);
+
+    // Fresh competitor files ONE uncorroborated pending_triage report WHILE work is already temporarily_taken_down
+    const freshCompetitor = {
+      ...actors.competitor,
+      actorId: "competitor-during-takedown",
+    };
+    const repDuringTd = await service.submitSafetyReport(
+      freshCompetitor,
+      {
+        reportId: "rep-r3-during-takedown",
+        workId: "work-r3-hold-65",
+        reasonCategory: "public_figure_impersonation",
+        description: "Uncorroborated spam filed during active takedown",
+        policyVersion: "ltm.b17-safety-policy.v2",
+      },
+      "idem-rep-r3-during-td",
+    );
+    assert.equal(repDuringTd.status, "pending_triage");
+    assert.equal(repDuringTd.evidenceHoldId, null);
+
+    // Triage primary report, owner appeals, second moderator restores -> work MUST return to certified_active & deliveryAllowed === true!
+    await service.triageSafetyReport(
+      actors.moderator1,
+      "rep-r3-primary",
+      {
+        action: "temporary_takedown",
+        reason: "First moderator logged takedown for counter-review",
+        caseTicketId: "TICKET-R3-T1",
+        policyVersion: "ltm.b17-safety-policy.v2",
+      },
+      "idem-triage-r3-primary",
+    );
+    await service.submitReportAppeal(
+      actors.alice,
+      "rep-r3-primary",
+      {
+        statement: "Owner verified authorization",
+        appealEvidenceSha256: b17Sha256("owner-r3-proof"),
+      },
+      "idem-appeal-r3-primary",
+    );
+    await service.decideSafetyReport(
+      actors.moderator2,
+      "rep-r3-primary",
+      {
+        outcome: "restore",
+        reason: "Second moderator confirmed owner rights; restoring work",
+        caseTicketId: "TICKET-R3-RESTORE",
+        policyVersion: "ltm.b17-safety-policy.v2",
+      },
+      "idem-restore-r3-primary",
+    );
+    const restoredR3 = await service.getWorkSafetyProjection(actors.alice, "work-r3-hold-65");
+    assert.equal(restoredR3.deliveryAllowed, true);
+    assert.equal(restoredR3.certificate.lifecycleStatus, "certified_active");
+    assert.equal(restoredR3.certificate.activeEvidenceHoldId, null);
   });
 });

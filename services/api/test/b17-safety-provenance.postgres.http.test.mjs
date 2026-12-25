@@ -1243,6 +1243,93 @@ test(
         });
         assert.equal(crossAccount.status, 403);
 
+        // B17-P1-02 (Part A): Cross-account dummy traceId + victim workId on /provenance/verify -> 404 (no traceId leak!)
+        const dummyTraceProbe = await callApi("POST", "/v1/safety/b17/provenance/verify", {
+          token: TOKENS.competitor2,
+          body: {
+            workId: "work-pg-clean-65",
+            traceId: "b17trc_000000000000000000000000000000000000000000000000",
+          },
+        });
+        assert.equal(dummyTraceProbe.status, 404);
+
+        const dummyManifestHttpProbe = await callApi("POST", "/v1/safety/b17/provenance/verify", {
+          token: TOKENS.competitor2,
+          body: {
+            workId: "work-pg-clean-65",
+            traceId: "b17trc_000000000000000000000000000000000000000000000000",
+            manifest: {},
+          },
+        });
+        assert.equal(dummyManifestHttpProbe.status, 200);
+        assert.equal(dummyManifestHttpProbe.json.data.verified, false);
+        assert.equal(dummyManifestHttpProbe.json.data.lifecycleStatus, "not_registered");
+        assert.equal(dummyManifestHttpProbe.json.data.liveDeliveryAllowed, false);
+        assert.equal(dummyManifestHttpProbe.json.data.cryptographicCheck.traceId, null);
+
+        // B17-P1-03 (During-Takedown Hold Isolation over PG17 HTTP):
+        // Put work-pg-clean-65 into temporary_takedown, have studioOp file ONE uncorroborated pending_triage report
+        // DURING the active takedown, then restore the primary takedown report and assert work-pg-clean-65 is restored!
+        const tdPrimary = await callApi("POST", "/v1/safety/b17/reports", {
+          token: TOKENS.competitor2,
+          idem: "idem-pg-during-td-primary",
+          body: {
+            reportId: "rep-pg-during-td-primary",
+            workId: "work-pg-clean-65",
+            reasonCategory: "copyright_portrait_dispute",
+            description: "Corroborated takedown to test during-takedown pending report isolation",
+            corroboratingEvidenceSha256: b17Sha256("during-td-primary-proof"),
+            policyVersion: "ltm.b17-safety-policy.v2",
+          },
+        });
+        assert.equal(tdPrimary.status, 201);
+        assert.equal(tdPrimary.json.data.report.status, "temporarily_taken_down");
+
+        const pendingDuringTd = await callApi("POST", "/v1/safety/b17/reports", {
+          token: TOKENS.studioOp,
+          idem: "idem-pg-pending-during-td",
+          body: {
+            reportId: "rep-pg-pending-during-td",
+            workId: "work-pg-clean-65",
+            reasonCategory: "public_figure_impersonation",
+            description: "Uncorroborated report submitted during active takedown",
+            policyVersion: "ltm.b17-safety-policy.v2",
+          },
+        });
+        assert.equal(pendingDuringTd.status, 201);
+        assert.equal(pendingDuringTd.json.data.report.status, "pending_triage");
+        assert.equal(pendingDuringTd.json.data.report.evidenceHoldId, null);
+
+        const triageTdPrimary = await callApi("POST", "/v1/safety/b17/reports/rep-pg-during-td-primary/triage", {
+          token: TOKENS.mod1,
+          idem: "idem-pg-triage-during-td-primary",
+          body: {
+            action: "temporary_takedown",
+            reason: "First moderator logged takedown for counter-review",
+            caseTicketId: "CASE-PG-DURING-TD-1",
+            policyVersion: "ltm.b17-safety-policy.v2",
+          },
+        });
+        assert.equal(triageTdPrimary.status, 200);
+
+        const restoreTdPrimary = await callApi("POST", "/v1/safety/b17/reports/rep-pg-during-td-primary/decision", {
+          token: TOKENS.mod2,
+          idem: "idem-pg-restore-during-td-primary",
+          body: {
+            outcome: "restore",
+            reason: "Second moderator confirmed owner authorization; restoring work",
+            caseTicketId: "CASE-PG-DURING-TD-RESTORE",
+            policyVersion: "ltm.b17-safety-policy.v2",
+          },
+        });
+        assert.equal(restoreTdPrimary.status, 200);
+
+        const restoredCleanCheck = await callApi("GET", "/v1/safety/b17/certificates/work-pg-clean-65");
+        assert.equal(restoredCleanCheck.status, 200);
+        assert.equal(restoredCleanCheck.json.data.deliveryAllowed, true);
+        assert.equal(restoredCleanCheck.json.data.certificate.lifecycleStatus, "certified_active");
+        assert.equal(restoredCleanCheck.json.data.certificate.activeEvidenceHoldId, null);
+
         // Cross-tenant admin read -> 404 RESOURCE_NOT_FOUND under PostgreSQL 17 FORCE ROW LEVEL SECURITY
         const crossTenant = await callApi("GET", "/v1/safety/b17/certificates/work-pg-clean-65", {
           token: TOKENS.otherTenantAdmin,

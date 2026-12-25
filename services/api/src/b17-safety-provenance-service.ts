@@ -2068,16 +2068,33 @@ export class B17SafetyProvenanceService {
       }
     }
 
-    // B17-P1-02: Lookup by workId alone (without possessing the unguessable 192-bit traceId or full signed manifest)
-    // requires work reader authority so cross-account callers cannot harvest a victim's unguessable traceId!
-    if (traceId === null && body.manifest === undefined && cert !== null) {
-      assertWorkReaderAuthority(actor, cert.ownerActorId);
+    let hasReaderAuthority = false;
+    if (cert !== null) {
+      try {
+        assertWorkReaderAuthority(actor, cert.ownerActorId);
+        hasReaderAuthority = true;
+      } catch {
+        hasReaderAuthority = false;
+      }
     }
 
-    const manifestToVerify = body.manifest ?? cert?.provenanceManifest;
-    if (manifestToVerify === undefined) {
-      throw new DomainError("RESOURCE_NOT_FOUND", "No registered B17 provenance manifest found for workId/traceId");
+    // B17-P1-02: When no signed manifest is supplied by caller:
+    // - Lookup by workId + traceId MUST match cert.traceId before accessing cert.provenanceManifest (preventing dummy traceId leaks).
+    // - Lookup by workId alone requires work reader authority so cross-account callers cannot harvest unguessable traceIds.
+    if (body.manifest === undefined) {
+      if (cert === null) {
+        throw new DomainError("RESOURCE_NOT_FOUND", "No registered B17 provenance manifest found for workId/traceId");
+      }
+      if (traceId !== null) {
+        if (cert.traceId !== traceId) {
+          throw new DomainError("RESOURCE_NOT_FOUND", "No registered B17 provenance manifest found for workId/traceId");
+        }
+      } else {
+        assertWorkReaderAuthority(actor, cert.ownerActorId);
+      }
     }
+
+    const manifestToVerify = body.manifest ?? cert!.provenanceManifest;
 
     const trustedPublicKeysById = await this.loadTrustedPublicKeysById(sys);
     const cryptoRes = verifyB17ProvenanceManifest({
@@ -2095,14 +2112,32 @@ export class B17SafetyProvenanceService {
       const fallbackEnv = await tryGetRecord(this.runtime, sys, B17_CERTIFICATES_COLLECTION, cryptoRes.workId);
       if (fallbackEnv !== undefined) {
         cert = fallbackEnv.data as unknown as B17WorkCertificateRecord;
+        try {
+          assertWorkReaderAuthority(actor, cert.ownerActorId);
+          hasReaderAuthority = true;
+        } catch {
+          hasReaderAuthority = false;
+        }
       }
     }
 
-    if (cert === null || (!cryptoRes.valid && traceId === null)) {
-      if (cert === null) {
+    if (workId !== null && cryptoRes.workId !== null && workId !== cryptoRes.workId) {
+      reasons.push("WORK_ID_DOES_NOT_MATCH_MANIFEST");
+    }
+
+    const hasValidBoundManifest =
+      cert !== null &&
+      cryptoRes.valid &&
+      cryptoRes.workId === cert.workId &&
+      cryptoRes.traceId === cert.traceId &&
+      cert.provenanceManifest.manifestSha256 === cryptoRes.manifestSha256 &&
+      (traceId === null || traceId === cert.traceId);
+
+    if (cert === null) {
+      if (cryptoRes.valid || hasReaderAuthority) {
         reasons.push("CERTIFICATE_NOT_REGISTERED_IN_TENANT");
       }
-    } else {
+    } else if (hasValidBoundManifest || hasReaderAuthority) {
       lifecycleStatus = cert.lifecycleStatus;
       if (traceId !== null && cert.traceId !== traceId) {
         reasons.push("TRACE_ID_DOES_NOT_MATCH_CERTIFICATE");
@@ -2294,6 +2329,12 @@ export class B17SafetyProvenanceService {
 
         const latestCertEnv = await this.runtime.getRecord(sys, B17_CERTIFICATES_COLLECTION, resolvedWorkId!);
         const cert = latestCertEnv.data as unknown as B17WorkCertificateRecord;
+        if (cert.lifecycleStatus === "permanently_deleted") {
+          throw new DomainError(
+            "PROCESSING_RESTRICTED",
+            `Work '${cert.workId}' is already permanently deleted`,
+          );
+        }
         const nowMs = now.getTime();
         const nowIso = now.toISOString();
 
@@ -2363,7 +2404,7 @@ export class B17SafetyProvenanceService {
             (emergencySevereHarm &&
               (reasonCategory === "minor_safety" || reasonCategory === "non_consensual_deepfake")));
 
-        let evidenceHoldId: string | null = cert.activeEvidenceHoldId;
+        let evidenceHoldId: string | null = null;
         const notificationIds: string[] = [];
 
         const ackNotif = await this.appendNotification(sys, {
