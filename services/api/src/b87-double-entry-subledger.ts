@@ -2,7 +2,9 @@ import { createHash, randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import {
   DomainError,
+  MAX_STEP_UP_TTL_MS,
   canonicalJson,
+  hasPermission,
   type ActorContext,
   type JsonObject,
   type LedgerDirection,
@@ -18,6 +20,9 @@ export const B87_CALLBACKS_COLLECTION = "finance.b87-raw-callbacks";
 export const B87_JOURNALS_COLLECTION = "finance.b87-journal-index";
 export const B87_SOURCE_REFS_COLLECTION = "finance.b87-source-refs";
 export const B87_ACTIONS_COLLECTION = "finance.b87-actions";
+export const B87_BALANCE_BUCKETS_COLLECTION = "finance.b87-balance-buckets";
+export const B87_LINEAGE_INDEX_COLLECTION = "finance.b87-lineage-index";
+export const B87_PAYMENT_ACCUMULATORS_COLLECTION = "finance.b87-payment-accumulators";
 
 export const B87_POSTING_EVENT_KINDS = [
   "payment",
@@ -146,6 +151,7 @@ export interface B87JournalIndexRecord {
   readonly adjustmentOfPeriod: string | null;
   readonly occurredAt: string;
   readonly eventKind: B87PostingEventKind | "manual_balanced" | "reversal" | "adjustment";
+  readonly businessEventKind: B87PostingEventKind | "manual_balanced";
   readonly sourceType: string;
   readonly sourceReference: string;
   readonly orderId: string | null;
@@ -157,10 +163,55 @@ export interface B87JournalIndexRecord {
   readonly lines: readonly B87JournalLineView[];
   readonly reversalOfJournalId: string | null;
   readonly reversedByJournalId: string | null;
-  readonly status: "posted" | "reversed";
+  readonly status: "staging" | "posted" | "reversed";
   readonly postedByActorId: string;
   readonly postedAt: string;
   readonly journalSha256: string;
+}
+
+interface B87PaymentAccumulatorRecord {
+  readonly legalEntityId: string;
+  readonly paymentReference: string;
+  readonly currency: string;
+  readonly orderId: string | null;
+  readonly callbackSettledMinor: number;
+  readonly callbackRefundedMinor: number;
+  readonly callbackRefundIds: readonly string[];
+  readonly postedPaymentMinor: number;
+  readonly reversedPaymentMinor: number;
+  readonly postedRefundMinor: number;
+  readonly reversedRefundMinor: number;
+  readonly appliedJournalIds: readonly string[];
+}
+
+interface B87EntityCurrencySummaryBucket {
+  readonly legalEntityId: string;
+  readonly currency: string;
+  readonly periods: readonly string[];
+  readonly lastJournalId: string | null;
+  readonly appliedCount: number;
+  readonly accounts: Readonly<Record<string, { readonly debitMinor: number; readonly creditMinor: number }>>;
+}
+
+interface B87PeriodBalanceBucket {
+  readonly legalEntityId: string;
+  readonly currency: string;
+  readonly period: string;
+  readonly lastJournalId: string | null;
+  readonly appliedCount: number;
+  readonly accounts: Readonly<Record<string, { readonly debitMinor: number; readonly creditMinor: number }>>;
+}
+
+function journalBucketMarkerId(journalId: string): string {
+  return `balmark_${b87Sha256(journalId).slice(0, 44)}`;
+}
+
+interface B87LineageBucket {
+  readonly legalEntityId: string;
+  readonly keyKind: "order" | "source" | "payment";
+  readonly keyValue: string;
+  readonly callbackIds: readonly string[];
+  readonly journalIds: readonly string[];
 }
 
 export function b87Sha256(value: unknown): string {
@@ -294,10 +345,10 @@ function requireAccountCode(value: unknown, label: string): string {
   if (
     typeof value !== "string" ||
     value.length < 2 ||
-    value.length > 40 ||
+    value.length > 32 ||
     !/^[A-Za-z0-9][A-Za-z0-9._-]*$/u.test(value)
   ) {
-    throw new DomainError("VALIDATION_FAILED", `${label} must be a valid account code (no colons)`);
+    throw new DomainError("VALIDATION_FAILED", `${label} must be a valid account code (2..32 chars, no colons)`);
   }
   return value;
 }
@@ -306,10 +357,13 @@ function requireEntityToken(value: unknown, label: string): string {
   if (
     typeof value !== "string" ||
     value.length < 2 ||
-    value.length > 40 ||
-    !/^[A-Za-z0-9][A-Za-z0-9._-]*$/u.test(value)
+    value.length > 32 ||
+    !/^[A-Za-z0-9][A-Za-z0-9_-]*$/u.test(value)
   ) {
-    throw new DomainError("VALIDATION_FAILED", `${label} must be a valid legal-entity identifier (no colons)`);
+    throw new DomainError(
+      "VALIDATION_FAILED",
+      `${label} must be a valid legal-entity identifier (2..32 chars, alphanumeric/underscore/hyphen)`,
+    );
   }
   return value;
 }
@@ -382,7 +436,7 @@ function requireUniqueApprovers(
 }
 
 export function ledgerAccountKey(legalEntityId: string, accountCode: string): string {
-  return `${legalEntityId}.${accountCode}`;
+  return `b87.${legalEntityId}.${accountCode}`;
 }
 
 function chartDocId(legalEntityId: string, currencyCode: string): string {
@@ -401,8 +455,24 @@ function callbackTxLookupId(legalEntityId: string, providerTransactionId: string
   return `cbtx_${b87Sha256(`${legalEntityId}\u0000${providerTransactionId}`).slice(0, 44)}`;
 }
 
-function sourceRefDocId(legalEntityId: string, sourceType: string, sourceReference: string): string {
-  return `src_${b87Sha256(`${legalEntityId}\u0000${sourceType}\u0000${sourceReference}`).slice(0, 44)}`;
+function sourceRefDocId(legalEntityId: string, sourceReference: string): string {
+  return `src_${b87Sha256(`${legalEntityId}\u0000${sourceReference}`).slice(0, 44)}`;
+}
+
+function paymentAccumulatorDocId(legalEntityId: string, paymentReference: string): string {
+  return `payacc_${b87Sha256(`${legalEntityId}\u0000${paymentReference}`).slice(0, 44)}`;
+}
+
+function summaryBalanceDocId(legalEntityId: string, currencyCode: string): string {
+  return `balsum_${legalEntityId}_${currencyCode}`;
+}
+
+function periodBalanceDocId(legalEntityId: string, currencyCode: string, period: string): string {
+  return `balper_${legalEntityId}_${currencyCode}_${period}`;
+}
+
+function lineageDocId(legalEntityId: string, keyKind: "order" | "source" | "payment", keyValue: string): string {
+  return `lin_${keyKind}_${b87Sha256(`${legalEntityId}\u0000${keyValue}`).slice(0, 44)}`;
 }
 
 function subledgerSystemActor(tenantId: string, requestId: string): ActorContext {
@@ -436,9 +506,37 @@ function assertFinancePurpose(actor: ActorContext): void {
   }
 }
 
+function assertFreshStepUpWindow(actor: ActorContext, now: Date, operationLabel: string): void {
+  if (actor.stepUp !== true) {
+    throw new DomainError("AUTH_FORBIDDEN", `${operationLabel} requires step-up authentication`);
+  }
+  const nowMs = now.getTime();
+  if (actor.stepUpExpiresAt !== undefined) {
+    const expMs = Date.parse(actor.stepUpExpiresAt);
+    if (!Number.isFinite(expMs) || expMs <= nowMs) {
+      throw new DomainError("AUTH_FORBIDDEN", `${operationLabel} step-up authentication has expired`);
+    }
+    if (expMs - nowMs > MAX_STEP_UP_TTL_MS) {
+      throw new DomainError("AUTH_FORBIDDEN", `${operationLabel} step-up TTL exceeds maximum short-lived window`);
+    }
+    if (actor.stepUpIssuedAt !== undefined) {
+      const iatMs = Date.parse(actor.stepUpIssuedAt);
+      if (!Number.isFinite(iatMs) || iatMs > nowMs + 5_000 || expMs <= iatMs || expMs - iatMs > MAX_STEP_UP_TTL_MS) {
+        throw new DomainError("AUTH_FORBIDDEN", `${operationLabel} step-up window is invalid`);
+      }
+    }
+  } else if (actor.stepUpIssuedAt !== undefined) {
+    const iatMs = Date.parse(actor.stepUpIssuedAt);
+    if (!Number.isFinite(iatMs) || iatMs > nowMs + 5_000 || nowMs - iatMs > MAX_STEP_UP_TTL_MS) {
+      throw new DomainError("AUTH_FORBIDDEN", `${operationLabel} step-up authentication has expired`);
+    }
+  }
+}
+
 function assertHumanFinanceStepUp(
   actor: ActorContext,
   allowedRoles: readonly string[],
+  now: Date,
   operationLabel: string,
 ): void {
   assertFinancePurpose(actor);
@@ -454,25 +552,29 @@ function assertHumanFinanceStepUp(
       `${operationLabel} requires an authorized human finance role (${allowedRoles.join(", ")})`,
     );
   }
-  if (actor.stepUp !== true) {
-    throw new DomainError("AUTH_FORBIDDEN", `${operationLabel} requires step-up authentication`);
+  if (!hasPermission(actor, "ledger:post")) {
+    throw new DomainError("AUTH_FORBIDDEN", `${operationLabel} requires explicit ledger:post permission`);
   }
+  assertFreshStepUpWindow(actor, now, operationLabel);
 }
 
-function assertFinancePosterOrService(actor: ActorContext, operationLabel: string): void {
+function assertFinancePosterOrService(actor: ActorContext, now: Date, operationLabel: string): void {
   assertFinancePurpose(actor);
   if (actor.roles.includes("consumer") || actor.identityKind === "anonymous_guest") {
     throw new DomainError("AUTH_FORBIDDEN", `Consumers cannot invoke ${operationLabel}`);
   }
+  if (!hasPermission(actor, "ledger:post")) {
+    throw new DomainError("AUTH_FORBIDDEN", `${operationLabel} requires explicit ledger:post permission`);
+  }
   const isTrustedService = actor.roles.includes("service_account");
-  const isStepUpHuman =
-    actor.roles.some((r) => r === "finance_operator" || r === "platform_admin") && actor.stepUp === true;
-  if (!isTrustedService && !isStepUpHuman) {
+  if (isTrustedService) return;
+  if (!actor.roles.some((r) => r === "finance_operator" || r === "platform_admin")) {
     throw new DomainError(
       "AUTH_FORBIDDEN",
-      `${operationLabel} requires a step-up finance_operator/platform_admin or trusted finance service_account`,
+      `${operationLabel} requires a step-up finance_operator/platform_admin or ledger:post service_account`,
     );
   }
+  assertFreshStepUpWindow(actor, now, operationLabel);
 }
 
 function assertFinanceReader(actor: ActorContext, operationLabel: string): void {
@@ -482,9 +584,10 @@ function assertFinanceReader(actor: ActorContext, operationLabel: string): void 
     actor.identityKind === "anonymous_guest" ||
     !actor.roles.some((r) =>
       ["finance_operator", "platform_admin", "auditor", "service_account"].includes(r),
-    )
+    ) ||
+    !hasPermission(actor, "ledger:read")
   ) {
-    throw new DomainError("AUTH_FORBIDDEN", `${operationLabel} requires finance read authorization`);
+    throw new DomainError("AUTH_FORBIDDEN", `${operationLabel} requires finance role and ledger:read permission`);
   }
 }
 
@@ -500,26 +603,6 @@ async function tryGetRecord(
     if (error instanceof DomainError && error.code === "RESOURCE_NOT_FOUND") return undefined;
     throw error;
   }
-}
-
-async function listAllCollectionRecords(
-  runtime: LifeTimeMachineRuntimePort,
-  actor: ActorContext,
-  collection: string,
-): Promise<readonly RecordEnvelope[]> {
-  const out: RecordEnvelope[] = [];
-  let cursor: string | undefined;
-  for (let page = 0; page < 100; page += 1) {
-    const batch = await runtime.listRecords(actor, {
-      collection,
-      limit: 200,
-      ...(cursor === undefined ? {} : { cursor }),
-    });
-    out.push(...batch);
-    if (batch.length < 200) return out;
-    cursor = batch.at(-1)!.id;
-  }
-  throw new DomainError("DEPENDENCY_UNAVAILABLE", `B87 collection '${collection}' exceeded bounded pagination limit`);
 }
 
 function validateChartAccount(raw: unknown, idx: number): B87ChartAccount {
@@ -669,9 +752,14 @@ export class B87DoubleEntrySubledgerService {
     this.clock = clock ?? (() => new Date());
   }
 
+  /**
+   * Tenant-wide operation-bound idempotency (`(tenantId, idempotencyKey)`):
+   * - Same `Idempotency-Key` + same `operation` + same `requestPayload` -> exact replay across workers/operators.
+   * - Same `Idempotency-Key` + different `operation` OR different `requestPayload` -> `409 IDEMPOTENCY_CONFLICT`.
+   */
   private async runIdempotentAction<T>(
     sys: ActorContext,
-    scopeKey: string,
+    operation: string,
     idempotencyKey: string,
     requestPayload: unknown,
     execute: () => Promise<T>,
@@ -683,17 +771,17 @@ export class B87DoubleEntrySubledgerService {
       );
     }
     const cleanKey = idempotencyKey.trim();
-    const actionId = `b87act_${b87Sha256(`${sys.tenantId}\u0000${scopeKey}\u0000${cleanKey}`).slice(0, 44)}`;
-    const fingerprint = b87Sha256(requestPayload);
+    const actionId = `b87act_${b87Sha256(`${sys.tenantId}\u0000${cleanKey}`).slice(0, 44)}`;
+    const fingerprint = b87Sha256({ operation, requestPayload });
     const claimNonce = randomUUID().replace(/-/gu, "").slice(0, 12);
     let ownsClaim = false;
 
     const existing = await tryGetRecord(this.runtime, sys, B87_ACTIONS_COLLECTION, actionId);
     if (existing !== undefined) {
-      if (existing.data.fingerprint !== fingerprint) {
+      if (existing.data.fingerprint !== fingerprint || existing.data.operation !== operation) {
         throw new DomainError(
           "IDEMPOTENCY_CONFLICT",
-          "Idempotency-Key was reused with a different B87 subledger payload",
+          "Idempotency-Key was reused with a different B87 operation or payload",
         );
       }
       if (existing.data.status === "completed") {
@@ -705,7 +793,7 @@ export class B87DoubleEntrySubledgerService {
             collection: B87_ACTIONS_COLLECTION,
             id: actionId,
             expectedVersion: existing.version,
-            data: { fingerprint, status: "in_flight", claimNonce },
+            data: { operation, fingerprint, status: "in_flight", claimNonce },
             idempotencyKey: `reclaim:${actionId}:${claimNonce}`,
           });
           ownsClaim = true;
@@ -721,7 +809,7 @@ export class B87DoubleEntrySubledgerService {
           processingPurpose: "finance_operations",
           ownerActorId: null,
           participantIds: [],
-          data: { fingerprint, status: "in_flight", claimNonce },
+          data: { operation, fingerprint, status: "in_flight", claimNonce },
           idempotencyKey: `claim:${actionId}`,
         });
         ownsClaim = true;
@@ -738,10 +826,10 @@ export class B87DoubleEntrySubledgerService {
       for (let poll = 0; poll < 40; poll += 1) {
         const current = await tryGetRecord(this.runtime, sys, B87_ACTIONS_COLLECTION, actionId);
         if (current !== undefined) {
-          if (current.data.fingerprint !== fingerprint) {
+          if (current.data.fingerprint !== fingerprint || current.data.operation !== operation) {
             throw new DomainError(
               "IDEMPOTENCY_CONFLICT",
-              "Idempotency-Key was reused with a different B87 subledger payload",
+              "Idempotency-Key was reused with a different B87 operation or payload",
             );
           }
           if (current.data.status === "completed") {
@@ -754,7 +842,7 @@ export class B87DoubleEntrySubledgerService {
         await delay(15);
       }
       const finalEnv = await tryGetRecord(this.runtime, sys, B87_ACTIONS_COLLECTION, actionId);
-      if (finalEnv?.data.status === "completed") {
+      if (finalEnv?.data.status === "completed" && finalEnv.data.fingerprint === fingerprint) {
         return finalEnv.data.result as unknown as T;
       }
       throw new DomainError("VERSION_CONFLICT", "B87 subledger operation is in flight; retry shortly");
@@ -769,6 +857,7 @@ export class B87DoubleEntrySubledgerService {
           id: actionId,
           expectedVersion: claimEnv.version,
           data: {
+            operation,
             fingerprint,
             status: "completed",
             result: JSON.parse(canonicalJson(result)) as JsonObject,
@@ -785,7 +874,7 @@ export class B87DoubleEntrySubledgerService {
             collection: B87_ACTIONS_COLLECTION,
             id: actionId,
             expectedVersion: claimEnv.version,
-            data: { fingerprint, status: "failed_rolled_back", claimNonce },
+            data: { operation, fingerprint, status: "failed_rolled_back", claimNonce },
             idempotencyKey: `rb:${actionId}:${claimNonce}`,
           });
         } catch {
@@ -801,7 +890,8 @@ export class B87DoubleEntrySubledgerService {
     rawInput: unknown,
     idempotencyKey: string,
   ): Promise<B87ChartRecord> {
-    assertHumanFinanceStepUp(actor, ["finance_operator", "platform_admin"], "B87 chart configuration");
+    const now = this.clock();
+    assertHumanFinanceStepUp(actor, ["finance_operator", "platform_admin"], now, "B87 chart configuration");
     const obj = asPlainObject(rawInput, "chartConfiguration");
     assertAllowedKeys(
       obj,
@@ -834,17 +924,37 @@ export class B87DoubleEntrySubledgerService {
 
     const sys = subledgerSystemActor(actor.tenantId, actor.requestId);
     const canonicalReq = { legalEntityId, currency: currencyCode, chartVersion, accounts, postingRules, reason };
-    return this.runIdempotentAction(sys, `chart:${actor.actorId}`, idempotencyKey, canonicalReq, async () => {
+    return this.runIdempotentAction(sys, "b87.configureChartAndRules", idempotencyKey, canonicalReq, async () => {
       const id = chartDocId(legalEntityId, currencyCode);
       const existing = await tryGetRecord(this.runtime, sys, B87_CHARTS_COLLECTION, id);
       if (existing !== undefined) {
         const prev = existing.data as unknown as B87ChartRecord;
-        const prevCodes = new Set(prev.accounts.map((a) => a.code));
-        for (const prevCode of prevCodes) {
-          if (!codeSet.has(prevCode)) {
+        const nextAccountMap = new Map(accounts.map((a) => [a.code, a]));
+        for (const prevAcc of prev.accounts) {
+          const nextAcc = nextAccountMap.get(prevAcc.code);
+          if (nextAcc === undefined) {
             throw new DomainError(
               "LEDGER_IMMUTABLE",
-              `Chart upgrades cannot delete historical account code '${prevCode}'`,
+              `Chart upgrades cannot delete historical account code '${prevAcc.code}'`,
+            );
+          }
+          if (nextAcc.accountClass !== prevAcc.accountClass || nextAcc.normalSide !== prevAcc.normalSide) {
+            throw new DomainError(
+              "LEDGER_IMMUTABLE",
+              `Chart upgrades cannot mutate accountClass or normalSide of existing account '${prevAcc.code}'`,
+            );
+          }
+        }
+        const nextRuleMap = new Map(
+          postingRules.map((r) => [`${r.eventKind}:${r.version}`, canonicalJson(r)]),
+        );
+        for (const prevRule of prev.postingRules) {
+          const ruleKey = `${prevRule.eventKind}:${prevRule.version}`;
+          const nextJson = nextRuleMap.get(ruleKey);
+          if (nextJson === undefined || nextJson !== canonicalJson(prevRule)) {
+            throw new DomainError(
+              "LEDGER_IMMUTABLE",
+              `Chart upgrades cannot delete or mutate historical posting rule '${ruleKey}'`,
             );
           }
         }
@@ -919,7 +1029,7 @@ export class B87DoubleEntrySubledgerService {
     rawInput: unknown,
     idempotencyKey: string,
   ): Promise<B87SealedPaymentCallback> {
-    assertFinancePosterOrService(actor, "B87 payment callback ingestion");
+    assertFinancePosterOrService(actor, this.clock(), "B87 payment callback ingestion");
     const obj = asPlainObject(rawInput, "paymentCallback");
     assertAllowedKeys(
       obj,
@@ -981,7 +1091,7 @@ export class B87DoubleEntrySubledgerService {
     const immutableSealSha256 = b87Sha256(sealInput);
     const sys = subledgerSystemActor(actor.tenantId, actor.requestId);
 
-    return this.runIdempotentAction(sys, `callback:${actor.actorId}`, idempotencyKey, sealInput, async () => {
+    return this.runIdempotentAction(sys, "b87.ingestPaymentCallback", idempotencyKey, sealInput, async () => {
       const cbId = callbackDocId(legalEntityId, callbackId);
       const txId = callbackTxLookupId(legalEntityId, providerTransactionId);
       const existingCb = await tryGetRecord(this.runtime, sys, B87_CALLBACKS_COLLECTION, cbId);
@@ -1007,17 +1117,17 @@ export class B87DoubleEntrySubledgerService {
         return prev;
       }
 
-      if (callbackKind === "refund_settled") {
-        await this.assertRefundBackedBySettledPayment(
-          sys,
-          legalEntityId,
-          currencyCode,
-          parentPaymentReference!,
-          resolved.amountMinor,
-          orderId,
-          false,
-        );
-      }
+      // Reserve & validate payment/refund accumulator BEFORE creating callback documents
+      const targetPaymentRef = callbackKind === "payment_succeeded" ? providerTransactionId : parentPaymentReference!;
+      await this.applyCallbackToPaymentAccumulator(sys, {
+        legalEntityId,
+        paymentReference: targetPaymentRef,
+        currency: currencyCode,
+        orderId,
+        callbackId,
+        callbackKind,
+        amountMinor: resolved.amountMinor,
+      });
 
       const recordedAt = this.clock().toISOString();
       const record: B87SealedPaymentCallback = Object.freeze({
@@ -1028,24 +1138,48 @@ export class B87DoubleEntrySubledgerService {
         recordedAt,
       });
 
-      await this.runtime.createRecord(sys, {
-        collection: B87_CALLBACKS_COLLECTION,
-        id: cbId,
-        processingPurpose: "finance_operations",
-        ownerActorId: null,
-        participantIds: [],
-        data: record as unknown as JsonObject,
-        idempotencyKey: `b87-cb:${cbId}`,
-      });
-      await this.runtime.createRecord(sys, {
-        collection: B87_CALLBACKS_COLLECTION,
-        id: txId,
-        processingPurpose: "finance_operations",
-        ownerActorId: null,
-        participantIds: [],
-        data: record as unknown as JsonObject,
-        idempotencyKey: `b87-cbtx:${txId}`,
-      });
+      // Claim cbtx_ uniqueness BEFORE cb_ so concurrent distinct callbackIds for the same providerTransactionId never orphan a cb_ doc
+      try {
+        await this.runtime.createRecord(sys, {
+          collection: B87_CALLBACKS_COLLECTION,
+          id: txId,
+          processingPurpose: "finance_operations",
+          ownerActorId: null,
+          participantIds: [],
+          data: record as unknown as JsonObject,
+          idempotencyKey: `b87-cbtx:${txId}`,
+        });
+      } catch (error) {
+        if (error instanceof DomainError && ["VERSION_CONFLICT", "IDEMPOTENCY_CONFLICT"].includes(error.code)) {
+          const racedTx = await tryGetRecord(this.runtime, sys, B87_CALLBACKS_COLLECTION, txId);
+          if (racedTx !== undefined && (racedTx.data as unknown as B87SealedPaymentCallback).immutableSealSha256 === immutableSealSha256) {
+            return racedTx.data as unknown as B87SealedPaymentCallback;
+          }
+          throw new DomainError(
+            "IDEMPOTENCY_CONFLICT",
+            `providerTransactionId '${providerTransactionId}' was concurrently claimed by another callback`,
+          );
+        }
+        throw error;
+      }
+
+      const lateCb = await tryGetRecord(this.runtime, sys, B87_CALLBACKS_COLLECTION, cbId);
+      if (lateCb === undefined) {
+        await this.runtime.createRecord(sys, {
+          collection: B87_CALLBACKS_COLLECTION,
+          id: cbId,
+          processingPurpose: "finance_operations",
+          ownerActorId: null,
+          participantIds: [],
+          data: record as unknown as JsonObject,
+          idempotencyKey: `b87-cb:${cbId}`,
+        });
+      }
+
+      await this.appendLineageIndex(sys, legalEntityId, "order", orderId, { callbackDocId: cbId });
+      await this.appendLineageIndex(sys, legalEntityId, "source", providerTransactionId, { callbackDocId: cbId });
+      await this.appendLineageIndex(sys, legalEntityId, "payment", targetPaymentRef, { callbackDocId: cbId });
+
       await this.runtime.appendAudit(sys, {
         action: "finance.b87.callback_sealed",
         resourceType: "b87_payment_callback",
@@ -1069,7 +1203,7 @@ export class B87DoubleEntrySubledgerService {
     actor: ActorContext,
     callbackIdValue: string,
   ): Promise<never> {
-    assertFinancePurpose(actor);
+    assertFinancePosterOrService(actor, this.clock(), "B87 raw callback mutation guard");
     const sys = subledgerSystemActor(actor.tenantId, actor.requestId);
     await this.runtime.appendAudit(sys, {
       action: "finance.b87.callback_tamper_rejected",
@@ -1088,7 +1222,7 @@ export class B87DoubleEntrySubledgerService {
     rawInput: unknown,
     idempotencyKey: string,
   ): Promise<B87JournalIndexRecord> {
-    assertFinancePosterOrService(actor, "B87 business-event journal posting");
+    assertFinancePosterOrService(actor, this.clock(), "B87 business-event journal posting");
     const obj = asPlainObject(rawInput, "businessEventJournal");
     assertAllowedKeys(
       obj,
@@ -1122,19 +1256,26 @@ export class B87DoubleEntrySubledgerService {
     if (typeof eventKind !== "string" || !(B87_POSTING_EVENT_KINDS as readonly string[]).includes(eventKind)) {
       throw new DomainError("VALIDATION_FAILED", `Unsupported B87 business eventKind '${String(eventKind)}'`);
     }
+    const typedEventKind = eventKind as B87PostingEventKind;
     const ruleVersion = requireIdentifier(obj.ruleVersion, "ruleVersion", 64);
-    const sourceType = requireIdentifier(obj.sourceType ?? `b87_${eventKind}`, "sourceType", 64);
+    const sourceType = requireIdentifier(obj.sourceType ?? `b87_${typedEventKind}`, "sourceType", 64);
     const sourceReference = requireIdentifier(obj.sourceReference, "sourceReference", 120);
     const orderId = obj.orderId === undefined || obj.orderId === null ? null : requireIdentifier(obj.orderId, "orderId", 120);
     const paymentReference =
       obj.paymentReference === undefined || obj.paymentReference === null
-        ? eventKind === "payment"
+        ? typedEventKind === "payment"
           ? sourceReference
           : null
         : requireIdentifier(obj.paymentReference, "paymentReference", 120);
+    if (typedEventKind === "refund" && paymentReference === null) {
+      throw new DomainError(
+        "PROCESSING_RESTRICTED",
+        "REFUND_BEFORE_PAYMENT_CALLBACK: refund posting requires a settled parent paymentReference",
+      );
+    }
     const occurredAt = requireExactUtc(obj.occurredAt, "occurredAt");
     const description = requirePrintableText(
-      obj.description ?? `B87 ${eventKind} journal for ${sourceReference}`,
+      obj.description ?? `B87 ${typedEventKind} journal for ${sourceReference}`,
       "description",
       4,
       400,
@@ -1151,7 +1292,7 @@ export class B87DoubleEntrySubledgerService {
       journalId,
       legalEntityId,
       currency: currencyCode,
-      eventKind,
+      eventKind: typedEventKind,
       ruleVersion,
       amountMinor: obj.amountMinor ?? null,
       amountDecimal: obj.amountDecimal ?? null,
@@ -1167,7 +1308,7 @@ export class B87DoubleEntrySubledgerService {
       softCloseApprovals: softCloseApprovals ?? null,
     };
 
-    return this.runIdempotentAction(sys, `postEvent:${actor.actorId}`, idempotencyKey, requestEnvelope, async () => {
+    return this.runIdempotentAction(sys, "b87.postBusinessEventJournal", idempotencyKey, requestEnvelope, async () => {
       const chartEnv = await tryGetRecord(
         this.runtime,
         sys,
@@ -1183,7 +1324,7 @@ export class B87DoubleEntrySubledgerService {
       const chart = chartEnv.data as unknown as B87ChartRecord;
       const rule = chart.postingRules.find(
         (candidate) =>
-          candidate.eventKind === eventKind &&
+          candidate.eventKind === typedEventKind &&
           candidate.version === ruleVersion &&
           Date.parse(candidate.effectiveFrom) <= Date.parse(occurredAt) &&
           (candidate.effectiveUntil === null || Date.parse(candidate.effectiveUntil) >= Date.parse(occurredAt)),
@@ -1191,7 +1332,7 @@ export class B87DoubleEntrySubledgerService {
       if (rule === undefined) {
         throw new DomainError(
           "PROCESSING_RESTRICTED",
-          `RULE_NOT_EFFECTIVE: no effective posting rule (${eventKind}:${ruleVersion}) at ${occurredAt}`,
+          `RULE_NOT_EFFECTIVE: no effective posting rule (${typedEventKind}:${ruleVersion}) at ${occurredAt}`,
         );
       }
 
@@ -1215,21 +1356,15 @@ export class B87DoubleEntrySubledgerService {
       );
       const { debitTotalMinor, creditTotalMinor } = assertBalancedJournalLines(lineViews, currencyCode);
 
-      if (eventKind === "refund") {
-        if (paymentReference === null) {
-          throw new DomainError(
-            "PROCESSING_RESTRICTED",
-            "REFUND_BEFORE_PAYMENT_CALLBACK: refund posting requires a settled parent paymentReference",
-          );
-        }
-        await this.assertRefundBackedBySettledPayment(
+      if (typedEventKind === "refund") {
+        await this.assertRefundJournalEligible(
           sys,
           legalEntityId,
           currencyCode,
-          paymentReference,
+          paymentReference!,
           debitTotalMinor,
           orderId,
-          true,
+          journalId,
         );
       }
 
@@ -1241,7 +1376,8 @@ export class B87DoubleEntrySubledgerService {
         sourcePeriod,
         adjustmentOfPeriod,
         occurredAt,
-        eventKind: adjustmentOfPeriod === null ? (eventKind as B87PostingEventKind) : "adjustment",
+        eventKind: adjustmentOfPeriod === null ? typedEventKind : "adjustment",
+        businessEventKind: typedEventKind,
         sourceType,
         sourceReference,
         orderId,
@@ -1263,7 +1399,12 @@ export class B87DoubleEntrySubledgerService {
     rawInput: unknown,
     idempotencyKey: string,
   ): Promise<B87JournalIndexRecord> {
-    assertHumanFinanceStepUp(actor, ["finance_operator", "platform_admin"], "B87 explicit balanced journal posting");
+    assertHumanFinanceStepUp(
+      actor,
+      ["finance_operator", "platform_admin"],
+      this.clock(),
+      "B87 explicit balanced journal posting",
+    );
     const obj = asPlainObject(rawInput, "explicitBalancedJournal");
     assertAllowedKeys(
       obj,
@@ -1271,6 +1412,7 @@ export class B87DoubleEntrySubledgerService {
         "journalId",
         "legalEntityId",
         "currency",
+        "businessEventKind",
         "sourceType",
         "sourceReference",
         "orderId",
@@ -1287,13 +1429,30 @@ export class B87DoubleEntrySubledgerService {
     const legalEntityId = requireEntityToken(obj.legalEntityId, "legalEntityId");
     const currencyCode = typeof obj.currency === "string" ? obj.currency.toUpperCase() : "";
     getIsoCurrencyExponent(currencyCode);
+    const businessEventKindRaw = obj.businessEventKind ?? "manual_balanced";
+    if (
+      businessEventKindRaw !== "manual_balanced" &&
+      (typeof businessEventKindRaw !== "string" ||
+        !(B87_POSTING_EVENT_KINDS as readonly string[]).includes(businessEventKindRaw))
+    ) {
+      throw new DomainError("VALIDATION_FAILED", "businessEventKind is unsupported");
+    }
+    const businessEventKind = businessEventKindRaw as B87PostingEventKind | "manual_balanced";
     const sourceType = requireIdentifier(obj.sourceType, "sourceType", 64);
     const sourceReference = requireIdentifier(obj.sourceReference, "sourceReference", 120);
     const orderId = obj.orderId === undefined || obj.orderId === null ? null : requireIdentifier(obj.orderId, "orderId", 120);
     const paymentReference =
       obj.paymentReference === undefined || obj.paymentReference === null
-        ? null
+        ? businessEventKind === "payment"
+          ? sourceReference
+          : null
         : requireIdentifier(obj.paymentReference, "paymentReference", 120);
+    if (businessEventKind === "refund" && paymentReference === null) {
+      throw new DomainError(
+        "PROCESSING_RESTRICTED",
+        "REFUND_BEFORE_PAYMENT_CALLBACK: explicit refund journal requires a settled parent paymentReference",
+      );
+    }
     const occurredAt = requireExactUtc(obj.occurredAt, "occurredAt");
     const description = requirePrintableText(obj.description, "description", 4, 400);
     const adjustmentPeriod =
@@ -1313,6 +1472,7 @@ export class B87DoubleEntrySubledgerService {
       journalId,
       legalEntityId,
       currency: currencyCode,
+      businessEventKind,
       sourceType,
       sourceReference,
       orderId,
@@ -1324,7 +1484,7 @@ export class B87DoubleEntrySubledgerService {
       softCloseApprovals: softCloseApprovals ?? null,
     };
 
-    return this.runIdempotentAction(sys, `postExplicit:${actor.actorId}`, idempotencyKey, requestEnvelope, async () => {
+    return this.runIdempotentAction(sys, "b87.postExplicitBalancedJournal", idempotencyKey, requestEnvelope, async () => {
       const chartEnv = await tryGetRecord(
         this.runtime,
         sys,
@@ -1389,6 +1549,29 @@ export class B87DoubleEntrySubledgerService {
         softCloseApprovals,
       );
 
+      if (businessEventKind === "refund" || (paymentReference !== null && sourceType.toLowerCase().includes("refund"))) {
+        if (paymentReference === null) {
+          throw new DomainError(
+            "PROCESSING_RESTRICTED",
+            "REFUND_BEFORE_PAYMENT_CALLBACK: explicit refund journal requires paymentReference",
+          );
+        }
+        await this.assertRefundJournalEligible(
+          sys,
+          legalEntityId,
+          currencyCode,
+          paymentReference,
+          debitTotalMinor,
+          orderId,
+          journalId,
+        );
+      }
+
+      const effectiveBusinessKind =
+        businessEventKind === "manual_balanced" && paymentReference !== null && sourceType.toLowerCase().includes("refund")
+          ? "refund"
+          : businessEventKind;
+
       return this.commitBalancedJournal(sys, {
         journalId,
         legalEntityId,
@@ -1397,7 +1580,8 @@ export class B87DoubleEntrySubledgerService {
         sourcePeriod,
         adjustmentOfPeriod,
         occurredAt,
-        eventKind: adjustmentOfPeriod === null ? "manual_balanced" : "adjustment",
+        eventKind: adjustmentOfPeriod === null ? effectiveBusinessKind : "adjustment",
+        businessEventKind: effectiveBusinessKind,
         sourceType,
         sourceReference,
         orderId,
@@ -1420,7 +1604,7 @@ export class B87DoubleEntrySubledgerService {
     rawInput: unknown,
     idempotencyKey: string,
   ): Promise<B87JournalIndexRecord> {
-    assertHumanFinanceStepUp(actor, ["finance_operator", "platform_admin"], "B87 journal reversal");
+    assertHumanFinanceStepUp(actor, ["finance_operator", "platform_admin"], this.clock(), "B87 journal reversal");
     const originalJournalId = requireIdentifier(originalJournalIdValue, "originalJournalId", 120);
     const obj = asPlainObject(rawInput, "reverseJournal");
     assertAllowedKeys(
@@ -1453,17 +1637,27 @@ export class B87DoubleEntrySubledgerService {
       softCloseApprovals: softCloseApprovals ?? null,
     };
 
-    return this.runIdempotentAction(sys, `reverse:${actor.actorId}`, idempotencyKey, requestEnvelope, async () => {
+    return this.runIdempotentAction(sys, "b87.reversePostedJournal", idempotencyKey, requestEnvelope, async () => {
       const origEnv = await tryGetRecord(this.runtime, sys, B87_JOURNALS_COLLECTION, originalJournalId);
       if (origEnv === undefined) {
         throw new DomainError("RESOURCE_NOT_FOUND", `Journal '${originalJournalId}' was not found`);
       }
       const orig = origEnv.data as unknown as B87JournalIndexRecord;
-      if (orig.status === "reversed" || orig.reversedByJournalId !== null) {
-        throw new DomainError("LEDGER_IMMUTABLE", `Journal '${originalJournalId}' has already been reversed`);
+      if (orig.status === "staging") {
+        throw new DomainError("VERSION_CONFLICT", `Journal '${originalJournalId}' is still staging`);
       }
       if (orig.eventKind === "reversal") {
         throw new DomainError("LEDGER_IMMUTABLE", "Reversal entries cannot be reversed again; post a new entry");
+      }
+      if (orig.status === "reversed" || orig.reversedByJournalId !== null) {
+        if (orig.reversedByJournalId === reversalJournalId) {
+          const existingRevEnv = await tryGetRecord(this.runtime, sys, B87_JOURNALS_COLLECTION, reversalJournalId);
+          if (existingRevEnv !== undefined && (existingRevEnv.data as unknown as B87JournalIndexRecord).status === "posted") {
+            return existingRevEnv.data as unknown as B87JournalIndexRecord;
+          }
+        } else {
+          throw new DomainError("LEDGER_IMMUTABLE", `Journal '${originalJournalId}' has already been reversed`);
+        }
       }
 
       const { postingPeriod, sourcePeriod, adjustmentOfPeriod } = await this.resolvePostingPeriod(
@@ -1474,6 +1668,21 @@ export class B87DoubleEntrySubledgerService {
         adjustmentPeriod,
         softCloseApprovals,
       );
+
+      // Lock original journal reversal pointer BEFORE committing core ledger contra-transaction (prevents B87-F04 split-brain)
+      if (orig.reversedByJournalId === null) {
+        const lockedOrig: B87JournalIndexRecord = Object.freeze({
+          ...orig,
+          reversedByJournalId: reversalJournalId,
+        });
+        await this.runtime.updateRecord(sys, {
+          collection: B87_JOURNALS_COLLECTION,
+          id: originalJournalId,
+          expectedVersion: origEnv.version,
+          data: lockedOrig as unknown as JsonObject,
+          idempotencyKey: `b87-lock-rev:${originalJournalId}:${reversalJournalId}`,
+        });
+      }
 
       const invertedLines: B87JournalLineView[] = orig.lines.map((line) =>
         Object.freeze({
@@ -1493,6 +1702,7 @@ export class B87DoubleEntrySubledgerService {
         adjustmentOfPeriod,
         occurredAt,
         eventKind: "reversal",
+        businessEventKind: orig.businessEventKind,
         sourceType: "b87_reversal",
         sourceReference: `reversal:${originalJournalId}`,
         orderId: orig.orderId,
@@ -1507,18 +1717,22 @@ export class B87DoubleEntrySubledgerService {
         reversedLedgerTransactionId: orig.ledgerTransactionId,
       });
 
-      const updatedOriginal: B87JournalIndexRecord = Object.freeze({
-        ...orig,
-        status: "reversed",
-        reversedByJournalId: reversalJournalId,
-      });
-      await this.runtime.updateRecord(sys, {
-        collection: B87_JOURNALS_COLLECTION,
-        id: originalJournalId,
-        expectedVersion: origEnv.version,
-        data: updatedOriginal as unknown as JsonObject,
-        idempotencyKey: `b87-mark-rev:${originalJournalId}:${reversalJournalId}`,
-      });
+      const refreshedOrig = await tryGetRecord(this.runtime, sys, B87_JOURNALS_COLLECTION, originalJournalId);
+      if (refreshedOrig !== undefined && (refreshedOrig.data as unknown as B87JournalIndexRecord).status !== "reversed") {
+        const finalizedOriginal: B87JournalIndexRecord = Object.freeze({
+          ...(refreshedOrig.data as unknown as B87JournalIndexRecord),
+          status: "reversed",
+          reversedByJournalId: reversalJournalId,
+        });
+        await this.runtime.updateRecord(sys, {
+          collection: B87_JOURNALS_COLLECTION,
+          id: originalJournalId,
+          expectedVersion: refreshedOrig.version,
+          data: finalizedOriginal as unknown as JsonObject,
+          idempotencyKey: `b87-mark-rev:${originalJournalId}:${reversalJournalId}`,
+        });
+      }
+
       await this.runtime.appendAudit(sys, {
         action: "finance.b87.journal_reversed",
         resourceType: "b87_journal",
@@ -1540,7 +1754,12 @@ export class B87DoubleEntrySubledgerService {
     journalIdValue: string,
     attemptedMethod: string,
   ): Promise<never> {
-    assertFinancePurpose(actor);
+    assertHumanFinanceStepUp(
+      actor,
+      ["finance_operator", "platform_admin"],
+      this.clock(),
+      "B87 posted journal mutation guard",
+    );
     const sys = subledgerSystemActor(actor.tenantId, actor.requestId);
     await this.runtime.appendAudit(sys, {
       action: "finance.b87.immutable_mutation_rejected",
@@ -1562,7 +1781,7 @@ export class B87DoubleEntrySubledgerService {
     const journalId = requireIdentifier(journalIdValue, "journalId", 120);
     const sys = subledgerSystemActor(actor.tenantId, actor.requestId);
     const env = await tryGetRecord(this.runtime, sys, B87_JOURNALS_COLLECTION, journalId);
-    if (env === undefined) {
+    if (env === undefined || (env.data as unknown as B87JournalIndexRecord).status === "staging") {
       throw new DomainError("RESOURCE_NOT_FOUND", `Journal '${journalId}' was not found`);
     }
     const journal = env.data as unknown as B87JournalIndexRecord;
@@ -1575,7 +1794,7 @@ export class B87DoubleEntrySubledgerService {
     rawInput: unknown,
     idempotencyKey: string,
   ): Promise<B87PeriodRecord> {
-    assertHumanFinanceStepUp(actor, ["finance_operator", "platform_admin"], "B87 period lock management");
+    assertHumanFinanceStepUp(actor, ["finance_operator", "platform_admin"], this.clock(), "B87 period lock management");
     const obj = asPlainObject(rawInput, "periodStateUpdate");
     assertAllowedKeys(
       obj,
@@ -1607,7 +1826,7 @@ export class B87DoubleEntrySubledgerService {
 
     const sys = subledgerSystemActor(actor.tenantId, actor.requestId);
     const req = { legalEntityId, period, state, approvals, checklistDigest, reason, ticketId };
-    return this.runIdempotentAction(sys, `period:${actor.actorId}`, idempotencyKey, req, async () => {
+    return this.runIdempotentAction(sys, "b87.setAccountingPeriodState", idempotencyKey, req, async () => {
       const id = periodDocId(legalEntityId, period);
       const current = await tryGetRecord(this.runtime, sys, B87_PERIODS_COLLECTION, id);
       const currentState = current === undefined ? "open" : (current.data as unknown as B87PeriodRecord).state;
@@ -1665,7 +1884,7 @@ export class B87DoubleEntrySubledgerService {
     rawInput: unknown,
     idempotencyKey: string,
   ): Promise<B87PeriodRecord> {
-    assertHumanFinanceStepUp(actor, ["platform_admin", "finance_operator"], "B87 hard-closed period reopen");
+    assertHumanFinanceStepUp(actor, ["platform_admin", "finance_operator"], this.clock(), "B87 hard-closed period reopen");
     const obj = asPlainObject(rawInput, "periodReopen");
     assertAllowedKeys(obj, ["legalEntityId", "period", "approvals", "reason", "ticketId"], "periodReopen");
     const legalEntityId = requireEntityToken(obj.legalEntityId, "legalEntityId");
@@ -1676,7 +1895,7 @@ export class B87DoubleEntrySubledgerService {
 
     const sys = subledgerSystemActor(actor.tenantId, actor.requestId);
     const req = { legalEntityId, period, approvals, reason, ticketId };
-    return this.runIdempotentAction(sys, `reopen:${actor.actorId}`, idempotencyKey, req, async () => {
+    return this.runIdempotentAction(sys, "b87.reopenAccountingPeriod", idempotencyKey, req, async () => {
       const id = periodDocId(legalEntityId, period);
       const current = await tryGetRecord(this.runtime, sys, B87_PERIODS_COLLECTION, id);
       if (current === undefined || (current.data as unknown as B87PeriodRecord).state !== "hard_closed") {
@@ -1744,28 +1963,10 @@ export class B87DoubleEntrySubledgerService {
       throw new DomainError("RESOURCE_NOT_FOUND", `Account '${accountCode}' was not found in chart`);
     }
 
-    let debitMinor = 0;
-    let creditMinor = 0;
-    if (throughPeriod === undefined) {
-      const coreBal = await this.runtime.getAccountBalance(
-        sys,
-        ledgerAccountKey(legalEntityId, accountCode),
-        currencyCode,
-      );
-      debitMinor = coreBal.debitMinor;
-      creditMinor = coreBal.creditMinor;
-    } else {
-      const journals = await listAllCollectionRecords(this.runtime, sys, B87_JOURNALS_COLLECTION);
-      for (const env of journals) {
-        const j = env.data as unknown as B87JournalIndexRecord;
-        if (j.legalEntityId !== legalEntityId || j.currency !== currencyCode || j.period > throughPeriod) continue;
-        for (const line of j.lines) {
-          if (line.accountCode !== accountCode) continue;
-          if (line.direction === "debit") debitMinor += line.amountMinor;
-          else creditMinor += line.amountMinor;
-        }
-      }
-    }
+    const totals = await this.computeVerifiedBalances(sys, chart, legalEntityId, currencyCode, throughPeriod);
+    const bal = totals.get(accountCode) ?? { debitMinor: 0, creditMinor: 0 };
+    const debitMinor = bal.debitMinor;
+    const creditMinor = bal.creditMinor;
     const netDebitMinusCreditMinor = debitMinor - creditMinor;
     const normalBalanceMinor =
       account.normalSide === "debit" ? netDebitMinusCreditMinor : creditMinor - debitMinor;
@@ -1816,45 +2017,29 @@ export class B87DoubleEntrySubledgerService {
     const chart = chartEnv.data as unknown as B87ChartRecord;
     const accountMap = new Map(chart.accounts.map((a) => [a.code, a]));
 
-    const totals = new Map<string, { debitMinor: number; creditMinor: number }>();
-    if (throughPeriod === undefined) {
-      const prefix = `${legalEntityId}.`;
-      const coreRows = await this.runtime.getTrialBalance(sys);
-      for (const row of coreRows) {
-        if (row.currency !== currencyCode || !row.accountCode.startsWith(prefix)) continue;
-        const code = row.accountCode.slice(prefix.length);
-        totals.set(code, { debitMinor: row.debitMinor, creditMinor: row.creditMinor });
-      }
-    } else {
-      const journals = await listAllCollectionRecords(this.runtime, sys, B87_JOURNALS_COLLECTION);
-      for (const env of journals) {
-        const j = env.data as unknown as B87JournalIndexRecord;
-        if (j.legalEntityId !== legalEntityId || j.currency !== currencyCode || j.period > throughPeriod) continue;
-        for (const line of j.lines) {
-          const cur = totals.get(line.accountCode) ?? { debitMinor: 0, creditMinor: 0 };
-          if (line.direction === "debit") cur.debitMinor += line.amountMinor;
-          else cur.creditMinor += line.amountMinor;
-          totals.set(line.accountCode, cur);
-        }
-      }
-    }
+    const totals = await this.computeVerifiedBalances(sys, chart, legalEntityId, currencyCode, throughPeriod);
 
     let totalDebitMinor = 0;
     let totalCreditMinor = 0;
     const accounts = [...totals.entries()]
       .sort(([a], [b]) => a.localeCompare(b))
       .map(([code, bal]) => {
+        const meta = accountMap.get(code);
+        if (meta === undefined) {
+          throw new DomainError(
+            "LEDGER_UNBALANCED",
+            `Unconfigured account '${code}' detected in B87 subledger trial balance`,
+          );
+        }
         totalDebitMinor += bal.debitMinor;
         totalCreditMinor += bal.creditMinor;
-        const meta = accountMap.get(code);
-        const normalSide = meta?.normalSide ?? "debit";
         const normalBalanceMinor =
-          normalSide === "debit" ? bal.debitMinor - bal.creditMinor : bal.creditMinor - bal.debitMinor;
+          meta.normalSide === "debit" ? bal.debitMinor - bal.creditMinor : bal.creditMinor - bal.debitMinor;
         return Object.freeze({
           accountCode: code,
-          accountName: meta?.name ?? code,
-          accountClass: meta?.accountClass ?? "asset",
-          normalSide,
+          accountName: meta.name,
+          accountClass: meta.accountClass,
+          normalSide: meta.normalSide,
           debitMinor: bal.debitMinor,
           creditMinor: bal.creditMinor,
           debitDecimal: formatMinorToIsoDecimal(bal.debitMinor, currencyCode),
@@ -1911,34 +2096,53 @@ export class B87DoubleEntrySubledgerService {
     }
 
     const sys = subledgerSystemActor(actor.tenantId, actor.requestId);
-    const allCallbacks = await listAllCollectionRecords(this.runtime, sys, B87_CALLBACKS_COLLECTION);
-    const seenCallbackIds = new Set<string>();
+    const lookupIds: string[] = [];
+    if (orderId !== undefined) lookupIds.push(lineageDocId(legalEntityId, "order", orderId));
+    if (sourceReference !== undefined) {
+      lookupIds.push(lineageDocId(legalEntityId, "source", sourceReference));
+      lookupIds.push(lineageDocId(legalEntityId, "source", `reversal:${sourceReference}`));
+    }
+    if (paymentReference !== undefined) lookupIds.push(lineageDocId(legalEntityId, "payment", paymentReference));
+
+    const cbDocIds = new Set<string>();
+    const journalIds = new Set<string>();
+    for (const lid of lookupIds) {
+      const env = await tryGetRecord(this.runtime, sys, B87_LINEAGE_INDEX_COLLECTION, lid);
+      if (env === undefined) continue;
+      const bucket = env.data as unknown as B87LineageBucket;
+      for (const cid of bucket.callbackIds) cbDocIds.add(cid);
+      for (const jid of bucket.journalIds) journalIds.add(jid);
+    }
+
     const callbacks: B87SealedPaymentCallback[] = [];
-    for (const env of allCallbacks) {
-      if (!env.id.startsWith("cb_")) continue;
+    for (const cid of cbDocIds) {
+      const env = await tryGetRecord(this.runtime, sys, B87_CALLBACKS_COLLECTION, cid);
+      if (env === undefined) continue;
       const cb = env.data as unknown as B87SealedPaymentCallback;
-      if (cb.legalEntityId !== legalEntityId || seenCallbackIds.has(cb.callbackId)) continue;
       if (
-        (orderId !== undefined && cb.orderId === orderId) ||
-        (sourceReference !== undefined && cb.providerTransactionId === sourceReference) ||
-        (paymentReference !== undefined &&
-          (cb.providerTransactionId === paymentReference || cb.parentPaymentReference === paymentReference))
+        (orderId === undefined || cb.orderId === orderId) &&
+        (sourceReference === undefined || cb.providerTransactionId === sourceReference) &&
+        (paymentReference === undefined ||
+          cb.providerTransactionId === paymentReference ||
+          cb.parentPaymentReference === paymentReference)
       ) {
-        seenCallbackIds.add(cb.callbackId);
         callbacks.push(cb);
       }
     }
+    callbacks.sort((a, b) => Date.parse(a.occurredAt) - Date.parse(b.occurredAt) || a.callbackId.localeCompare(b.callbackId));
 
-    const allJournals = await listAllCollectionRecords(this.runtime, sys, B87_JOURNALS_COLLECTION);
     const journals: B87JournalIndexRecord[] = [];
-    for (const env of allJournals) {
+    for (const jid of journalIds) {
+      const env = await tryGetRecord(this.runtime, sys, B87_JOURNALS_COLLECTION, jid);
+      if (env === undefined) continue;
       const j = env.data as unknown as B87JournalIndexRecord;
-      if (j.legalEntityId !== legalEntityId) continue;
+      if (j.status === "staging") continue;
       if (
-        (orderId !== undefined && j.orderId === orderId) ||
-        (sourceReference !== undefined &&
-          (j.sourceReference === sourceReference || j.sourceReference === `reversal:${sourceReference}`)) ||
-        (paymentReference !== undefined && j.paymentReference === paymentReference)
+        (orderId === undefined || j.orderId === orderId) &&
+        (sourceReference === undefined ||
+          j.sourceReference === sourceReference ||
+          j.sourceReference === `reversal:${sourceReference}`) &&
+        (paymentReference === undefined || j.paymentReference === paymentReference)
       ) {
         journals.push(j);
       }
@@ -1953,6 +2157,81 @@ export class B87DoubleEntrySubledgerService {
       journals: Object.freeze(journals),
       journalCount: journals.length,
     });
+  }
+
+  private async computeVerifiedBalances(
+    sys: ActorContext,
+    chart: B87ChartRecord,
+    legalEntityId: string,
+    currencyCode: string,
+    throughPeriod: string | undefined,
+  ): Promise<Map<string, { debitMinor: number; creditMinor: number }>> {
+    const knownCodes = new Set(chart.accounts.map((a) => a.code));
+    const sumEnv = await tryGetRecord(
+      this.runtime,
+      sys,
+      B87_BALANCE_BUCKETS_COLLECTION,
+      summaryBalanceDocId(legalEntityId, currencyCode),
+    );
+    const summary: B87EntityCurrencySummaryBucket | undefined =
+      sumEnv === undefined ? undefined : (sumEnv.data as unknown as B87EntityCurrencySummaryBucket);
+
+    // Always cross-check B87 governed summary bucket against core SQL ledger (`b87.<legalEntityId>.*`) to detect any bypass!
+    const prefix = `b87.${legalEntityId}.`;
+    const coreRows = (await this.runtime.getTrialBalance(sys)).filter(
+      (r) => r.currency === currencyCode && r.accountCode.startsWith(prefix),
+    );
+    const coreMap = new Map<string, { debitMinor: number; creditMinor: number }>();
+    for (const row of coreRows) {
+      const code = row.accountCode.slice(prefix.length);
+      if (!knownCodes.has(code)) {
+        throw new DomainError(
+          "LEDGER_UNBALANCED",
+          `Unconfigured account '${code}' detected in core ledger namespace '${prefix}*'`,
+        );
+      }
+      coreMap.set(code, { debitMinor: row.debitMinor, creditMinor: row.creditMinor });
+    }
+    const summaryAccounts = summary?.accounts ?? {};
+    const allCodes = new Set([...coreMap.keys(), ...Object.keys(summaryAccounts)]);
+    for (const code of allCodes) {
+      const coreVal = coreMap.get(code) ?? { debitMinor: 0, creditMinor: 0 };
+      const sumVal = summaryAccounts[code] ?? { debitMinor: 0, creditMinor: 0 };
+      if (coreVal.debitMinor !== sumVal.debitMinor || coreVal.creditMinor !== sumVal.creditMinor) {
+        throw new DomainError(
+          "LEDGER_UNBALANCED",
+          `B87 subledger parity check failed for '${legalEntityId}:${currencyCode}:${code}'`,
+        );
+      }
+    }
+
+    if (throughPeriod === undefined) {
+      return coreMap;
+    }
+
+    const periodTotals = new Map<string, { debitMinor: number; creditMinor: number }>();
+    const periods = (summary?.periods ?? []).filter((p) => p <= throughPeriod);
+    for (const per of periods) {
+      const perEnv = await tryGetRecord(
+        this.runtime,
+        sys,
+        B87_BALANCE_BUCKETS_COLLECTION,
+        periodBalanceDocId(legalEntityId, currencyCode, per),
+      );
+      if (perEnv === undefined) continue;
+      const bucket = perEnv.data as unknown as B87PeriodBalanceBucket;
+      for (const [code, bal] of Object.entries(bucket.accounts)) {
+        if (!knownCodes.has(code)) {
+          throw new DomainError("LEDGER_UNBALANCED", `Unconfigured account '${code}' in period bucket '${per}'`);
+        }
+        const cur = periodTotals.get(code) ?? { debitMinor: 0, creditMinor: 0 };
+        periodTotals.set(code, {
+          debitMinor: cur.debitMinor + bal.debitMinor,
+          creditMinor: cur.creditMinor + bal.creditMinor,
+        });
+      }
+    }
+    return periodTotals;
   }
 
   private async resolvePostingPeriod(
@@ -2034,6 +2313,18 @@ export class B87DoubleEntrySubledgerService {
     if (rule.splitLegs !== undefined && rule.splitLegs.length > 0) {
       const usesComponents = rule.splitLegs.some((leg) => leg.componentKey !== undefined);
       if (usesComponents) {
+        if (amountMinor !== undefined && amountMinor !== null) {
+          throw new DomainError(
+            "VALIDATION_FAILED",
+            "Component split posting rule cannot mix top-level amountMinor with componentAmounts",
+          );
+        }
+        if (amountDecimal !== undefined && amountDecimal !== null) {
+          throw new DomainError(
+            "VALIDATION_FAILED",
+            "Component split posting rule cannot mix top-level amountDecimal with componentAmounts",
+          );
+        }
         const compMinor =
           componentAmountsMinorRaw === undefined || componentAmountsMinorRaw === null
             ? {}
@@ -2042,6 +2333,15 @@ export class B87DoubleEntrySubledgerService {
           componentAmountsDecimalRaw === undefined || componentAmountsDecimalRaw === null
             ? {}
             : asPlainObject(componentAmountsDecimalRaw, "componentAmountsDecimal");
+        const declaredKeys = new Set(rule.splitLegs.map((leg) => leg.componentKey!));
+        for (const providedKey of [...Object.keys(compMinor), ...Object.keys(compDecimal)]) {
+          if (!declaredKeys.has(providedKey)) {
+            throw new DomainError(
+              "VALIDATION_FAILED",
+              `Unknown component key '${providedKey}' for posting rule ${rule.eventKind}:${rule.version}`,
+            );
+          }
+        }
         const lines: B87JournalLineView[] = [];
         for (const leg of rule.splitLegs) {
           const key = leg.componentKey!;
@@ -2065,6 +2365,12 @@ export class B87DoubleEntrySubledgerService {
         return Object.freeze(lines);
       }
 
+      if (
+        (componentAmountsMinorRaw !== undefined && componentAmountsMinorRaw !== null) ||
+        (componentAmountsDecimalRaw !== undefined && componentAmountsDecimalRaw !== null)
+      ) {
+        throw new DomainError("VALIDATION_FAILED", "shareBps split rule does not accept componentAmounts");
+      }
       const gross = resolveMinorAndDecimal(amountMinor, amountDecimal, currencyCode, "amount");
       const allocateSide = (direction: LedgerDirection): B87JournalLineView[] => {
         const sideLegs = rule.splitLegs!.filter((l) => l.direction === direction);
@@ -2091,6 +2397,12 @@ export class B87DoubleEntrySubledgerService {
       return Object.freeze([...allocateSide("debit"), ...allocateSide("credit")]);
     }
 
+    if (
+      (componentAmountsMinorRaw !== undefined && componentAmountsMinorRaw !== null) ||
+      (componentAmountsDecimalRaw !== undefined && componentAmountsDecimalRaw !== null)
+    ) {
+      throw new DomainError("VALIDATION_FAILED", "Two-leg posting rule does not accept componentAmounts");
+    }
     const resolved = resolveMinorAndDecimal(amountMinor, amountDecimal, currencyCode, "amount");
     return Object.freeze([
       Object.freeze({
@@ -2112,82 +2424,593 @@ export class B87DoubleEntrySubledgerService {
     ]);
   }
 
-  private async assertRefundBackedBySettledPayment(
+  private async applyCallbackToPaymentAccumulator(
+    sys: ActorContext,
+    input: {
+      readonly legalEntityId: string;
+      readonly paymentReference: string;
+      readonly currency: string;
+      readonly orderId: string;
+      readonly callbackId: string;
+      readonly callbackKind: B87CallbackKind;
+      readonly amountMinor: number;
+    },
+  ): Promise<void> {
+    const accId = paymentAccumulatorDocId(input.legalEntityId, input.paymentReference);
+    for (let attempt = 0; attempt < 15; attempt += 1) {
+      const env = await tryGetRecord(this.runtime, sys, B87_PAYMENT_ACCUMULATORS_COLLECTION, accId);
+      if (env === undefined) {
+        if (input.callbackKind === "refund_settled") {
+          throw new DomainError(
+            "PROCESSING_RESTRICTED",
+            `REFUND_BEFORE_PAYMENT_CALLBACK: refund callback '${input.callbackId}' arrived before settled payment '${input.paymentReference}'`,
+          );
+        }
+        const initial: B87PaymentAccumulatorRecord = Object.freeze({
+          legalEntityId: input.legalEntityId,
+          paymentReference: input.paymentReference,
+          currency: input.currency,
+          orderId: input.orderId,
+          callbackSettledMinor: input.amountMinor,
+          callbackRefundedMinor: 0,
+          callbackRefundIds: [],
+          postedPaymentMinor: 0,
+          reversedPaymentMinor: 0,
+          postedRefundMinor: 0,
+          reversedRefundMinor: 0,
+          appliedJournalIds: [],
+        });
+        try {
+          await this.runtime.createRecord(sys, {
+            collection: B87_PAYMENT_ACCUMULATORS_COLLECTION,
+            id: accId,
+            processingPurpose: "finance_operations",
+            ownerActorId: null,
+            participantIds: [],
+            data: initial as unknown as JsonObject,
+            idempotencyKey: `b87-payacc-init:${accId}:${input.callbackId}`,
+          });
+          return;
+        } catch (error) {
+          if (error instanceof DomainError && ["VERSION_CONFLICT", "IDEMPOTENCY_CONFLICT"].includes(error.code)) {
+            continue;
+          }
+          throw error;
+        }
+      }
+
+      const cur = env.data as unknown as B87PaymentAccumulatorRecord;
+      if (cur.currency !== input.currency) {
+        throw new DomainError(
+          "LEDGER_UNBALANCED",
+          `CROSS_CURRENCY_PROHIBITED: callback currency '${input.currency}' differs from payment currency '${cur.currency}'`,
+        );
+      }
+      if (cur.orderId !== null && cur.orderId !== input.orderId) {
+        throw new DomainError(
+          "VERSION_CONFLICT",
+          `Callback orderId '${input.orderId}' conflicts with settled payment orderId '${cur.orderId}'`,
+        );
+      }
+
+      if (input.callbackKind === "payment_succeeded") {
+        const next: B87PaymentAccumulatorRecord = Object.freeze({
+          ...cur,
+          orderId: cur.orderId ?? input.orderId,
+          callbackSettledMinor: Math.max(cur.callbackSettledMinor, input.amountMinor),
+        });
+        try {
+          await this.runtime.updateRecord(sys, {
+            collection: B87_PAYMENT_ACCUMULATORS_COLLECTION,
+            id: accId,
+            expectedVersion: env.version,
+            data: next as unknown as JsonObject,
+            idempotencyKey: `b87-payacc-cbpay:${accId}:${env.version}:${input.callbackId}`,
+          });
+          return;
+        } catch (error) {
+          if (error instanceof DomainError && error.code === "VERSION_CONFLICT") continue;
+          throw error;
+        }
+      }
+
+      if (cur.callbackRefundIds.includes(input.callbackId)) return;
+
+      const netPostedPayment = cur.postedPaymentMinor - cur.reversedPaymentMinor;
+      if (cur.reversedPaymentMinor > 0 && netPostedPayment < 1) {
+        throw new DomainError(
+          "PROCESSING_RESTRICTED",
+          `REFUND_AFTER_PAYMENT_REVERSAL_BLOCKED: payment '${input.paymentReference}' was reversed and cannot accept refunds`,
+        );
+      }
+      const ceilingMinor = cur.postedPaymentMinor > 0 ? netPostedPayment : cur.callbackSettledMinor;
+      if (ceilingMinor < 1) {
+        throw new DomainError(
+          "PROCESSING_RESTRICTED",
+          `REFUND_BEFORE_PAYMENT_CALLBACK: refund callback '${input.callbackId}' arrived before settled payment '${input.paymentReference}'`,
+        );
+      }
+      const netPostedRefund = cur.postedRefundMinor - cur.reversedRefundMinor;
+      if (
+        cur.callbackRefundedMinor + input.amountMinor > ceilingMinor ||
+        netPostedRefund + input.amountMinor > ceilingMinor
+      ) {
+        throw new DomainError(
+          "PROCESSING_RESTRICTED",
+          `OVER_REFUND_BLOCKED: cumulative refund callbacks (${cur.callbackRefundedMinor + input.amountMinor}) exceed settled payment (${ceilingMinor})`,
+        );
+      }
+
+      const next: B87PaymentAccumulatorRecord = Object.freeze({
+        ...cur,
+        callbackRefundedMinor: cur.callbackRefundedMinor + input.amountMinor,
+        callbackRefundIds: [...cur.callbackRefundIds, input.callbackId],
+      });
+      try {
+        await this.runtime.updateRecord(sys, {
+          collection: B87_PAYMENT_ACCUMULATORS_COLLECTION,
+          id: accId,
+          expectedVersion: env.version,
+          data: next as unknown as JsonObject,
+          idempotencyKey: `b87-payacc-cbref:${accId}:${env.version}:${input.callbackId}`,
+        });
+        return;
+      } catch (error) {
+        if (error instanceof DomainError && error.code === "VERSION_CONFLICT") continue;
+        throw error;
+      }
+    }
+    throw new DomainError("VERSION_CONFLICT", "Payment accumulator contention exceeded retry bound");
+  }
+
+  private async assertRefundJournalEligible(
     sys: ActorContext,
     legalEntityId: string,
     currencyCode: string,
-    parentPaymentReference: string,
+    paymentReference: string,
     refundMinor: number,
     orderId: string | null,
-    countPostedRefundJournals: boolean,
+    journalId: string,
   ): Promise<void> {
-    let settledPaymentMinor = 0;
-    let settledOrderId: string | null = null;
-
-    const cbEnv = await tryGetRecord(
-      this.runtime,
-      sys,
-      B87_CALLBACKS_COLLECTION,
-      callbackTxLookupId(legalEntityId, parentPaymentReference),
-    );
-    if (cbEnv !== undefined) {
-      const cb = cbEnv.data as unknown as B87SealedPaymentCallback;
-      if (cb.callbackKind === "payment_succeeded") {
-        if (cb.currency !== currencyCode) {
-          throw new DomainError(
-            "LEDGER_UNBALANCED",
-            `CROSS_CURRENCY_PROHIBITED: refund currency '${currencyCode}' differs from payment '${cb.currency}'`,
-          );
-        }
-        settledPaymentMinor = Math.max(settledPaymentMinor, cb.amountMinor);
-        settledOrderId = cb.orderId;
-      }
-    }
-
-    const journals = await listAllCollectionRecords(this.runtime, sys, B87_JOURNALS_COLLECTION);
-    let cumulativeRefundedMinor = 0;
-    for (const env of journals) {
-      const j = env.data as unknown as B87JournalIndexRecord;
-      if (j.legalEntityId !== legalEntityId || j.status !== "posted") continue;
-      if (
-        (j.eventKind === "payment" || (j.eventKind === "adjustment" && j.sourceReference === parentPaymentReference)) &&
-        (j.sourceReference === parentPaymentReference || j.paymentReference === parentPaymentReference)
-      ) {
-        if (j.currency !== currencyCode) {
-          throw new DomainError("LEDGER_UNBALANCED", "Refund currency differs from posted payment journal currency");
-        }
-        settledPaymentMinor = Math.max(settledPaymentMinor, j.debitTotalMinor);
-        if (settledOrderId === null && j.orderId !== null) settledOrderId = j.orderId;
-      } else if (
-        countPostedRefundJournals &&
-        j.paymentReference === parentPaymentReference &&
-        j.sourceReference !== parentPaymentReference &&
-        j.eventKind !== "reversal"
-      ) {
-        cumulativeRefundedMinor += j.debitTotalMinor;
-      }
-    }
-
-    if (settledPaymentMinor < 1) {
+    const accId = paymentAccumulatorDocId(legalEntityId, paymentReference);
+    const env = await tryGetRecord(this.runtime, sys, B87_PAYMENT_ACCUMULATORS_COLLECTION, accId);
+    if (env === undefined) {
       throw new DomainError(
         "PROCESSING_RESTRICTED",
-        `REFUND_BEFORE_PAYMENT_CALLBACK: refund cannot be recorded or posted before settled payment '${parentPaymentReference}'`,
+        `REFUND_BEFORE_PAYMENT_CALLBACK: cannot post refund before settled payment journal for '${paymentReference}'`,
       );
     }
-    if (orderId !== null && settledOrderId !== null && orderId !== settledOrderId) {
+    const cur = env.data as unknown as B87PaymentAccumulatorRecord;
+    if (cur.appliedJournalIds.includes(journalId)) return;
+    if (cur.currency !== currencyCode) {
+      throw new DomainError(
+        "LEDGER_UNBALANCED",
+        `CROSS_CURRENCY_PROHIBITED: refund currency '${currencyCode}' differs from posted payment '${cur.currency}'`,
+      );
+    }
+    if (orderId !== null && cur.orderId !== null && orderId !== cur.orderId) {
       throw new DomainError(
         "VERSION_CONFLICT",
-        `Refund orderId '${orderId}' conflicts with settled payment orderId '${settledOrderId}'`,
+        `Refund orderId '${orderId}' conflicts with settled payment orderId '${cur.orderId}'`,
       );
     }
-    if (countPostedRefundJournals && cumulativeRefundedMinor + refundMinor > settledPaymentMinor) {
+    const netPostedPayment = cur.postedPaymentMinor - cur.reversedPaymentMinor;
+    if (netPostedPayment < 1) {
       throw new DomainError(
         "PROCESSING_RESTRICTED",
-        `OVER_REFUND_BLOCKED: cumulative refunds (${cumulativeRefundedMinor + refundMinor}) exceed settled payment (${settledPaymentMinor})`,
+        cur.reversedPaymentMinor > 0
+          ? `REFUND_AFTER_PAYMENT_REVERSAL_BLOCKED: payment '${paymentReference}' was reversed`
+          : `REFUND_BEFORE_POSTED_PAYMENT: payment journal for '${paymentReference}' has not been posted to ledger`,
+      );
+    }
+    const netPostedRefund = cur.postedRefundMinor - cur.reversedRefundMinor;
+    if (netPostedRefund + refundMinor > netPostedPayment) {
+      throw new DomainError(
+        "PROCESSING_RESTRICTED",
+        `OVER_REFUND_BLOCKED: cumulative refunds (${netPostedRefund + refundMinor}) exceed net posted payment (${netPostedPayment})`,
       );
     }
   }
 
+  private async applyJournalToPaymentAccumulator(
+    sys: ActorContext,
+    journal: B87JournalIndexRecord,
+  ): Promise<void> {
+    const paymentRef =
+      journal.businessEventKind === "payment"
+        ? journal.paymentReference ?? journal.sourceReference
+        : journal.businessEventKind === "refund"
+          ? journal.paymentReference
+          : null;
+    if (paymentRef === null) return;
+
+    const accId = paymentAccumulatorDocId(journal.legalEntityId, paymentRef);
+    const isReversal = journal.eventKind === "reversal";
+
+    for (let attempt = 0; attempt < 15; attempt += 1) {
+      const env = await tryGetRecord(this.runtime, sys, B87_PAYMENT_ACCUMULATORS_COLLECTION, accId);
+      if (env === undefined) {
+        if (journal.businessEventKind === "refund" || isReversal) {
+          throw new DomainError(
+            "PROCESSING_RESTRICTED",
+            `REFUND_BEFORE_PAYMENT_CALLBACK: missing payment accumulator for '${paymentRef}'`,
+          );
+        }
+        const initial: B87PaymentAccumulatorRecord = Object.freeze({
+          legalEntityId: journal.legalEntityId,
+          paymentReference: paymentRef,
+          currency: journal.currency,
+          orderId: journal.orderId,
+          callbackSettledMinor: 0,
+          callbackRefundedMinor: 0,
+          callbackRefundIds: [],
+          postedPaymentMinor: journal.debitTotalMinor,
+          reversedPaymentMinor: 0,
+          postedRefundMinor: 0,
+          reversedRefundMinor: 0,
+          appliedJournalIds: [journal.journalId],
+        });
+        try {
+          await this.runtime.createRecord(sys, {
+            collection: B87_PAYMENT_ACCUMULATORS_COLLECTION,
+            id: accId,
+            processingPurpose: "finance_operations",
+            ownerActorId: null,
+            participantIds: [],
+            data: initial as unknown as JsonObject,
+            idempotencyKey: `b87-payacc-jinit:${accId}:${journal.journalId}`,
+          });
+          return;
+        } catch (error) {
+          if (error instanceof DomainError && ["VERSION_CONFLICT", "IDEMPOTENCY_CONFLICT"].includes(error.code)) {
+            continue;
+          }
+          throw error;
+        }
+      }
+
+      const cur = env.data as unknown as B87PaymentAccumulatorRecord;
+      if (cur.appliedJournalIds.includes(journal.journalId)) return;
+      if (cur.currency !== journal.currency) {
+        throw new DomainError("LEDGER_UNBALANCED", "Journal currency conflicts with payment accumulator currency");
+      }
+      if (journal.orderId !== null && cur.orderId !== null && journal.orderId !== cur.orderId) {
+        throw new DomainError("VERSION_CONFLICT", "Journal orderId conflicts with payment accumulator orderId");
+      }
+
+      let postedPaymentMinor = cur.postedPaymentMinor;
+      let reversedPaymentMinor = cur.reversedPaymentMinor;
+      let postedRefundMinor = cur.postedRefundMinor;
+      let reversedRefundMinor = cur.reversedRefundMinor;
+
+      if (journal.businessEventKind === "payment") {
+        if (isReversal) reversedPaymentMinor += journal.debitTotalMinor;
+        else postedPaymentMinor += journal.debitTotalMinor;
+      } else if (journal.businessEventKind === "refund") {
+        if (isReversal) {
+          reversedRefundMinor += journal.debitTotalMinor;
+        } else {
+          const netPostedPayment = postedPaymentMinor - reversedPaymentMinor;
+          const netPostedRefund = postedRefundMinor - reversedRefundMinor;
+          if (netPostedPayment < 1 || netPostedRefund + journal.debitTotalMinor > netPostedPayment) {
+            throw new DomainError(
+              "PROCESSING_RESTRICTED",
+              `OVER_REFUND_BLOCKED: refund '${journal.journalId}' exceeds net posted payment for '${paymentRef}'`,
+            );
+          }
+          postedRefundMinor += journal.debitTotalMinor;
+        }
+      }
+
+      const next: B87PaymentAccumulatorRecord = Object.freeze({
+        ...cur,
+        orderId: cur.orderId ?? journal.orderId,
+        postedPaymentMinor,
+        reversedPaymentMinor,
+        postedRefundMinor,
+        reversedRefundMinor,
+        appliedJournalIds: [...cur.appliedJournalIds, journal.journalId],
+      });
+      try {
+        await this.runtime.updateRecord(sys, {
+          collection: B87_PAYMENT_ACCUMULATORS_COLLECTION,
+          id: accId,
+          expectedVersion: env.version,
+          data: next as unknown as JsonObject,
+          idempotencyKey: `b87-payacc-jupd:${accId}:${env.version}:${journal.journalId}`,
+        });
+        return;
+      } catch (error) {
+        if (error instanceof DomainError && error.code === "VERSION_CONFLICT") continue;
+        throw error;
+      }
+    }
+    throw new DomainError("VERSION_CONFLICT", "Payment accumulator update exceeded retry bound");
+  }
+
+  private async applyJournalToBalanceBuckets(
+    sys: ActorContext,
+    journal: B87JournalIndexRecord,
+  ): Promise<void> {
+    // O(1) per-journal idempotency marker (`balmark_<sha256(journalId)>`) avoids growing array payloads on 10,000+ entries!
+    const markerId = journalBucketMarkerId(journal.journalId);
+    let markerEnv = await tryGetRecord(this.runtime, sys, B87_BALANCE_BUCKETS_COLLECTION, markerId);
+    if (markerEnv !== undefined && markerEnv.data.periodApplied === true && markerEnv.data.summaryApplied === true) {
+      return;
+    }
+    if (markerEnv === undefined) {
+      try {
+        await this.runtime.createRecord(sys, {
+          collection: B87_BALANCE_BUCKETS_COLLECTION,
+          id: markerId,
+          processingPurpose: "finance_operations",
+          ownerActorId: null,
+          participantIds: [],
+          data: {
+            journalId: journal.journalId,
+            legalEntityId: journal.legalEntityId,
+            currency: journal.currency,
+            period: journal.period,
+            periodApplied: false,
+            summaryApplied: false,
+          },
+          idempotencyKey: `b87-balmark-init:${markerId}`,
+        });
+      } catch (error) {
+        if (!(error instanceof DomainError && ["VERSION_CONFLICT", "IDEMPOTENCY_CONFLICT"].includes(error.code))) {
+          throw error;
+        }
+      }
+      markerEnv = await tryGetRecord(this.runtime, sys, B87_BALANCE_BUCKETS_COLLECTION, markerId);
+    }
+
+    // 1. Update period-specific balance bucket
+    if (markerEnv?.data.periodApplied !== true) {
+      const perId = periodBalanceDocId(journal.legalEntityId, journal.currency, journal.period);
+      for (let attempt = 0; attempt < 15; attempt += 1) {
+        const env = await tryGetRecord(this.runtime, sys, B87_BALANCE_BUCKETS_COLLECTION, perId);
+        if (env === undefined) {
+          const accounts: Record<string, { debitMinor: number; creditMinor: number }> = {};
+          for (const line of journal.lines) {
+            const cur = accounts[line.accountCode] ?? { debitMinor: 0, creditMinor: 0 };
+            accounts[line.accountCode] = {
+              debitMinor: cur.debitMinor + (line.direction === "debit" ? line.amountMinor : 0),
+              creditMinor: cur.creditMinor + (line.direction === "credit" ? line.amountMinor : 0),
+            };
+          }
+          const bucket: B87PeriodBalanceBucket = Object.freeze({
+            legalEntityId: journal.legalEntityId,
+            currency: journal.currency,
+            period: journal.period,
+            lastJournalId: journal.journalId,
+            appliedCount: 1,
+            accounts,
+          });
+          try {
+            await this.runtime.createRecord(sys, {
+              collection: B87_BALANCE_BUCKETS_COLLECTION,
+              id: perId,
+              processingPurpose: "finance_operations",
+              ownerActorId: null,
+              participantIds: [],
+              data: bucket as unknown as JsonObject,
+              idempotencyKey: `b87-balper-init:${perId}:${journal.journalId}`,
+            });
+            break;
+          } catch (error) {
+            if (error instanceof DomainError && ["VERSION_CONFLICT", "IDEMPOTENCY_CONFLICT"].includes(error.code)) {
+              continue;
+            }
+            throw error;
+          }
+        } else {
+          const curBucket = env.data as unknown as B87PeriodBalanceBucket;
+          const accounts: Record<string, { debitMinor: number; creditMinor: number }> = { ...curBucket.accounts };
+          for (const line of journal.lines) {
+            const cur = accounts[line.accountCode] ?? { debitMinor: 0, creditMinor: 0 };
+            accounts[line.accountCode] = {
+              debitMinor: cur.debitMinor + (line.direction === "debit" ? line.amountMinor : 0),
+              creditMinor: cur.creditMinor + (line.direction === "credit" ? line.amountMinor : 0),
+            };
+          }
+          const next: B87PeriodBalanceBucket = Object.freeze({
+            ...curBucket,
+            lastJournalId: journal.journalId,
+            appliedCount: curBucket.appliedCount + 1,
+            accounts,
+          });
+          try {
+            await this.runtime.updateRecord(sys, {
+              collection: B87_BALANCE_BUCKETS_COLLECTION,
+              id: perId,
+              expectedVersion: env.version,
+              data: next as unknown as JsonObject,
+              idempotencyKey: `b87-balper-upd:${perId}:${env.version}:${journal.journalId}`,
+            });
+            break;
+          } catch (error) {
+            if (error instanceof DomainError && error.code === "VERSION_CONFLICT") continue;
+            throw error;
+          }
+        }
+      }
+      markerEnv = await tryGetRecord(this.runtime, sys, B87_BALANCE_BUCKETS_COLLECTION, markerId);
+      if (markerEnv !== undefined && markerEnv.data.periodApplied !== true) {
+        await this.runtime.updateRecord(sys, {
+          collection: B87_BALANCE_BUCKETS_COLLECTION,
+          id: markerId,
+          expectedVersion: markerEnv.version,
+          data: { ...markerEnv.data, periodApplied: true },
+          idempotencyKey: `b87-balmark-per:${markerId}:${markerEnv.version}`,
+        });
+        markerEnv = await tryGetRecord(this.runtime, sys, B87_BALANCE_BUCKETS_COLLECTION, markerId);
+      }
+    }
+
+    // 2. Update entity+currency summary bucket
+    if (markerEnv?.data.summaryApplied !== true) {
+      const sumId = summaryBalanceDocId(journal.legalEntityId, journal.currency);
+      let appliedSummary = false;
+      for (let attempt = 0; attempt < 15; attempt += 1) {
+        const env = await tryGetRecord(this.runtime, sys, B87_BALANCE_BUCKETS_COLLECTION, sumId);
+        if (env === undefined) {
+          const accounts: Record<string, { debitMinor: number; creditMinor: number }> = {};
+          for (const line of journal.lines) {
+            const cur = accounts[line.accountCode] ?? { debitMinor: 0, creditMinor: 0 };
+            accounts[line.accountCode] = {
+              debitMinor: cur.debitMinor + (line.direction === "debit" ? line.amountMinor : 0),
+              creditMinor: cur.creditMinor + (line.direction === "credit" ? line.amountMinor : 0),
+            };
+          }
+          const bucket: B87EntityCurrencySummaryBucket = Object.freeze({
+            legalEntityId: journal.legalEntityId,
+            currency: journal.currency,
+            periods: [journal.period],
+            lastJournalId: journal.journalId,
+            appliedCount: 1,
+            accounts,
+          });
+          try {
+            await this.runtime.createRecord(sys, {
+              collection: B87_BALANCE_BUCKETS_COLLECTION,
+              id: sumId,
+              processingPurpose: "finance_operations",
+              ownerActorId: null,
+              participantIds: [],
+              data: bucket as unknown as JsonObject,
+              idempotencyKey: `b87-balsum-init:${sumId}:${journal.journalId}`,
+            });
+            appliedSummary = true;
+            break;
+          } catch (error) {
+            if (error instanceof DomainError && ["VERSION_CONFLICT", "IDEMPOTENCY_CONFLICT"].includes(error.code)) {
+              continue;
+            }
+            throw error;
+          }
+        } else {
+          const curBucket = env.data as unknown as B87EntityCurrencySummaryBucket;
+          const accounts: Record<string, { debitMinor: number; creditMinor: number }> = { ...curBucket.accounts };
+          for (const line of journal.lines) {
+            const cur = accounts[line.accountCode] ?? { debitMinor: 0, creditMinor: 0 };
+            accounts[line.accountCode] = {
+              debitMinor: cur.debitMinor + (line.direction === "debit" ? line.amountMinor : 0),
+              creditMinor: cur.creditMinor + (line.direction === "credit" ? line.amountMinor : 0),
+            };
+          }
+          const periods = curBucket.periods.includes(journal.period)
+            ? curBucket.periods
+            : [...curBucket.periods, journal.period].sort();
+          const next: B87EntityCurrencySummaryBucket = Object.freeze({
+            ...curBucket,
+            periods,
+            lastJournalId: journal.journalId,
+            appliedCount: curBucket.appliedCount + 1,
+            accounts,
+          });
+          try {
+            await this.runtime.updateRecord(sys, {
+              collection: B87_BALANCE_BUCKETS_COLLECTION,
+              id: sumId,
+              expectedVersion: env.version,
+              data: next as unknown as JsonObject,
+              idempotencyKey: `b87-balsum-upd:${sumId}:${env.version}:${journal.journalId}`,
+            });
+            appliedSummary = true;
+            break;
+          } catch (error) {
+            if (error instanceof DomainError && error.code === "VERSION_CONFLICT") continue;
+            throw error;
+          }
+        }
+      }
+      if (!appliedSummary) {
+        throw new DomainError("VERSION_CONFLICT", "Balance summary contention exceeded retry bound");
+      }
+      markerEnv = await tryGetRecord(this.runtime, sys, B87_BALANCE_BUCKETS_COLLECTION, markerId);
+      if (markerEnv !== undefined && markerEnv.data.summaryApplied !== true) {
+        await this.runtime.updateRecord(sys, {
+          collection: B87_BALANCE_BUCKETS_COLLECTION,
+          id: markerId,
+          expectedVersion: markerEnv.version,
+          data: { ...markerEnv.data, periodApplied: true, summaryApplied: true },
+          idempotencyKey: `b87-balmark-sum:${markerId}:${markerEnv.version}`,
+        });
+      }
+    }
+  }
+
+  private async appendLineageIndex(
+    sys: ActorContext,
+    legalEntityId: string,
+    keyKind: "order" | "source" | "payment",
+    keyValue: string,
+    addition: { readonly callbackDocId?: string; readonly journalId?: string },
+  ): Promise<void> {
+    const id = lineageDocId(legalEntityId, keyKind, keyValue);
+    for (let attempt = 0; attempt < 15; attempt += 1) {
+      const env = await tryGetRecord(this.runtime, sys, B87_LINEAGE_INDEX_COLLECTION, id);
+      if (env === undefined) {
+        const bucket: B87LineageBucket = Object.freeze({
+          legalEntityId,
+          keyKind,
+          keyValue,
+          callbackIds: addition.callbackDocId === undefined ? [] : [addition.callbackDocId],
+          journalIds: addition.journalId === undefined ? [] : [addition.journalId],
+        });
+        try {
+          await this.runtime.createRecord(sys, {
+            collection: B87_LINEAGE_INDEX_COLLECTION,
+            id,
+            processingPurpose: "finance_operations",
+            ownerActorId: null,
+            participantIds: [],
+            data: bucket as unknown as JsonObject,
+            idempotencyKey: `b87-lin-init:${id}:${addition.callbackDocId ?? addition.journalId ?? "0"}`,
+          });
+          return;
+        } catch (error) {
+          if (error instanceof DomainError && ["VERSION_CONFLICT", "IDEMPOTENCY_CONFLICT"].includes(error.code)) {
+            continue;
+          }
+          throw error;
+        }
+      } else {
+        const cur = env.data as unknown as B87LineageBucket;
+        const hasCb = addition.callbackDocId === undefined || cur.callbackIds.includes(addition.callbackDocId);
+        const hasJrnl = addition.journalId === undefined || cur.journalIds.includes(addition.journalId);
+        if (hasCb && hasJrnl) return;
+        const next: B87LineageBucket = Object.freeze({
+          ...cur,
+          callbackIds: hasCb ? cur.callbackIds : [...cur.callbackIds, addition.callbackDocId!],
+          journalIds: hasJrnl ? cur.journalIds : [...cur.journalIds, addition.journalId!],
+        });
+        try {
+          await this.runtime.updateRecord(sys, {
+            collection: B87_LINEAGE_INDEX_COLLECTION,
+            id,
+            expectedVersion: env.version,
+            data: next as unknown as JsonObject,
+            idempotencyKey: `b87-lin-upd:${id}:${env.version}:${addition.callbackDocId ?? addition.journalId ?? "0"}`,
+          });
+          return;
+        } catch (error) {
+          if (error instanceof DomainError && error.code === "VERSION_CONFLICT") continue;
+          throw error;
+        }
+      }
+    }
+  }
+
+  /**
+   * Pre-staged crash-recoverable journal commit (remediating B87-F04 & B87-F05):
+   * 1. Claim `B87_SOURCE_REFS_COLLECTION` scoped strictly to `(legalEntityId, sourceReference)` BEFORE touching `postLedgerTransaction`.
+   * 2. Stage `B87_JOURNALS_COLLECTION` in `"staging"` state BEFORE touching `postLedgerTransaction`.
+   * 3. Update payment/refund accumulator BEFORE touching `postLedgerTransaction`.
+   * 4. Execute `runtime.postLedgerTransaction` in isolated `b87.<legalEntityId>.*` namespace.
+   * 5. Finalize period/summary balance buckets, lineage indexes, and flip journal `"staging" -> "posted"`.
+   * If a crash or transient error occurs at steps 4-5, retrying with the same journal payload forward-recovers cleanly.
+   */
   private async commitBalancedJournal(
     sys: ActorContext,
     input: {
@@ -2199,6 +3022,7 @@ export class B87DoubleEntrySubledgerService {
       readonly adjustmentOfPeriod: string | null;
       readonly occurredAt: string;
       readonly eventKind: B87JournalIndexRecord["eventKind"];
+      readonly businessEventKind: B87JournalIndexRecord["businessEventKind"];
       readonly sourceType: string;
       readonly sourceReference: string;
       readonly orderId: string | null;
@@ -2213,43 +3037,11 @@ export class B87DoubleEntrySubledgerService {
       readonly reversedLedgerTransactionId: string | null;
     },
   ): Promise<B87JournalIndexRecord> {
-    const existingJournal = await tryGetRecord(this.runtime, sys, B87_JOURNALS_COLLECTION, input.journalId);
-    if (existingJournal !== undefined) {
-      throw new DomainError("VERSION_CONFLICT", `Journal ID '${input.journalId}' already exists`);
-    }
-    const srcRefId = sourceRefDocId(input.legalEntityId, input.sourceType, input.sourceReference);
-    const existingRef = await tryGetRecord(this.runtime, sys, B87_SOURCE_REFS_COLLECTION, srcRefId);
-    if (existingRef !== undefined) {
-      throw new DomainError(
-        "IDEMPOTENCY_CONFLICT",
-        `DUPLICATE_SOURCE_REFERENCE: (${input.legalEntityId}, ${input.sourceType}, ${input.sourceReference}) has already been posted`,
-      );
-    }
-
-    const coreLines: LedgerLine[] = input.lineViews.map((l) => ({
-      accountCode: l.ledgerAccountKey,
-      direction: l.direction,
-      amountMinor: l.amountMinor,
-      currency: l.currency,
-      ...(l.memo === undefined ? {} : { memo: l.memo }),
-    }));
-
     const ledgerTxId = `b87tx_${b87Sha256(`${input.legalEntityId}\u0000${input.journalId}`).slice(0, 36)}`;
-    const corePosted = await this.runtime.postLedgerTransaction(sys, {
-      transactionId: ledgerTxId,
-      sourceType: `${input.legalEntityId}.${input.sourceType}`,
-      sourceId: input.sourceReference,
-      description: input.description,
-      occurredAt: input.occurredAt,
-      reversedTransactionId: input.reversedLedgerTransactionId,
-      lines: coreLines,
-      idempotencyKey: `b87-core-ledger:${ledgerTxId}`,
-    });
-
     const postedAt = this.clock().toISOString();
-    const unsignedRecord = {
+    const canonicalIdentityPayload = {
       journalId: input.journalId,
-      ledgerTransactionId: corePosted.value.id,
+      ledgerTransactionId: ledgerTxId,
       tenantId: sys.tenantId,
       legalEntityId: input.legalEntityId,
       currency: input.currency,
@@ -2258,6 +3050,7 @@ export class B87DoubleEntrySubledgerService {
       adjustmentOfPeriod: input.adjustmentOfPeriod,
       occurredAt: input.occurredAt,
       eventKind: input.eventKind,
+      businessEventKind: input.businessEventKind,
       sourceType: input.sourceType,
       sourceReference: input.sourceReference,
       orderId: input.orderId,
@@ -2268,41 +3061,139 @@ export class B87DoubleEntrySubledgerService {
       totalDecimal: formatMinorToIsoDecimal(input.debitTotalMinor, input.currency),
       lines: input.lineViews,
       reversalOfJournalId: input.reversalOfJournalId,
+    };
+    const journalSha256 = b87Sha256(canonicalIdentityPayload);
+
+    // Step 1: Claim (legalEntityId, sourceReference) uniqueness across ALL sourceTypes/eventKinds (B87-F05)
+    const srcRefId = sourceRefDocId(input.legalEntityId, input.sourceReference);
+    const existingRef = await tryGetRecord(this.runtime, sys, B87_SOURCE_REFS_COLLECTION, srcRefId);
+    if (existingRef !== undefined) {
+      if (existingRef.data.journalId !== input.journalId || existingRef.data.journalSha256 !== journalSha256) {
+        throw new DomainError(
+          "IDEMPOTENCY_CONFLICT",
+          `DUPLICATE_SOURCE_REFERENCE: (${input.legalEntityId}, ${input.sourceReference}) has already been posted`,
+        );
+      }
+    } else {
+      try {
+        await this.runtime.createRecord(sys, {
+          collection: B87_SOURCE_REFS_COLLECTION,
+          id: srcRefId,
+          processingPurpose: "finance_operations",
+          ownerActorId: null,
+          participantIds: [],
+          data: {
+            journalId: input.journalId,
+            journalSha256,
+            ledgerTransactionId: ledgerTxId,
+            legalEntityId: input.legalEntityId,
+            sourceType: input.sourceType,
+            sourceReference: input.sourceReference,
+          },
+          idempotencyKey: `b87-srcref:${srcRefId}`,
+        });
+      } catch (error) {
+        if (error instanceof DomainError && ["VERSION_CONFLICT", "IDEMPOTENCY_CONFLICT"].includes(error.code)) {
+          const racedRef = await tryGetRecord(this.runtime, sys, B87_SOURCE_REFS_COLLECTION, srcRefId);
+          if (racedRef === undefined || racedRef.data.journalSha256 !== journalSha256) {
+            throw new DomainError(
+              "IDEMPOTENCY_CONFLICT",
+              `DUPLICATE_SOURCE_REFERENCE: (${input.legalEntityId}, ${input.sourceReference}) has already been posted`,
+            );
+          }
+        } else {
+          throw error;
+        }
+      }
+    }
+
+    // Step 2: Stage journal index record BEFORE committing immutable core ledger lines (B87-F04)
+    const stagedRecord: B87JournalIndexRecord = Object.freeze({
+      ...canonicalIdentityPayload,
       reversedByJournalId: null,
-      status: "posted" as const,
+      status: "staging",
       postedByActorId: input.postedByActorId,
       postedAt,
-    };
-    const record: B87JournalIndexRecord = Object.freeze({
-      ...unsignedRecord,
-      journalSha256: b87Sha256(unsignedRecord),
+      journalSha256,
     });
 
-    await this.runtime.createRecord(sys, {
-      collection: B87_SOURCE_REFS_COLLECTION,
-      id: srcRefId,
-      processingPurpose: "finance_operations",
-      ownerActorId: null,
-      participantIds: [],
-      data: {
+    let journalEnv = await tryGetRecord(this.runtime, sys, B87_JOURNALS_COLLECTION, input.journalId);
+    if (journalEnv !== undefined) {
+      const prev = journalEnv.data as unknown as B87JournalIndexRecord;
+      if (prev.journalSha256 !== journalSha256) {
+        throw new DomainError("VERSION_CONFLICT", `Journal ID '${input.journalId}' already exists with different data`);
+      }
+      if (prev.status === "posted" || prev.status === "reversed") {
+        return prev;
+      }
+    } else {
+      await this.runtime.createRecord(sys, {
+        collection: B87_JOURNALS_COLLECTION,
+        id: input.journalId,
+        processingPurpose: "finance_operations",
+        ownerActorId: null,
+        participantIds: [],
+        data: stagedRecord as unknown as JsonObject,
+        idempotencyKey: `b87-jstage:${input.journalId}`,
+      });
+      journalEnv = await tryGetRecord(this.runtime, sys, B87_JOURNALS_COLLECTION, input.journalId);
+    }
+
+    // Step 3: Atomically reserve payment/refund accumulator BEFORE posting immutable core ledger lines
+    await this.applyJournalToPaymentAccumulator(sys, stagedRecord);
+
+    // Step 4: Post immutable transaction into isolated b87.<legalEntityId>.* core SQL ledger namespace
+    const coreLines: LedgerLine[] = input.lineViews.map((l) => ({
+      accountCode: l.ledgerAccountKey,
+      direction: l.direction,
+      amountMinor: l.amountMinor,
+      currency: l.currency,
+      ...(l.memo === undefined ? {} : { memo: l.memo }),
+    }));
+
+    const corePosted = await this.runtime.postLedgerTransaction(sys, {
+      transactionId: ledgerTxId,
+      sourceType: `b87.${input.legalEntityId}.${input.sourceType}`,
+      sourceId: input.sourceReference,
+      description: input.description,
+      occurredAt: input.occurredAt,
+      reversedTransactionId: input.reversedLedgerTransactionId,
+      lines: coreLines,
+      idempotencyKey: `b87-core-ledger:${ledgerTxId}`,
+    });
+
+    const finalizedRecord: B87JournalIndexRecord = Object.freeze({
+      ...stagedRecord,
+      ledgerTransactionId: corePosted.value.id,
+      status: "posted",
+    });
+
+    // Step 5: Update O(1) period/summary balance buckets + O(1) lineage buckets + flip staging -> posted
+    await this.applyJournalToBalanceBuckets(sys, finalizedRecord);
+    if (input.orderId !== null) {
+      await this.appendLineageIndex(sys, input.legalEntityId, "order", input.orderId, { journalId: input.journalId });
+    }
+    await this.appendLineageIndex(sys, input.legalEntityId, "source", input.sourceReference, {
+      journalId: input.journalId,
+    });
+    if (input.paymentReference !== null) {
+      await this.appendLineageIndex(sys, input.legalEntityId, "payment", input.paymentReference, {
         journalId: input.journalId,
-        ledgerTransactionId: corePosted.value.id,
-        legalEntityId: input.legalEntityId,
-        sourceType: input.sourceType,
-        sourceReference: input.sourceReference,
-      },
-      idempotencyKey: `b87-srcref:${srcRefId}`,
-    });
-    await this.runtime.createRecord(sys, {
-      collection: B87_JOURNALS_COLLECTION,
-      id: input.journalId,
-      processingPurpose: "finance_operations",
-      ownerActorId: null,
-      participantIds: [],
-      data: record as unknown as JsonObject,
-      idempotencyKey: `b87-jidx:${input.journalId}`,
-    });
-    return record;
+      });
+    }
+
+    const latestJournalEnv = await tryGetRecord(this.runtime, sys, B87_JOURNALS_COLLECTION, input.journalId);
+    if (latestJournalEnv !== undefined && (latestJournalEnv.data as unknown as B87JournalIndexRecord).status === "staging") {
+      await this.runtime.updateRecord(sys, {
+        collection: B87_JOURNALS_COLLECTION,
+        id: input.journalId,
+        expectedVersion: latestJournalEnv.version,
+        data: finalizedRecord as unknown as JsonObject,
+        idempotencyKey: `b87-jpost:${input.journalId}`,
+      });
+    }
+
+    return finalizedRecord;
   }
 }
 
