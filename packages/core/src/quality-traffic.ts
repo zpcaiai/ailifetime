@@ -2,7 +2,7 @@ import {createHash} from "node:crypto";
 import {canonicalJson} from "./canonical.js";
 import {DomainError} from "./errors.js";
 import type {ActorContext,JsonObject,LifeTimeMachineRuntimePort,RecordEnvelope} from "./types.js";
-export const QUALITY_CONTROLS="media.quality-controls",QUALITY_REVIEWS="media.quality-reviews",QUALITY_INDEX="media.quality-sample-index",QUALITY_SAMPLES="media.qsample.";
+export const QUALITY_CONTROLS="media.quality-controls",QUALITY_REVIEWS="media.quality-reviews",QUALITY_INDEX="media.quality-sample-index",QUALITY_SAMPLES="media.qsample.",B15_QUALITY_TRAFFIC_CONTROLS="media.quality-b15-traffic-controls";
 export const qualityDigest=(v:unknown)=>createHash("sha256").update(canonicalJson(v)).digest("hex");
 export const qualityReviewId=(id:string)=>"review-"+qualityDigest(id);
 export const qualityControlId=(policy:JsonObject)=>"quality-control-"+qualityDigest({context:policy.context,modelVersion:policy.modelVersion,modelSha256:policy.modelSha256});
@@ -35,11 +35,26 @@ export async function listQualityRecords(runtime:LifeTimeMachineRuntimePort,acto
 /** The persisted latch is checked before a provider side effect; no in-memory fallback. */
 export async function assertQualityTrafficAllowed(runtime:LifeTimeMachineRuntimePort,actor:ActorContext,plan:JsonObject):Promise<void> {
  const template=qualityTemplate(plan),people=plan.participantIds;
- if(!Array.isArray(people)||people.length<1||people.length>2)throw new DomainError("VALIDATION_FAILED","quality traffic participant plan is invalid");
- for(const record of await listQualityRecords(runtime,actor,QUALITY_CONTROLS)){
+ if(!Array.isArray(people)||people.length<1||people.length>8)throw new DomainError("VALIDATION_FAILED","quality traffic participant plan is invalid");
+ const provider=typeof plan.provider==="string"&&plan.provider.trim()!==""?plan.provider:"generation-engine";
+ const modelVersion=typeof plan.modelVersion==="string"&&plan.modelVersion.trim()!==""?plan.modelVersion:undefined;
+ const ageActor:ActorContext=actor.purpose==="quality_assurance"?{...actor,purpose:"age_transformation"}:actor;
+ for(const record of await listQualityRecords(runtime,ageActor,QUALITY_CONTROLS)){
   const context=record.data.context as JsonObject|undefined;
-  if(!context||context.provider!=="generation-engine"||context.templateId!==template||context.subjectMode!==(people.length===2?"couple":"single")||context.operation!==(plan.wardrobePolicy?"wardrobe":"age"))continue;
+  if(!context||context.provider!==provider||context.templateId!==template||context.subjectMode!==(people.length===2?"couple":people.length===1?"single":"multi")||context.operation!==(plan.wardrobePolicy?"wardrobe":"age"))continue;
+  if(modelVersion!==undefined&&typeof record.data.modelVersion==="string"&&record.data.modelVersion!==modelVersion)continue;
   if(record.data.state==="stopped")throw new DomainError("PROCESSING_RESTRICTED","quality regression stopped this model/template traffic");
   if(record.data.state!=="active")throw new DomainError("DEPENDENCY_UNAVAILABLE","unknown quality traffic state");
+ }
+ const qaActor:ActorContext={...actor,purpose:"quality_assurance"};
+ const b15SubjectMode=people.length===1?"single":"multi";
+ for(const record of await listQualityRecords(runtime,qaActor,B15_QUALITY_TRAFFIC_CONTROLS)){
+  const d=record.data;
+  if(d.templateId!==template)continue;
+  if(typeof d.provider==="string"&&d.provider!==provider)continue;
+  if(typeof d.subjectMode==="string"&&d.subjectMode!==b15SubjectMode)continue;
+  if(modelVersion!==undefined&&typeof d.modelVersion==="string"&&d.modelVersion!==modelVersion)continue;
+  if(d.state==="stopped")throw new DomainError("PROCESSING_RESTRICTED","quality regression stopped this model/template traffic");
+  if(d.state!=="active")throw new DomainError("DEPENDENCY_UNAVAILABLE","unknown quality traffic state");
  }
 }

@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { buildAgeGenerationPlan } from "@ltm/capabilities";
 import {
   DomainError,
+  assertQualityTrafficAllowed,
   canonicalJson,
   type ActorContext,
   type JsonObject,
@@ -366,6 +367,7 @@ export class AgeTimelineOrchestratorService {
             : {}),
           ...(participantAges !== undefined ? { participantAges } : {}),
         });
+        await assertQualityTrafficAllowed(this.#runtime, ageSys, generationPlan);
 
         const nowIso = this.#runtime.currentTime().toISOString();
         const projectRecord: JsonObject = {
@@ -537,6 +539,7 @@ export class AgeTimelineOrchestratorService {
               : {}),
           },
         });
+        await assertQualityTrafficAllowed(this.#runtime, ageSys, updatedPlan);
 
         const plannedNode = (updatedPlan.nodes as JsonObject[]).find((n) => n.targetAge === targetAge)!;
         const nextStates: Record<string, JsonObject> = {
@@ -679,6 +682,10 @@ export class AgeTimelineOrchestratorService {
         const outputAssetId = requiredIdentifier(body.outputAssetId, "outputAssetId");
         const outputSha256 = requiredSha256(body.outputSha256, "outputSha256");
         const modelVersion = requiredIdentifier(body.modelVersion, "modelVersion");
+        await assertQualityTrafficAllowed(this.#runtime, ageSys, {
+          ...plan,
+          modelVersion,
+        });
         const promptPolicyVersion = requiredIdentifier(body.promptPolicyVersion, "promptPolicyVersion");
         if (promptPolicyVersion !== plan.promptPolicyVersion) {
           throw new DomainError("EVENT_FINGERPRINT_CONFLICT", "promptPolicyVersion does not match project generation plan");
