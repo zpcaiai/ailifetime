@@ -151,6 +151,7 @@ test(
     ]);
 
     let failNextWorkflowCreate = false;
+    let failNextWorkflowUpdate = false;
     const runtimeProxy = new Proxy(
       {},
       {
@@ -162,6 +163,15 @@ test(
                 throw new DomainError("DEPENDENCY_UNAVAILABLE", "INJECTED_WORKFLOW_WRITE_FAILURE");
               }
               return runtime.createRecord(actor, recordInput);
+            };
+          }
+          if (prop === "updateRecord") {
+            return async (actor, recordInput) => {
+              if (failNextWorkflowUpdate && recordInput?.collection === "generation.job-workflows") {
+                failNextWorkflowUpdate = false;
+                throw new DomainError("DEPENDENCY_UNAVAILABLE", "INJECTED_WORKFLOW_UPDATE_FAILURE");
+              }
+              return runtime.updateRecord(actor, recordInput);
             };
           }
           const value = runtime[prop];
@@ -417,6 +427,11 @@ test(
     assert.equal((await api(`/v1/generation/jobs/${job1.id}`, { token: TOKENS.ownerB })).status, 404);
     assert.equal((await api(`/v1/generation/jobs/${job1.id}`, { token: TOKENS.worker })).status, 404, "worker cannot read consumer polling route");
     assert.equal((await api(`/v1/generation/jobs/${job1.id}`, { token: TOKENS.dualRole })).status, 404, "dual-role consumer+support cannot leak foreign jobs on consumer endpoint");
+    assert.equal(
+      (await api("/v1/generation/jobs", { token: TOKENS.ownerA, purpose: "commerce" })).status,
+      403,
+      "unrelated X-Purpose header on consumer job route must fail closed",
+    );
     assert.equal((await api("/v1/generation/jobs?state=invalid_state")).status, 422);
     assert.equal((await api("/v1/generation/jobs?limit=abc")).status, 422);
     assert.equal((await api(`/v1/generation/jobs/${job1.id}?sinceVersion=abc`)).status, 422);
@@ -601,25 +616,35 @@ test(
     );
     assert.equal((await balanceOf(OWNER_A)).balance, balBeforeFail + 1);
 
-    // Retry failed job + sequential same-key replay reserves credits ONLY ONCE
-    const reRun = await api(`/v1/generation/jobs/${failJob.id}/retry`, {
+    // Inject transient updateRecord failure on retry_job -> reservation rolls back -> same-key retry gets fresh nonce, reserves real credit, and settles cleanly without 409 wedge!
+    failNextWorkflowUpdate = true;
+    const transientRetryFail = await api(`/v1/generation/jobs/${failJob.id}/retry`, {
       method: "POST",
       idem: "retry-failed-idem-1",
       body: {},
     });
-    assert.equal(reRun.status, 200, JSON.stringify(reRun.json));
-    const reRunReplay = await api(`/v1/generation/jobs/${failJob.id}/retry`, {
-      method: "POST",
-      idem: "retry-failed-idem-1",
-      body: {},
-    });
-    assert.equal(reRunReplay.status, 200);
-    assert.equal((await balanceOf(OWNER_A)).balance, balBeforeFail, "idempotent retry_job reserves once");
+    assert.equal(transientRetryFail.status, 503, JSON.stringify(transientRetryFail.json));
+    assert.equal((await balanceOf(OWNER_A)).balance, balBeforeFail + 1, "rolled-back retry_job returns credit immediately");
 
-    // Fail attempt 2, record B05 deletion receipt on asset4 -> retry MUST block with 409 SOURCE_ASSET_DELETED!
+    // Concurrent same-key burst after rollback serializes via in_flight lock, reserves fresh credit ONCE, and all callers receive 200 OK!
+    const retryBurst = await Promise.all(
+      [1, 2, 3].map(() =>
+        api(`/v1/generation/jobs/${failJob.id}/retry`, {
+          method: "POST",
+          idem: "retry-failed-idem-1",
+          body: {},
+        }),
+      ),
+    );
+    assert.ok(retryBurst.every((r) => r.status === 200), JSON.stringify(retryBurst));
+    assert.equal((await balanceOf(OWNER_A)).balance, balBeforeFail, "idempotent retry_job reserves once with fresh nonce");
+
+    // Fail attempt 2 (proving settle() has real backing credits and never wedges with 409!), then record B05 deletion receipt on asset4 -> retry MUST block with 409 SOURCE_ASSET_DELETED!
     await progress(failJob.id, { command: "begin_preflight" }, "fj-r2-1");
     await progress(failJob.id, { command: "preflight_failed", userErrorCode: "SOURCE_UNUSABLE" }, "fj-r2-2");
+    assert.equal((await api(`/v1/generation/jobs/${failJob.id}`)).status, 200, "ensureSettled succeeds without 409 wedge after post-rollback retry");
     const balAfterSecondFail = (await balanceOf(OWNER_A)).balance;
+    assert.equal(balAfterSecondFail, balBeforeFail + 1);
     await runtime.createRecord(
       {
         actorId: "b05-deletion-seeder",

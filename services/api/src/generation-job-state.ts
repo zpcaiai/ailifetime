@@ -390,7 +390,9 @@ export function applyJobCommand(job: GenerationJob, command: JobCommand, ctx: { 
       if (exhausted.length > 0) conflict(`RETRY_LIMIT: nodes ${exhausted.map((n) => n.nodeId).join(", ")} reached ${MAX_NODE_ATTEMPTS} attempts`);
       const nodes = Object.freeze(job.nodes.map((n) => (target.includes(n.nodeId) ? Object.freeze({ nodeId: n.nodeId, targetAge: n.targetAge, status: "pending" as const, attempts: n.attempts + 1 }) : n)));
       // Delivered nodes stay committed and are never redone; only the held units of the retried nodes are at stake.
-      const deadlineAt = new Date(Math.max(Date.parse(job.deadlineAt), now.getTime() + 10 * 60_000)).toISOString();
+      const deadlineAt = new Date(
+        Math.min(Date.parse(job.retentionUntil), Math.max(Date.parse(job.deadlineAt), now.getTime() + 10 * 60_000)),
+      ).toISOString();
       return transitionTo(job, "running", { milestone: "provider_started", nodes, deadlineAt, clearError: true }, `retry_failed:${target.join(",")}`, actorKind, now);
     }
 
@@ -413,7 +415,7 @@ export function applyJobCommand(job: GenerationJob, command: JobCommand, ctx: { 
       if (job.state === "quality-review") {
         const nodes = Object.freeze(
           job.nodes.map((n) => {
-            if (n.delivered === true) return n;
+            if (n.delivered === true || n.status === "failed") return n;
             const { providerOperationId: _discarded, ...rest } = n;
             return Object.freeze({ ...rest, status: "failed" as const, userErrorCode: "QUALITY_REVIEW_TIMEOUT" });
           }),

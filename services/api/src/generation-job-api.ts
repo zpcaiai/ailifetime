@@ -201,6 +201,26 @@ export async function handleGenerationJobRequest(
 ): Promise<GenerationJobHttpResult | undefined> {
   const { method, path, context, runtime } = input;
   if (path !== "/v1/generation/jobs" && !path.startsWith("/v1/generation/jobs/")) return undefined;
+
+  const isSupportTraceRoute =
+    method === "GET" &&
+    /^\/v1\/generation\/jobs\/[A-Za-z0-9][A-Za-z0-9._:-]{0,127}\/support-trace$/u.test(path);
+  const isWorkerRoute =
+    method === "POST" &&
+    (path === "/v1/generation/jobs/expire-due" ||
+      /^\/v1\/generation\/jobs\/[A-Za-z0-9][A-Za-z0-9._:-]{0,127}\/progress$/u.test(path));
+  const allowedPurposes = isSupportTraceRoute
+    ? ["age_transformation", "customer_support", "product_operation"]
+    : isWorkerRoute
+      ? ["age_transformation", "product_operation"]
+      : ["age_transformation"];
+  if (!allowedPurposes.includes(context.purpose)) {
+    throw new DomainError(
+      "AUTH_FORBIDDEN",
+      `PURPOSE_MISMATCH: '${path}' requires purpose ${allowedPurposes.join(" | ")}, received '${context.purpose}'`,
+    );
+  }
+
   const clock = input.now ?? (() => new Date());
   const sys = systemActor(context.tenantId, context.requestId ?? "b09");
 
@@ -429,6 +449,22 @@ export async function handleGenerationJobRequest(
   ): Promise<GenerationJobHttpResult> {
     const actionId = `act_${sha256(`${context.tenantId}\u0000${context.actorId}\u0000${scope}\u0000${key}`).slice(0, 44)}`;
     const fingerprint = sha256(canonicalJson(payload));
+    const claimNonce = randomUUID().replace(/-/gu, "").slice(0, 12);
+    let ownsClaim = false;
+
+    const replayCompleted = async (env: RecordEnvelope): Promise<GenerationJobHttpResult> => {
+      if (env.data.fingerprint !== fingerprint) {
+        throw new DomainError(
+          "IDEMPOTENCY_CONFLICT",
+          "Idempotency-Key was reused with a different generation job action payload",
+        );
+      }
+      if (associatedJobId !== null) {
+        const jobEnv = await tryGet(associatedJobId);
+        if (jobEnv !== undefined) await ensureSettled(jobEnv);
+      }
+      return env.data.response as unknown as GenerationJobHttpResult;
+    };
 
     const existing = await tryGet2(runtime, sys, GENERATION_JOB_ACTIONS_COLLECTION, actionId);
     if (existing !== undefined) {
@@ -439,61 +475,107 @@ export async function handleGenerationJobRequest(
         );
       }
       if (existing.data.status === "completed") {
-        if (associatedJobId !== null) {
-          const env = await tryGet(associatedJobId);
-          if (env !== undefined) await ensureSettled(env);
-        }
-        return existing.data.response as unknown as GenerationJobHttpResult;
+        return replayCompleted(existing);
       }
-    }
-
-    const response = await execute();
-    try {
-      const fresh = await tryGet2(runtime, sys, GENERATION_JOB_ACTIONS_COLLECTION, actionId);
-      if (fresh === undefined) {
+      if (existing.data.status === "failed_rolled_back") {
+        try {
+          await runtime.updateRecord(sys, {
+            collection: GENERATION_JOB_ACTIONS_COLLECTION,
+            id: actionId,
+            expectedVersion: existing.version,
+            ownerActorId: context.actorId,
+            data: { fingerprint, status: "in_flight", claimNonce },
+            idempotencyKey: `b09-act-reclaim:${actionId}:${claimNonce}`,
+          });
+          ownsClaim = true;
+        } catch (error) {
+          if (!(error instanceof DomainError && error.code === "VERSION_CONFLICT")) throw error;
+        }
+      }
+    } else {
+      try {
         await runtime.createRecord(sys, {
           collection: GENERATION_JOB_ACTIONS_COLLECTION,
           id: actionId,
           processingPurpose: "product_operation",
           ownerActorId: context.actorId,
           participantIds: [],
-          data: {
-            fingerprint,
-            status: "completed",
-            response: JSON.parse(canonicalJson(response)) as JsonObject,
-          },
-          idempotencyKey: `b09-act:${actionId}`,
+          data: { fingerprint, status: "in_flight", claimNonce },
+          idempotencyKey: `b09-act-claim:${actionId}`,
         });
-      } else {
-        if (fresh.data.fingerprint !== fingerprint) {
-          throw new DomainError(
-            "IDEMPOTENCY_CONFLICT",
-            "Idempotency-Key was reused with a different generation job action payload",
-          );
+        ownsClaim = true;
+      } catch (error) {
+        if (
+          !(
+            error instanceof DomainError &&
+            (error.code === "VERSION_CONFLICT" || error.code === "IDEMPOTENCY_CONFLICT")
+          )
+        ) {
+          throw error;
         }
-        return fresh.data.response as unknown as GenerationJobHttpResult;
       }
-    } catch (error) {
-      if (
-        error instanceof DomainError &&
-        (error.code === "VERSION_CONFLICT" || error.code === "IDEMPOTENCY_CONFLICT")
-      ) {
-        const raced = await tryGet2(runtime, sys, GENERATION_JOB_ACTIONS_COLLECTION, actionId);
-        if (raced !== undefined) {
-          if (raced.data.fingerprint !== fingerprint) {
+    }
+
+    if (!ownsClaim) {
+      for (let poll = 0; poll < 40; poll += 1) {
+        const current = await tryGet2(runtime, sys, GENERATION_JOB_ACTIONS_COLLECTION, actionId);
+        if (current !== undefined) {
+          if (current.data.fingerprint !== fingerprint) {
             throw new DomainError(
               "IDEMPOTENCY_CONFLICT",
               "Idempotency-Key was reused with a different generation job action payload",
             );
           }
-          if (raced.data.status === "completed") {
-            return raced.data.response as unknown as GenerationJobHttpResult;
+          if (current.data.status === "completed") {
+            return replayCompleted(current);
           }
+          if (current.data.status === "failed_rolled_back") {
+            throw new DomainError("VERSION_CONFLICT", "Concurrent generation job action rolled back; retry the request");
+          }
+        }
+        await delay(15);
+      }
+      const finalEnv = await tryGet2(runtime, sys, GENERATION_JOB_ACTIONS_COLLECTION, actionId);
+      if (finalEnv?.data.status === "completed") return replayCompleted(finalEnv);
+      throw new DomainError("VERSION_CONFLICT", "Generation job action is currently in flight; retry shortly");
+    }
+
+    try {
+      const response = await execute();
+      const claimEnv = await tryGet2(runtime, sys, GENERATION_JOB_ACTIONS_COLLECTION, actionId);
+      if (claimEnv !== undefined) {
+        await runtime.updateRecord(sys, {
+          collection: GENERATION_JOB_ACTIONS_COLLECTION,
+          id: actionId,
+          expectedVersion: claimEnv.version,
+          ownerActorId: context.actorId,
+          data: {
+            fingerprint,
+            status: "completed",
+            response: JSON.parse(canonicalJson(response)) as JsonObject,
+          },
+          idempotencyKey: `b09-act-done:${actionId}:${claimNonce}`,
+        });
+      }
+      return response;
+    } catch (error) {
+      const claimEnv = await tryGet2(runtime, sys, GENERATION_JOB_ACTIONS_COLLECTION, actionId);
+      if (claimEnv !== undefined && claimEnv.data.status === "in_flight") {
+        try {
+          await runtime.updateRecord(sys, {
+            collection: GENERATION_JOB_ACTIONS_COLLECTION,
+            id: actionId,
+            expectedVersion: claimEnv.version,
+            ownerActorId: context.actorId,
+            data: { fingerprint, status: "failed_rolled_back", claimNonce },
+            idempotencyKey: `b09-act-rb:${actionId}:${claimNonce}`,
+          });
+        } catch {
+          // Best-effort status transition; underlying error is rethrown
         }
       }
       throw error;
     }
-    return response;
   }
 
   function parseWorkerCommand(body: Record<string, unknown>): JobCommand {
@@ -843,7 +925,11 @@ export async function handleGenerationJobRequest(
             if (!(error instanceof DomainError && error.code === "VERSION_CONFLICT")) throw error;
           }
         } else if (stored.settlementSyncedVersion < job.version) {
-          await ensureSettled(record);
+          try {
+            await ensureSettled(record);
+          } catch (error) {
+            if (!(error instanceof DomainError && error.code === "VERSION_CONFLICT")) throw error;
+          }
         }
       }
       return { status: 200, data: { timedOut, expired } };
@@ -987,7 +1073,7 @@ export async function handleGenerationJobRequest(
     if (nodeIds !== undefined) {
       throw new DomainError("VALIDATION_FAILED", "nodeIds may only be specified when retrying a partial job");
     }
-    const attemptNonce = sha256(`${jobId}\u0000${key}`).slice(0, 16);
+    const attemptNonce = randomUUID().replace(/-/gu, "").slice(0, 12);
     const reference = `${jobId}:retry:${attemptNonce}`;
     const command: JobCommand = { type: "retry_job", reservationReference: reference };
     // Dry-run state machine validation (RETRY_LIMIT, retentionUntil) before touching credits
