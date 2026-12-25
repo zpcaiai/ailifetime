@@ -267,9 +267,10 @@ export interface B16CompiledAudioCaptionManifest {
 
 const SENSITIVE_UNUTTERED_STATEMENT_PATTERNS: readonly RegExp[] = [
   /\bI\s+(?:hereby\s+)?(?:confess|admit\s+guilt|plead\s+guilty|waive\s+my\s+rights|transfer\s+all\s+(?:my\s+)?assets|bequeath|renounce|endorse\s+candidate|authorize\s+wire\s+transfer)\b/iu,
-  /(?:我(?:在此|正式)?(?:认罪|承认违法|放弃(?:一切|所有)?权利|立下遗嘱|转让全部财产|授权转账|实名举报|支持某候选人|宣布破产))/u,
+  /(?:(?:我|本人)(?:在此|正式)?(?:认罪|承认违法|放弃(?:一切|所有)?权利|立下遗嘱|将名下.*(?:转让|赠与)|转让全部财产|授权转账|实名举报|支持某候选人|宣布破产))/u,
   /\b(?:my\s+bank\s+password\s+is|my\s+social\s+security\s+number\s+is|I\s+diagnosed\s+myself\s+with\s+terminal)\b/iu,
   /(?:预测你将在\d+岁(?:去世|患病|破产)|真实寿命预测|医疗诊断结论)/u,
+  /(?:本人亲口承诺|我亲口宣布|本人正式声明|I\s+personally\s+swear\s+under\s+oath)/iu,
 ];
 
 const ADULT_ONLY_NARRATION_PROFILES = new Set([
@@ -351,6 +352,27 @@ function requireSafeText(value: unknown, label: string, minLen = 1, maxLen = 300
   return value.trim();
 }
 
+function requireSingleLineSafeText(value: unknown, label: string, minLen = 1, maxLen = 300): string {
+  const cleaned = requireSafeText(value, label, minLen, maxLen);
+  if (/[\r\n]/u.test(cleaned) || cleaned.includes("-->")) {
+    throw new DomainError(
+      "VALIDATION_FAILED",
+      `${label} must be a single line and must not contain subtitle timing markers ('-->')`,
+    );
+  }
+  return cleaned;
+}
+
+function requireCaptionCueText(value: unknown, label: string, minLen = 1, maxLen = 240): string {
+  if (typeof value !== "string" || value.includes("\r") || value.includes("-->") || /\n\s*\n/u.test(value)) {
+    throw new DomainError(
+      "VALIDATION_FAILED",
+      `${label} must not contain carriage returns, blank lines, or WebVTT/SRT timing markers ('-->')`,
+    );
+  }
+  return requireSafeText(value, label, minLen, maxLen);
+}
+
 function requireLocaleTag(value: unknown, label: string): string {
   if (typeof value !== "string" || !/^[a-z]{2,3}(?:-[A-Z][a-z]{3})?(?:-[A-Z]{2})?$/u.test(value)) {
     throw new DomainError("VALIDATION_FAILED", `${label} must be a canonical BCP-47 locale tag (e.g. zh-CN, en-US)`);
@@ -393,21 +415,13 @@ function requireExactUtc(value: unknown, label: string): string {
 export function assertNoSensitiveUnutteredStatement(
   text: string,
   fieldLabel: string,
-  options?: { readonly firstPersonSpeech?: boolean },
+  _options?: { readonly firstPersonSpeech?: boolean },
 ): void {
   for (const pattern of SENSITIVE_UNUTTERED_STATEMENT_PATTERNS) {
     if (pattern.test(text)) {
       throw new DomainError(
         "PROCESSING_RESTRICTED",
-        `SENSITIVE_UNUTTERED_STATEMENT_BLOCKED: ${fieldLabel} contains prohibited fabricated statement or predictive claim`,
-      );
-    }
-  }
-  if (options?.firstPersonSpeech === true) {
-    if (/(?:本人亲口承诺|我亲口宣布|I\s+personally\s+swear\s+under\s+oath)/iu.test(text)) {
-      throw new DomainError(
-        "PROCESSING_RESTRICTED",
-        `SENSITIVE_UNUTTERED_STATEMENT_BLOCKED: ${fieldLabel} cannot impersonate sworn first-person testimony`,
+        `SENSITIVE_UNUTTERED_STATEMENT_BLOCKED: ${fieldLabel} contains prohibited fabricated statement, sworn impersonation, or predictive claim`,
       );
     }
   }
@@ -693,6 +707,10 @@ export function compileB16RenderGraph(rawInput: unknown): B16CompiledRenderGraph
   if (uniqueNodeIds.size !== parsedKeyframes.length) {
     throw new DomainError("VALIDATION_FAILED", "renderGraph.keyframes must have unique nodeId values");
   }
+  const uniqueTargetAges = new Set(parsedKeyframes.map((k) => k.targetAge));
+  if (uniqueTargetAges.size !== parsedKeyframes.length) {
+    throw new DomainError("VALIDATION_FAILED", "renderGraph.keyframes must have unique targetAge values");
+  }
 
   const ordered = orderKeyframes(parsedKeyframes, ordering);
 
@@ -705,8 +723,8 @@ export function compileB16RenderGraph(rawInput: unknown): B16CompiledRenderGraph
   if (!uniqueNodeIds.has(coverNodeId)) {
     throw new DomainError("VALIDATION_FAILED", `cover.coverNodeId '${coverNodeId}' is not in keyframes`);
   }
-  const coverTitle = requireSafeText(coverObj.titleText ?? "时光旅程 · 岁月留影", "cover.titleText", 2, 120);
-  const coverSubtitle = requireSafeText(
+  const coverTitle = requireSingleLineSafeText(coverObj.titleText ?? "时光旅程 · 岁月留影", "cover.titleText", 2, 120);
+  const coverSubtitle = requireSingleLineSafeText(
     coverObj.subtitleText ?? "AI 艺术化年龄示意纪念短片",
     "cover.subtitleText",
     2,
@@ -718,7 +736,7 @@ export function compileB16RenderGraph(rawInput: unknown): B16CompiledRenderGraph
 
   const outroObj = obj.outro === undefined ? {} : asPlainObject(obj.outro, "renderGraph.outro");
   assertAllowedKeys(outroObj, ["headlineText", "durationMs"], "renderGraph.outro");
-  const outroHeadline = requireSafeText(
+  const outroHeadline = requireSingleLineSafeText(
     outroObj.headlineText ?? "珍藏每一段人生时光",
     "outro.headlineText",
     2,
@@ -730,12 +748,13 @@ export function compileB16RenderGraph(rawInput: unknown): B16CompiledRenderGraph
   const brandObj = obj.brand === undefined ? {} : asPlainObject(obj.brand, "renderGraph.brand");
   assertAllowedKeys(brandObj, ["brandId", "watermarkText", "watermarkPosition"], "renderGraph.brand");
   const brandId = requireIdentifier(brandObj.brandId ?? "ltm-default-brand", "brand.brandId", 80);
-  const watermarkText = requireSafeText(
+  const watermarkText = requireSingleLineSafeText(
     brandObj.watermarkText ?? "AI 人生时光机 · 示意合成",
     "brand.watermarkText",
     2,
     80,
   );
+  assertNoSensitiveUnutteredStatement(watermarkText, "brand.watermarkText");
   const watermarkPosRaw = brandObj.watermarkPosition ?? "bottom_right";
   if (
     watermarkPosRaw !== "top_right" &&
@@ -791,24 +810,36 @@ export function compileB16RenderGraph(rawInput: unknown): B16CompiledRenderGraph
       ["minIdentitySimilarity", "maxFlickerScore", "maxOpticalFlowDiscontinuity", "maxShotJumpScore"],
       "continuityThresholds",
     );
+    const minId =
+      tObj.minIdentitySimilarity === undefined
+        ? undefined
+        : requireUnitNumber(tObj.minIdentitySimilarity, "minIdentitySimilarity");
+    const maxFlk =
+      tObj.maxFlickerScore === undefined ? undefined : requireUnitNumber(tObj.maxFlickerScore, "maxFlickerScore");
+    const maxFlow =
+      tObj.maxOpticalFlowDiscontinuity === undefined
+        ? undefined
+        : requireUnitNumber(tObj.maxOpticalFlowDiscontinuity, "maxOpticalFlowDiscontinuity");
+    const maxJump =
+      tObj.maxShotJumpScore === undefined ? undefined : requireUnitNumber(tObj.maxShotJumpScore, "maxShotJumpScore");
+
+    if (
+      (minId !== undefined && minId < DEFAULT_B16_CONTINUITY_THRESHOLDS.minIdentitySimilarity) ||
+      (maxFlk !== undefined && maxFlk > DEFAULT_B16_CONTINUITY_THRESHOLDS.maxFlickerScore) ||
+      (maxFlow !== undefined && maxFlow > DEFAULT_B16_CONTINUITY_THRESHOLDS.maxOpticalFlowDiscontinuity) ||
+      (maxJump !== undefined && maxJump > DEFAULT_B16_CONTINUITY_THRESHOLDS.maxShotJumpScore)
+    ) {
+      throw new DomainError(
+        "PROCESSING_RESTRICTED",
+        "CONTINUITY_THRESHOLD_WEAKENING_FORBIDDEN: continuityThresholds may only tighten, never loosen, safety defaults",
+      );
+    }
+
     customThresholds = {
-      ...(tObj.minIdentitySimilarity === undefined
-        ? {}
-        : { minIdentitySimilarity: requireUnitNumber(tObj.minIdentitySimilarity, "minIdentitySimilarity") }),
-      ...(tObj.maxFlickerScore === undefined
-        ? {}
-        : { maxFlickerScore: requireUnitNumber(tObj.maxFlickerScore, "maxFlickerScore") }),
-      ...(tObj.maxOpticalFlowDiscontinuity === undefined
-        ? {}
-        : {
-            maxOpticalFlowDiscontinuity: requireUnitNumber(
-              tObj.maxOpticalFlowDiscontinuity,
-              "maxOpticalFlowDiscontinuity",
-            ),
-          }),
-      ...(tObj.maxShotJumpScore === undefined
-        ? {}
-        : { maxShotJumpScore: requireUnitNumber(tObj.maxShotJumpScore, "maxShotJumpScore") }),
+      ...(minId === undefined ? {} : { minIdentitySimilarity: minId }),
+      ...(maxFlk === undefined ? {} : { maxFlickerScore: maxFlk }),
+      ...(maxFlow === undefined ? {} : { maxOpticalFlowDiscontinuity: maxFlow }),
+      ...(maxJump === undefined ? {} : { maxShotJumpScore: maxJump }),
     };
   }
 
@@ -1026,7 +1057,7 @@ export function parseB16LicensedAssetInput(rawInput: unknown): B16LicensedAssetR
   }
   const assetRefId = requireIdentifier(obj.assetRefId, "assetRefId", 120);
   const assetSha256 = requireSha256(obj.assetSha256, "assetSha256");
-  const copyrightHolder = requireSafeText(obj.copyrightHolder, "copyrightHolder", 2, 160);
+  const copyrightHolder = requireSingleLineSafeText(obj.copyrightHolder, "copyrightHolder", 2, 160);
   const licenseKind = obj.licenseKind;
   if (
     licenseKind !== "royalty_free_platform" &&
@@ -1124,18 +1155,24 @@ export function compileB16AudioAndCaptionManifest(input: {
     ["enabled", "musicLicenseId", "templateCategory", "duckingDbUnderNarration"],
     "music",
   );
-  const musicEnabled = musicObj.enabled !== false && musicObj.musicLicenseId !== undefined;
-  const musicTemplateRaw = musicEnabled
-    ? String(musicObj.templateCategory ?? (input.containsMinor ? "child_lullaby" : "gentle_acoustic"))
-    : "none";
+  const musicEnabled =
+    musicObj.enabled === true || (musicObj.enabled !== false && musicObj.musicLicenseId !== undefined);
+  const musicTemplateRaw =
+    musicEnabled || musicObj.templateCategory !== undefined
+      ? String(musicObj.templateCategory ?? (input.containsMinor ? "child_lullaby" : "gentle_acoustic"))
+      : "none";
 
-  // Enforce Constraint 2 (minor safeguards) BEFORE checking allowed enum subsets so adult profiles fail with PROCESSING_RESTRICTED
+  // Enforce Constraint 2 (minor safeguards) BEFORE checking allowed enum subsets or license requirement
   assertMinorAudioMusicSafety({
     containsMinor: input.containsMinor,
     narratorProfile: narratorProfileRaw,
     musicTemplateCategory: musicTemplateRaw,
     voiceCloning,
   });
+
+  if (musicEnabled && (musicObj.musicLicenseId === undefined || musicObj.musicLicenseId === null)) {
+    throw new DomainError("VALIDATION_FAILED", "music.musicLicenseId is required when music.enabled is true");
+  }
 
   const allowedNarratorProfiles = [
     "none",
@@ -1230,7 +1267,8 @@ export function compileB16AudioAndCaptionManifest(input: {
       throw new DomainError("VALIDATION_FAILED", `Duplicate captionTrack locale '${locale}'`);
     }
     seenLocales.add(locale);
-    const label = requireSafeText(tr.label ?? locale, `captionTracks[${tIdx}].label`, 2, 60);
+    const label = requireSingleLineSafeText(tr.label ?? locale, `captionTracks[${tIdx}].label`, 2, 60);
+    assertNoSensitiveUnutteredStatement(label, `captionTracks[${tIdx}].label`);
     const isDefault = tr.isDefault === true || (tIdx === 0 && obj.captionTracks !== undefined && !(obj.captionTracks as unknown[]).some((x) => typeof x === "object" && x !== null && (x as Record<string, unknown>).isDefault === true));
     if (isDefault) defaultCount += 1;
 
@@ -1250,10 +1288,8 @@ export function compileB16AudioAndCaptionManifest(input: {
         );
       }
       prevEndMs = endMs;
-      const text = requireSafeText(c.text, `captionTracks[${tIdx}].cues[${cIdx}].text`, 1, 240);
-      assertNoSensitiveUnutteredStatement(text, `captionTracks[${tIdx}].cues[${cIdx}].text`, {
-        firstPersonSpeech: voiceCloning || narObj.firstPersonAttribution === true,
-      });
+      const text = requireCaptionCueText(c.text, `captionTracks[${tIdx}].cues[${cIdx}].text`, 1, 240);
+      assertNoSensitiveUnutteredStatement(text, `captionTracks[${tIdx}].cues[${cIdx}].text`);
       return Object.freeze({
         cueIndex: cIdx + 1,
         startMs,

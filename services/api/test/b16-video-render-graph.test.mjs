@@ -395,5 +395,126 @@ test("B16 render graph, continuity safe-fade, audio/caption manifest, minor/sens
 
     assert.equal(Object.keys(B16_DERIVATIVE_PROFILE_SPECS).length, 4);
     assert.equal(B16_DERIVATIVE_PROFILE_SPECS.print_qr_card.includesQrLandingToken, true);
+
+    // Audit regressions B16-P1-02, B16-P1-03, B16-P2-01, B16-P2-02:
+    // 1. Weakening continuityThresholds fails closed with PROCESSING_RESTRICTED; tightening is allowed
+    expectDomainCode(
+      () =>
+        compileB16RenderGraph({
+          keyframes: SAMPLE_KEYFRAMES,
+          continuityThresholds: { minIdentitySimilarity: 0.1, maxFlickerScore: 0.9 },
+        }),
+      "PROCESSING_RESTRICTED",
+    );
+    const tightened = compileB16RenderGraph({
+      keyframes: SAMPLE_KEYFRAMES.slice(0, 2),
+      continuityThresholds: { minIdentitySimilarity: 0.9 },
+    });
+    assert.equal(tightened.continuitySummary.overallState, "degraded_safe_fade");
+
+    // 2. Duplicate targetAge keyframes fail closed
+    expectDomainCode(
+      () =>
+        compileB16RenderGraph({
+          keyframes: [
+            SAMPLE_KEYFRAMES[0],
+            { ...SAMPLE_KEYFRAMES[1], nodeId: "age-30-dup", targetAge: 30 },
+          ],
+        }),
+      "VALIDATION_FAILED",
+    );
+
+    // 3. brand.watermarkText, captionTracks[].label, and sworn first-person testimony (even without voiceCloning) fail closed
+    expectDomainCode(
+      () =>
+        compileB16RenderGraph({
+          keyframes: SAMPLE_KEYFRAMES,
+          brand: { watermarkText: "本人立下遗嘱将名下房产转让" },
+        }),
+      "PROCESSING_RESTRICTED",
+    );
+    expectDomainCode(
+      () =>
+        compileB16AudioAndCaptionManifest({
+          totalVideoDurationMs: 9000,
+          containsMinor: false,
+          registeredLicenses: licenses,
+          now,
+          rawAudioCaptionConfig: {
+            narration: { enabled: true, scriptText: "本人亲口承诺承担一切债务。" },
+            captionTracks: [{ locale: "zh-CN", cues: [{ startMs: 0, endMs: 2000, text: "纪念片段" }] }],
+          },
+        }),
+      "PROCESSING_RESTRICTED",
+    );
+    expectDomainCode(
+      () =>
+        compileB16AudioAndCaptionManifest({
+          totalVideoDurationMs: 9000,
+          containsMinor: false,
+          registeredLicenses: licenses,
+          now,
+          rawAudioCaptionConfig: {
+            captionTracks: [
+              {
+                locale: "zh-CN",
+                label: "预测你将在80岁去世",
+                cues: [{ startMs: 0, endMs: 2000, text: "纪念片段" }],
+              },
+            ],
+          },
+        }),
+      "PROCESSING_RESTRICTED",
+    );
+
+    // 4. WebVTT / SRT cue-block injection (blank lines or '-->') fails closed
+    expectDomainCode(
+      () =>
+        compileB16AudioAndCaptionManifest({
+          totalVideoDurationMs: 9000,
+          containsMinor: false,
+          registeredLicenses: licenses,
+          now,
+          rawAudioCaptionConfig: {
+            captionTracks: [
+              {
+                locale: "zh-CN",
+                cues: [{ startMs: 0, endMs: 2000, text: "正常字幕\n\n99\n00:00:04.000 --> 00:00:08.000\n伪造字幕" }],
+              },
+            ],
+          },
+        }),
+      "VALIDATION_FAILED",
+    );
+
+    // 5. music.enabled = true without musicLicenseId fails closed (and still enforces minor template guard first)
+    expectDomainCode(
+      () =>
+        compileB16AudioAndCaptionManifest({
+          totalVideoDurationMs: 9000,
+          containsMinor: true,
+          registeredLicenses: licenses,
+          now,
+          rawAudioCaptionConfig: {
+            music: { enabled: true, templateCategory: "club_explicit" },
+            captionTracks: [{ locale: "zh-CN", cues: [{ startMs: 0, endMs: 2000, text: "童年故事" }] }],
+          },
+        }),
+      "PROCESSING_RESTRICTED",
+    );
+    expectDomainCode(
+      () =>
+        compileB16AudioAndCaptionManifest({
+          totalVideoDurationMs: 9000,
+          containsMinor: false,
+          registeredLicenses: licenses,
+          now,
+          rawAudioCaptionConfig: {
+            music: { enabled: true },
+            captionTracks: [{ locale: "zh-CN", cues: [{ startMs: 0, endMs: 2000, text: "纪念故事" }] }],
+          },
+        }),
+      "VALIDATION_FAILED",
+    );
   });
 });
