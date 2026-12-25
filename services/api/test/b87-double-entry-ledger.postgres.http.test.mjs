@@ -370,6 +370,24 @@ test(
       });
       assert.equal(capB87Bypass.status, 403);
 
+      // B87-P2-03: /v1/capabilities/B87 with journalId: 'b87tx_*' -> 403 AUTH_FORBIDDEN
+      const capB87JournalIdBypass = await api("/v1/capabilities/B87", {
+        method: "POST",
+        token: TOKENS.adminBob,
+        idem: "fence-b87-cap-journalid-bypass",
+        body: {
+          journalId: "b87tx_forged_collision_001",
+          sourceType: "order",
+          sourceId: "forged-jid-1",
+          description: "attempt capability journalId b87tx_ collision",
+          lines: [
+            { accountCode: "1001", direction: "debit", amountMinor: 1000, currency: "CNY" },
+            { accountCode: "6001", direction: "credit", amountMinor: 1000, currency: "CNY" },
+          ],
+        },
+      });
+      assert.equal(capB87JournalIdBypass.status, 403);
+
       const rawBalBypass = await api("/v1/queries", {
         method: "POST",
         token: TOKENS.adminBob,
@@ -1176,15 +1194,78 @@ test(
       });
       assert.equal(refCb2Overflow.status, 409);
 
-      // Reverse payment journal, then attempt refund journal -> 409 PROCESSING_RESTRICTED
-      const revPay = await api("/v1/finance/b87/journals/j-pg-adv-pay-1/reversals", {
+      // B87-P2-01: Cannot reverse payment journal j-pg-adv-pay-1 because settled refund callback ali_adv_ref_1 (70.00) is active!
+      const blockedRevWithActiveRefundCb = await api("/v1/finance/b87/journals/j-pg-adv-pay-1/reversals", {
         method: "POST",
-        idem: "idem-pg-adv-rev-pay-1",
+        idem: "idem-pg-adv-rev-pay-blocked-1",
         body: {
-          reversalJournalId: "j-pg-adv-pay-1-rev",
-          reason: "gateway voided payment settlement",
-          ticketId: "FIN-VOID-881",
+          reversalJournalId: "j-pg-adv-pay-1-rev-blocked",
+          reason: "attempt payment reversal while refund callback is settled",
+          ticketId: "FIN-VOID-881-BLOCKED",
           occurredAt: "2026-08-18T08:06:00Z",
+        },
+      });
+      assert.equal(blockedRevWithActiveRefundCb.status, 409);
+      assert.equal(blockedRevWithActiveRefundCb.json.error.code, "PROCESSING_RESTRICTED");
+
+      // Post a clean unrefunded payment ali_adv_pay_clean, reverse it cleanly, and verify refund after payment reversal -> 409
+      const cleanPay = await api("/v1/finance/b87/journals/events", {
+        method: "POST",
+        idem: "idem-pg-adv-clean-pay-1",
+        body: {
+          journalId: "j-pg-adv-clean-pay-1",
+          legalEntityId: "ltm-cn-main",
+          currency: "CNY",
+          eventKind: "payment",
+          ruleVersion: "v2026.1",
+          componentAmountsDecimal: {
+            cashNet: "49.00",
+            fee: "1.00",
+            deferredNet: "47.00",
+            tax: "3.00",
+          },
+          sourceReference: "ali_adv_pay_clean",
+          orderId: "order-pg-adv-clean",
+          paymentReference: "ali_adv_pay_clean",
+          occurredAt: "2026-08-18T08:06:10Z",
+        },
+      });
+      assert.equal(cleanPay.status, 201);
+
+      // B87-P2-04: Backdated reversal (occurredAt < original.occurredAt) -> 422 VALIDATION_FAILED
+      const backdatedRev = await api("/v1/finance/b87/journals/j-pg-adv-clean-pay-1/reversals", {
+        method: "POST",
+        idem: "idem-pg-adv-backdated-rev-1",
+        body: {
+          reversalJournalId: "j-pg-adv-clean-pay-backdated-rev",
+          reason: "attempt backdated reversal before original occurredAt",
+          ticketId: "FIN-BACKDATE-PG-1",
+          occurredAt: "2026-08-18T07:00:00Z",
+        },
+      });
+      assert.equal(backdatedRev.status, 422);
+
+      // B87-P2-02: Colliding reversalJournalId ('j-pg-adv-pay-1') returns 409 VERSION_CONFLICT WITHOUT wedging j-pg-adv-clean-pay-1
+      const collidingRev = await api("/v1/finance/b87/journals/j-pg-adv-clean-pay-1/reversals", {
+        method: "POST",
+        idem: "idem-pg-adv-collide-rev-1",
+        body: {
+          reversalJournalId: "j-pg-adv-pay-1",
+          reason: "accidental colliding reversalJournalId",
+          ticketId: "FIN-COLLIDE-PG-1",
+          occurredAt: "2026-08-18T08:06:20Z",
+        },
+      });
+      assert.equal(collidingRev.status, 409);
+
+      const revPay = await api("/v1/finance/b87/journals/j-pg-adv-clean-pay-1/reversals", {
+        method: "POST",
+        idem: "idem-pg-adv-rev-pay-clean-1",
+        body: {
+          reversalJournalId: "j-pg-adv-clean-pay-1-rev",
+          reason: "gateway voided clean payment settlement",
+          ticketId: "FIN-VOID-881",
+          occurredAt: "2026-08-18T08:06:30Z",
         },
       });
       assert.equal(revPay.status, 201);
@@ -1200,8 +1281,8 @@ test(
           ruleVersion: "v2026.1",
           amountDecimal: "10.00",
           sourceReference: "ali_adv_ref_after_rev",
-          orderId: "order-pg-adv-1",
-          paymentReference: "ali_adv_pay_1",
+          orderId: "order-pg-adv-clean",
+          paymentReference: "ali_adv_pay_clean",
           occurredAt: "2026-08-18T08:07:00Z",
         },
       });
