@@ -70,6 +70,7 @@ import {
 } from "./partner-developer-api.js";
 import { handlePartnerSettlementRequest } from "./partner-settlement-api.js";
 import { handleGenerationJobRequest } from "./generation-job-api.js";
+import { handleB15QualityGateRequest } from "./b15-quality-gate-api.js";
 import { TimelineDeliveryService } from "./timeline-delivery.js";
 import type { TimelinePhotoQualityService } from "./timeline-photo-quality.js";
 import {PhotoQualityGovernance,qualityHuman} from "./photo-quality-governance.js";
@@ -1285,6 +1286,31 @@ async function handleRequest(
       if (handled !== undefined) {
         response.setHeader("cache-control", "private, no-store");
         sendJson(response, handled.status, { data: handled.data, meta: { requestId } });
+        return;
+      }
+    }
+
+    if (path === "/v1/quality/b15" || path.startsWith("/v1/quality/b15/")) {
+      const b15Context = await authenticate(options, request, requestId, "quality_assurance");
+      const b15IdempotencyKey = method === "POST" ? requireIdempotencyKey(request) : undefined;
+      const handledB15 = await handleB15QualityGateRequest({
+        method,
+        path,
+        url,
+        context: b15Context,
+        ...(b15IdempotencyKey === undefined ? {} : { idempotencyKey: b15IdempotencyKey }),
+        readBody: () => readJsonBody(request, bodyLimit),
+        runtime: options.runtime,
+        ...(options.clock === undefined ? {} : { now: options.clock }),
+      });
+      if (handledB15 !== undefined) {
+        response.setHeader("cache-control", "private, no-store");
+        if (handledB15.headers !== undefined) {
+          for (const [headerName, headerVal] of Object.entries(handledB15.headers)) {
+            response.setHeader(headerName, headerVal);
+          }
+        }
+        sendJson(response, handledB15.status, { data: handledB15.data, meta: { requestId } });
         return;
       }
     }
