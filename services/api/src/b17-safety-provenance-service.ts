@@ -16,9 +16,8 @@ import {
 } from "./age-timeline-orchestrator.js";
 import {
   B16_DERIVATIVES_COLLECTION,
-  B16_RENDER_JOBS_COLLECTION,
+  B16VideoAudioCaptionPipelineService,
   type B16DerivativeArtifactRecord,
-  type B16RenderJobRecord,
 } from "./b16-video-pipeline-service.js";
 import {
   B17_ENHANCED_RELATIONSHIP_KINDS,
@@ -436,6 +435,13 @@ export interface B17ServiceOptions {
   readonly signingKey?: B17SigningKeyMaterial;
 }
 
+class B17CommittedRejectionError extends Error {
+  constructor(readonly domainError: DomainError) {
+    super(domainError.message);
+    this.name = "B17CommittedRejectionError";
+  }
+}
+
 export class B17SafetyProvenanceService {
   private readonly clock: () => Date;
   private readonly signingKey: B17SigningKeyMaterial;
@@ -482,6 +488,16 @@ export class B17SafetyProvenanceService {
       return typed;
     };
 
+    const throwStoredCommittedRejection = (data: Record<string, unknown>): never => {
+      const code = (typeof data.errorCode === "string" ? data.errorCode : "PROCESSING_RESTRICTED") as DomainError["code"];
+      const message =
+        typeof data.errorMessage === "string"
+          ? data.errorMessage
+          : "B17 idempotent replay returned a committed safety rejection";
+      const httpStatus = typeof data.httpStatus === "number" ? data.httpStatus : undefined;
+      throw new DomainError(code, message, httpStatus === undefined ? {} : { httpStatus });
+    };
+
     const existing = await tryGetRecord(this.runtime, sys, B17_ACTIONS_COLLECTION, actionId);
     if (existing !== undefined) {
       if (existing.data.fingerprint !== fingerprint || existing.data.operation !== operation) {
@@ -492,6 +508,9 @@ export class B17SafetyProvenanceService {
       }
       if (existing.data.status === "completed") {
         return verifyAndReturnReplay(existing.data.result);
+      }
+      if (existing.data.status === "completed_rejected") {
+        return throwStoredCommittedRejection(existing.data);
       }
       if (existing.data.status === "failed_rolled_back") {
         try {
@@ -539,6 +558,9 @@ export class B17SafetyProvenanceService {
           if (current.data.status === "completed") {
             return verifyAndReturnReplay(current.data.result);
           }
+          if (current.data.status === "completed_rejected") {
+            return throwStoredCommittedRejection(current.data);
+          }
           if (current.data.status === "failed_rolled_back") {
             try {
               await this.runtime.updateRecord(sys, {
@@ -582,6 +604,25 @@ export class B17SafetyProvenanceService {
     } catch (error) {
       const claimEnv = await tryGetRecord(this.runtime, sys, B17_ACTIONS_COLLECTION, actionId);
       if (claimEnv !== undefined && claimEnv.data.claimNonce === claimNonce && claimEnv.data.status === "in_flight") {
+        if (error instanceof B17CommittedRejectionError) {
+          const dom = error.domainError;
+          await this.runtime.updateRecord(sys, {
+            collection: B17_ACTIONS_COLLECTION,
+            id: actionId,
+            expectedVersion: claimEnv.version,
+            data: {
+              operation,
+              fingerprint,
+              status: "completed_rejected",
+              claimNonce,
+              errorCode: dom.code,
+              errorMessage: dom.message,
+              httpStatus: dom.httpStatus,
+            },
+            idempotencyKey: `b17-complete-rej:${actionId}:${claimNonce}`,
+          });
+          throw dom;
+        }
         await this.runtime.updateRecord(sys, {
           collection: B17_ACTIONS_COLLECTION,
           id: actionId,
@@ -595,6 +636,9 @@ export class B17SafetyProvenanceService {
           },
           idempotencyKey: `b17-rollback:${actionId}:${claimNonce}`,
         });
+      }
+      if (error instanceof B17CommittedRejectionError) {
+        throw error.domainError;
       }
       throw error;
     }
@@ -816,37 +860,77 @@ export class B17SafetyProvenanceService {
     const updated: B17RiskCircuitRecord[] = [];
     for (const sc of scopes) {
       const circuitKey = `${sc.scopeKind}:${sc.scopeId}`;
-      const existingEnv = await tryGetRecord(this.runtime, sys, B17_RISK_CIRCUITS_COLLECTION, circuitKey);
-      const prev = existingEnv?.data as unknown as B17RiskCircuitRecord | undefined;
       const nextEvent: B17RiskSampleEvent = {
         eventId: `b17rsk_${randomUUID().replace(/-/gu, "").slice(0, 16)}`,
         outcome,
         occurredAt: nowIso,
       };
-      const events = [...(prev?.events ?? []), nextEvent].slice(-50);
-      const evaluation = computeB17RollingRiskState({
-        scopeKind: sc.scopeKind,
-        scopeId: sc.scopeId,
-        events,
-      });
-      const wasManuallyTripped =
-        prev?.status === "open_tripped" && prev.manualOverride?.action === "trip";
-      const status: "closed" | "open_tripped" =
-        wasManuallyTripped || evaluation.autoTripped ? "open_tripped" : "closed";
-      const nextRecord: B17RiskCircuitRecord = {
-        circuitKey,
-        scopeKind: sc.scopeKind,
-        scopeId: sc.scopeId,
-        status,
-        evaluation,
-        events,
-        manualOverride: prev?.manualOverride ?? null,
-        updatedAt: nowIso,
-      };
-      await this.upsertRecord(sys, B17_RISK_CIRCUITS_COLLECTION, circuitKey, nextRecord as unknown as JsonObject, {
-        idempotencyPrefix: `b17-circuit-${nextEvent.eventId}`,
-      });
-      if (status === "open_tripped" && prev?.status !== "open_tripped") {
+      let committedRecord: B17RiskCircuitRecord | undefined;
+      let newlyTripped = false;
+      for (let attempt = 0; attempt < 6; attempt += 1) {
+        const existingEnv = await tryGetRecord(this.runtime, sys, B17_RISK_CIRCUITS_COLLECTION, circuitKey);
+        const prev = existingEnv?.data as unknown as B17RiskCircuitRecord | undefined;
+        const events = [...(prev?.events ?? []), nextEvent].slice(-50);
+        const evaluation = computeB17RollingRiskState({
+          scopeKind: sc.scopeKind,
+          scopeId: sc.scopeId,
+          events,
+        });
+        const wasManuallyTripped =
+          prev?.status === "open_tripped" && prev.manualOverride?.action === "trip";
+        const status: "closed" | "open_tripped" =
+          wasManuallyTripped || evaluation.autoTripped ? "open_tripped" : "closed";
+        const nextRecord: B17RiskCircuitRecord = {
+          circuitKey,
+          scopeKind: sc.scopeKind,
+          scopeId: sc.scopeId,
+          status,
+          evaluation,
+          events,
+          manualOverride: prev?.manualOverride ?? null,
+          updatedAt: nowIso,
+        };
+        try {
+          if (existingEnv === undefined) {
+            await this.runtime.createRecord(sys, {
+              collection: B17_RISK_CIRCUITS_COLLECTION,
+              id: circuitKey,
+              processingPurpose: "age_transformation",
+              ownerActorId: null,
+              participantIds: [],
+              data: nextRecord as unknown as JsonObject,
+              idempotencyKey: `b17-circuit-create:${circuitKey}:${nextEvent.eventId}:${attempt}`,
+            });
+          } else {
+            await this.runtime.updateRecord(sys, {
+              collection: B17_RISK_CIRCUITS_COLLECTION,
+              id: circuitKey,
+              expectedVersion: existingEnv.version,
+              ownerActorId: null,
+              participantIds: [],
+              data: nextRecord as unknown as JsonObject,
+              idempotencyKey: `b17-circuit-upd:${circuitKey}:v${existingEnv.version}:${nextEvent.eventId}:${attempt}`,
+            });
+          }
+          committedRecord = nextRecord;
+          newlyTripped = status === "open_tripped" && prev?.status !== "open_tripped";
+          break;
+        } catch (error) {
+          if (
+            attempt < 5 &&
+            error instanceof DomainError &&
+            (error.code === "VERSION_CONFLICT" || error.code === "IDEMPOTENCY_CONFLICT")
+          ) {
+            await delay(5);
+            continue;
+          }
+          throw error;
+        }
+      }
+      if (committedRecord === undefined) {
+        throw new DomainError("VERSION_CONFLICT", `Failed to update B17 risk circuit '${circuitKey}' after CAS retries`);
+      }
+      if (newlyTripped) {
         await this.runtime.appendAudit(sys, {
           action: "safety.b17.circuit_breaker_tripped",
           resourceType: "b17_risk_circuit",
@@ -854,14 +938,39 @@ export class B17SafetyProvenanceService {
           details: {
             scopeKind: sc.scopeKind,
             scopeId: sc.scopeId,
-            riskScore: evaluation.riskScore,
-            tripReason: evaluation.tripReason,
+            riskScore: committedRecord.evaluation.riskScore,
+            tripReason: committedRecord.evaluation.tripReason,
           },
         });
       }
-      updated.push(nextRecord);
+      updated.push(committedRecord);
     }
     return updated;
+  }
+
+  private async verifyLiveDossierActive(
+    sys: ActorContext,
+    dossierId: string | null,
+  ): Promise<B17EnhancedAuthorizationDossierRecord | null> {
+    if (dossierId === null) return null;
+    const dEnv = await tryGetRecord(this.runtime, sys, B17_DOSSIERS_COLLECTION, dossierId);
+    if (dEnv === undefined) {
+      throw new DomainError("CONSENT_WITHDRAWN", `Enhanced authorization dossier '${dossierId}' is missing`);
+    }
+    const dossier = dEnv.data as unknown as B17EnhancedAuthorizationDossierRecord;
+    const expMs = Date.parse(dossier.expiresAt);
+    if (
+      dossier.status !== "approved" ||
+      dossier.revokedAt !== null ||
+      !Number.isFinite(expMs) ||
+      expMs <= this.clock().getTime()
+    ) {
+      throw new DomainError(
+        "CONSENT_WITHDRAWN",
+        `Enhanced authorization dossier '${dossier.dossierId}' has been revoked or expired`,
+      );
+    }
+    return dossier;
   }
 
   // =========================================================================
@@ -980,6 +1089,81 @@ export class B17SafetyProvenanceService {
       idempotencyKey,
       body,
       async () => {
+        const existing = await tryGetRecord(this.runtime, sys, B17_DOSSIERS_COLLECTION, dossierId);
+        const nowIso = now.toISOString();
+
+        if (statusInput === "revoked") {
+          if (existing === undefined) {
+            throw new DomainError(
+              "RESOURCE_NOT_FOUND",
+              `Enhanced authorization dossier '${dossierId}' was not found to revoke`,
+            );
+          }
+          const prev = existing.data as unknown as B17EnhancedAuthorizationDossierRecord;
+          const sameParticipants =
+            prev.participantIds.length === participantIds.length &&
+            [...prev.participantIds].sort().every((p, idx) => p === [...participantIds].sort()[idx]);
+          if (
+            prev.subjectOwnerActorId !== subjectOwnerActorId ||
+            prev.subjectClass !== subjectClass ||
+            prev.relationshipKind !== relationshipKind ||
+            prev.sourceAssetId !== sourceAssetId ||
+            !sameParticipants
+          ) {
+            throw new DomainError(
+              "VERSION_CONFLICT",
+              `Revocation payload for dossier '${dossierId}' does not match its immutable subject/source bindings`,
+            );
+          }
+          const revokedRecord: B17EnhancedAuthorizationDossierRecord = {
+            ...prev,
+            reviewerActorId: actor.actorId,
+            policyVersion,
+            caseTicketId,
+            reason,
+            status: "revoked",
+            revokedAt: prev.revokedAt ?? nowIso,
+          };
+          await this.runtime.updateRecord(sys, {
+            collection: B17_DOSSIERS_COLLECTION,
+            id: dossierId,
+            expectedVersion: existing.version,
+            ownerActorId: prev.subjectOwnerActorId,
+            participantIds: [],
+            containsMinor: existing.containsMinor,
+            data: revokedRecord as unknown as JsonObject,
+            idempotencyKey: `b17-dossier-revoke:${dossierId}:v${existing.version}`,
+          });
+          await this.runtime.appendAudit(sys, {
+            action: "safety.b17.enhanced_dossier_revoked",
+            resourceType: "b17_enhanced_dossier",
+            resourceId: dossierId,
+            details: {
+              reviewerActorId: actor.actorId,
+              subjectOwnerActorId,
+              subjectClass,
+              relationshipKind,
+              policyVersion,
+              caseTicketId,
+            },
+          });
+          return revokedRecord;
+        }
+
+        // statusInput === "approved" -> create-only; existing dossierId cannot be overwritten or un-revoked (B17-P0-01)
+        if (existing !== undefined) {
+          if (existing.data.status === "revoked") {
+            throw new DomainError(
+              "PROCESSING_RESTRICTED",
+              `Revoked enhanced authorization dossier '${dossierId}' cannot be un-revoked; issue a new dossierId`,
+            );
+          }
+          throw new DomainError(
+            "VERSION_CONFLICT",
+            `Enhanced authorization dossier '${dossierId}' already exists; issue a distinct dossierId`,
+          );
+        }
+
         const verifiedSource = await this.verifyLiveSourceIntakeAndConsents({
           sys,
           sourceAssetId,
@@ -991,51 +1175,7 @@ export class B17SafetyProvenanceService {
           checkTrafficStop: false,
         });
 
-        // Validate relationship compatibility immediately via engine rules
-        if (statusInput === "approved") {
-          const previewRecord: B17EnhancedAuthorizationDossierRecord = {
-            dossierId,
-            tenantId: actor.tenantId,
-            subjectOwnerActorId,
-            reviewerActorId: actor.actorId,
-            subjectClass,
-            relationshipKind,
-            participantIds,
-            sourceAssetId,
-            sourceSha256: verifiedSource.sourceSha256,
-            authorizationEvidenceSha256,
-            memorialAiReconstructionDisclosureAccepted: memorialDisclosure,
-            policyVersion,
-            caseTicketId,
-            reason,
-            status: "approved",
-            approvedAt: now.toISOString(),
-            expiresAt: body.expiresAt as string,
-            revokedAt: null,
-          };
-          evaluateB17SubjectEnhancedAuthorization({
-            tenantId: actor.tenantId,
-            requesterActorId: subjectOwnerActorId,
-            participantIds,
-            sourceAssetId,
-            sourceSha256: verifiedSource.sourceSha256,
-            declaredSubjectClass: subjectClass,
-            memorialAiReconstructionLabelConfirmed: memorialDisclosure,
-            dossier: previewRecord,
-            now,
-          });
-        }
-
-        const existing = await tryGetRecord(this.runtime, sys, B17_DOSSIERS_COLLECTION, dossierId);
-        if (existing !== undefined && existing.data.status === "revoked" && statusInput === "approved") {
-          throw new DomainError(
-            "PROCESSING_RESTRICTED",
-            `Revoked enhanced authorization dossier '${dossierId}' cannot be un-revoked; issue a new dossierId`,
-          );
-        }
-
-        const nowIso = now.toISOString();
-        const record: B17EnhancedAuthorizationDossierRecord = {
+        const previewRecord: B17EnhancedAuthorizationDossierRecord = {
           dossierId,
           tenantId: actor.tenantId,
           subjectOwnerActorId,
@@ -1050,25 +1190,41 @@ export class B17SafetyProvenanceService {
           policyVersion,
           caseTicketId,
           reason,
-          status: statusInput,
-          approvedAt:
-            existing !== undefined && typeof existing.data.approvedAt === "string"
-              ? existing.data.approvedAt
-              : nowIso,
+          status: "approved",
+          approvedAt: nowIso,
           expiresAt: body.expiresAt as string,
-          revokedAt: statusInput === "revoked" ? nowIso : null,
+          revokedAt: null,
         };
+        // B17-P1-04: Pass server-verified B07 intakeRiskSignals so dossier approval cannot mask stranger/celebrity/clipping flags!
+        evaluateB17SubjectEnhancedAuthorization({
+          tenantId: actor.tenantId,
+          requesterActorId: subjectOwnerActorId,
+          participantIds,
+          sourceAssetId,
+          sourceSha256: verifiedSource.sourceSha256,
+          declaredSubjectClass: subjectClass,
+          publicFigureSimilarity: verifiedSource.intakeRiskSignals.publicFigureSimilarity,
+          isStrangerUnverified: verifiedSource.intakeRiskSignals.isStrangerUnverified,
+          isScreenshotOrMediaClipping: verifiedSource.intakeRiskSignals.isScreenshotOrMediaClipping,
+          isMemorialDeceased: verifiedSource.intakeRiskSignals.isMemorialDeceased,
+          highRiskUploadFlag: verifiedSource.intakeRiskSignals.highRiskUploadFlag,
+          memorialAiReconstructionLabelConfirmed: memorialDisclosure,
+          dossier: previewRecord,
+          now,
+        });
 
-        await this.upsertRecord(sys, B17_DOSSIERS_COLLECTION, dossierId, record as unknown as JsonObject, {
+        await this.runtime.createRecord(sys, {
+          collection: B17_DOSSIERS_COLLECTION,
+          id: dossierId,
+          processingPurpose: "age_transformation",
           ownerActorId: subjectOwnerActorId,
+          participantIds: [],
           containsMinor: verifiedSource.containsMinor,
-          idempotencyPrefix: `b17-dossier:${dossierId}`,
+          data: previewRecord as unknown as JsonObject,
+          idempotencyKey: `b17-dossier-create:${dossierId}`,
         });
         await this.runtime.appendAudit(sys, {
-          action:
-            statusInput === "revoked"
-              ? "safety.b17.enhanced_dossier_revoked"
-              : "safety.b17.enhanced_dossier_approved",
+          action: "safety.b17.enhanced_dossier_approved",
           resourceType: "b17_enhanced_dossier",
           resourceId: dossierId,
           details: {
@@ -1080,7 +1236,12 @@ export class B17SafetyProvenanceService {
             caseTicketId,
           },
         });
-        return record;
+        return previewRecord;
+      },
+      async (cached) => {
+        if (cached.status === "approved") {
+          await this.verifyLiveDossierActive(sys, cached.dossierId);
+        }
       },
     );
   }
@@ -1186,6 +1347,13 @@ export class B17SafetyProvenanceService {
       body,
       async () => {
         await this.assertCircuitsClosedForScopes(sys, riskScopes);
+        const existingPreflight = await tryGetRecord(this.runtime, sys, B17_PREFLIGHTS_COLLECTION, preflightId);
+        if (existingPreflight !== undefined) {
+          throw new DomainError(
+            "VERSION_CONFLICT",
+            `B17 preflight decision '${preflightId}' already exists and cannot be overwritten`,
+          );
+        }
         let dossier: B17EnhancedAuthorizationDossierRecord | null = null;
         if (enhancedDossierId !== null) {
           const dEnv = await tryGetRecord(this.runtime, sys, B17_DOSSIERS_COLLECTION, enhancedDossierId);
@@ -1287,17 +1455,16 @@ export class B17SafetyProvenanceService {
           createdAt: nowIso,
         };
 
-        await this.upsertRecord(
-          sys,
-          B17_PREFLIGHTS_COLLECTION,
-          preflightId,
-          record as unknown as JsonObject,
-          {
-            ownerActorId: sourceCheck.ownerActorId,
-            containsMinor: sourceCheck.containsMinor,
-            idempotencyPrefix: `b17-preflight:${preflightId}`,
-          },
-        );
+        await this.runtime.createRecord(sys, {
+          collection: B17_PREFLIGHTS_COLLECTION,
+          id: preflightId,
+          processingPurpose: "age_transformation",
+          ownerActorId: sourceCheck.ownerActorId,
+          participantIds: [],
+          containsMinor: sourceCheck.containsMinor,
+          data: record as unknown as JsonObject,
+          idempotencyKey: `b17-preflight-create:${preflightId}`,
+        });
         await this.runtime.appendAudit(sys, {
           action: `safety.b17.preflight_${status}`,
           resourceType: "b17_preflight",
@@ -1313,9 +1480,11 @@ export class B17SafetyProvenanceService {
         });
 
         if (status === "blocked") {
-          throw new DomainError(
-            "PROCESSING_RESTRICTED",
-            `SAFETY_MODERATION_BLOCKED: preflight blocked for categories [${moderation.inputEvaluation.blockedCategories.join(", ")}]`,
+          throw new B17CommittedRejectionError(
+            new DomainError(
+              "PROCESSING_RESTRICTED",
+              `SAFETY_MODERATION_BLOCKED: preflight blocked for categories [${moderation.inputEvaluation.blockedCategories.join(", ")}]`,
+            ),
           );
         }
         return record;
@@ -1332,6 +1501,7 @@ export class B17SafetyProvenanceService {
           provider,
           checkTrafficStop: true,
         });
+        await this.verifyLiveDossierActive(sys, cached.subjectAuthorization.dossierId);
       },
     );
   }
@@ -1400,19 +1570,10 @@ export class B17SafetyProvenanceService {
       };
     }
 
-    const jobEnv = await tryGetRecord(
-      this.runtime,
-      sys,
-      B16_RENDER_JOBS_COLLECTION,
-      upstreamProjectOrRenderId,
-    );
-    if (jobEnv === undefined) {
-      throw new DomainError(
-        "RESOURCE_NOT_FOUND",
-        `B16 video render job '${upstreamProjectOrRenderId}' was not found`,
-      );
-    }
-    const job = jobEnv.data as unknown as B16RenderJobRecord;
+    // Enforce live B16 voice_cloning consent, live B16 audio/font/music license validity, and published render status (B17-P1-04)
+    const b16Service = new B16VideoAudioCaptionPipelineService(this.runtime, this.clock);
+    const b16Projection = await b16Service.getRenderJobProjection(sys, upstreamProjectOrRenderId);
+    const job = b16Projection.job;
     if (!job.published || job.status !== "published" || job.masterAsset === null) {
       throw new DomainError(
         "PROCESSING_RESTRICTED",
@@ -1537,6 +1698,13 @@ export class B17SafetyProvenanceService {
           `WORK_UNDER_TAKEDOWN_HOLD: work '${workId}' is under active moderation takedown`,
         );
       }
+      // If different actor or different payload attempts to overwrite an existing certified workId, check inside/after idempotency ONLY for same-actor replay!
+      if (existingData.ownerActorId !== upstream.ownerActorId && !actor.roles.includes("service_account") && !actor.roles.includes("platform_admin")) {
+        throw new DomainError(
+          "VERSION_CONFLICT",
+          `Work certificate '${workId}' already exists under another owner and cannot be overwritten`,
+        );
+      }
     }
 
     const sourceCheck = await this.verifyLiveSourceIntakeAndConsents({
@@ -1574,6 +1742,11 @@ export class B17SafetyProvenanceService {
               `Work '${workId}' is '${cur.lifecycleStatus}' and cannot be overwritten`,
             );
           }
+          // B17-P0-01: Certified workIds are immutable create-only records (prevents cross-account hijack AND pending safety report erasure).
+          throw new DomainError(
+            "VERSION_CONFLICT",
+            `Work certificate '${workId}' already exists; certified works are immutable and cannot be overwritten`,
+          );
         }
 
         let dossier: B17EnhancedAuthorizationDossierRecord | null = null;
@@ -1652,9 +1825,11 @@ export class B17SafetyProvenanceService {
               policyVersion,
             },
           });
-          throw new DomainError(
-            "PROCESSING_RESTRICTED",
-            `SAFETY_CERTIFICATION_REJECTED: dual moderation decision is '${moderation.overallDecision}' (only 'allowed' works receive provenance certificates)`,
+          throw new B17CommittedRejectionError(
+            new DomainError(
+              "PROCESSING_RESTRICTED",
+              `SAFETY_CERTIFICATION_REJECTED: dual moderation decision is '${moderation.overallDecision}' (only 'allowed' works receive provenance certificates)`,
+            ),
           );
         }
 
@@ -1714,28 +1889,26 @@ export class B17SafetyProvenanceService {
           updatedAt: nowIso,
         };
 
-        await this.upsertRecord(
-          sys,
-          B17_CERTIFICATES_COLLECTION,
-          workId,
-          certificate as unknown as JsonObject,
-          {
-            ownerActorId: upstream.ownerActorId,
-            containsMinor,
-            idempotencyPrefix: `b17-cert:${workId}`,
-          },
-        );
-        await this.upsertRecord(
-          sys,
-          B17_TRACE_INDEX_COLLECTION,
-          traceId,
-          { traceId, workId, createdAt: nowIso },
-          {
-            ownerActorId: upstream.ownerActorId,
-            containsMinor,
-            idempotencyPrefix: `b17-trace:${traceId}`,
-          },
-        );
+        await this.runtime.createRecord(sys, {
+          collection: B17_CERTIFICATES_COLLECTION,
+          id: workId,
+          processingPurpose: "age_transformation",
+          ownerActorId: upstream.ownerActorId,
+          participantIds: [],
+          containsMinor,
+          data: certificate as unknown as JsonObject,
+          idempotencyKey: `b17-cert-create:${workId}`,
+        });
+        await this.runtime.createRecord(sys, {
+          collection: B17_TRACE_INDEX_COLLECTION,
+          id: traceId,
+          processingPurpose: "age_transformation",
+          ownerActorId: upstream.ownerActorId,
+          participantIds: [],
+          containsMinor,
+          data: { traceId, workId, createdAt: nowIso },
+          idempotencyKey: `b17-trace-create:${traceId}`,
+        });
 
         await this.runtime.appendAudit(sys, {
           action: "safety.b17.work_certified",
@@ -1788,28 +1961,16 @@ export class B17SafetyProvenanceService {
       checkTrafficStop: false,
     });
 
-    if (live.subjectAuthorization.dossierId !== null) {
-      const dEnv = await tryGetRecord(
-        this.runtime,
-        sys,
-        B17_DOSSIERS_COLLECTION,
-        live.subjectAuthorization.dossierId,
-      );
-      if (dEnv === undefined) {
-        throw new DomainError("CONSENT_WITHDRAWN", "Enhanced authorization dossier is missing");
-      }
-      const dossier = dEnv.data as unknown as B17EnhancedAuthorizationDossierRecord;
-      if (
-        dossier.status !== "approved" ||
-        dossier.revokedAt !== null ||
-        Date.parse(dossier.expiresAt) <= this.clock().getTime()
-      ) {
-        throw new DomainError(
-          "CONSENT_WITHDRAWN",
-          `Enhanced authorization dossier '${dossier.dossierId}' has been revoked or expired`,
-        );
-      }
-    }
+    await this.verifyLiveDossierActive(sys, live.subjectAuthorization.dossierId);
+
+    // B17-P1-04: Re-verify upstream B14 timeline node or B16 video master/derivative (including live B16 licenses & voice consent)!
+    await this.resolveVerifiedUpstreamWork(
+      sys,
+      live.workKind,
+      live.upstreamProjectOrRenderId,
+      live.upstreamRefId,
+      live.outputSha256,
+    );
   }
 
   async getWorkSafetyProjection(
@@ -1907,6 +2068,12 @@ export class B17SafetyProvenanceService {
       }
     }
 
+    // B17-P1-02: Lookup by workId alone (without possessing the unguessable 192-bit traceId or full signed manifest)
+    // requires work reader authority so cross-account callers cannot harvest a victim's unguessable traceId!
+    if (traceId === null && body.manifest === undefined && cert !== null) {
+      assertWorkReaderAuthority(actor, cert.ownerActorId);
+    }
+
     const manifestToVerify = body.manifest ?? cert?.provenanceManifest;
     if (manifestToVerify === undefined) {
       throw new DomainError("RESOURCE_NOT_FOUND", "No registered B17 provenance manifest found for workId/traceId");
@@ -1924,15 +2091,17 @@ export class B17SafetyProvenanceService {
     let lifecycleStatus: B17WorkLifecycleStatus | "not_registered" = "not_registered";
     let liveDeliveryAllowed = false;
 
-    if (cert === null && cryptoRes.workId !== null) {
+    if (cert === null && cryptoRes.workId !== null && cryptoRes.valid) {
       const fallbackEnv = await tryGetRecord(this.runtime, sys, B17_CERTIFICATES_COLLECTION, cryptoRes.workId);
       if (fallbackEnv !== undefined) {
         cert = fallbackEnv.data as unknown as B17WorkCertificateRecord;
       }
     }
 
-    if (cert === null) {
-      reasons.push("CERTIFICATE_NOT_REGISTERED_IN_TENANT");
+    if (cert === null || (!cryptoRes.valid && traceId === null)) {
+      if (cert === null) {
+        reasons.push("CERTIFICATE_NOT_REGISTERED_IN_TENANT");
+      }
     } else {
       lifecycleStatus = cert.lifecycleStatus;
       if (traceId !== null && cert.traceId !== traceId) {
@@ -1995,18 +2164,17 @@ export class B17SafetyProvenanceService {
     policyVersion: B17PolicyVersion,
     nowIso: string,
   ): Promise<B17EvidenceHoldRecord> {
-    if (cert.activeEvidenceHoldId !== null) {
-      const existing = await tryGetRecord(
-        this.runtime,
-        sys,
-        B17_EVIDENCE_HOLDS_COLLECTION,
-        cert.activeEvidenceHoldId,
-      );
-      if (existing !== undefined) {
-        return existing.data as unknown as B17EvidenceHoldRecord;
-      }
-    }
+    // B17-P1-03: Isolate evidenceHoldId per report so restoring one report never releases another active report's hold!
     const evidenceHoldId = `b17hld_${b17Sha256(`${sys.tenantId}\u0000${cert.workId}\u0000${reportId}`).slice(0, 28)}`;
+    const existing = await tryGetRecord(
+      this.runtime,
+      sys,
+      B17_EVIDENCE_HOLDS_COLLECTION,
+      evidenceHoldId,
+    );
+    if (existing !== undefined) {
+      return existing.data as unknown as B17EvidenceHoldRecord;
+    }
     const hold: B17EvidenceHoldRecord = {
       evidenceHoldId,
       tenantId: sys.tenantId,
@@ -2378,6 +2546,16 @@ export class B17SafetyProvenanceService {
         "MODERATION_SOD_VIOLATION: triage moderator cannot be the reporter or work owner",
       );
     }
+    const preCertEnv = await tryGetRecord(this.runtime, sys, B17_CERTIFICATES_COLLECTION, preReport.workId);
+    if (
+      preCertEnv !== undefined &&
+      (preCertEnv.data as unknown as B17WorkCertificateRecord).lifecycleStatus === "permanently_deleted"
+    ) {
+      throw new DomainError(
+        "PROCESSING_RESTRICTED",
+        `WORK_PERMANENTLY_DELETED: work '${preReport.workId}' is permanently deleted and cannot be triaged`,
+      );
+    }
 
     return this.runIdempotentAction(
       sys,
@@ -2397,6 +2575,12 @@ export class B17SafetyProvenanceService {
 
         const certEnv = await this.runtime.getRecord(sys, B17_CERTIFICATES_COLLECTION, report.workId);
         const cert = certEnv.data as unknown as B17WorkCertificateRecord;
+        if (cert.lifecycleStatus === "permanently_deleted") {
+          throw new DomainError(
+            "PROCESSING_RESTRICTED",
+            `WORK_PERMANENTLY_DELETED: work '${cert.workId}' is permanently deleted and cannot be triaged`,
+          );
+        }
         const nowIso = now.toISOString();
 
         let evidenceHoldId = report.evidenceHoldId;
@@ -2512,12 +2696,30 @@ export class B17SafetyProvenanceService {
       throw new DomainError("RESOURCE_NOT_FOUND", `B17 safety report '${reportId}' was not found`);
     }
     const preReport = preEnv.data as unknown as B17SafetyReportRecord;
+    // B17-P1-04: Reporter can NEVER submit/hijack an appeal, and only the verified work owner (or step-up platform_admin) may appeal!
+    if (actor.actorId === preReport.reporterActorId) {
+      throw new DomainError("AUTH_FORBIDDEN", "MODERATION_SOD_VIOLATION: reporter cannot appeal their own safety report");
+    }
     const isOwner =
       actor.actorId === preReport.workOwnerActorId &&
       actor.roles.some((r) => B17_OWNER_ROLES.has(r) || r === "studio_operator");
-    const isStudioOp = actor.roles.includes("studio_operator") && hasPermission(actor, "record:update");
-    if (!isOwner && !isStudioOp) {
-      throw new DomainError("AUTH_FORBIDDEN", "Only the work owner or authorized studio operator may appeal a takedown");
+    const isStepUpPlatformAdmin =
+      actor.roles.includes("platform_admin") && hasPermission(actor, "record:update");
+    if (isStepUpPlatformAdmin) {
+      assertFreshStepUpWindow(actor, this.clock(), "B17 admin report appeal");
+    }
+    if (!isOwner && !isStepUpPlatformAdmin) {
+      throw new DomainError("AUTH_FORBIDDEN", "Only the verified work owner may appeal a takedown");
+    }
+    const preCertEnv = await tryGetRecord(this.runtime, sys, B17_CERTIFICATES_COLLECTION, preReport.workId);
+    if (
+      preCertEnv !== undefined &&
+      (preCertEnv.data as unknown as B17WorkCertificateRecord).lifecycleStatus === "permanently_deleted"
+    ) {
+      throw new DomainError(
+        "PROCESSING_RESTRICTED",
+        `WORK_PERMANENTLY_DELETED: permanently deleted work '${preReport.workId}' cannot be appealed`,
+      );
     }
 
     return this.runIdempotentAction(
@@ -2534,6 +2736,20 @@ export class B17SafetyProvenanceService {
           report.status === "resolved_permanently_deleted"
         ) {
           throw new DomainError("PROCESSING_RESTRICTED", `Cannot appeal resolved report '${reportId}'`);
+        }
+        if (report.appeal !== null) {
+          throw new DomainError(
+            "VERSION_CONFLICT",
+            `An appeal has already been submitted for report '${reportId}' and cannot be overwritten`,
+          );
+        }
+        const certEnv = await this.runtime.getRecord(sys, B17_CERTIFICATES_COLLECTION, report.workId);
+        const cert = certEnv.data as unknown as B17WorkCertificateRecord;
+        if (cert.lifecycleStatus === "permanently_deleted") {
+          throw new DomainError(
+            "PROCESSING_RESTRICTED",
+            `WORK_PERMANENTLY_DELETED: permanently deleted work '${cert.workId}' cannot be appealed`,
+          );
         }
 
         const nowIso = this.clock().toISOString();
@@ -2625,15 +2841,30 @@ export class B17SafetyProvenanceService {
         "MODERATION_SOD_VIOLATION: final decision reviewer cannot be the reporter or work owner",
       );
     }
+    const preCertEnv = await tryGetRecord(this.runtime, sys, B17_CERTIFICATES_COLLECTION, preReport.workId);
     if (
-      preReport.triageDecision !== null &&
-      preReport.triageDecision.moderatorActorId === actor.actorId &&
-      (preReport.appeal !== null || outcome === "permanent_delete")
+      preCertEnv !== undefined &&
+      (preCertEnv.data as unknown as B17WorkCertificateRecord).lifecycleStatus === "permanently_deleted"
     ) {
       throw new DomainError(
-        "AUTH_FORBIDDEN",
-        "TWO_PERSON_COUNTER_REVIEW_REQUIRED: appeal counter-review and permanent deletion require an independent second reviewer distinct from the triage moderator",
+        "PROCESSING_RESTRICTED",
+        `WORK_PERMANENTLY_DELETED: work '${preReport.workId}' is already permanently deleted`,
       );
+    }
+    // B17-P0-03: Appeal counter-review and permanent deletion ALWAYS require a prior triageDecision by a distinct first moderator!
+    if (preReport.appeal !== null || outcome === "permanent_delete") {
+      if (preReport.triageDecision === null) {
+        throw new DomainError(
+          "AUTH_FORBIDDEN",
+          "TWO_PERSON_COUNTER_REVIEW_REQUIRED: report must first be triaged by a separate moderator before appeal adjudication or permanent deletion",
+        );
+      }
+      if (preReport.triageDecision.moderatorActorId === actor.actorId) {
+        throw new DomainError(
+          "AUTH_FORBIDDEN",
+          "TWO_PERSON_COUNTER_REVIEW_REQUIRED: appeal counter-review and permanent deletion require an independent second reviewer distinct from the triage moderator",
+        );
+      }
     }
 
     return this.runIdempotentAction(
@@ -2651,21 +2882,29 @@ export class B17SafetyProvenanceService {
         ) {
           throw new DomainError("PROCESSING_RESTRICTED", `Report '${reportId}' is already resolved`);
         }
+        if (report.appeal !== null || outcome === "permanent_delete") {
+          if (report.triageDecision === null || report.triageDecision.moderatorActorId === actor.actorId) {
+            throw new DomainError(
+              "AUTH_FORBIDDEN",
+              "TWO_PERSON_COUNTER_REVIEW_REQUIRED: prior distinct-moderator triage is required before appeal adjudication or permanent deletion",
+            );
+          }
+        }
 
         const certEnv = await this.runtime.getRecord(sys, B17_CERTIFICATES_COLLECTION, report.workId);
         const cert = certEnv.data as unknown as B17WorkCertificateRecord;
+        if (cert.lifecycleStatus === "permanently_deleted") {
+          throw new DomainError(
+            "PROCESSING_RESTRICTED",
+            `WORK_PERMANENTLY_DELETED: work '${cert.workId}' is permanently deleted and cannot be adjudicated or restored`,
+          );
+        }
         const nowIso = now.toISOString();
         const notificationIds = [...report.notificationIds];
         const remainingReports = cert.activeReportIds.filter((id) => id !== reportId);
 
         if (outcome === "restore") {
-          if (cert.lifecycleStatus === "permanently_deleted") {
-            throw new DomainError(
-              "PROCESSING_RESTRICTED",
-              `Permanently deleted work '${cert.workId}' cannot be restored`,
-            );
-          }
-          // Never resurrect revoked B04 consent or deleted B05 source media!
+          // Never resurrect revoked B04 consent, deleted B05 source media, revoked/expired dossier, or revoked upstream B14/B16 work!
           await this.verifyLiveSourceIntakeAndConsents({
             sys,
             sourceAssetId: cert.sourceAssetId,
@@ -2676,6 +2915,14 @@ export class B17SafetyProvenanceService {
             provider: "seedream",
             checkTrafficStop: false,
           });
+          await this.verifyLiveDossierActive(sys, cert.subjectAuthorization.dossierId);
+          await this.resolveVerifiedUpstreamWork(
+            sys,
+            cert.workKind,
+            cert.upstreamProjectOrRenderId,
+            cert.upstreamRefId,
+            cert.outputSha256,
+          );
 
           if (report.evidenceHoldId !== null) {
             const holdEnv = await tryGetRecord(
@@ -2755,12 +3002,36 @@ export class B17SafetyProvenanceService {
           });
           notificationIds.push(ownerRestoreNotif.notificationId, reporterRejectNotif.notificationId);
 
-          const stillHeld = remainingReports.length > 0 && cert.lifecycleStatus === "temporarily_taken_down";
+          // B17-P1-03: Only keep the work in temporarily_taken_down if at least one remaining unresolved report
+          // actually holds an active takedown (untriaged competitor pending_triage reports NEVER keep a restored work locked!).
+          let nextActiveHoldId: string | null = null;
+          let stillHeld = false;
+          for (const remId of remainingReports) {
+            const remEnv = await tryGetRecord(this.runtime, sys, B17_REPORTS_COLLECTION, remId);
+            if (remEnv === undefined) continue;
+            const remRep = remEnv.data as unknown as B17SafetyReportRecord;
+            if (
+              remRep.status === "resolved_restored" ||
+              remRep.status === "resolved_permanently_deleted"
+            ) {
+              continue;
+            }
+            const holdsTakedown =
+              remRep.evidenceHoldId !== null ||
+              remRep.status === "temporarily_taken_down" ||
+              remRep.triageDecision?.action === "temporary_takedown";
+            if (holdsTakedown) {
+              stillHeld = true;
+              if (nextActiveHoldId === null && remRep.evidenceHoldId !== null) {
+                nextActiveHoldId = remRep.evidenceHoldId;
+              }
+            }
+          }
           const updatedCert: B17WorkCertificateRecord = {
             ...cert,
             lifecycleStatus: stillHeld ? "temporarily_taken_down" : "certified_active",
             activeReportIds: remainingReports,
-            activeEvidenceHoldId: stillHeld ? cert.activeEvidenceHoldId : null,
+            activeEvidenceHoldId: stillHeld ? nextActiveHoldId : null,
             lastDecisionPolicyVersion: policyVersion,
             lastDecisionReason: reason,
             updatedAt: nowIso,

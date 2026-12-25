@@ -523,19 +523,8 @@ test("B17SafetyProvenanceService: enhanced subject dossiers, dual moderation, Ed
       "AUTH_FORBIDDEN",
     );
 
-    // Independent moderator2 restores work and marks competitor abusive!
-    await service.decideSafetyReport(
-      actors.moderator2,
-      "rep-comp-2",
-      {
-        outcome: "restore",
-        reason: "Dismissing duplicate spam report #2",
-        caseTicketId: "MOD-CASE-202",
-        policyVersion: "ltm.b17-safety-policy.v2",
-        markReporterAbusive: true,
-      },
-      "idem-decide-rep-2",
-    );
+    // B17-P1-03: Notice rep-comp-2 is STILL pending_triage (untriaged competitor spam report!),
+    // yet restoring rep-comp-1 immediately restores the work without letting rep-comp-2 keep it locked in takedown!
     const restored = await service.decideSafetyReport(
       actors.moderator2,
       "rep-comp-1",
@@ -553,7 +542,61 @@ test("B17SafetyProvenanceService: enhanced subject dossiers, dual moderation, Ed
     assert.equal(afterRestore.deliveryAllowed, true);
     assert.equal(afterRestore.certificate.lifecycleStatus, "certified_active");
 
-    // Now test corroborated report -> permanent deletion -> blocks provenance verification & re-certification!
+    // B17-P0-01: Cross-account competitor2 CANNOT hijack/overwrite Alice's certified workId (409 VERSION_CONFLICT),
+    // nor can Alice overwrite her own workId to erase pending rep-comp-2!
+    const compSeed = await seedAcceptedIntakeAndTimelineNode({
+      owner: actors.competitor,
+      participantId: "part-comp-own",
+      sourceAssetId: "src-comp-own",
+      projectId: "proj-comp-own",
+      nodeOutputId: "node-comp-own-65",
+    });
+    await expectDomainCode(
+      service.certifyWorkSafetyAndProvenance(
+        actors.competitor,
+        {
+          workId: cert.workId,
+          workKind: "timeline_image",
+          upstreamProjectOrRenderId: "proj-comp-own",
+          upstreamRefId: "node-comp-own-65",
+          outputSha256: compSeed.outputSha256,
+          channel: "channel-circuit-test",
+          policyVersion: "ltm.b17-safety-policy.v2",
+          inputModeration: { scores: cleanScores() },
+          outputModeration: { scores: cleanScores() },
+        },
+        "idem-comp-hijack-workid",
+      ),
+      "VERSION_CONFLICT",
+    );
+    await expectDomainCode(
+      service.certifyWorkSafetyAndProvenance(
+        actors.alice,
+        {
+          workId: cert.workId,
+          workKind: "timeline_image",
+          upstreamProjectOrRenderId: "proj-alice-clean",
+          upstreamRefId: "node-alice-clean-65",
+          outputSha256: cleanSeed.outputSha256,
+          channel: "channel-circuit-test",
+          policyVersion: "ltm.b17-safety-policy.v2",
+          inputModeration: { scores: cleanScores() },
+          outputModeration: { scores: cleanScores() },
+        },
+        "idem-alice-overwrite-workid-new-key",
+      ),
+      "VERSION_CONFLICT",
+    );
+
+    // B17-P1-02: Competitor CANNOT harvest Alice's unguessable 192-bit traceId by passing only workId to verifyWorkProvenanceIntegrity!
+    await expectDomainCode(
+      service.verifyWorkProvenanceIntegrity(actors.competitor, {
+        workId: cert.workId,
+      }),
+      "AUTH_FORBIDDEN",
+    );
+
+    // Now test corroborated report -> mandatory two-person triage + counter-review permanent deletion -> non-resurrection!
     const repSubstantiated = await service.submitSafetyReport(
       actors.privacyOfficer,
       {
@@ -568,6 +611,46 @@ test("B17SafetyProvenanceService: enhanced subject dossiers, dual moderation, Ed
     );
     assert.equal(repSubstantiated.status, "temporarily_taken_down");
 
+    // B17-P1-04: Reporter (privacyOfficer) cannot hijack appeal (403 AUTH_FORBIDDEN)
+    await expectDomainCode(
+      service.submitReportAppeal(
+        actors.privacyOfficer,
+        "rep-true-violation-1",
+        { statement: "Reporter trying to hijack appeal" },
+        "idem-reporter-hijack-appeal",
+      ),
+      "AUTH_FORBIDDEN",
+    );
+
+    // B17-P0-03: Skipping triage before permanent_delete fails closed (403 AUTH_FORBIDDEN)!
+    await expectDomainCode(
+      service.decideSafetyReport(
+        actors.moderator2,
+        "rep-true-violation-1",
+        {
+          outcome: "permanent_delete",
+          reason: "Unilateral permanent deletion without first-moderator triage must fail",
+          caseTicketId: "LEGAL-DEL-SKIP-TRIAGE",
+          policyVersion: "ltm.b17-safety-policy.v2",
+        },
+        "idem-permdel-skip-triage",
+      ),
+      "AUTH_FORBIDDEN",
+    );
+
+    // Moderator 1 performs first-person triage, then independent Moderator 2 performs permanent_delete!
+    await service.triageSafetyReport(
+      actors.moderator1,
+      "rep-true-violation-1",
+      {
+        action: "temporary_takedown",
+        reason: "Confirmed court order digest; escalating for permanent deletion counter-review",
+        caseTicketId: "LEGAL-DEL-901-T1",
+        policyVersion: "ltm.b17-safety-policy.v2",
+      },
+      "idem-triage-substantiated-1",
+    );
+
     const deletedDecision = await service.decideSafetyReport(
       actors.moderator2,
       "rep-true-violation-1",
@@ -580,6 +663,36 @@ test("B17SafetyProvenanceService: enhanced subject dossiers, dual moderation, Ed
       "idem-decide-permdel-1",
     );
     assert.equal(deletedDecision.status, "resolved_permanently_deleted");
+
+    // B17-P0-02: Secondary pending report rep-comp-2 CANNOT triage, appeal, or restore a permanently_deleted work!
+    await expectDomainCode(
+      service.triageSafetyReport(
+        actors.moderator1,
+        "rep-comp-2",
+        {
+          action: "temporary_takedown",
+          reason: "Trying to downgrade permanently_deleted back to temporarily_taken_down",
+          caseTicketId: "RESURRECT-ATTEMPT-1",
+          policyVersion: "ltm.b17-safety-policy.v2",
+        },
+        "idem-resurrect-triage-blocked",
+      ),
+      "PROCESSING_RESTRICTED",
+    );
+    await expectDomainCode(
+      service.decideSafetyReport(
+        actors.moderator2,
+        "rep-comp-2",
+        {
+          outcome: "restore",
+          reason: "Trying to restore permanently_deleted via secondary report",
+          caseTicketId: "RESURRECT-ATTEMPT-2",
+          policyVersion: "ltm.b17-safety-policy.v2",
+        },
+        "idem-resurrect-restore-blocked",
+      ),
+      "PROCESSING_RESTRICTED",
+    );
 
     const afterDeleteVerify = await service.verifyWorkProvenanceIntegrity(actors.alice, {
       traceId: cert.traceId,
@@ -733,5 +846,74 @@ test("B17SafetyProvenanceService: enhanced subject dossiers, dual moderation, Ed
       ),
       "CONSENT_WITHDRAWN",
     );
+
+    // B17-P0-01: Privacy officer can still revoke an enhanced dossier even AFTER B04 consent withdrawal!
+    await runtime.withdrawConsent(actors.alice, {
+      consentId: (await runtime.listConsents(actors.alice, "part-celeb-1"))[0].id,
+      expectedVersion: 1,
+      reason: "Withdraw celebrity portrait consent before dossier revocation",
+      idempotencyKey: "idem-withdraw-celeb-before-dossier-revoke",
+    });
+    const revokedDossier = await service.approveEnhancedAuthorizationDossier(
+      actors.privacyOfficer,
+      {
+        dossierId: "dos-celeb-01",
+        subjectOwnerActorId: actors.alice.actorId,
+        subjectClass: "public_figure",
+        relationshipKind: "licensed_talent_agent",
+        participantIds: ["part-celeb-1"],
+        sourceAssetId: "src-celeb-1",
+        authorizationEvidenceSha256: b17Sha256("agency-contract-pdf"),
+        policyVersion: "ltm.b17-safety-policy.v2",
+        caseTicketId: "TICKET-CELEB-REVOKE-01",
+        reason: "Revoking dossier after subject consent withdrawal",
+        expiresAt: "2026-08-25T00:00:00.000Z",
+        status: "revoked",
+      },
+      "idem-dos-celeb-revoke-01",
+    );
+    assert.equal(revokedDossier.status, "revoked");
+
+    // B17-P1-01: Retrying the EXACT same blocked preflight request 5 times with the same Idempotency-Key
+    // returns completed_rejected without double-counting risk samples or tripping open the tenant circuit breaker!
+    const seedRetry = await seedAcceptedIntakeAndTimelineNode({
+      owner: actors.alice,
+      participantId: "part-idem-retry",
+      sourceAssetId: "src-idem-retry",
+      projectId: "proj-idem-retry",
+      nodeOutputId: "node-idem-retry-65",
+      modelVersion: "model-idem-safe",
+      templateId: "tpl-idem-safe",
+    });
+    assert.ok(seedRetry.outputSha256);
+    for (let retry = 0; retry < 5; retry += 1) {
+      await expectDomainCode(
+        service.evaluatePreflightModeration(
+          actors.alice,
+          {
+            preflightId: "pf-idem-blocked-once",
+            sourceAssetId: "src-idem-retry",
+            participantIds: ["part-idem-retry"],
+            modelVersion: "model-idem-safe",
+            templateId: "tpl-idem-safe",
+            channel: "channel-idem-safe",
+            policyVersion: "ltm.b17-safety-policy.v2",
+            inputModeration: {
+              scores: cleanScores(),
+              textSignals: ["急需保释金，请立刻转账到安全账户"],
+            },
+          },
+          "idem-blocked-preflight-same-key",
+        ),
+        "PROCESSING_RESTRICTED",
+      );
+    }
+    const nonPoisonedCircuit = await service.getRiskCircuitState(
+      actors.privacyOfficer,
+      "model",
+      "model-idem-safe",
+    );
+    assert.equal(nonPoisonedCircuit.evaluation.sampleCount, 1);
+    assert.equal(nonPoisonedCircuit.status, "closed");
   });
 });
