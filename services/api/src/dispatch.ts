@@ -732,6 +732,12 @@ function callerMutableCollection(value: unknown): string {
   if (collection.startsWith("finance.b87-")) {
     throw new DomainError("AUTH_FORBIDDEN", "B87 double-entry subledger state is server-managed; use /v1/finance/b87");
   }
+  if (collection.startsWith("media.b16-")) {
+    throw new DomainError(
+      "AUTH_FORBIDDEN",
+      "B16 video/audio/caption pipeline state is server-managed; use /v1/media/b16",
+    );
+  }
   if (collection.startsWith("media.quality-") || collection.startsWith("media.qsample.")) {
     throw new DomainError("AUTH_FORBIDDEN", "Quality state is server-managed");
   }
@@ -757,6 +763,12 @@ function callerReadableCollection(value: unknown): string {
   const collection = string(value, "input.collection", 80);
   if (collection.startsWith("finance.b87-")) {
     throw new DomainError("AUTH_FORBIDDEN", "Use the governed B87 double-entry subledger API (/v1/finance/b87)");
+  }
+  if (collection.startsWith("media.b16-")) {
+    throw new DomainError(
+      "AUTH_FORBIDDEN",
+      "Use the governed B16 video/audio/caption pipeline API (/v1/media/b16)",
+    );
   }
   if ((collection.startsWith("media.quality-") && collection !== "media.quality-decisions") || collection.startsWith("media.qsample.")) {
     throw new DomainError("AUTH_FORBIDDEN", "Use the minimized quality operations API");
