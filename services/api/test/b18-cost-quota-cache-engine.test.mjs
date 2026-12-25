@@ -1,13 +1,16 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  assertB18NoPlaintextSensitiveMaterial,
   b18Sha256,
   computeB18RoutePercentiles,
   deriveB18SafeCacheKey,
   estimateB18GenerationCost,
   evaluateB18MultiLevelQuota,
   evaluateB18ProviderPricingDrift,
+  parseB18PolicyVersion,
   reconcileB18ActualCostAndRevenue,
+  requireB18IdempotencyKey,
   selectB18CompliantRoute,
   validateB18SafeCacheReuse,
 } from "../dist/b18-cost-quota-cache-engine.js";
@@ -359,6 +362,45 @@ test("B18 engine 3: B18-R03, Constraint 3 & Negative Case 2 — PII-free HMAC ca
   });
   assert.equal(crossTenantCheck.reusable, false);
   assert.equal(crossTenantCheck.rejectReason, "CROSS_TENANT_ISOLATION_MISMATCH");
+
+  // B18-P1-03: Changing containsMinor (adult -> minor) changes policyDigestSha256 & cacheKey, preventing cross-mode reuse!
+  const aliceMinorChanged = deriveB18SafeCacheKey({
+    cachePepperSecret: secret,
+    tenantId: "tenant-alpha",
+    ownerActorId: "user-alice",
+    participantIds: ["part-alice-1"],
+    activeConsentSignatures: ["cns-alice-1:v1:age_transformation"],
+    containsMinor: true,
+    sourceSha256: sourceSha,
+    artifactStage: "age_conditioning_latents",
+    modelVersion: "seedream-age-v2.1",
+    templateId: "tpl-classic",
+    policyVersion: "ltm.b18-cost-policy.v1",
+  });
+  assert.notEqual(aliceMinorChanged.cacheKey, aliceId.cacheKey);
+  assert.equal(
+    validateB18SafeCacheReuse({
+      stored,
+      expected: aliceMinorChanged,
+      expectedSourceSha256: sourceSha,
+      nowMs: Date.parse("2026-08-20T12:00:00.000Z"),
+    }).rejectReason,
+    "POLICY_OR_MODEL_MISMATCH",
+  );
+
+  // B18-P1-01 & B18-P2-02: Unknown policyVersion v999 fails closed (503 POLICY_VERSION_UNKNOWN), sensitive objectKey & 130-char Idempotency-Key rejected!
+  assert.throws(
+    () => parseB18PolicyVersion("ltm.b18-cost-policy.v999"),
+    (err) => err?.code === "CONFIGURATION_INVALID" && err?.httpStatus === 503 && err?.details?.catalogCode === "POLICY_VERSION_UNKNOWN",
+  );
+  assert.throws(
+    () => assertB18NoPlaintextSensitiveMaterial("cas/b18/+8613800138000/latent.bin", "objectKey"),
+    (err) => err?.code === "VALIDATION_FAILED",
+  );
+  assert.throws(
+    () => requireB18IdempotencyKey("k".repeat(140)),
+    (err) => err?.code === "IDEMPOTENCY_CONFLICT",
+  );
 });
 
 test("B18 engine 4: B18-R04 & B18-R05 — step-level actual cost reconciliation with order/refunds & P50/P95/P99 compliant route selection", () => {
@@ -519,4 +561,42 @@ test("B18 engine 4: B18-R04 & B18-R05 — step-level actual cost reconciliation 
 
   assert.equal(selection.selectedRoute.routeId, "route-secondary-compliant-healthy");
   assert.equal(selection.disqualifiedRoutes.length, 3);
+
+  // B18-P1-01: Caller cannot pass requiredQualityFloor < 0.75 or minResolutionTierFloor: preview_512 on paid HD routes!
+  assert.throws(
+    () =>
+      selectB18CompliantRoute({
+        requiredCurrency: "CNY",
+        requestedResolutionTier: "hd_2048",
+        allowSafeResolutionDowngrade: true,
+        minResolutionTierFloor: "standard_1024",
+        requiredQualityFloor: 0,
+        allowedRegions: ["cn-north-1"],
+        containsMinor: false,
+        participantConsentVerified: true,
+        sloP95LatencyMs: 4_000,
+        sloP99LatencyMs: 6_000,
+        maxCostRegressionBps: 1_500,
+        candidates: [],
+      }),
+    (err) => err?.code === "VALIDATION_FAILED",
+  );
+  assert.throws(
+    () =>
+      selectB18CompliantRoute({
+        requiredCurrency: "CNY",
+        requestedResolutionTier: "hd_2048",
+        allowSafeResolutionDowngrade: true,
+        minResolutionTierFloor: "preview_512",
+        requiredQualityFloor: 0.85,
+        allowedRegions: ["cn-north-1"],
+        containsMinor: false,
+        participantConsentVerified: true,
+        sloP95LatencyMs: 4_000,
+        sloP99LatencyMs: 6_000,
+        maxCostRegressionBps: 1_500,
+        candidates: [],
+      }),
+    (err) => err?.code === "VALIDATION_FAILED",
+  );
 });

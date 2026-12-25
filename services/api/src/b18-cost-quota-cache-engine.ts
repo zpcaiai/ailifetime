@@ -2,6 +2,12 @@ import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 import { DomainError } from "@ltm/core";
 
 export const B18_POLICY_VERSION_PREFIX = "ltm.b18-cost-policy.v" as const;
+export const B18_SUPPORTED_POLICY_VERSIONS = [
+  "ltm.b18-cost-policy.v1",
+  "ltm.b18-cost-policy.v2",
+] as const;
+export type B18PolicyVersion = (typeof B18_SUPPORTED_POLICY_VERSIONS)[number];
+export const B18_MIN_CERTIFIED_QUALITY_FLOOR = 0.75 as const;
 export const B18_CACHE_KEY_VERSION = "ltm.b18-cache-key.v1" as const;
 
 export const B18_CURRENCIES = ["CNY", "USD", "EUR", "HKD", "SGD", "JPY"] as const;
@@ -74,8 +80,8 @@ const RESOLUTION_RANK: Readonly<Record<B18ResolutionTier, number>> = Object.free
 });
 
 const IDENTIFIER_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{1,127}$/u;
+const IDEMPOTENCY_KEY_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{7,127}$/u;
 const SHA256_PATTERN = /^[a-f0-9]{64}$/u;
-const POLICY_VERSION_PATTERN = /^ltm\.b18-cost-policy\.v[1-9][0-9]{0,3}$/u;
 
 const SENSITIVE_PLAINTEXT_PATTERNS: readonly RegExp[] = [
   /data:image\//iu,
@@ -231,6 +237,7 @@ export interface B18SafeCacheKeyInput {
   readonly ownerActorId: string;
   readonly participantIds: readonly string[];
   readonly activeConsentSignatures: readonly string[];
+  readonly containsMinor?: boolean;
   readonly sourceSha256: string;
   readonly artifactStage: string;
   readonly modelVersion: string;
@@ -379,17 +386,21 @@ export function b18HmacSha256(secret: string, payload: string): string {
   return createHmac("sha256", secret).update(payload, "utf8").digest("hex");
 }
 
-function canonicalJson(value: unknown): string {
+export function b18CanonicalJson(value: unknown): string {
   if (value === null || typeof value !== "object") {
     return JSON.stringify(value);
   }
   if (Array.isArray(value)) {
-    return `[${value.map((item) => canonicalJson(item)).join(",")}]`;
+    return `[${value.map((item) => b18CanonicalJson(item)).join(",")}]`;
   }
-  const entries = Object.entries(value as Record<string, unknown>).sort(([a], [b]) =>
-    a.localeCompare(b),
-  );
-  return `{${entries.map(([k, v]) => `${JSON.stringify(k)}:${canonicalJson(v)}`).join(",")}}`;
+  const entries = Object.entries(value as Record<string, unknown>)
+    .filter(([, v]) => v !== undefined)
+    .sort(([a], [b]) => a.localeCompare(b));
+  return `{${entries.map(([k, v]) => `${JSON.stringify(k)}:${b18CanonicalJson(v)}`).join(",")}}`;
+}
+
+function canonicalJson(value: unknown): string {
+  return b18CanonicalJson(value);
 }
 
 export function assertB18ClosedObjectKeys(
@@ -416,6 +427,23 @@ export function requireB18Identifier(value: unknown, label: string): string {
   return trimmed;
 }
 
+export function requireB18IdempotencyKey(value: unknown, label = "Idempotency-Key"): string {
+  if (typeof value !== "string") {
+    throw new DomainError(
+      "IDEMPOTENCY_CONFLICT",
+      `${label} header (8..128 identifier chars) is required for B18 mutations`,
+    );
+  }
+  const trimmed = value.trim();
+  if (!IDEMPOTENCY_KEY_PATTERN.test(trimmed)) {
+    throw new DomainError(
+      "IDEMPOTENCY_CONFLICT",
+      `${label} must be 8..128 chars matching ${IDEMPOTENCY_KEY_PATTERN.source}`,
+    );
+  }
+  return trimmed;
+}
+
 export function requireB18Sha256(value: unknown, label: string): string {
   if (typeof value !== "string" || !SHA256_PATTERN.test(value)) {
     throw new DomainError("VALIDATION_FAILED", `${label} must be a lowercase 64-hex SHA-256 digest`);
@@ -423,15 +451,16 @@ export function requireB18Sha256(value: unknown, label: string): string {
   return value;
 }
 
-export function parseB18PolicyVersion(value: unknown): string {
-  if (typeof value !== "string" || !POLICY_VERSION_PATTERN.test(value.trim())) {
+export function parseB18PolicyVersion(value: unknown): B18PolicyVersion {
+  const trimmed = typeof value === "string" ? value.trim() : "";
+  if (!(B18_SUPPORTED_POLICY_VERSIONS as readonly string[]).includes(trimmed)) {
     throw new DomainError(
       "CONFIGURATION_INVALID",
       `POLICY_VERSION_UNKNOWN: unsupported or unknown B18 policyVersion '${String(value)}'`,
       { httpStatus: 503, details: { catalogCode: "POLICY_VERSION_UNKNOWN" } },
     );
   }
-  return value.trim();
+  return trimmed as B18PolicyVersion;
 }
 
 export function parseB18Currency(value: unknown, label = "currency"): B18Currency {
@@ -983,7 +1012,7 @@ export function evaluateB18MultiLevelQuota(
   });
 }
 
-function assertNoPlaintextSensitiveMaterial(value: string, label: string): void {
+export function assertB18NoPlaintextSensitiveMaterial(value: string, label: string): void {
   for (const rx of SENSITIVE_PLAINTEXT_PATTERNS) {
     if (rx.test(value)) {
       throw new DomainError(
@@ -992,6 +1021,10 @@ function assertNoPlaintextSensitiveMaterial(value: string, label: string): void 
       );
     }
   }
+}
+
+function assertNoPlaintextSensitiveMaterial(value: string, label: string): void {
+  assertB18NoPlaintextSensitiveMaterial(value, label);
 }
 
 /**
@@ -1054,6 +1087,7 @@ export function deriveB18SafeCacheKey(input: B18SafeCacheKeyInput): B18DerivedSa
     }
   }
 
+  const containsMinor = input.containsMinor === true;
   const tenantScopeHmac = b18HmacSha256(input.cachePepperSecret, `b18:tenant:${tenantId}`);
   const ownerScopeHmac = b18HmacSha256(
     input.cachePepperSecret,
@@ -1073,6 +1107,7 @@ export function deriveB18SafeCacheKey(input: B18SafeCacheKeyInput): B18DerivedSa
       artifactStage,
       modelVersion,
       templateId,
+      containsMinor,
       extraSafeParams: safeExtra,
     }),
   );
@@ -1085,6 +1120,7 @@ export function deriveB18SafeCacheKey(input: B18SafeCacheKeyInput): B18DerivedSa
       ownerScopeHmac,
       participantSetHmac,
       consentSetHmac,
+      containsMinor,
       sourceSha256,
       policyDigestSha256,
     }),
@@ -1353,13 +1389,22 @@ export function selectB18CompliantRoute(input: B18RouteSelectionInput): B18Route
   const currency = parseB18Currency(input.requiredCurrency, "requiredCurrency");
   const requestedTier = parseB18ResolutionTier(input.requestedResolutionTier, "requestedResolutionTier");
   const floorTier = parseB18ResolutionTier(input.minResolutionTierFloor, "minResolutionTierFloor");
+  if (requestedTier !== "preview_512" && floorTier === "preview_512") {
+    throw new DomainError(
+      "VALIDATION_FAILED",
+      "minResolutionTierFloor cannot degrade paid non-preview generations down to preview_512",
+    );
+  }
   if (
     typeof input.requiredQualityFloor !== "number" ||
     !Number.isFinite(input.requiredQualityFloor) ||
-    input.requiredQualityFloor < 0 ||
+    input.requiredQualityFloor < B18_MIN_CERTIFIED_QUALITY_FLOOR ||
     input.requiredQualityFloor > 1
   ) {
-    throw new DomainError("VALIDATION_FAILED", "requiredQualityFloor must be in [0, 1]");
+    throw new DomainError(
+      "VALIDATION_FAILED",
+      `requiredQualityFloor must be in [${B18_MIN_CERTIFIED_QUALITY_FLOOR}, 1]`,
+    );
   }
   if (!Array.isArray(input.allowedRegions) || input.allowedRegions.length === 0) {
     throw new DomainError("VALIDATION_FAILED", "allowedRegions must be a non-empty array");
