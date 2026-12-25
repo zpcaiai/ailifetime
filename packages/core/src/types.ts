@@ -27,6 +27,23 @@ export type Role =
   | "auditor"
   | "service_account";
 
+export type IdentityPrincipalKind =
+  | "consumer"
+  | "anonymous_guest"
+  | "partner_employee"
+  | "platform_operations"
+  | "support_agent"
+  | "moderator"
+  | "finance_operator"
+  | "service_account";
+
+export type PrivilegedAdminOperation =
+  | "bulk_export"
+  | "customer_impersonation"
+  | "refund_approval"
+  | "data_deletion"
+  | "settlement_adjustment";
+
 export interface ActorContext {
   readonly actorId: string;
   readonly tenantId: string;
@@ -35,7 +52,13 @@ export interface ActorContext {
   readonly purpose: string;
   readonly requestId: string;
   readonly stepUp?: boolean;
+  readonly stepUpIssuedAt?: string;
+  readonly stepUpExpiresAt?: string;
   readonly guardianVerified?: boolean;
+  readonly identityKind?: IdentityPrincipalKind;
+  readonly partnerId?: string;
+  readonly sessionId?: string;
+  readonly deviceId?: string;
   /** Server-derived stable operation identity, normally bound to an idempotency key. */
   readonly operationId?: string;
 }
@@ -43,8 +66,30 @@ export interface ActorContext {
 export interface AuthorizationResource {
   readonly tenantId?: string;
   readonly ownerActorId?: string | null;
+  readonly partnerId?: string | null;
   readonly containsMinor?: boolean;
   readonly sensitive?: boolean;
+  readonly requireResourceContext?: boolean;
+}
+
+export interface PermissionDecision {
+  readonly allowed: boolean;
+  readonly actorId: string;
+  readonly tenantId: string;
+  readonly action: string;
+  readonly identityKind: IdentityPrincipalKind;
+  readonly reasonCode: string;
+}
+
+export interface PrivilegedAdminApprovalInput {
+  readonly operation: PrivilegedAdminOperation;
+  readonly proposer: ActorContext;
+  readonly approver: ActorContext;
+  readonly resourceTenantId: string;
+  readonly targetResourceId: string;
+  readonly reason: string;
+  readonly ticketId: string;
+  readonly now?: Date;
 }
 
 export interface RecordEnvelope<T extends JsonObject = JsonObject> {
@@ -102,6 +147,13 @@ export interface ListRecordsInput {
   readonly limit?: number;
   readonly cursor?: string;
   readonly includeDeleted?: boolean;
+}
+
+/** A bounded internal scan page after applying the caller's record visibility rules. */
+export interface RecordScanPage<T extends JsonObject = JsonObject> {
+  readonly records: readonly RecordEnvelope<T>[];
+  /** Internal position of the last scanned row. Keep it out of customer responses. */
+  readonly nextCursor?: string;
 }
 
 export interface IdempotentResult<T> {
@@ -329,6 +381,8 @@ export interface ReceiveInboxInput {
   readonly sourceEventId: string;
   readonly eventType: string;
   readonly payload: JsonObject;
+  readonly schemaVersion?: string;
+  readonly deduplicationWindowSeconds?: number;
 }
 
 export type OutboxStatus = "pending" | "leased" | "published" | "dead";
@@ -847,6 +901,10 @@ export interface LifeTimeMachineRuntimePort {
     context: ActorContext,
     input: ListRecordsInput,
   ): MaybePromise<readonly RecordEnvelope<T>[]>;
+  scanRecordPage<T extends JsonObject>(
+    context: ActorContext,
+    input: ListRecordsInput,
+  ): MaybePromise<RecordScanPage<T>>;
   updateRecord<T extends JsonObject>(
     context: ActorContext,
     input: UpdateRecordInput<T>,
@@ -932,6 +990,7 @@ export interface LifeTimeMachineRuntimePort {
     publisher: OutboxPublisher | undefined,
     options?: { readonly workerId?: string; readonly limit?: number; readonly leaseMs?: number },
   ): Promise<{ readonly published: number; readonly failed: number }>;
+  replayDeadOutboxEvent?(context: ActorContext, eventIdValue: string): MaybePromise<OutboxEvent>;
   appendAudit(context: ActorContext, input: AppendAuditInput): MaybePromise<AuditEntry>;
   listAudit(context: ActorContext, limitValue?: number): MaybePromise<readonly AuditEntry[]>;
   verifyAuditChain(context: ActorContext): MaybePromise<AuditVerification>;

@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
+import { withPrivateBuffers } from "./private-request-body.js";
 import {
   BrokerError,
   bounded,
@@ -43,6 +44,7 @@ import {
   developmentMediaLifecycleRegistry,
   type MediaDownloadAuthorizer,
 } from "./media-lifecycle.js";
+import type { JpegPreflightMetrics } from "./media-security.js";
 
 const MAX_FILE_BYTES = 25 * 1024 * 1024;
 const PART_BYTES = 5 * 1024 * 1024;
@@ -68,6 +70,21 @@ interface MediaIntakeResolution {
   readonly participantMappingProvider: string;
   readonly participantMappingAssessedAt: string;
   readonly participantMapComplete: true;
+  readonly mimeType: "image/jpeg";
+  readonly metadataStripped: true;
+}
+
+export interface MediaPreflightAnalysis extends JpegPreflightMetrics {
+  readonly assetId: string;
+  readonly sourceSha256: string;
+  readonly canonicalSha256: string;
+  readonly lineageSha256: string;
+  readonly faceCount: number;
+  readonly malwareState: "clean";
+  readonly contentPolicyState: "allowed";
+  readonly scanEvidenceId: string;
+  readonly scannerProvider: string;
+  readonly scanAssessedAt: string;
   readonly mimeType: "image/jpeg";
   readonly metadataStripped: true;
 }
@@ -217,8 +234,7 @@ export class ClientIntegrationBroker {
         const referenceNonce = randomUUID();
         const uploadId = `upload_${referenceNonce}`;
         const mediaReference = `media_${referenceNonce}`;
-        const tenantSegment = sha256(principal.tenantId).slice(0, 24);
-        const objectKey = `${this.#prefix}/${tenantSegment}/${mediaReference}.jpeg`;
+        const objectKey = `${this.#tenantObjectPrefix(principal.tenantId)}${mediaReference}.jpeg`;
         const providerUploadId = await this.dependencies.objects.create({ objectKey, contentType: "image/jpeg" });
         const now = this.#clock();
         const state: UploadState = {
@@ -262,57 +278,59 @@ export class ClientIntegrationBroker {
   }): Promise<{ readonly nextOffset: number }> {
     const uploadId = identifier(input.uploadId, "uploadId");
     const bytes = Buffer.from(input.bytes);
-    if (bytes.byteLength < 1 || bytes.byteLength > PART_BYTES) throw validation("upload chunk size is invalid");
-    const start = safeInteger(input.start, "range start", 0, MAX_FILE_BYTES - 1);
-    const end = safeInteger(input.end, "range end", start, MAX_FILE_BYTES - 1);
-    const total = safeInteger(input.total, "range total", 1, MAX_FILE_BYTES);
-    if (end - start + 1 !== bytes.byteLength || end >= total) throw validation("upload chunk does not match Content-Range");
-    if (end + 1 < total && bytes.byteLength !== PART_BYTES) throw validation("non-final S3 multipart chunks must be exactly five MiB");
-    const binding = principalFingerprint(principal);
-    const key = idempotencyKey(input.idempotencyKey);
-    const chunkSha256 = sha256(bytes);
-    return this.dependencies.idempotency.execute(
-      this.#uploadOperation("media-upload.append", binding),
-      key,
-      fingerprint({ uploadId, binding, start, end, total, chunkSha256 }),
-      async () => this.dependencies.uploads.withUploadLease(uploadId, async () => {
-        const current = await this.requiredUpload(uploadId, principal, binding);
-        this.#assertActive(current);
-        if (current.fileSize !== total) throw conflict("upload total changed");
-        if (current.nextOffset !== start) {
-          const replay = current.parts.find((part) => part.start === start && part.end === end && part.sha256 === chunkSha256);
-          if (replay !== undefined && current.nextOffset >= end + 1) return { nextOffset: current.nextOffset };
-          throw conflict("upload offset changed");
-        }
-        const partNumber = current.parts.length + 1;
-        if (partNumber > 10_000) throw validation("multipart upload has too many parts");
-        const sha256Base64 = Buffer.from(chunkSha256, "hex").toString("base64");
-        const stored = await this.dependencies.objects.putPart({
-          objectKey: current.objectKey,
-          providerUploadId: current.providerUploadId,
-          partNumber,
-          bytes,
-          sha256Base64,
-        });
-        if (stored.sha256Base64 !== undefined && stored.sha256Base64 !== sha256Base64) {
-          throw dependency("object store returned a mismatched part checksum", false);
-        }
-        const part: MultipartPart = { partNumber, start, end, etag: bounded(stored.etag, "part ETag", 256), sha256: chunkSha256 };
-        const updated: UploadState = {
-          ...current,
-          nextOffset: end + 1,
-          parts: [...current.parts, part],
-          version: current.version + 1,
-        };
-        if (!await this.dependencies.uploads.compareAndSwap(uploadId, current.version, updated)) {
-          const after = await this.requiredUpload(uploadId, principal, binding);
-          const replay = after.parts.find((candidate) => candidate.partNumber === partNumber && candidate.sha256 === chunkSha256);
-          if (replay === undefined || after.nextOffset < end + 1) throw conflict("upload state changed concurrently");
-          return { nextOffset: after.nextOffset };
-        }
-        return { nextOffset: updated.nextOffset };
-      }),
-    ) as Promise<{ readonly nextOffset: number }>;
+    return withPrivateBuffers([bytes], async () => {
+      if (bytes.byteLength < 1 || bytes.byteLength > PART_BYTES) throw validation("upload chunk size is invalid");
+      const start = safeInteger(input.start, "range start", 0, MAX_FILE_BYTES - 1);
+      const end = safeInteger(input.end, "range end", start, MAX_FILE_BYTES - 1);
+      const total = safeInteger(input.total, "range total", 1, MAX_FILE_BYTES);
+      if (end - start + 1 !== bytes.byteLength || end >= total) throw validation("upload chunk does not match Content-Range");
+      if (end + 1 < total && bytes.byteLength !== PART_BYTES) throw validation("non-final S3 multipart chunks must be exactly five MiB");
+      const binding = principalFingerprint(principal);
+      const key = idempotencyKey(input.idempotencyKey);
+      const chunkSha256 = sha256(bytes);
+      return this.dependencies.idempotency.execute(
+        this.#uploadOperation("media-upload.append", binding),
+        key,
+        fingerprint({ uploadId, binding, start, end, total, chunkSha256 }),
+        async () => this.dependencies.uploads.withUploadLease(uploadId, async () => {
+          const current = await this.requiredUpload(uploadId, principal, binding);
+          this.#assertActive(current);
+          if (current.fileSize !== total) throw conflict("upload total changed");
+          if (current.nextOffset !== start) {
+            const replay = current.parts.find((part) => part.start === start && part.end === end && part.sha256 === chunkSha256);
+            if (replay !== undefined && current.nextOffset >= end + 1) return { nextOffset: current.nextOffset };
+            throw conflict("upload offset changed");
+          }
+          const partNumber = current.parts.length + 1;
+          if (partNumber > 10_000) throw validation("multipart upload has too many parts");
+          const sha256Base64 = Buffer.from(chunkSha256, "hex").toString("base64");
+          const stored = await this.dependencies.objects.putPart({
+            objectKey: current.objectKey,
+            providerUploadId: current.providerUploadId,
+            partNumber,
+            bytes,
+            sha256Base64,
+          });
+          if (stored.sha256Base64 !== undefined && stored.sha256Base64 !== sha256Base64) {
+            throw dependency("object store returned a mismatched part checksum", false);
+          }
+          const part: MultipartPart = { partNumber, start, end, etag: bounded(stored.etag, "part ETag", 256), sha256: chunkSha256 };
+          const updated: UploadState = {
+            ...current,
+            nextOffset: end + 1,
+            parts: [...current.parts, part],
+            version: current.version + 1,
+          };
+          if (!await this.dependencies.uploads.compareAndSwap(uploadId, current.version, updated)) {
+            const after = await this.requiredUpload(uploadId, principal, binding);
+            const replay = after.parts.find((candidate) => candidate.partNumber === partNumber && candidate.sha256 === chunkSha256);
+            if (replay === undefined || after.nextOffset < end + 1) throw conflict("upload state changed concurrently");
+            return { nextOffset: after.nextOffset };
+          }
+          return { nextOffset: updated.nextOffset };
+        }),
+      ) as Promise<{ readonly nextOffset: number }>;
+    });
   }
 
   async completeUpload(principal: Principal, input: {
@@ -547,6 +565,64 @@ export class ClientIntegrationBroker {
     return result as unknown as MediaIntakeResolution;
   }
 
+  async analyzeMediaPreflight(
+    principal: Principal,
+    mediaReferenceValue: string,
+    idempotencyKeyValue: string,
+  ): Promise<MediaPreflightAnalysis> {
+    const mediaReference = identifier(mediaReferenceValue, "mediaReference");
+    const binding = principalFingerprint(principal);
+    const key = idempotencyKey(idempotencyKeyValue);
+    const result = await this.dependencies.idempotency.execute(
+      this.#uploadOperation("media-intake.preflight", binding),
+      key,
+      fingerprint({ binding, mediaReference }),
+      async () =>
+        this.dependencies.assets.withAssetLease(mediaReference, async () => {
+          const asset = await this.#requiredAvailableAsset(mediaReference, principal, binding);
+          this.#assertSafetyEvidence(
+            asset.safetyEvidence,
+            asset.canonicalSha256,
+            asset.tenantId,
+            asset.ownerActorId,
+            asset.mediaReference,
+          );
+          const stored = await this.#readObject(asset.objectKey, MAX_FILE_BYTES);
+          try {
+            if (stored.sha256 !== asset.canonicalSha256 || stored.bytes.byteLength !== asset.byteLength) {
+              throw dependency("canonical media object digest no longer matches its durable binding", false);
+            }
+            const { analyzeJpegPreflightMetrics } = await import("./media-security.js");
+            const metrics = analyzeJpegPreflightMetrics(stored.bytes);
+            if (metrics.width !== asset.width || metrics.height !== asset.height) {
+              throw dependency("canonical media pixel dimensions no longer match durable asset metadata", false);
+            }
+            const analysis: MediaPreflightAnalysis = {
+              assetId: mediaReference,
+              sourceSha256: asset.sourceSha256,
+              canonicalSha256: asset.canonicalSha256,
+              lineageSha256: asset.lineageSha256,
+              faceCount: asset.safetyEvidence.faceCount,
+              malwareState: asset.safetyEvidence.malwareState,
+              contentPolicyState: asset.safetyEvidence.contentPolicyState,
+              scanEvidenceId: asset.safetyEvidence.evidenceId,
+              scannerProvider: asset.safetyEvidence.provider,
+              scanAssessedAt: asset.safetyEvidence.assessedAt,
+              mimeType: "image/jpeg",
+              metadataStripped: true,
+              ...metrics,
+            };
+            return analysis as unknown as JsonValue;
+          } finally {
+            stored.bytes.fill(0);
+          }
+        }),
+      { completedTtlMs: SESSION_IDEMPOTENCY_MAX_TTL_MS },
+    );
+    await this.#requiredAvailableAsset(mediaReference, principal, binding);
+    return result as unknown as MediaPreflightAnalysis;
+  }
+
   async deleteMediaAsset(
     principal: Principal,
     mediaReferenceValue: string,
@@ -557,19 +633,25 @@ export class ClientIntegrationBroker {
     const reason = bounded(reasonValue, "deletion reason", 500);
     const binding = principalFingerprint(principal);
     const key = idempotencyKey(idempotencyKeyValue);
-    const result = await this.dependencies.idempotency.execute(
+    await this.dependencies.idempotency.execute(
       this.#uploadOperation("media-asset.delete", binding),
       key,
       fingerprint({ tenantId: principal.tenantId, actorId: principal.actorId, mediaReference, reason }),
       async () => this.dependencies.assets.withAssetLease(mediaReference, async () => {
-        let asset = await this.#requiredTenantAsset(mediaReference, principal.tenantId);
-        asset = await this.#ensureLifecycleBinding(asset);
-        this.#assertDeletionAuthority(principal, asset);
-        return this.#orchestrateDeletion(asset, principal.actorId, reason) as unknown as JsonValue;
+        const asset = await this.#requiredTenantAsset(mediaReference, principal.tenantId);
+        const bound = await this.#ensureLifecycleBinding(asset, (candidate) => this.#assertDeletionAuthority(principal, candidate));
+        return this.#orchestrateDeletion(bound, principal.actorId, reason) as unknown as JsonValue;
       }),
       { completedTtlMs: 7 * 24 * 60 * 60_000 },
     );
-    return result as unknown as MediaDeletionProjection;
+    // Maintenance can reopen a completed deletion when a target reappears.
+    // Deduplicate the mutation above, then project the current tombstone.
+    const current = await this.#requiredTenantAsset(mediaReference, principal.tenantId);
+    this.#assertDeletionAuthority(principal, current);
+    if (current.state === "deletion_pending") {
+      throw new BrokerError("DELETION_PENDING", "media deletion is pending current target verification", 409, true);
+    }
+    return this.#deletedProjection(current);
   }
 
   mediaLifecycleAuthority(): {
@@ -776,9 +858,8 @@ export class ClientIntegrationBroker {
           const deletedAt = deletion.deletedAt;
           if (deletedAt === undefined) throw dependency("media deletion tombstone is incomplete", false);
           for (const target of lifecycle.deletionTargets) {
-            const absent = await this.#lifecycle.verifyTargetAbsent(this.dependencies.objects, target);
-            if (target.kind === "https") {
-              try {
+            try {
+              if (target.kind === "https") {
                 const refreshedReceipt = await this.#lifecycle.executeDeletion(this.dependencies.objects, {
                   deletionRequestId: deletion.deletionRequestId,
                   tenantId: asset.tenantId,
@@ -806,56 +887,10 @@ export class ClientIntegrationBroker {
                 asset = refreshed;
                 deletion = refreshedDeletion;
                 reconciled += 1;
-              } catch (error) {
-                if (error instanceof BrokerError && error.code === "VERSION_CONFLICT") throw error;
-                const now = this.#clock().toISOString();
-                const attempts = deletion.attempts ?? [];
-                const attemptNumber = Math.max(0, ...attempts
-                  .filter((attempt) => attempt.targetId === target.targetId)
-                  .map((attempt) => attempt.attempt)) + 1;
-                const evidenceSha256 = sha256(JSON.stringify({
-                  targetId: target.targetId,
-                  attemptNumber,
-                  error: error instanceof BrokerError ? error.code : "unknown",
-                }));
-                const failedAttempt: MediaDeletionAttempt = {
-                  targetId: target.targetId,
-                  attempt: attemptNumber,
-                  attemptedAt: now,
-                  outcome: "pending",
-                  errorCode: error instanceof BrokerError ? error.code : "DEPENDENCY_UNAVAILABLE",
-                  evidenceSha256,
-                };
-                const quarantined: MediaAssetRecord = {
-                  ...asset,
-                  state: "deletion_pending",
-                  version: asset.version + 1,
-                  updatedAt: now,
-                  deletion: {
-                    ...this.#deletionBase(deletion),
-                    targetReceipts: deletion.targetReceipts?.filter((receipt) => receipt.targetId !== target.targetId) ?? [],
-                    attempts: [...attempts, failedAttempt].slice(-1_024),
-                    nextRetryAt: new Date(this.#clock().getTime() + Math.min(
-                      24 * 60 * 60_000,
-                      30_000 * 2 ** Math.min(attemptNumber - 1, 10),
-                    )).toISOString(),
-                    alert: {
-                      code: "TARGET_PENDING",
-                      targetId: target.targetId,
-                      raisedAt: now,
-                      detailSha256: evidenceSha256,
-                    },
-                  },
-                };
-                if (!await this.dependencies.assets.compareAndSwapAsset(asset.mediaReference, asset.version, quarantined)) {
-                  throw conflict("media asset changed during remote deletion quarantine");
-                }
-                asset = quarantined;
-                deletion = quarantined.deletion ?? deletion;
-                pending += 1;
-                break;
+                continue;
               }
-            } else if (!absent.absent) {
+              const absent = await this.#lifecycle.verifyTargetAbsent(this.dependencies.objects, target);
+              if (absent.absent) continue;
               resurrectionDetected += 1;
               const receiptSet = deletion.targetReceipts?.filter((receipt) => receipt.targetId !== target.targetId) ?? [];
               const now = this.#clock().toISOString();
@@ -874,9 +909,52 @@ export class ClientIntegrationBroker {
               try { await this.#orchestrateDeletion(pendingAsset, principal.actorId, deletion.reason); reconciled += 1; }
               catch { pending += 1; }
               break;
+            } catch (error) {
+              if (error instanceof BrokerError && error.code === "VERSION_CONFLICT") throw error;
+              const observedAt = this.#clock();
+              const now = observedAt.toISOString();
+              const previous = this.#deletionBase(deletion);
+              const attempts = previous.attempts ?? [];
+              const attemptNumber = Math.max(0, ...attempts
+                .filter((attempt) => attempt.targetId === target.targetId)
+                .map((attempt) => attempt.attempt)) + 1;
+              const errorCode = error instanceof BrokerError ? error.code : "DEPENDENCY_UNAVAILABLE";
+              const evidenceSha256 = sha256(JSON.stringify({ targetId: target.targetId, attemptNumber, error: errorCode }));
+              const failedAttempt: MediaDeletionAttempt = {
+                targetId: target.targetId,
+                attempt: attemptNumber,
+                attemptedAt: now,
+                outcome: "pending",
+                errorCode,
+                evidenceSha256,
+              };
+              const quarantined: MediaAssetRecord = {
+                ...asset,
+                state: "deletion_pending",
+                version: asset.version + 1,
+                updatedAt: now,
+                deletion: {
+                  ...previous,
+                  targetReceipts: previous.targetReceipts?.filter((receipt) => receipt.targetId !== target.targetId) ?? [],
+                  attempts: [...attempts, failedAttempt].slice(-1_024),
+                  nextRetryAt: new Date(observedAt.getTime() + Math.min(
+                    24 * 60 * 60_000,
+                    30_000 * 2 ** Math.min(attemptNumber - 1, 10),
+                  )).toISOString(),
+                  alert: { code: "TARGET_PENDING", targetId: target.targetId, raisedAt: now, detailSha256: evidenceSha256 },
+                },
+              };
+              if (!await this.dependencies.assets.compareAndSwapAsset(asset.mediaReference, asset.version, quarantined)) {
+                throw conflict("media asset changed during deletion quarantine");
+              }
+              pending += 1;
+              break;
             }
           }
         }
+      }).catch((error: unknown) => {
+        if (!(error instanceof BrokerError) || error.code !== "VERSION_CONFLICT") throw error;
+        pending += 1;
       });
     }
     return { inspected: page.assets.length, expiredQueued, reconciled, pending, resurrectionDetected, ...(page.cursor === undefined ? {} : { cursor: page.cursor }) };
@@ -891,6 +969,7 @@ export class ClientIntegrationBroker {
     if (!normalizedRoles.some((role) => role === "platform_admin" || role === "service_account" || role === "privacy_officer")) throw notFound("orphan scan was not found");
     const maximumObjects = safeInteger(maximumObjectsValue, "orphan scan maximumObjects", 1, 10_000);
     const known = new Set<string>();
+    const seenCursors = new Set<string>();
     let cursor: string | undefined;
     do {
       const page = await this.dependencies.assets.listAssets({ limit: Math.min(1_000, maximumObjects), ...(cursor === undefined ? {} : { cursor }) });
@@ -901,10 +980,16 @@ export class ClientIntegrationBroker {
       }
       cursor = page.cursor;
       if (known.size > maximumObjects) throw dependency("asset inventory exceeds the orphan scan bound", false);
+      if (cursor !== undefined) {
+        if (seenCursors.has(cursor)) throw dependency("asset inventory pagination did not advance", false);
+        seenCursors.add(cursor);
+      }
     } while (cursor !== undefined);
-    const keys = await this.dependencies.objects.listObjectKeys({ prefix: `${this.#prefix}/`, maximumObjects });
+    const prefix = this.#tenantObjectPrefix(principal.tenantId);
+    const keys = await this.dependencies.objects.listObjectKeys({ prefix, maximumObjects });
+    if (keys.some((key) => !key.startsWith(prefix))) throw dependency("object inventory exceeds the tenant namespace", false);
     const orphanObjectKeys = keys.filter((key) => !known.has(key) && ![...known].some((entry) => entry.endsWith("/") && key.startsWith(entry))).sort();
-    return { inspectedObjects: keys.length, orphanObjectKeys, evidenceSha256: sha256(JSON.stringify({ prefix: this.#prefix, keys, known: [...known].sort(), orphanObjectKeys })) };
+    return { inspectedObjects: keys.length, orphanObjectKeys, evidenceSha256: sha256(JSON.stringify({ prefix, keys, known: [...known].sort(), orphanObjectKeys })) };
   }
 
   async readiness(): Promise<{
@@ -1021,6 +1106,10 @@ export class ClientIntegrationBroker {
     return `${operation}.${principalSha256.slice(0, 32)}`;
   }
 
+  #tenantObjectPrefix(tenantId: string): string {
+    return `${this.#prefix}/${sha256(tenantId).slice(0, 24)}/`;
+  }
+
   #assetFromUpload(state: UploadState): MediaAssetRecord {
     if (state.state !== "normalizing" || state.sourceSha256 === undefined || state.canonicalSha256 === undefined ||
         state.lineageSha256 === undefined || state.canonicalByteLength === undefined || state.width === undefined ||
@@ -1078,7 +1167,20 @@ export class ClientIntegrationBroker {
     return asset;
   }
 
-  async #ensureLifecycleBinding(asset: MediaAssetRecord): Promise<MediaAssetRecord> {
+  async #ensureLifecycleBinding(
+    asset: MediaAssetRecord,
+    authorize?: (candidate: MediaAssetRecord) => void,
+  ): Promise<MediaAssetRecord> {
+    const bound = this.#prepareLifecycleBinding(asset);
+    authorize?.(bound);
+    if (bound === asset) return asset;
+    if (!await this.dependencies.assets.compareAndSwapAsset(asset.mediaReference, asset.version, bound)) {
+      throw conflict("media asset changed while binding the lifecycle policy");
+    }
+    return bound;
+  }
+
+  #prepareLifecycleBinding(asset: MediaAssetRecord): MediaAssetRecord {
     if (asset.schemaVersion === "ltm.media-asset.v2" && asset.lifecycle !== undefined) return asset;
     const lifecycle = this.#lifecycle.bindAsset({ objectKey: asset.objectKey, createdAt: asset.createdAt, now: this.#clock() });
     const now = this.#clock().toISOString();
@@ -1094,7 +1196,7 @@ export class ClientIntegrationBroker {
       targetReceipts: [] as readonly MediaDeletionTargetReceipt[],
       attempts: [] as readonly MediaDeletionAttempt[],
     };
-    const upgraded: MediaAssetRecord = {
+    return {
       ...asset,
       schemaVersion: "ltm.media-asset.v2",
       lifecycle,
@@ -1103,10 +1205,6 @@ export class ClientIntegrationBroker {
       updatedAt: now,
       ...(upgradedDeletion === undefined ? {} : { deletion: upgradedDeletion }),
     };
-    if (!await this.dependencies.assets.compareAndSwapAsset(asset.mediaReference, asset.version, upgraded)) {
-      throw conflict("media asset changed while binding the lifecycle policy");
-    }
-    return upgraded;
   }
 
   #assertDeletionAuthority(principal: Principal, asset: MediaAssetRecord): void {
@@ -1261,7 +1359,8 @@ export class ClientIntegrationBroker {
         throw dependency(`media deletion target ${target.targetId} remains pending`);
       }
     }
-    if ((deletion.targetReceipts?.length ?? 0) !== lifecycle.deletionTargets.length) {
+    const targetReceipts = deletion.targetReceipts ?? [];
+    if (targetReceipts.length !== lifecycle.deletionTargets.length) {
       throw new BrokerError("DELETION_PENDING", "media deletion target receipts are incomplete", 409, true);
     }
     const deletedAt = this.#clock().toISOString();
@@ -1270,7 +1369,11 @@ export class ClientIntegrationBroker {
       state: "deleted",
       version: asset.version + 1,
       updatedAt: deletedAt,
-      deletion: { ...this.#deletionBase(deletion), deletedAt },
+      deletion: {
+        ...this.#deletionBase(deletion),
+        deletedAt,
+        targetReceipts: this.#orderCompleteReceipts(lifecycle, targetReceipts),
+      },
     };
     if (!await this.dependencies.assets.compareAndSwapAsset(asset.mediaReference, asset.version, deleted)) {
       const after = await this.#requiredTenantAsset(asset.mediaReference, asset.tenantId);
@@ -1315,8 +1418,22 @@ export class ClientIntegrationBroker {
       retentionExpiresAt: asset.lifecycle.retentionExpiresAt,
       encrypted: true,
       deletionTargets: asset.lifecycle.deletionTargets.map((target) => target.targetId),
-      targetReceipts: asset.deletion.targetReceipts,
+      targetReceipts: this.#orderCompleteReceipts(asset.lifecycle, asset.deletion.targetReceipts),
     };
+  }
+
+  #orderCompleteReceipts(
+    lifecycle: MediaLifecycleBinding,
+    receipts: readonly MediaDeletionTargetReceipt[],
+  ): readonly MediaDeletionTargetReceipt[] {
+    const byTarget = new Map(receipts.map((receipt) => [receipt.targetId, receipt]));
+    return lifecycle.deletionTargets.map((target) => {
+      const receipt = byTarget.get(target.targetId);
+      if (receipt === undefined || receipt.targetKind !== target.kind) {
+        throw dependency("media deletion receipt does not match its lifecycle target", false);
+      }
+      return receipt;
+    });
   }
 
   async #readObject(objectKey: string, maximumBytes: number): Promise<{
@@ -1325,22 +1442,21 @@ export class ClientIntegrationBroker {
   }> {
     const sha256Hash = createHash("sha256");
     const chunks: Buffer[] = [];
-    let total = 0;
-    for await (const chunk of await this.dependencies.objects.read({ objectKey, maximumBytes })) {
-      const bytes = Buffer.from(chunk);
-      total += bytes.byteLength;
-      if (total > maximumBytes) {
-        for (const stored of chunks) stored.fill(0);
-        bytes.fill(0);
-        throw dependency("object store returned oversized media", false);
+    return withPrivateBuffers(chunks, async () => {
+      let total = 0;
+      for await (const chunk of await this.dependencies.objects.read({ objectKey, maximumBytes })) {
+        const bytes = Buffer.from(chunk);
+        chunks.push(bytes);
+        total += bytes.byteLength;
+        if (total > maximumBytes) {
+          throw dependency("object store returned oversized media", false);
+        }
+        sha256Hash.update(bytes);
       }
-      sha256Hash.update(bytes);
-      chunks.push(bytes);
-    }
-    if (total < 1) throw dependency("object store returned empty media", false);
-    const combined = Buffer.concat(chunks, total);
-    for (const chunk of chunks) chunk.fill(0);
-    return { bytes: combined, sha256: sha256Hash.digest("hex") };
+      if (total < 1) throw dependency("object store returned empty media", false);
+      const combined = Buffer.concat(chunks, total);
+      return { bytes: combined, sha256: sha256Hash.digest("hex") };
+    });
   }
 
   async #ensureCanonicalObject(state: UploadState): Promise<void> {

@@ -37,17 +37,33 @@ export interface ProductionDomainStores {
   };
 }
 
+const INTERNAL_POOL = Symbol("ltm.production-domain-runtime.pool");
+
 /** Shared production composition root for bounded-context durable stores. */
 export class ProductionDomainRuntime {
   readonly #pool: Pool;
   readonly #sql: PostgresTransactionExecutor;
+  readonly #ownsPool: boolean;
 
-  constructor(connectionString: string, options: { readonly applicationName?: string; readonly poolMax?: number } = {}) {
-    if (!/^postgres(?:ql):\/\//u.test(connectionString) || !connectionString.includes("sslmode=verify-full")) {
-      throw new Error("production domain runtime requires a verify-full PostgreSQL connection");
+  constructor(
+    connectionStringOrPool: string | Pool,
+    options: { readonly applicationName?: string; readonly poolMax?: number; readonly [INTERNAL_POOL]?: boolean; readonly ownsPool?: boolean } = {},
+  ) {
+    if (options[INTERNAL_POOL] === true && typeof connectionStringOrPool !== "string") {
+      this.#pool = connectionStringOrPool;
+      this.#ownsPool = options.ownsPool ?? false;
+    } else {
+      if (typeof connectionStringOrPool !== "string" || !/^postgres(?:ql):\/\//u.test(connectionStringOrPool) || !connectionStringOrPool.includes("sslmode=verify-full")) {
+        throw new Error("production domain runtime requires a verify-full PostgreSQL connection");
+      }
+      this.#pool = new Pool({ connectionString: connectionStringOrPool, application_name: options.applicationName ?? "ltm-api-domain-runtime", max: options.poolMax ?? 10 });
+      this.#ownsPool = true;
     }
-    this.#pool = new Pool({ connectionString, application_name: options.applicationName ?? "ltm-api-domain-runtime", max: options.poolMax ?? 10 });
     this.#sql = new PostgresTransactionExecutor(this.#pool);
+  }
+
+  static fromPool(pool: Pool, options: { readonly ownsPool?: boolean } = {}): ProductionDomainRuntime {
+    return new ProductionDomainRuntime(pool, { [INTERNAL_POOL]: true, ownsPool: options.ownsPool ?? false });
   }
 
   forTenant(tenantId: string): ProductionDomainStores {
@@ -77,5 +93,7 @@ export class ProductionDomainRuntime {
     }
   }
 
-  async close(): Promise<void> { await this.#pool.end(); }
+  async close(): Promise<void> {
+    if (this.#ownsPool) await this.#pool.end();
+  }
 }

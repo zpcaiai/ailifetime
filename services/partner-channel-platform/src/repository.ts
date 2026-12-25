@@ -1,5 +1,16 @@
 import { PartnerError, stableJson } from "./common.js";
-import type { AnomalyDecision, RateContract, SettlementAdjustment, SettlementDispute, SettlementStatement, UsageEvent } from "./partner-api-metering.js";
+import type {
+  AnomalyDecision,
+  LateRefund,
+  PendingAnomalyDecision,
+  PartnerDeveloperPlatformDurableState,
+  RateContract,
+  SettlementAdjustment,
+  SettlementDispute,
+  SettlementStatement,
+  UsageEvent,
+} from "./partner-api-metering.js";
+import type { PartnerOnboardingDurableState, PartnerTenantDurableState } from "./tenancy-onboarding.js";
 
 export interface PartnerSettlementState {
   readonly schemaVersion: 1;
@@ -12,6 +23,11 @@ export interface PartnerSettlementState {
   readonly anomalyDecisions: Record<string, Record<string, AnomalyDecision>>;
   readonly adjustments: Record<string, SettlementAdjustment>;
   readonly disputes: Record<string, SettlementDispute>;
+  lateRefunds?: Record<string, LateRefund>;
+  pendingAnomalyDecisions?: Record<string, PendingAnomalyDecision>;
+  tenancyControlPlane?: PartnerTenantDurableState;
+  onboardingControlPlane?: PartnerOnboardingDurableState;
+  developerPlatformControlPlane?: PartnerDeveloperPlatformDurableState;
 }
 export interface PartnerSettlementRepository {
   transaction<T>(partnerId: string, work: (state: PartnerSettlementState) => T | Promise<T>): Promise<T>;

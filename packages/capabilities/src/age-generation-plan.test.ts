@@ -1,6 +1,13 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { buildAgeGenerationPlan, LIFESPAN_AGES } from "./age-generation-plan.js";
+import {
+  buildAgeGenerationPlan,
+  classifyAgeLifeStage,
+  computeReplayParametersSha256,
+  extendTimelinePlanWithNodeOperation,
+  ILLUSTRATIVE_TIMELINE_BANNER,
+  LIFESPAN_AGES,
+} from "./age-generation-plan.js";
 import { createCapabilityRegistry } from "./index.js";
 import { createCapabilityValidInputFixtures } from "./valid-fixtures.js";
 import type { CapabilityInvocation, JsonObject } from "./registry.js";
@@ -179,4 +186,175 @@ test("artifact-bound quality and safety decisions retain exact source, age and o
   assert.throws(() => registry.get("B15")!.parseInput(invocation({ ...quality, artifactBinding: binding })), /between zero and one/);
   assert.throws(() => registry.get("B15")!.parseInput(invocation({ ...full, scores: { ...full.scores, photorealism: .1 }, overrideReason: "force pass" })), /cannot be overridden/);
   assert.deepEqual(registry.get("B17")!.parseInput(invocation({ ...fixtures.B17!, artifactBinding: binding })).artifactBinding, binding);
+});
+
+test("B14-R01 & Negative Case #1 (infant-to-adult extrapolation): life stages, non-legal age state, and explicit UI creative-simulation disclosure gate", () => {
+  assert.equal(classifyAgeLifeStage(1), "infant");
+  assert.equal(classifyAgeLifeStage(8), "child");
+  assert.equal(classifyAgeLifeStage(22), "youth");
+  assert.equal(classifyAgeLifeStage(45), "middle_age");
+  assert.equal(classifyAgeLifeStage(78), "senior");
+
+  // Negative Case #1: 婴儿照片回推/外推成人 without explicit creative disclosure fails closed when enforced
+  assert.throws(
+    () =>
+      buildAgeGenerationPlan({
+        sourceAssetId: "infant-photo-1",
+        participantIds: ["baby-1"],
+        currentAge: 1,
+        targetAges: [1, 10, 25, 45, 75],
+        seed: "seed-infant",
+        promptPolicyVersion: "prompt-v2",
+        enforceExtrapolationDisclosure: true,
+        creativeExtrapolationAcknowledged: false,
+      }),
+    /INFANT_TO_ADULT_CREATIVE_DISCLOSURE_REQUIRED/,
+  );
+
+  // With explicit UI creative-simulation acknowledgement, infant-to-adult nodes carry explicit creative notices
+  const ackedInfantPlan = buildAgeGenerationPlan({
+    sourceAssetId: "infant-photo-1",
+    participantIds: ["baby-1"],
+    currentAge: 1,
+    targetAges: [1, 10, 25, 45, 75],
+    seed: "seed-infant",
+    promptPolicyVersion: "prompt-v2",
+    enforceExtrapolationDisclosure: true,
+    creativeExtrapolationAcknowledged: true,
+  });
+  assert.equal(ackedInfantPlan.sourceAgeState, "user_declared_not_age_verification");
+  assert.equal(ackedInfantPlan.illustrativeBanner, ILLUSTRATIVE_TIMELINE_BANNER);
+  assert.equal(ackedInfantPlan.requiresCreativeExtrapolationBanner, true);
+  const nodes = ackedInfantPlan.nodes as JsonObject[];
+  assert.equal(nodes[2]?.targetAge, 25);
+  assert.equal(nodes[2]?.infantToAdultExtrapolation, true);
+  assert.match(String(nodes[2]?.uiCreativeNotice), /艺术化创作模拟/);
+});
+
+test("B14-R02 decomposes pose/background/wardrobe/lighting/negative into versioned policies with replayParametersSha256 and blocks freeform prompts or trait inference", () => {
+  assert.throws(
+    () =>
+      buildAgeGenerationPlan({
+        ...base,
+        freeformPrompt: "make me look like a rich CEO living to 110",
+      }),
+    /FREEFORM_PROMPT_FORBIDDEN/,
+  );
+  assert.throws(
+    () =>
+      buildAgeGenerationPlan({
+        ...base,
+        prohibitedTraitInference: { longevity: 95 },
+      }),
+    /BIOMETRIC_TRAIT_INFERENCE_FORBIDDEN/,
+  );
+
+  const planA = buildAgeGenerationPlan({
+    sourceAssetId: "src-r02",
+    participantIds: ["p-1"],
+    currentAge: 30,
+    targetAges: [10, 30, 60, 85],
+    seed: "seed-r02",
+    promptPolicyVersion: "prompt-v2",
+    posePolicyVersion: "front-neutral.v2",
+    backgroundPolicyVersion: "warm-studio.v1",
+    wardrobePolicyVersion: "timeless-linen.v1",
+    lightingPolicyVersion: "soft-key.v2",
+    negativePolicyVersion: "anti-drift-public-figure.v2",
+    enforceExtrapolationDisclosure: true,
+    creativeExtrapolationAcknowledged: true,
+  });
+  assert.equal((planA.posePolicy as JsonObject).version, "front-neutral.v2");
+  assert.equal((planA.backgroundPolicy as JsonObject).version, "warm-studio.v1");
+  assert.equal(planA.wardrobePolicy, undefined, "wardrobePolicy must remain undefined on base age plans so @ltm/core qualityTemplate classifies operation as age");
+  assert.equal((planA.attirePolicy as JsonObject).version, "timeless-linen.v1");
+  assert.equal(planA.wardrobePolicyVersion, "timeless-linen.v1");
+  assert.equal((planA.lightingPolicy as JsonObject).version, "soft-key.v2");
+  assert.equal((planA.negativePolicy as JsonObject).version, "anti-drift-public-figure.v2");
+
+  const node60A = (planA.nodes as JsonObject[]).find((n) => n.targetAge === 60)!;
+  assert.match(String(node60A.replayParametersSha256), /^[a-f0-9]{64}$/);
+  assert.equal(computeReplayParametersSha256({ b: 2, a: 1 }), computeReplayParametersSha256({ a: 1, b: 2 }));
+
+  const planDifferentLighting = buildAgeGenerationPlan({
+    sourceAssetId: "src-r02",
+    participantIds: ["p-1"],
+    currentAge: 30,
+    targetAges: [10, 30, 60, 85],
+    seed: "seed-r02",
+    promptPolicyVersion: "prompt-v2",
+    posePolicyVersion: "front-neutral.v2",
+    backgroundPolicyVersion: "warm-studio.v1",
+    wardrobePolicyVersion: "timeless-linen.v1",
+    lightingPolicyVersion: "soft-key.v3",
+    negativePolicyVersion: "anti-drift-public-figure.v2",
+    enforceExtrapolationDisclosure: true,
+    creativeExtrapolationAcknowledged: true,
+  });
+  const node60B = (planDifferentLighting.nodes as JsonObject[]).find((n) => n.targetAge === 60)!;
+  assert.notEqual(node60A.replayParametersSha256, node60B.replayParametersSha256);
+});
+
+test("B14-R03 supports single-node redo and node insertion with qualityTier and templateVariant while locking comparable compositionStrategy", () => {
+  const initial = buildAgeGenerationPlan({
+    sourceAssetId: "src-r03",
+    participantIds: ["p-1"],
+    currentAge: 30,
+    targetAges: [18, 30, 60],
+    seed: "seed-r03",
+    promptPolicyVersion: "prompt-v2",
+    compositionStrategy: "comparable-portrait.v1",
+    imageQuality: "standard",
+    enforceExtrapolationDisclosure: true,
+    creativeExtrapolationAcknowledged: true,
+  });
+  const initialNodes = initial.nodes as JsonObject[];
+  const original30Seed = initialNodes[1]?.seed;
+  const original60Seed = initialNodes[2]?.seed;
+
+  // Switching compositionStrategy mid-project is rejected
+  assert.throws(
+    () =>
+      extendTimelinePlanWithNodeOperation({
+        kind: "redo",
+        existingPlan: initial,
+        targetAge: 60,
+        requestedCompositionStrategy: "comparable-halfbody.v1",
+      }),
+    /COMPOSITION_STRATEGY_IMMUTABLE/,
+  );
+
+  // Single-node redo updates only age 60 (attempt 2, upgraded hd, editorial-warm variant) while preserving age 30
+  const afterRedo = extendTimelinePlanWithNodeOperation({
+    kind: "redo",
+    existingPlan: initial,
+    targetAge: 60,
+    qualityTier: "hd",
+    templateVariant: "editorial-warm",
+  });
+  const redoNodes = afterRedo.nodes as JsonObject[];
+  assert.equal(redoNodes[1]?.seed, original30Seed);
+  assert.equal(redoNodes[2]?.attempt, 2);
+  assert.equal(redoNodes[2]?.qualityTier, "hd");
+  assert.equal(redoNodes[2]?.templateVariant, "editorial-warm");
+  assert.equal(redoNodes[2]?.compositionStrategy, "comparable-portrait.v1");
+  assert.notEqual(redoNodes[2]?.seed, original60Seed);
+
+  // Node insertion adds age 45 in sorted ascending order while keeping all existing nodes intact
+  const afterInsert = extendTimelinePlanWithNodeOperation({
+    kind: "insert",
+    existingPlan: afterRedo,
+    targetAge: 45,
+    qualityTier: "hd",
+    templateVariant: "editorial-warm",
+  });
+  const insertedNodes = afterInsert.nodes as JsonObject[];
+  assert.deepEqual(
+    insertedNodes.map((n) => n.targetAge),
+    [18, 30, 45, 60],
+  );
+  assert.equal(afterInsert.expectedImageCount, 4);
+  assert.equal(insertedNodes[2]?.compositionStrategy, "comparable-portrait.v1");
+  assert.equal(insertedNodes[1]?.seed, original30Seed);
+  assert.equal(insertedNodes[3]?.seed, redoNodes[2]?.seed);
 });
