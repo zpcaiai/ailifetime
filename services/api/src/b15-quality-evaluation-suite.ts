@@ -1,4 +1,5 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
+import { setTimeout as delay } from "node:timers/promises";
 import {
   canonicalJson,
   DomainError,
@@ -13,6 +14,7 @@ export const B15_CALIBRATIONS_COLLECTION = "media.quality-b15-calibrations";
 export const B15_GOLDEN_CONSENTS_COLLECTION = "media.quality-b15-golden-consents";
 export const B15_EVAL_SAMPLES_COLLECTION = "media.quality-b15-eval-samples";
 export const B15_EVAL_RUNS_COLLECTION = "media.quality-b15-eval-runs";
+export const B15_SUITE_ACTIONS_COLLECTION = "media.quality-b15-suite-actions";
 
 export const B15_QUALITY_DIMENSIONS = [
   "identity",
@@ -241,6 +243,18 @@ function asPlainObject(value: unknown, label: string): Record<string, unknown> {
   return value as Record<string, unknown>;
 }
 
+function assertExactAllowedKeys(
+  record: Record<string, unknown>,
+  allowed: readonly string[],
+  label: string,
+): void {
+  for (const key of Object.keys(record)) {
+    if (!allowed.includes(key)) {
+      throw new DomainError("VALIDATION_FAILED", `Unexpected field '${key}' in ${label}`);
+    }
+  }
+}
+
 function requireId(value: unknown, label: string): string {
   if (typeof value !== "string" || !IDENTIFIER_PATTERN.test(value)) {
     throw new DomainError("VALIDATION_FAILED", `${label} must be a valid bounded identifier`);
@@ -365,6 +379,11 @@ export function validateStratifiedCalibrationProfile(raw: unknown): B15Stratifie
   }
 
   const stratumObj = asPlainObject(obj.stratum, "calibrationProfile.stratum");
+  assertExactAllowedKeys(
+    stratumObj,
+    ["subjectMode", "ageSpanBand", "provider", "templateId", "channel"],
+    "calibrationProfile.stratum",
+  );
   if (Object.keys(stratumObj).length !== 5) {
     throw new DomainError("VALIDATION_FAILED", "stratum must specify subjectMode, ageSpanBand, provider, templateId, and channel");
   }
@@ -419,6 +438,11 @@ export function validateStratifiedCalibrationProfile(raw: unknown): B15Stratifie
   }
 
   const regObj = asPlainObject(obj.regression, "calibrationProfile.regression");
+  assertExactAllowedKeys(
+    regObj,
+    ["windowSize", "minimumSamples", "maximumFailureRate", "maxDimensionMeanDrop"],
+    "calibrationProfile.regression",
+  );
   const windowSize = requireFiniteRange(regObj.windowSize, 2, 100, "regression.windowSize");
   const minimumSamples = requireFiniteRange(regObj.minimumSamples, 2, windowSize, "regression.minimumSamples");
   if (!Number.isInteger(windowSize) || !Number.isInteger(minimumSamples)) {
@@ -434,6 +458,13 @@ export function validateStratifiedCalibrationProfile(raw: unknown): B15Stratifie
     obj.biasGuard === undefined
       ? { maxAbsMeanBiasYears: 6, maxFalseRejectDisparity: 0.2 }
       : asPlainObject(obj.biasGuard, "calibrationProfile.biasGuard");
+  if (obj.biasGuard !== undefined) {
+    assertExactAllowedKeys(
+      biasObj,
+      ["maxAbsMeanBiasYears", "maxFalseRejectDisparity"],
+      "calibrationProfile.biasGuard",
+    );
+  }
   const maxAbsMeanBiasYears = requireFiniteRange(
     biasObj.maxAbsMeanBiasYears,
     0.5,
@@ -477,6 +508,25 @@ export function validateQualitySampleInput(
     scanForForbiddenBiometricKeys(raw, "qualitySample");
   }
   const obj = asPlainObject(raw, "qualitySample");
+  assertExactAllowedKeys(
+    obj,
+    [
+      "tenantId",
+      "projectScopeId",
+      "sourceAssetId",
+      "outputAssetId",
+      "outputSha256",
+      "targetAge",
+      "provider",
+      "templateId",
+      "channel",
+      "modelVersion",
+      "modelSha256",
+      "participants",
+      "imageScores",
+    ],
+    "qualitySample",
+  );
   const tenantId = requireId(obj.tenantId, "tenantId");
   const projectScopeId = requireId(obj.projectScopeId, "projectScopeId");
   const sourceAssetId = requireId(obj.sourceAssetId, "sourceAssetId");
@@ -502,6 +552,11 @@ export function validateQualitySampleInput(
   const seen = new Set<string>();
   const participants: B15ParticipantMeasurementInput[] = obj.participants.map((entry, idx) => {
     const p = asPlainObject(entry, `participants[${idx}]`);
+    assertExactAllowedKeys(
+      p,
+      ["participantId", "sourceAgeYears", "estimatedAgeYears", "ageConfidence", "identity", "facialDrift"],
+      `participants[${idx}]`,
+    );
     const participantId = requireId(p.participantId, `participants[${idx}].participantId`);
     if (seen.has(participantId)) {
       throw new DomainError("VALIDATION_FAILED", `duplicate participant '${participantId}'`);
@@ -787,15 +842,21 @@ export function evaluateAgeClassifierBias(
   }[],
   rule: B15BiasGuardRule,
 ): B15AgeClassifierBiasReport {
+  const isChildToSeniorParticipant = (p: B15ParticipantEvaluation): boolean =>
+    p.sourceAgeYears <= 12 && p.ageSpanYears >= 41;
+
   const childToSenior = entries.filter(({ evaluation }) =>
-    evaluation.participantEvaluations.some(
-      (p) => p.sourceAgeYears <= 12 && (evaluation.maxAgeSpanYears >= 41 || p.ageSpanYears >= 41),
-    ),
+    evaluation.participantEvaluations.some(isChildToSeniorParticipant),
   );
   const control = entries.filter((item) => !childToSenior.includes(item));
 
-  const signedErrors = childToSenior.flatMap(({ evaluation }) =>
-    evaluation.participantEvaluations.map((p) => p.signedAgeErrorYears),
+  const agePlausibleChildToSenior = childToSenior.filter(
+    ({ record }) => record.expectedOutcome === "pass" || record.expectedOutcome === "review_aesthetic",
+  );
+  const signedErrors = agePlausibleChildToSenior.flatMap(({ evaluation }) =>
+    evaluation.participantEvaluations
+      .filter(isChildToSeniorParticipant)
+      .map((p) => p.signedAgeErrorYears),
   );
   const childToSeniorMeanSignedErrorYears =
     signedErrors.length === 0 ? 0 : signedErrors.reduce((a, b) => a + b, 0) / signedErrors.length;
@@ -823,7 +884,7 @@ export function evaluateAgeClassifierBias(
 
   const reasons: string[] = [];
   if (
-    childToSenior.length > 0 &&
+    signedErrors.length > 0 &&
     Math.abs(childToSeniorMeanSignedErrorYears) > rule.maxAbsMeanBiasYears
   ) {
     reasons.push(
@@ -894,6 +955,137 @@ export class GoldenAndSyntheticSuiteService {
     this.clock = clock ?? (() => new Date());
   }
 
+  private async runIdempotentSuiteAction<T>(
+    sys: ActorContext,
+    scopeKey: string,
+    idempotencyKey: string,
+    requestPayload: unknown,
+    execute: () => Promise<T>,
+  ): Promise<T> {
+    if (typeof idempotencyKey !== "string" || idempotencyKey.trim().length < 4 || idempotencyKey.length > 200) {
+      throw new DomainError("VALIDATION_FAILED", "idempotencyKey (4..200 chars) is required");
+    }
+    const actionId = `b15sact_${b15Sha256(`${sys.tenantId}\u0000${scopeKey}\u0000${idempotencyKey.trim()}`).slice(0, 44)}`;
+    const fingerprint = b15Sha256(requestPayload);
+    const claimNonce = randomUUID().replace(/-/gu, "").slice(0, 12);
+    let ownsClaim = false;
+
+    const existing = await tryGetRecord(this.runtime, sys, B15_SUITE_ACTIONS_COLLECTION, actionId);
+    if (existing !== undefined) {
+      if (existing.data.fingerprint !== fingerprint) {
+        throw new DomainError(
+          "IDEMPOTENCY_CONFLICT",
+          "Idempotency-Key was reused with a different B15 dataset/calibration payload",
+        );
+      }
+      if (existing.data.status === "completed") {
+        return existing.data.result as unknown as T;
+      }
+      if (existing.data.status === "failed_rolled_back") {
+        try {
+          await this.runtime.updateRecord(sys, {
+            collection: B15_SUITE_ACTIONS_COLLECTION,
+            id: actionId,
+            expectedVersion: existing.version,
+            data: { fingerprint, status: "in_flight", claimNonce },
+            idempotencyKey: `reclaim:${actionId}:${claimNonce}`,
+          });
+          ownsClaim = true;
+        } catch (error) {
+          if (!(error instanceof DomainError && error.code === "VERSION_CONFLICT")) throw error;
+        }
+      }
+    } else {
+      try {
+        await this.runtime.createRecord(sys, {
+          collection: B15_SUITE_ACTIONS_COLLECTION,
+          id: actionId,
+          processingPurpose: "quality_assurance",
+          ownerActorId: null,
+          participantIds: [],
+          data: { fingerprint, status: "in_flight", claimNonce },
+          idempotencyKey: `claim:${actionId}`,
+        });
+        ownsClaim = true;
+      } catch (error) {
+        if (!(error instanceof DomainError && ["VERSION_CONFLICT", "IDEMPOTENCY_CONFLICT"].includes(error.code))) {
+          throw error;
+        }
+      }
+    }
+
+    if (!ownsClaim) {
+      for (let poll = 0; poll < 40; poll += 1) {
+        const current = await tryGetRecord(this.runtime, sys, B15_SUITE_ACTIONS_COLLECTION, actionId);
+        if (current !== undefined) {
+          if (current.data.fingerprint !== fingerprint) {
+            throw new DomainError(
+              "IDEMPOTENCY_CONFLICT",
+              "Idempotency-Key was reused with a different B15 dataset/calibration payload",
+            );
+          }
+          if (current.data.status === "completed") {
+            return current.data.result as unknown as T;
+          }
+          if (current.data.status === "failed_rolled_back") {
+            throw new DomainError("VERSION_CONFLICT", "Concurrent B15 suite operation rolled back; retry the request");
+          }
+        }
+        await delay(15);
+      }
+      const finalEnv = await tryGetRecord(this.runtime, sys, B15_SUITE_ACTIONS_COLLECTION, actionId);
+      if (finalEnv?.data.status === "completed") {
+        return finalEnv.data.result as unknown as T;
+      }
+      throw new DomainError("VERSION_CONFLICT", "B15 suite operation is currently in flight; retry shortly");
+    }
+
+    try {
+      const result = await execute();
+      const claimEnv = await tryGetRecord(this.runtime, sys, B15_SUITE_ACTIONS_COLLECTION, actionId);
+      if (claimEnv !== undefined) {
+        await this.runtime.updateRecord(sys, {
+          collection: B15_SUITE_ACTIONS_COLLECTION,
+          id: actionId,
+          expectedVersion: claimEnv.version,
+          data: {
+            fingerprint,
+            status: "completed",
+            result: JSON.parse(canonicalJson(result)) as JsonObject,
+          },
+          idempotencyKey: `done:${actionId}:${claimNonce}`,
+        });
+      }
+      return result;
+    } catch (error) {
+      const claimEnv = await tryGetRecord(this.runtime, sys, B15_SUITE_ACTIONS_COLLECTION, actionId);
+      if (claimEnv !== undefined && claimEnv.data.status === "in_flight") {
+        try {
+          await this.runtime.updateRecord(sys, {
+            collection: B15_SUITE_ACTIONS_COLLECTION,
+            id: actionId,
+            expectedVersion: claimEnv.version,
+            data: { fingerprint, status: "failed_rolled_back", claimNonce },
+            idempotencyKey: `rb:${actionId}:${claimNonce}`,
+          });
+        } catch {
+          // Best-effort claim rollback
+        }
+      }
+      throw error;
+    }
+  }
+
+  private async assertSourceAssetNotDeleted(sys: ActorContext, sourceAssetId: string): Promise<void> {
+    const deleted = await tryGetRecord(this.runtime, sys, "media.deletion-receipts", sourceAssetId);
+    if (deleted !== undefined) {
+      throw new DomainError(
+        "PROCESSING_RESTRICTED",
+        `SOURCE_ASSET_DELETED: source asset '${sourceAssetId}' has been deleted via B05 and cannot be used in B15 evaluation datasets`,
+      );
+    }
+  }
+
   async registerCalibrationProfile(
     actor: ActorContext,
     rawProfile: unknown,
@@ -901,53 +1093,62 @@ export class GoldenAndSyntheticSuiteService {
   ): Promise<B15StratifiedCalibrationProfile> {
     const profile = validateStratifiedCalibrationProfile(rawProfile);
     const sys = systemQualityActor(actor.tenantId, actor.requestId ?? "b15-cal");
-    const existing = await tryGetRecord(this.runtime, sys, B15_CALIBRATIONS_COLLECTION, profile.id);
-    if (existing !== undefined) {
-      const stored = validateStratifiedCalibrationProfile(existing.data.profile);
-      if (b15Sha256(stored) !== b15Sha256(profile)) {
-        throw new DomainError(
-          "IDEMPOTENCY_CONFLICT",
-          `Calibration profile '${profile.id}' already exists with different parameters`,
+
+    return this.runIdempotentSuiteAction(
+      sys,
+      `cal-register:${actor.actorId}`,
+      idempotencyKey,
+      profile,
+      async () => {
+        const existing = await tryGetRecord(this.runtime, sys, B15_CALIBRATIONS_COLLECTION, profile.id);
+        if (existing !== undefined) {
+          const stored = validateStratifiedCalibrationProfile(existing.data.profile);
+          if (b15Sha256(stored) !== b15Sha256(profile)) {
+            throw new DomainError(
+              "IDEMPOTENCY_CONFLICT",
+              `Calibration profile '${profile.id}' already exists with different parameters`,
+            );
+          }
+          return stored;
+        }
+
+        const all = await this.listCalibrationProfiles(actor);
+        const duplicateStratum = all.find(
+          (p) =>
+            p.id !== profile.id &&
+            p.modelVersion === profile.modelVersion &&
+            p.modelSha256 === profile.modelSha256 &&
+            p.stratum.subjectMode === profile.stratum.subjectMode &&
+            p.stratum.ageSpanBand === profile.stratum.ageSpanBand &&
+            p.stratum.provider === profile.stratum.provider &&
+            p.stratum.templateId === profile.stratum.templateId &&
+            p.stratum.channel === profile.stratum.channel,
         );
-      }
-      return stored;
-    }
+        if (duplicateStratum !== undefined) {
+          throw new DomainError(
+            "VERSION_CONFLICT",
+            `Calibration stratum already registered by '${duplicateStratum.id}'`,
+          );
+        }
 
-    const all = await this.listCalibrationProfiles(actor);
-    const duplicateStratum = all.find(
-      (p) =>
-        p.id !== profile.id &&
-        p.modelVersion === profile.modelVersion &&
-        p.modelSha256 === profile.modelSha256 &&
-        p.stratum.subjectMode === profile.stratum.subjectMode &&
-        p.stratum.ageSpanBand === profile.stratum.ageSpanBand &&
-        p.stratum.provider === profile.stratum.provider &&
-        p.stratum.templateId === profile.stratum.templateId &&
-        p.stratum.channel === profile.stratum.channel,
+        await this.runtime.createRecord(sys, {
+          collection: B15_CALIBRATIONS_COLLECTION,
+          id: profile.id,
+          processingPurpose: "quality_assurance",
+          ownerActorId: null,
+          participantIds: [],
+          data: { profile: JSON.parse(canonicalJson(profile)) as JsonObject },
+          idempotencyKey: `b15-cal:${profile.id}:${idempotencyKey}`,
+        });
+        await this.runtime.appendAudit(sys, {
+          action: "b15.calibration.registered",
+          resourceType: B15_CALIBRATIONS_COLLECTION,
+          resourceId: profile.id,
+          details: { actorId: actor.actorId, modelVersion: profile.modelVersion, stratum: profile.stratum as unknown as JsonObject },
+        });
+        return profile;
+      },
     );
-    if (duplicateStratum !== undefined) {
-      throw new DomainError(
-        "VERSION_CONFLICT",
-        `Calibration stratum already registered by '${duplicateStratum.id}'`,
-      );
-    }
-
-    await this.runtime.createRecord(sys, {
-      collection: B15_CALIBRATIONS_COLLECTION,
-      id: profile.id,
-      processingPurpose: "quality_assurance",
-      ownerActorId: null,
-      participantIds: [],
-      data: { profile: JSON.parse(canonicalJson(profile)) as JsonObject },
-      idempotencyKey: `b15-cal:${profile.id}:${idempotencyKey}`,
-    });
-    await this.runtime.appendAudit(sys, {
-      action: "b15.calibration.registered",
-      resourceType: B15_CALIBRATIONS_COLLECTION,
-      resourceId: profile.id,
-      details: { actorId: actor.actorId, modelVersion: profile.modelVersion, stratum: profile.stratum as unknown as JsonObject },
-    });
-    return profile;
   }
 
   async listCalibrationProfiles(actor: ActorContext): Promise<readonly B15StratifiedCalibrationProfile[]> {
@@ -988,41 +1189,82 @@ export class GoldenAndSyntheticSuiteService {
         "GOLDEN_RETENTION_EXCEEDED: golden set retention period must not exceed 365 days without re-authorization",
       );
     }
+    const normalizedRetentionUntil = new Date(retentionMs).toISOString();
 
     const sys = systemQualityActor(actor.tenantId, actor.requestId ?? "b15-gconsent");
-    const existing = await tryGetRecord(this.runtime, sys, B15_GOLDEN_CONSENTS_COLLECTION, id);
-    if (existing !== undefined) {
-      return existing.data as unknown as B15GoldenSetConsentRecord;
-    }
+    return this.runIdempotentSuiteAction(
+      sys,
+      `golden-consent:${actor.actorId}`,
+      idempotencyKey,
+      {
+        id,
+        participantIds: [...participantIds].sort(),
+        purpose: "golden_set_evaluation",
+        retentionUntil: normalizedRetentionUntil,
+      },
+      async () => {
+        const existing = await tryGetRecord(this.runtime, sys, B15_GOLDEN_CONSENTS_COLLECTION, id);
+        if (existing !== undefined) {
+          const stored = existing.data as unknown as B15GoldenSetConsentRecord;
+          if (
+            actor.roles.includes("consumer") &&
+            (existing.ownerActorId !== actor.actorId ||
+              stored.grantedByActorId !== actor.actorId ||
+              !stored.participantIds.includes(actor.actorId))
+          ) {
+            throw new DomainError(
+              "VERSION_CONFLICT",
+              `Golden-set consent identifier '${id}' is already allocated`,
+            );
+          }
+          if (stored.withdrawnAt !== null) {
+            throw new DomainError(
+              "CONSENT_WITHDRAWN",
+              `Golden-set consent '${id}' has been withdrawn and cannot be resurrected`,
+            );
+          }
+          const sameParticipants =
+            stored.participantIds.length === participantIds.length &&
+            [...stored.participantIds].sort().every((pid, idx) => pid === [...participantIds].sort()[idx]);
+          if (!sameParticipants || stored.retentionUntil !== normalizedRetentionUntil) {
+            throw new DomainError(
+              "IDEMPOTENCY_CONFLICT",
+              `Golden-set consent '${id}' already exists with different parameters`,
+            );
+          }
+          return stored;
+        }
 
-    const record: B15GoldenSetConsentRecord = Object.freeze({
-      id,
-      tenantId: actor.tenantId,
-      participantIds: Object.freeze(participantIds),
-      purpose: "golden_set_evaluation",
-      grantedByActorId: actor.actorId,
-      grantedAt: new Date(nowMs).toISOString(),
-      retentionUntil: new Date(retentionMs).toISOString(),
-      withdrawnAt: null,
-      withdrawalReason: null,
-    });
+        const record: B15GoldenSetConsentRecord = Object.freeze({
+          id,
+          tenantId: actor.tenantId,
+          participantIds: Object.freeze(participantIds),
+          purpose: "golden_set_evaluation",
+          grantedByActorId: actor.actorId,
+          grantedAt: new Date(nowMs).toISOString(),
+          retentionUntil: normalizedRetentionUntil,
+          withdrawnAt: null,
+          withdrawalReason: null,
+        });
 
-    await this.runtime.createRecord(sys, {
-      collection: B15_GOLDEN_CONSENTS_COLLECTION,
-      id,
-      processingPurpose: "quality_assurance",
-      ownerActorId: actor.actorId,
-      participantIds: [],
-      data: JSON.parse(canonicalJson(record)) as JsonObject,
-      idempotencyKey: `b15-gconsent:${id}:${idempotencyKey}`,
-    });
-    await this.runtime.appendAudit(sys, {
-      action: "b15.golden_consent.granted",
-      resourceType: B15_GOLDEN_CONSENTS_COLLECTION,
-      resourceId: id,
-      details: { actorId: actor.actorId, retentionUntil: record.retentionUntil },
-    });
-    return record;
+        await this.runtime.createRecord(sys, {
+          collection: B15_GOLDEN_CONSENTS_COLLECTION,
+          id,
+          processingPurpose: "quality_assurance",
+          ownerActorId: actor.actorId,
+          participantIds: [],
+          data: JSON.parse(canonicalJson(record)) as JsonObject,
+          idempotencyKey: `b15-gconsent:${id}:${idempotencyKey}`,
+        });
+        await this.runtime.appendAudit(sys, {
+          action: "b15.golden_consent.granted",
+          resourceType: B15_GOLDEN_CONSENTS_COLLECTION,
+          resourceId: id,
+          details: { actorId: actor.actorId, retentionUntil: record.retentionUntil },
+        });
+        return record;
+      },
+    );
   }
 
   async registerEvalSample(
@@ -1031,6 +1273,21 @@ export class GoldenAndSyntheticSuiteService {
     idempotencyKey: string,
   ): Promise<B15EvalSampleRecord> {
     const obj = asPlainObject(rawInput, "evalSample");
+    assertExactAllowedKeys(
+      obj,
+      [
+        "id",
+        "datasetKind",
+        "expectedOutcome",
+        "goldenConsentId",
+        "retentionUntil",
+        "syntheticGeneratorId",
+        "containsRealPerson",
+        "tags",
+        "sample",
+      ],
+      "evalSample",
+    );
     const id = requireId(obj.id, "evalSample.id");
     const datasetKind = obj.datasetKind;
     if (datasetKind !== "authorized_golden" && datasetKind !== "synthetic") {
@@ -1045,91 +1302,124 @@ export class GoldenAndSyntheticSuiteService {
       ...asPlainObject(obj.sample, "evalSample.sample"),
       tenantId: actor.tenantId,
     });
+    const sampleDigest = b15Sha256(sample);
 
     const sys = systemQualityActor(actor.tenantId, actor.requestId ?? "b15-sample");
-    const existing = await tryGetRecord(this.runtime, sys, B15_EVAL_SAMPLES_COLLECTION, id);
-    if (existing !== undefined) {
-      const stored = existing.data as unknown as B15EvalSampleRecord;
-      if (stored.sampleDigest !== b15Sha256(sample)) {
-        throw new DomainError("IDEMPOTENCY_CONFLICT", `Eval sample '${id}' already exists with different payload`);
-      }
-      return stored;
-    }
+    return this.runIdempotentSuiteAction(
+      sys,
+      `sample-register:${actor.actorId}`,
+      idempotencyKey,
+      {
+        id,
+        datasetKind,
+        expectedOutcome: obj.expectedOutcome,
+        goldenConsentId: obj.goldenConsentId ?? null,
+        retentionUntil: obj.retentionUntil ?? null,
+        syntheticGeneratorId: obj.syntheticGeneratorId ?? null,
+        containsRealPerson: Boolean(obj.containsRealPerson),
+        tags,
+        sampleDigest,
+      },
+      async () => {
+        await this.assertSourceAssetNotDeleted(sys, sample.sourceAssetId);
 
-    let goldenConsentId: string | null = null;
-    let retentionUntil: string | null = null;
-    let syntheticGeneratorId: string | null = null;
-    const containsRealPerson = Boolean(obj.containsRealPerson);
-
-    if (datasetKind === "authorized_golden") {
-      goldenConsentId = requireId(obj.goldenConsentId, "goldenConsentId");
-      const consentEnv = await tryGetRecord(this.runtime, sys, B15_GOLDEN_CONSENTS_COLLECTION, goldenConsentId);
-      if (consentEnv === undefined) {
-        throw new DomainError("CONSENT_REQUIRED", `Golden set consent '${goldenConsentId}' was not found`);
-      }
-      const consent = consentEnv.data as unknown as B15GoldenSetConsentRecord;
-      if (consent.withdrawnAt !== null) {
-        throw new DomainError("CONSENT_WITHDRAWN", `Golden set consent '${goldenConsentId}' has been withdrawn`);
-      }
-      const nowMs = this.clock().getTime();
-      if (Date.parse(consent.retentionUntil) <= nowMs) {
-        throw new DomainError("CONSENT_REQUIRED", `Golden set consent '${goldenConsentId}' retention period has expired`);
-      }
-      for (const p of sample.participants) {
-        if (!consent.participantIds.includes(p.participantId)) {
-          throw new DomainError(
-            "CONSENT_REQUIRED",
-            `Participant '${p.participantId}' is not covered by golden set consent '${goldenConsentId}'`,
-          );
+        const existing = await tryGetRecord(this.runtime, sys, B15_EVAL_SAMPLES_COLLECTION, id);
+        if (existing !== undefined) {
+          const stored = existing.data as unknown as B15EvalSampleRecord;
+          if (stored.status === "opted_out") {
+            throw new DomainError(
+              "CONSENT_WITHDRAWN",
+              `Eval sample '${id}' was opted out and purged; it cannot be resurrected`,
+            );
+          }
+          if (
+            stored.sampleDigest !== sampleDigest ||
+            stored.datasetKind !== datasetKind ||
+            stored.expectedOutcome !== obj.expectedOutcome ||
+            stored.goldenConsentId !== (datasetKind === "authorized_golden" ? String(obj.goldenConsentId ?? "") : null) ||
+            b15Sha256(stored.tags) !== b15Sha256(tags)
+          ) {
+            throw new DomainError("IDEMPOTENCY_CONFLICT", `Eval sample '${id}' already exists with different metadata or payload`);
+          }
+          return stored;
         }
-      }
-      const requestedRetention =
-        obj.retentionUntil === undefined ? consent.retentionUntil : String(obj.retentionUntil);
-      const reqMs = Date.parse(requestedRetention);
-      if (!Number.isFinite(reqMs) || reqMs <= nowMs || reqMs > Date.parse(consent.retentionUntil)) {
-        throw new DomainError(
-          "VALIDATION_FAILED",
-          "Golden sample retentionUntil must be in the future and no later than its golden consent retentionUntil",
-        );
-      }
-      retentionUntil = new Date(reqMs).toISOString();
-    } else {
-      if (containsRealPerson) {
-        throw new DomainError(
-          "CONSENT_REQUIRED",
-          "SYNTHETIC_REAL_PERSON_PROHIBITED: real-person samples must use datasetKind='authorized_golden' with dedicated golden consent",
-        );
-      }
-      syntheticGeneratorId = requireId(obj.syntheticGeneratorId, "syntheticGeneratorId");
-    }
 
-    const record: B15EvalSampleRecord = Object.freeze({
-      id,
-      tenantId: actor.tenantId,
-      datasetKind,
-      expectedOutcome: obj.expectedOutcome as B15EvalSampleRecord["expectedOutcome"],
-      goldenConsentId,
-      retentionUntil,
-      syntheticGeneratorId,
-      containsRealPerson: datasetKind === "authorized_golden" ? true : false,
-      status: "active",
-      optedOutAt: null,
-      optOutReason: null,
-      tags,
-      sample,
-      sampleDigest: b15Sha256(sample),
-    });
+        let goldenConsentId: string | null = null;
+        let retentionUntil: string | null = null;
+        let syntheticGeneratorId: string | null = null;
+        const containsRealPerson = Boolean(obj.containsRealPerson);
 
-    await this.runtime.createRecord(sys, {
-      collection: B15_EVAL_SAMPLES_COLLECTION,
-      id,
-      processingPurpose: "quality_assurance",
-      ownerActorId: actor.actorId,
-      participantIds: [],
-      data: JSON.parse(canonicalJson(record)) as JsonObject,
-      idempotencyKey: `b15-sample:${id}:${idempotencyKey}`,
-    });
-    return record;
+        if (datasetKind === "authorized_golden") {
+          goldenConsentId = requireId(obj.goldenConsentId, "goldenConsentId");
+          const consentEnv = await tryGetRecord(this.runtime, sys, B15_GOLDEN_CONSENTS_COLLECTION, goldenConsentId);
+          if (consentEnv === undefined) {
+            throw new DomainError("CONSENT_REQUIRED", `Golden set consent '${goldenConsentId}' was not found`);
+          }
+          const consent = consentEnv.data as unknown as B15GoldenSetConsentRecord;
+          if (consent.withdrawnAt !== null) {
+            throw new DomainError("CONSENT_WITHDRAWN", `Golden set consent '${goldenConsentId}' has been withdrawn`);
+          }
+          const nowMs = this.clock().getTime();
+          if (Date.parse(consent.retentionUntil) <= nowMs) {
+            throw new DomainError("CONSENT_REQUIRED", `Golden set consent '${goldenConsentId}' retention period has expired`);
+          }
+          for (const p of sample.participants) {
+            if (!consent.participantIds.includes(p.participantId)) {
+              throw new DomainError(
+                "CONSENT_REQUIRED",
+                `Participant '${p.participantId}' is not covered by golden set consent '${goldenConsentId}'`,
+              );
+            }
+          }
+          const requestedRetention =
+            obj.retentionUntil === undefined ? consent.retentionUntil : String(obj.retentionUntil);
+          const reqMs = Date.parse(requestedRetention);
+          if (!Number.isFinite(reqMs) || reqMs <= nowMs || reqMs > Date.parse(consent.retentionUntil)) {
+            throw new DomainError(
+              "VALIDATION_FAILED",
+              "Golden sample retentionUntil must be in the future and no later than its golden consent retentionUntil",
+            );
+          }
+          retentionUntil = new Date(reqMs).toISOString();
+        } else {
+          if (containsRealPerson) {
+            throw new DomainError(
+              "CONSENT_REQUIRED",
+              "SYNTHETIC_REAL_PERSON_PROHIBITED: real-person samples must use datasetKind='authorized_golden' with dedicated golden consent",
+            );
+          }
+          syntheticGeneratorId = requireId(obj.syntheticGeneratorId, "syntheticGeneratorId");
+        }
+
+        const record: B15EvalSampleRecord = Object.freeze({
+          id,
+          tenantId: actor.tenantId,
+          datasetKind,
+          expectedOutcome: obj.expectedOutcome as B15EvalSampleRecord["expectedOutcome"],
+          goldenConsentId,
+          retentionUntil,
+          syntheticGeneratorId,
+          containsRealPerson: datasetKind === "authorized_golden" ? true : false,
+          status: "active",
+          optedOutAt: null,
+          optOutReason: null,
+          tags,
+          sample,
+          sampleDigest,
+        });
+
+        await this.runtime.createRecord(sys, {
+          collection: B15_EVAL_SAMPLES_COLLECTION,
+          id,
+          processingPurpose: "quality_assurance",
+          ownerActorId: actor.actorId,
+          participantIds: [],
+          data: JSON.parse(canonicalJson(record)) as JsonObject,
+          idempotencyKey: `b15-sample:${id}:${idempotencyKey}`,
+        });
+        return record;
+      },
+    );
   }
 
   async optOutGoldenSample(
@@ -1138,64 +1428,107 @@ export class GoldenAndSyntheticSuiteService {
     reason: string,
     idempotencyKey: string,
   ): Promise<B15EvalSampleRecord> {
+    const id = requireId(sampleId, "sampleId");
     if (typeof reason !== "string" || reason.trim().length < 3) {
       throw new DomainError("VALIDATION_FAILED", "opt-out requires a non-empty reason");
     }
+    const trimmedReason = reason.trim();
     const sys = systemQualityActor(actor.tenantId, actor.requestId ?? "b15-optout");
-    const env = await tryGetRecord(this.runtime, sys, B15_EVAL_SAMPLES_COLLECTION, sampleId);
-    if (env === undefined) {
-      throw new DomainError("RESOURCE_NOT_FOUND", `Eval sample '${sampleId}' was not found`);
-    }
-    const current = env.data as unknown as B15EvalSampleRecord;
-    if (current.status === "opted_out") {
-      return current;
-    }
-    const nowIso = this.clock().toISOString();
-    const updatedRecord: B15EvalSampleRecord = Object.freeze({
-      ...current,
-      status: "opted_out",
-      optedOutAt: nowIso,
-      optOutReason: reason.trim(),
-      sample: null,
-    });
-    await this.runtime.updateRecord(sys, {
-      collection: B15_EVAL_SAMPLES_COLLECTION,
-      id: sampleId,
-      expectedVersion: env.version,
-      data: JSON.parse(canonicalJson(updatedRecord)) as JsonObject,
-      idempotencyKey: `b15-optout:${sampleId}:${idempotencyKey}`,
-    });
-    if (current.goldenConsentId !== null) {
-      const consentEnv = await tryGetRecord(
-        this.runtime,
-        sys,
-        B15_GOLDEN_CONSENTS_COLLECTION,
-        current.goldenConsentId,
-      );
-      if (consentEnv !== undefined && (consentEnv.data as unknown as B15GoldenSetConsentRecord).withdrawnAt === null) {
-        const consent = consentEnv.data as unknown as B15GoldenSetConsentRecord;
-        await this.runtime.updateRecord(sys, {
-          collection: B15_GOLDEN_CONSENTS_COLLECTION,
-          id: consent.id,
-          expectedVersion: consentEnv.version,
-          data: JSON.parse(
-            canonicalJson({
-              ...consent,
-              withdrawnAt: nowIso,
-              withdrawalReason: reason.trim(),
-            }),
-          ) as JsonObject,
-          idempotencyKey: `b15-gconsent-withdraw:${consent.id}:${idempotencyKey}`,
+
+    return this.runIdempotentSuiteAction(
+      sys,
+      `sample-optout:${actor.actorId}`,
+      idempotencyKey,
+      { sampleId: id, reason: trimmedReason },
+      async () => {
+        const env = await tryGetRecord(this.runtime, sys, B15_EVAL_SAMPLES_COLLECTION, id);
+        if (env === undefined) {
+          throw new DomainError("RESOURCE_NOT_FOUND", `Eval sample '${id}' was not found`);
+        }
+        const current = env.data as unknown as B15EvalSampleRecord;
+        const nowIso = this.clock().toISOString();
+
+        let updatedRecord = current;
+        if (current.status !== "opted_out" || current.sample !== null) {
+          updatedRecord = Object.freeze({
+            ...current,
+            status: "opted_out",
+            optedOutAt: nowIso,
+            optOutReason: trimmedReason,
+            sample: null,
+          });
+          await this.runtime.updateRecord(sys, {
+            collection: B15_EVAL_SAMPLES_COLLECTION,
+            id,
+            expectedVersion: env.version,
+            data: JSON.parse(canonicalJson(updatedRecord)) as JsonObject,
+            idempotencyKey: `b15-optout:${id}:v${env.version}`,
+          });
+        }
+
+        if (current.goldenConsentId !== null) {
+          const consentEnv = await tryGetRecord(
+            this.runtime,
+            sys,
+            B15_GOLDEN_CONSENTS_COLLECTION,
+            current.goldenConsentId,
+          );
+          if (
+            consentEnv !== undefined &&
+            (consentEnv.data as unknown as B15GoldenSetConsentRecord).withdrawnAt === null
+          ) {
+            const consent = consentEnv.data as unknown as B15GoldenSetConsentRecord;
+            await this.runtime.updateRecord(sys, {
+              collection: B15_GOLDEN_CONSENTS_COLLECTION,
+              id: consent.id,
+              expectedVersion: consentEnv.version,
+              data: JSON.parse(
+                canonicalJson({
+                  ...consent,
+                  withdrawnAt: nowIso,
+                  withdrawalReason: trimmedReason,
+                }),
+              ) as JsonObject,
+              idempotencyKey: `b15-gconsent-withdraw:${consent.id}:v${consentEnv.version}`,
+            });
+          }
+
+          // Purge all active sibling samples enrolled under the withdrawn goldenConsentId
+          const allSamples = await listQualityRecords(this.runtime, sys, B15_EVAL_SAMPLES_COLLECTION);
+          for (const row of allSamples) {
+            const rec = row.data as unknown as B15EvalSampleRecord;
+            if (rec.id === id || rec.goldenConsentId !== current.goldenConsentId) continue;
+            if (rec.status === "opted_out" && rec.sample === null) continue;
+            const purgedSibling: B15EvalSampleRecord = Object.freeze({
+              ...rec,
+              status: "opted_out",
+              optedOutAt: nowIso,
+              optOutReason: trimmedReason,
+              sample: null,
+            });
+            await this.runtime.updateRecord(sys, {
+              collection: B15_EVAL_SAMPLES_COLLECTION,
+              id: rec.id,
+              expectedVersion: row.version,
+              data: JSON.parse(canonicalJson(purgedSibling)) as JsonObject,
+              idempotencyKey: `b15-optout-sibling:${rec.id}:v${row.version}`,
+            });
+          }
+        }
+
+        await this.runtime.appendAudit(sys, {
+          action: "b15.golden_sample.opted_out",
+          resourceType: B15_EVAL_SAMPLES_COLLECTION,
+          resourceId: id,
+          details: {
+            actorId: actor.actorId,
+            goldenConsentId: current.goldenConsentId,
+            reason: trimmedReason,
+          },
         });
-      }
-    }
-    await this.runtime.appendAudit(sys, {
-      action: "b15.golden_sample.opted_out",
-      resourceType: B15_EVAL_SAMPLES_COLLECTION,
-      resourceId: sampleId,
-      details: { actorId: actor.actorId, reason: reason.trim() },
-    });
-    return updatedRecord;
+        return updatedRecord;
+      },
+    );
   }
 
   async evaluateCalibrationSuite(
@@ -1212,112 +1545,126 @@ export class GoldenAndSyntheticSuiteService {
     readonly passed: boolean;
   }> {
     const runId = requireId(input.runId, "runId");
-    const sys = systemQualityActor(actor.tenantId, actor.requestId ?? "b15-eval-suite");
-    const existingRun = await tryGetRecord(this.runtime, sys, B15_EVAL_RUNS_COLLECTION, runId);
-    if (existingRun !== undefined) {
-      return existingRun.data as unknown as {
-        readonly runId: string;
-        readonly evaluatedCount: number;
-        readonly excludedExpiredOrWithdrawnIds: readonly string[];
-        readonly coverage: B15SuiteCoverageReport;
-        readonly bias: B15AgeClassifierBiasReport;
-        readonly expectationMismatches: readonly { readonly sampleId: string; readonly expected: string; readonly actualDecision: string }[];
-        readonly passed: boolean;
-      };
-    }
-
-    const profiles = await this.listCalibrationProfiles(actor);
-    if (profiles.length === 0) {
-      throw new DomainError("DEPENDENCY_UNAVAILABLE", "No B15 stratified calibration profiles are registered");
-    }
-
-    const rows = await listQualityRecords(this.runtime, sys, B15_EVAL_SAMPLES_COLLECTION);
-    const nowMs = this.clock().getTime();
-    const eligibleRecords: B15EvalSampleRecord[] = [];
-    const excludedExpiredOrWithdrawnIds: string[] = [];
-
-    for (const row of rows) {
-      const rec = row.data as unknown as B15EvalSampleRecord;
-      if (rec.status !== "active" || rec.sample === null) {
-        excludedExpiredOrWithdrawnIds.push(rec.id);
-        continue;
-      }
-      if (rec.datasetKind === "authorized_golden") {
-        if (rec.retentionUntil === null || Date.parse(rec.retentionUntil) <= nowMs || rec.goldenConsentId === null) {
-          excludedExpiredOrWithdrawnIds.push(rec.id);
-          continue;
-        }
-        const consentEnv = await tryGetRecord(this.runtime, sys, B15_GOLDEN_CONSENTS_COLLECTION, rec.goldenConsentId);
-        const consent = consentEnv?.data as unknown as B15GoldenSetConsentRecord | undefined;
-        if (consent === undefined || consent.withdrawnAt !== null || Date.parse(consent.retentionUntil) <= nowMs) {
-          excludedExpiredOrWithdrawnIds.push(rec.id);
-          continue;
-        }
-      }
-      eligibleRecords.push(rec);
-    }
-
-    const coverage = verifySuiteCoverage(eligibleRecords);
-    const evaluatedEntries = eligibleRecords.map((record) => ({
-      record,
-      evaluation: evaluateStratifiedQualitySample(record.sample!, profiles),
-    }));
-
-    const strictestBiasRule: B15BiasGuardRule = {
-      maxAbsMeanBiasYears: Math.min(...profiles.map((p) => p.biasGuard.maxAbsMeanBiasYears)),
-      maxFalseRejectDisparity: Math.min(...profiles.map((p) => p.biasGuard.maxFalseRejectDisparity)),
-    };
-    const bias = evaluateAgeClassifierBias(evaluatedEntries, strictestBiasRule);
-
-    const expectationMismatches: Array<{ sampleId: string; expected: string; actualDecision: string }> = [];
-    for (const { record, evaluation } of evaluatedEntries) {
-      const matchesExpectation =
-        (record.expectedOutcome === "pass" && evaluation.decision === "pass") ||
-        (record.expectedOutcome === "review_aesthetic" && evaluation.decision === "human_review") ||
-        (record.expectedOutcome === "fail_identity" &&
-          evaluation.decision === "remediate" &&
-          (evaluation.failedDimensions.includes("identity") || evaluation.failedDimensions.includes("facialDrift"))) ||
-        (record.expectedOutcome === "fail_age" &&
-          evaluation.decision === "remediate" &&
-          (evaluation.failedDimensions.includes("ageRange") || evaluation.uncertainAgeParticipantIds.length > 0)) ||
-        (record.expectedOutcome === "fail_artifact" &&
-          evaluation.decision === "remediate" &&
-          (evaluation.failedDimensions.includes("artifacts") || evaluation.failedDimensions.includes("handsTeethEyes")));
-      if (!matchesExpectation) {
-        expectationMismatches.push({
-          sampleId: record.id,
-          expected: record.expectedOutcome,
-          actualDecision: evaluation.decision,
-        });
-      }
-    }
-
     const requireFullCoverage = input.requireFullCoverage !== false;
-    const passed =
-      (!requireFullCoverage || coverage.complete) &&
-      !bias.biasDetected &&
-      expectationMismatches.length === 0 &&
-      evaluatedEntries.length > 0;
+    const sys = systemQualityActor(actor.tenantId, actor.requestId ?? "b15-eval-suite");
 
-    const summary = Object.freeze({
-      runId,
-      evaluatedCount: evaluatedEntries.length,
-      excludedExpiredOrWithdrawnIds: Object.freeze(excludedExpiredOrWithdrawnIds),
-      coverage,
-      bias,
-      expectationMismatches: Object.freeze(expectationMismatches),
-      passed,
-    });
+    return this.runIdempotentSuiteAction(
+      sys,
+      `suite-eval:${actor.actorId}`,
+      idempotencyKey,
+      { runId, requireFullCoverage },
+      async () => {
+        const existingRun = await tryGetRecord(this.runtime, sys, B15_EVAL_RUNS_COLLECTION, runId);
+        if (existingRun !== undefined) {
+          throw new DomainError(
+            "VERSION_CONFLICT",
+            `Calibration suite evaluation run '${runId}' already exists`,
+          );
+        }
 
-    await this.runtime.createRecord(sys, {
-      collection: B15_EVAL_RUNS_COLLECTION,
-      id: runId,
-      processingPurpose: "quality_assurance",
-      ownerActorId: null,
-      participantIds: [],
-      data: JSON.parse(canonicalJson(summary)) as JsonObject,
-      idempotencyKey: `b15-eval-run:${runId}:${idempotencyKey}`,
-    });
-    return summary;
+        const profiles = await this.listCalibrationProfiles(actor);
+        if (profiles.length === 0) {
+          throw new DomainError("DEPENDENCY_UNAVAILABLE", "No B15 stratified calibration profiles are registered");
+        }
+
+        const rows = await listQualityRecords(this.runtime, sys, B15_EVAL_SAMPLES_COLLECTION);
+        const nowMs = this.clock().getTime();
+        const eligibleRecords: B15EvalSampleRecord[] = [];
+        const excludedExpiredOrWithdrawnIds: string[] = [];
+
+        for (const row of rows) {
+          const rec = row.data as unknown as B15EvalSampleRecord;
+          if (rec.status !== "active" || rec.sample === null) {
+            excludedExpiredOrWithdrawnIds.push(rec.id);
+            continue;
+          }
+          const deleted = await tryGetRecord(
+            this.runtime,
+            sys,
+            "media.deletion-receipts",
+            rec.sample.sourceAssetId,
+          );
+          if (deleted !== undefined) {
+            excludedExpiredOrWithdrawnIds.push(rec.id);
+            continue;
+          }
+          if (rec.datasetKind === "authorized_golden") {
+            if (rec.retentionUntil === null || Date.parse(rec.retentionUntil) <= nowMs || rec.goldenConsentId === null) {
+              excludedExpiredOrWithdrawnIds.push(rec.id);
+              continue;
+            }
+            const consentEnv = await tryGetRecord(this.runtime, sys, B15_GOLDEN_CONSENTS_COLLECTION, rec.goldenConsentId);
+            const consent = consentEnv?.data as unknown as B15GoldenSetConsentRecord | undefined;
+            if (consent === undefined || consent.withdrawnAt !== null || Date.parse(consent.retentionUntil) <= nowMs) {
+              excludedExpiredOrWithdrawnIds.push(rec.id);
+              continue;
+            }
+          }
+          eligibleRecords.push(rec);
+        }
+
+        const coverage = verifySuiteCoverage(eligibleRecords);
+        const evaluatedEntries = eligibleRecords.map((record) => ({
+          record,
+          evaluation: evaluateStratifiedQualitySample(record.sample!, profiles),
+        }));
+
+        const strictestBiasRule: B15BiasGuardRule = {
+          maxAbsMeanBiasYears: Math.min(...profiles.map((p) => p.biasGuard.maxAbsMeanBiasYears)),
+          maxFalseRejectDisparity: Math.min(...profiles.map((p) => p.biasGuard.maxFalseRejectDisparity)),
+        };
+        const bias = evaluateAgeClassifierBias(evaluatedEntries, strictestBiasRule);
+
+        const expectationMismatches: Array<{ sampleId: string; expected: string; actualDecision: string }> = [];
+        for (const { record, evaluation } of evaluatedEntries) {
+          const matchesExpectation =
+            (record.expectedOutcome === "pass" && evaluation.decision === "pass") ||
+            (record.expectedOutcome === "review_aesthetic" && evaluation.decision === "human_review") ||
+            (record.expectedOutcome === "fail_identity" &&
+              evaluation.decision === "remediate" &&
+              (evaluation.failedDimensions.includes("identity") || evaluation.failedDimensions.includes("facialDrift"))) ||
+            (record.expectedOutcome === "fail_age" &&
+              evaluation.decision === "remediate" &&
+              (evaluation.failedDimensions.includes("ageRange") || evaluation.uncertainAgeParticipantIds.length > 0)) ||
+            (record.expectedOutcome === "fail_artifact" &&
+              evaluation.decision === "remediate" &&
+              (evaluation.failedDimensions.includes("artifacts") || evaluation.failedDimensions.includes("handsTeethEyes")));
+          if (!matchesExpectation) {
+            expectationMismatches.push({
+              sampleId: record.id,
+              expected: record.expectedOutcome,
+              actualDecision: evaluation.decision,
+            });
+          }
+        }
+
+        const passed =
+          (!requireFullCoverage || coverage.complete) &&
+          !bias.biasDetected &&
+          expectationMismatches.length === 0 &&
+          evaluatedEntries.length > 0;
+
+        const summary = Object.freeze({
+          runId,
+          evaluatedCount: evaluatedEntries.length,
+          excludedExpiredOrWithdrawnIds: Object.freeze(excludedExpiredOrWithdrawnIds),
+          coverage,
+          bias,
+          expectationMismatches: Object.freeze(expectationMismatches),
+          passed,
+        });
+
+        await this.runtime.createRecord(sys, {
+          collection: B15_EVAL_RUNS_COLLECTION,
+          id: runId,
+          processingPurpose: "quality_assurance",
+          ownerActorId: null,
+          participantIds: [],
+          data: JSON.parse(canonicalJson(summary)) as JsonObject,
+          idempotencyKey: `b15-eval-run:${runId}:${idempotencyKey}`,
+        });
+        return summary;
+      },
+    );
   }
 }

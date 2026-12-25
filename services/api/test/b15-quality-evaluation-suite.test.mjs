@@ -155,6 +155,22 @@ test("Constraint 1 & Negative Case 1: blocks cross-user/raw biometric embeddings
     () => assertProjectScopedIdentity(scope, { ...makeSample(), embeddingVector: [0.12, -0.44] }),
     /CROSS_USER_BIOMETRIC_PROHIBITED/,
   );
+  // Strict key allowlist fails closed on arbitrary custom/unlisted biometric fields
+  assert.throws(
+    () => evaluateStratifiedQualitySample({ ...makeSample(), arcfaceDescriptor: [0.12, -0.44] }, [validateStratifiedCalibrationProfile(makeProfile())]),
+    /Unexpected field 'arcfaceDescriptor'/,
+  );
+  assert.throws(
+    () =>
+      evaluateStratifiedQualitySample(
+        {
+          ...makeSample(),
+          participants: [{ ...makeSample().participants[0], faceEmbedding512: [0.22, 0.11] }],
+        },
+        [validateStratifiedCalibrationProfile(makeProfile())],
+      ),
+    /Unexpected field 'faceEmbedding512'/,
+  );
   assert.throws(
     () => assertProjectScopedIdentity(scope, { ...makeSample(), projectScopeId: "proj-foreign" }),
     /CROSS_PROJECT_IDENTITY_PROHIBITED/,
@@ -504,4 +520,266 @@ test("B15-R03, Constraint 3 & Negative Case 2: golden-set separate consent, rete
   assert.equal(biasedRun.passed, false);
   assert.equal(biasedRun.bias.biasDetected, true);
   assert.ok(biasedRun.bias.reasons.some((r) => r.includes("AGE_CLASSIFIER_DIRECTIONAL_BIAS")));
+});
+
+test("B15 audit hardening: cross-consumer golden consent privacy, sibling sample purge on opt-out, B05 deleted media exclusion, Idempotency-Key conflict, and unbiased fail_age/multi-person child-to-senior calculation", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "ltm-b15-s239-"));
+  const nowMs = Date.parse("2026-12-25T00:00:00.000Z");
+  const runtime = new LifeTimeMachineRuntime({
+    databasePath: join(dir, "b15-s239.sqlite"),
+    evidencePolicy: "development",
+    evidenceEnvironment: "sandbox",
+    allowLegacyConsentPolicy: true,
+  });
+  t.after(() => {
+    runtime.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  const tenantId = "tenant-b15-s239";
+  const admin = {
+    actorId: "qa-admin",
+    tenantId,
+    roles: ["platform_admin"],
+    permissions: ["*"],
+    purpose: "quality_assurance",
+    requestId: "req-s239-admin",
+    stepUp: true,
+  };
+  const consumer1 = {
+    actorId: "consumer-1",
+    tenantId,
+    roles: ["consumer"],
+    permissions: ["record:read"],
+    purpose: "quality_assurance",
+    requestId: "req-s239-c1",
+  };
+  const consumer2 = {
+    actorId: "consumer-2",
+    tenantId,
+    roles: ["consumer"],
+    permissions: ["record:read"],
+    purpose: "quality_assurance",
+    requestId: "req-s239-c2",
+  };
+  const suite = new GoldenAndSyntheticSuiteService(runtime, () => new Date(nowMs));
+
+  for (const band of B15_AGE_SPAN_BANDS) {
+    await suite.registerCalibrationProfile(
+      admin,
+      makeProfile({
+        id: `cal-s-${band}`,
+        stratum: { subjectMode: "single", ageSpanBand: band },
+        ageToleranceYears: band === "wide_41_100" ? 8 : 6,
+      }),
+      `idem-cals-${band}`,
+    );
+    await suite.registerCalibrationProfile(
+      admin,
+      makeProfile({
+        id: `cal-m-${band}`,
+        stratum: { subjectMode: "multi", ageSpanBand: band },
+        ageToleranceYears: band === "wide_41_100" ? 8 : 6,
+      }),
+      `idem-calm-${band}`,
+    );
+  }
+
+  // Reusing same Idempotency-Key across different calibration profile IDs throws IDEMPOTENCY_CONFLICT
+  await assert.rejects(
+    () => suite.registerCalibrationProfile(admin, makeProfile({ id: "cal-different" }), "idem-cals-near_0_15"),
+    { code: "IDEMPOTENCY_CONFLICT" },
+  );
+
+  // Consumer 1 grants golden consent; Consumer 2 colliding on id 'gc-shared' is rejected without leaking Consumer 1's record
+  const gc1 = await suite.grantGoldenSetConsent(
+    consumer1,
+    {
+      id: "gc-shared",
+      participantIds: ["consumer-1"],
+      purpose: "golden_set_evaluation",
+      retentionUntil: "2027-06-01T00:00:00.000Z",
+    },
+    "idem-c1-gc",
+  );
+  assert.equal(gc1.grantedByActorId, "consumer-1");
+  await assert.rejects(
+    () =>
+      suite.grantGoldenSetConsent(
+        consumer2,
+        {
+          id: "gc-shared",
+          participantIds: ["consumer-2"],
+          purpose: "golden_set_evaluation",
+          retentionUntil: "2027-07-01T00:00:00.000Z",
+        },
+        "idem-c2-collide",
+      ),
+    { code: "VERSION_CONFLICT" },
+  );
+
+  const baseTags = {
+    gender: "female",
+    skinTone: "light",
+    ageBand: "child_0_12",
+    hairstyle: "long",
+    eyewear: "none",
+    facialHair: "none",
+    occlusion: "unoccluded",
+    lowQualityInput: "high_clarity",
+  };
+
+  // Enroll two sibling golden samples under gc-shared; opting out sample-1 must purge sample-2 as well and lock gc-shared against resurrection
+  await suite.registerEvalSample(
+    admin,
+    {
+      id: "golden-sib-1",
+      datasetKind: "authorized_golden",
+      goldenConsentId: "gc-shared",
+      expectedOutcome: "pass",
+      tags: baseTags,
+      sample: makeSample({ tenantId, sourceAssetId: "asset-sib-1", participants: [{ ...makeSample().participants[0], participantId: "consumer-1" }] }),
+    },
+    "idem-sib-1",
+  );
+  await suite.registerEvalSample(
+    admin,
+    {
+      id: "golden-sib-2",
+      datasetKind: "authorized_golden",
+      goldenConsentId: "gc-shared",
+      expectedOutcome: "pass",
+      tags: baseTags,
+      sample: makeSample({ tenantId, sourceAssetId: "asset-sib-2", participants: [{ ...makeSample().participants[0], participantId: "consumer-1" }] }),
+    },
+    "idem-sib-2",
+  );
+
+  await suite.optOutGoldenSample(consumer1, "golden-sib-1", "Withdraw all my golden samples", "idem-opt-sib1");
+  await assert.rejects(
+    () =>
+      suite.grantGoldenSetConsent(
+        consumer1,
+        {
+          id: "gc-shared",
+          participantIds: ["consumer-1"],
+          purpose: "golden_set_evaluation",
+          retentionUntil: "2027-08-01T00:00:00.000Z",
+        },
+        "idem-resurrect-gc",
+      ),
+    { code: "CONSENT_WITHDRAWN" },
+  );
+  const sib2Record = runtime.getRecord(admin, "media.quality-b15-eval-samples", "golden-sib-2");
+  assert.equal(sib2Record.data.status, "opted_out");
+  assert.equal(sib2Record.data.sample, null);
+
+  // B05 deleted media cannot register in dataset, and already-registered samples whose sourceAssetId is later deleted are excluded
+  runtime.createRecord(admin, {
+    collection: "media.deletion-receipts",
+    id: "asset-deleted-before",
+    processingPurpose: "quality_assurance",
+    ownerActorId: null,
+    participantIds: [],
+    data: { deletedAt: "2026-12-25T00:00:00.000Z" },
+    idempotencyKey: "del-before",
+  });
+  await assert.rejects(
+    () =>
+      suite.registerEvalSample(
+        admin,
+        {
+          id: "syn-deleted-before",
+          datasetKind: "synthetic",
+          syntheticGeneratorId: "synth-v1",
+          expectedOutcome: "pass",
+          tags: baseTags,
+          sample: makeSample({ tenantId, sourceAssetId: "asset-deleted-before" }),
+        },
+        "idem-del-before",
+      ),
+    /SOURCE_ASSET_DELETED/,
+  );
+
+  // Negative Case 2 precision: an intentional fail_age negative fixture (-50y error) does NOT trip directional bias on an unbiased child-to-senior suite,
+  // while a multi-person child-to-senior sample with an unbiased adult co-participant DOES NOT dilute a -12y child directional bias
+  await suite.registerEvalSample(
+    admin,
+    {
+      id: "syn-c2s-good",
+      datasetKind: "synthetic",
+      syntheticGeneratorId: "synth-v1",
+      expectedOutcome: "pass",
+      tags: baseTags,
+      sample: makeSample({
+        tenantId,
+        sourceAssetId: "asset-c2s-good",
+        targetAge: 75,
+        participants: [{ participantId: "child-ok", sourceAgeYears: 8, estimatedAgeYears: 75, ageConfidence: 0.92, identity: 0.92, facialDrift: 0.91 }],
+      }),
+    },
+    "idem-c2s-good",
+  );
+  await suite.registerEvalSample(
+    admin,
+    {
+      id: "syn-c2s-neg-fixture",
+      datasetKind: "synthetic",
+      syntheticGeneratorId: "synth-v1",
+      expectedOutcome: "fail_age",
+      tags: baseTags,
+      sample: makeSample({
+        tenantId,
+        sourceAssetId: "asset-c2s-neg",
+        targetAge: 75,
+        participants: [{ participantId: "child-neg", sourceAgeYears: 8, estimatedAgeYears: 25, ageConfidence: 0.92, identity: 0.92, facialDrift: 0.91 }],
+      }),
+    },
+    "idem-c2s-neg",
+  );
+
+  const unbiasedWithNegFixture = await suite.evaluateCalibrationSuite(
+    admin,
+    { runId: "run-with-fail-age-fixture", requireFullCoverage: false },
+    "idem-run-negfix",
+  );
+  assert.equal(unbiasedWithNegFixture.bias.biasDetected, false);
+  assert.equal(unbiasedWithNegFixture.passed, true);
+
+  // Re-running same runId with requireFullCoverage=true and a new Idempotency-Key rejects with VERSION_CONFLICT instead of returning cached partial run
+  await assert.rejects(
+    () => suite.evaluateCalibrationSuite(admin, { runId: "run-with-fail-age-fixture", requireFullCoverage: true }, "idem-run-negfix-full"),
+    { code: "VERSION_CONFLICT" },
+  );
+
+  // Multi-person child + 3 unbiased adults: child has -14y bias -> averages (-14 + 0) / 2 = -7y (> 5y threshold), NOT diluted by the 3 adults!
+  await suite.registerEvalSample(
+    admin,
+    {
+      id: "syn-c2s-multi-biased",
+      datasetKind: "synthetic",
+      syntheticGeneratorId: "synth-v1",
+      expectedOutcome: "pass",
+      tags: baseTags,
+      sample: makeSample({
+        tenantId,
+        sourceAssetId: "asset-c2s-multi",
+        targetAge: 75,
+        participants: [
+          { participantId: "child-b", sourceAgeYears: 7, estimatedAgeYears: 61, ageConfidence: 0.92, identity: 0.92, facialDrift: 0.91 },
+          { participantId: "adult-1", sourceAgeYears: 35, estimatedAgeYears: 75, ageConfidence: 0.92, identity: 0.92, facialDrift: 0.91 },
+          { participantId: "adult-2", sourceAgeYears: 38, estimatedAgeYears: 75, ageConfidence: 0.92, identity: 0.92, facialDrift: 0.91 },
+          { participantId: "adult-3", sourceAgeYears: 40, estimatedAgeYears: 75, ageConfidence: 0.92, identity: 0.92, facialDrift: 0.91 },
+        ],
+      }),
+    },
+    "idem-c2s-multi",
+  );
+  const multiBiasRun = await suite.evaluateCalibrationSuite(
+    admin,
+    { runId: "run-multi-nodilute", requireFullCoverage: false },
+    "idem-run-multibias",
+  );
+  assert.equal(multiBiasRun.bias.biasDetected, true);
+  assert.equal(multiBiasRun.bias.childToSeniorMeanSignedErrorYears, -7);
 });

@@ -4,6 +4,7 @@ import {
   canonicalJson,
   DomainError,
   listQualityRecords,
+  QUALITY_CONTROLS,
   type ActorContext,
   type JsonObject,
   type LifeTimeMachineRuntimePort,
@@ -252,6 +253,11 @@ export function b15TrafficControlId(input: {
 
 export function validateRemediationBudgetPolicy(raw: unknown): B15RemediationBudgetPolicy {
   const obj = asPlainObject(raw, "remediationPolicy");
+  for (const key of Object.keys(obj)) {
+    if (!["maxTotalAttempts", "maxTotalCostMinor", "paths"].includes(key)) {
+      throw new DomainError("VALIDATION_FAILED", `Unexpected field '${key}' in remediationPolicy`);
+    }
+  }
   const maxTotalAttempts = requireNonNegInt(obj.maxTotalAttempts, 1, 40, "remediationPolicy.maxTotalAttempts");
   const maxTotalCostMinor = requireNonNegInt(
     obj.maxTotalCostMinor,
@@ -273,6 +279,18 @@ export function validateRemediationBudgetPolicy(raw: unknown): B15RemediationBud
   const paths = {} as Record<B15RemediationPath, B15PathCapRule>;
   for (const pathName of B15_REMEDIATION_PATHS) {
     const pObj = asPlainObject(pathsObj[pathName], `remediationPolicy.paths.${pathName}`);
+    const allowedPathKeys =
+      pathName === "alternate_provider"
+        ? ["maxAttempts", "maxCostMinor", "unitCostMinor", "alternateProviders"]
+        : ["maxAttempts", "maxCostMinor", "unitCostMinor"];
+    for (const key of Object.keys(pObj)) {
+      if (!allowedPathKeys.includes(key)) {
+        throw new DomainError(
+          "VALIDATION_FAILED",
+          `Unexpected field '${key}' in remediationPolicy.paths.${pathName}`,
+        );
+      }
+    }
     const maxAttempts = requireNonNegInt(pObj.maxAttempts, 0, 20, `${pathName}.maxAttempts`);
     const maxCostMinor = requireNonNegInt(pObj.maxCostMinor, 0, 10_000_000, `${pathName}.maxCostMinor`);
     const unitCostMinor = requireNonNegInt(pObj.unitCostMinor, 0, 10_000_000, `${pathName}.unitCostMinor`);
@@ -599,6 +617,36 @@ export class QualityRemediationAndGateService {
           `QUALITY_REGRESSION_TRAFFIC_STOPPED: traffic for template '${ctrl.templateId}' / model '${ctrl.modelVersion}' is stopped (${ctrl.stopReason ?? "regression"})`,
         );
       }
+      if (ctrl.state !== "active") {
+        throw new DomainError("DEPENDENCY_UNAVAILABLE", "unknown quality traffic state");
+      }
+    }
+    const ageSys: ActorContext = { ...sys, purpose: "age_transformation" };
+    const coreRows = await listQualityRecords(this.runtime, ageSys, QUALITY_CONTROLS);
+    for (const row of coreRows) {
+      const ctx = row.data.context as JsonObject | undefined;
+      if (!ctx || ctx.templateId !== query.templateId) continue;
+      if (query.provider !== undefined && typeof ctx.provider === "string" && ctx.provider !== query.provider) continue;
+      if (
+        query.modelVersion !== undefined &&
+        typeof row.data.modelVersion === "string" &&
+        row.data.modelVersion !== query.modelVersion
+      ) {
+        continue;
+      }
+      if (query.subjectMode !== undefined && typeof ctx.subjectMode === "string") {
+        const mappedMode = ctx.subjectMode === "single" ? "single" : "multi";
+        if (mappedMode !== query.subjectMode) continue;
+      }
+      if (row.data.state === "stopped") {
+        throw new DomainError(
+          "PROCESSING_RESTRICTED",
+          `QUALITY_REGRESSION_TRAFFIC_STOPPED: core quality control stopped traffic for template '${query.templateId}'`,
+        );
+      }
+      if (row.data.state !== "active") {
+        throw new DomainError("DEPENDENCY_UNAVAILABLE", "unknown quality traffic state");
+      }
     }
   }
 
@@ -767,7 +815,7 @@ export class QualityRemediationAndGateService {
 
     return this.runIdempotentAction(
       sys,
-      `eval-route:${caseId}`,
+      `eval-route:${actor.actorId}`,
       idempotencyKey,
       {
         caseId,
@@ -776,6 +824,14 @@ export class QualityRemediationAndGateService {
         budgetPolicy: input.budgetPolicy,
       },
       async () => {
+        const existingCase = await tryGetRecord(this.runtime, sys, B15_REMEDIATIONS_COLLECTION, caseId);
+        if (existingCase !== undefined) {
+          throw new DomainError(
+            "VERSION_CONFLICT",
+            `Quality evaluation case '${caseId}' already exists`,
+          );
+        }
+
         const sample = validateQualitySampleInput({
           ...asPlainObject(input.sample, "sample"),
           tenantId: actor.tenantId,
@@ -796,7 +852,14 @@ export class QualityRemediationAndGateService {
           authorizedParticipantIds: sample.participants.map((p) => p.participantId),
         });
 
-        const trafficControl = await this.observeTrafficWindow(sys, caseId, sample, profile, evaluation);
+        const deterministicControlId = b15TrafficControlId({
+          modelVersion: profile.modelVersion,
+          modelSha256: profile.modelSha256,
+          provider: profile.stratum.provider,
+          templateId: profile.stratum.templateId,
+          channel: profile.stratum.channel,
+          subjectMode: profile.stratum.subjectMode,
+        });
 
         const pathLedger = {} as Record<B15RemediationPath, B15PathLedgerState>;
         for (const p of B15_REMEDIATION_PATHS) {
@@ -847,10 +910,11 @@ export class QualityRemediationAndGateService {
           proposal: null,
           approval: null,
           retractionCount: 0,
-          trafficControlId: trafficControl.id,
+          trafficControlId: deterministicControlId,
           updatedAt: this.clock().toISOString(),
         });
 
+        // Commit caseId first so any duplicate/racing caseId fails with VERSION_CONFLICT before mutating traffic controls
         await this.runtime.createRecord(sys, {
           collection: B15_REMEDIATIONS_COLLECTION,
           id: caseId,
@@ -861,6 +925,7 @@ export class QualityRemediationAndGateService {
           idempotencyKey: `b15-case-create:${caseId}`,
         });
 
+        const trafficControl = await this.observeTrafficWindow(sys, caseId, sample, profile, evaluation);
         return Object.freeze({ remediationCase, trafficControl });
       },
     );
@@ -880,13 +945,19 @@ export class QualityRemediationAndGateService {
     const caseId = requireId(input.caseId, "caseId");
     const sys = systemGateActor(actor.tenantId, actor.requestId ?? "b15-remediate");
 
-    return this.runIdempotentAction(sys, `remediate:${caseId}`, idempotencyKey, input, async () => {
+    return this.runIdempotentAction(sys, `remediate:${actor.actorId}`, idempotencyKey, input, async () => {
       const env = await tryGetRecord(this.runtime, sys, B15_REMEDIATIONS_COLLECTION, caseId);
       if (env === undefined) {
         throw new DomainError("RESOURCE_NOT_FOUND", `Remediation case '${caseId}' does not exist`);
       }
       const current = env.data as unknown as B15RemediationCaseRecord;
-      if (["passed_ready", "human_approved", "human_rejected", "exhausted_rejected"].includes(current.state)) {
+      if (current.state === "exhausted_rejected") {
+        throw new DomainError(
+          "PROCESSING_RESTRICTED",
+          `REMEDIATION_CAP_EXCEEDED: remediation case '${caseId}' has exhausted all count and cost limits`,
+        );
+      }
+      if (["passed_ready", "human_approved", "human_rejected"].includes(current.state)) {
         throw new DomainError(
           "VERSION_CONFLICT",
           `Remediation case '${caseId}' is already terminal in state '${current.state}'`,
@@ -996,7 +1067,7 @@ export class QualityRemediationAndGateService {
         chosenPath === "human_review"
           ? "awaiting_human_review"
           : nextRecommended === null
-            ? "remediating"
+            ? "exhausted_rejected"
             : nextRecommended === "human_review" && !canAffordPath(chosenPath, current.budgetPolicy, nextPathLedger, totalAttemptsUsed, totalCostMinorSpent)
               ? "awaiting_human_review"
               : "remediating";
@@ -1035,16 +1106,30 @@ export class QualityRemediationAndGateService {
     });
   }
 
-  async listMinimizedReviews(actor: ActorContext): Promise<readonly Readonly<Record<string, unknown>>[]> {
+  async listMinimizedReviews(
+    actor: ActorContext,
+    isEligible?: (record: B15RemediationCaseRecord) => Promise<boolean> | boolean,
+  ): Promise<readonly Readonly<Record<string, unknown>>[]> {
     assertHumanReviewer(actor, "review");
     const sys = systemGateActor(actor.tenantId, actor.requestId ?? "b15-review-list");
     const rows = await listQualityRecords(this.runtime, sys, B15_REMEDIATIONS_COLLECTION);
-    return rows
-      .filter((row) => {
-        const c = row.data as unknown as B15RemediationCaseRecord;
-        return ["awaiting_human_review", "human_proposed", "human_approved", "human_rejected"].includes(c.state);
-      })
-      .map(buildMinimizedReviewProjection);
+    const out: Readonly<Record<string, unknown>>[] = [];
+    for (const row of rows) {
+      const c = row.data as unknown as B15RemediationCaseRecord;
+      if (!["awaiting_human_review", "human_proposed", "human_approved", "human_rejected"].includes(c.state)) {
+        continue;
+      }
+      const deleted = await tryGetRecord(
+        this.runtime,
+        sys,
+        "media.deletion-receipts",
+        c.sampleMeta.sourceAssetId,
+      );
+      if (deleted !== undefined) continue;
+      if (isEligible !== undefined && !(await isEligible(c))) continue;
+      out.push(buildMinimizedReviewProjection(row));
+    }
+    return out;
   }
 
   async recordReviewPreview(
@@ -1112,9 +1197,9 @@ export class QualityRemediationAndGateService {
 
     return this.runIdempotentAction(
       sys,
-      `review-decide:${id}:${actor.actorId}`,
+      `review-decide:${actor.actorId}`,
       idempotencyKey,
-      body,
+      { caseId: id, ...body },
       async () => {
         const env = await tryGetRecord(this.runtime, sys, B15_REMEDIATIONS_COLLECTION, id);
         if (env === undefined) {
@@ -1197,11 +1282,56 @@ export class QualityRemediationAndGateService {
           }
         }
 
+        const humanAlreadyDispatched = current.attempts.some((a) => a.path === "human_review");
+
         if (action === "propose") {
+          if (current.state === "exhausted_rejected") {
+            throw new DomainError(
+              "PROCESSING_RESTRICTED",
+              "REMEDIATION_CAP_EXCEEDED: human_review cannot run on a budget-exhausted case",
+            );
+          }
           if (current.state !== "awaiting_human_review" && current.state !== "remediating") {
             throw new DomainError(
               "VERSION_CONFLICT",
               `Cannot propose human decision while case is in state '${current.state}'`,
+            );
+          }
+          if (
+            !humanAlreadyDispatched &&
+            !canAffordPath(
+              "human_review",
+              current.budgetPolicy,
+              current.pathLedger,
+              current.totalAttemptsUsed,
+              current.totalCostMinorSpent,
+            )
+          ) {
+            const nextFallback = selectNextRemediationPath(
+              current.evaluation,
+              current.budgetPolicy,
+              current.pathLedger,
+              current.totalAttemptsUsed,
+              current.totalCostMinorSpent,
+            );
+            if (nextFallback === null) {
+              const exhausted: B15RemediationCaseRecord = {
+                ...current,
+                state: "exhausted_rejected",
+                recommendedPath: null,
+                updatedAt: nowIso,
+              };
+              await this.runtime.updateRecord(sys, {
+                collection: B15_REMEDIATIONS_COLLECTION,
+                id,
+                expectedVersion: env.version,
+                data: JSON.parse(canonicalJson(exhausted)) as JsonObject,
+                idempotencyKey: `b15-rev-exhaust:${id}:v${env.version}`,
+              });
+            }
+            throw new DomainError(
+              "PROCESSING_RESTRICTED",
+              "REMEDIATION_CAP_EXCEEDED: human_review path exceeded attempt or cost cap",
             );
           }
           const proposed: B15RemediationCaseRecord = {
@@ -1243,6 +1373,52 @@ export class QualityRemediationAndGateService {
           );
         }
 
+        let nextPathLedger = current.pathLedger;
+        let nextTotalAttempts = current.totalAttemptsUsed;
+        let nextTotalCost = current.totalCostMinorSpent;
+        let nextAttempts = current.attempts;
+
+        if (!humanAlreadyDispatched) {
+          if (
+            !canAffordPath(
+              "human_review",
+              current.budgetPolicy,
+              current.pathLedger,
+              current.totalAttemptsUsed,
+              current.totalCostMinorSpent,
+            )
+          ) {
+            throw new DomainError(
+              "PROCESSING_RESTRICTED",
+              "REMEDIATION_CAP_EXCEEDED: human_review path exceeded attempt or cost cap before confirmation",
+            );
+          }
+          const humanCost = current.budgetPolicy.paths.human_review.unitCostMinor;
+          const prevHuman = current.pathLedger.human_review;
+          nextPathLedger = Object.freeze({
+            ...current.pathLedger,
+            human_review: {
+              ...prevHuman,
+              attemptsUsed: prevHuman.attemptsUsed + 1,
+              costMinorSpent: prevHuman.costMinorSpent + humanCost,
+            },
+          });
+          nextTotalAttempts = current.totalAttemptsUsed + 1;
+          nextTotalCost = current.totalCostMinorSpent + humanCost;
+          nextAttempts = Object.freeze([
+            ...current.attempts,
+            {
+              seq: current.attempts.length + 1,
+              path: "human_review" as const,
+              costMinor: humanCost,
+              providerUsed: current.sampleMeta.provider,
+              actorId: actor.actorId,
+              at: nowIso,
+              note: `human_review:${decision}:${ticket}`,
+            },
+          ]);
+        }
+
         const approval: B15HumanReviewApproval = {
           proposerActorId: current.proposal.proposerActorId,
           confirmerActorId: actor.actorId,
@@ -1254,6 +1430,11 @@ export class QualityRemediationAndGateService {
         const confirmed: B15RemediationCaseRecord = {
           ...current,
           state: decision === "approve" ? "human_approved" : "human_rejected",
+          totalAttemptsUsed: nextTotalAttempts,
+          totalCostMinorSpent: nextTotalCost,
+          pathLedger: nextPathLedger,
+          recommendedPath: null,
+          attempts: nextAttempts,
           approval,
           updatedAt: nowIso,
         };
@@ -1289,10 +1470,20 @@ export class QualityRemediationAndGateService {
     const caseId = requireId(input.caseId, "caseId");
     const sys = systemGateActor(actor.tenantId, actor.requestId ?? "b15-pub-gate");
 
-    return this.runIdempotentAction(sys, `publish-gate:${gateId}`, idempotencyKey, input, async () => {
+    return this.runIdempotentAction(sys, `publish-gate:${actor.actorId}`, idempotencyKey, input, async () => {
       const existing = await tryGetRecord(this.runtime, sys, B15_PUBLISH_GATES_COLLECTION, gateId);
       if (existing !== undefined) {
-        return existing.data as unknown as B15PublishGateRecord;
+        const stored = existing.data as unknown as B15PublishGateRecord;
+        if (stored.caseId !== caseId) {
+          throw new DomainError(
+            "VERSION_CONFLICT",
+            `PUBLISH_GATE_COLLISION: gateId '${gateId}' is already bound to quality case '${stored.caseId}' and cannot publish '${caseId}'`,
+          );
+        }
+        throw new DomainError(
+          "VERSION_CONFLICT",
+          `Publish gate '${gateId}' already exists for case '${caseId}'`,
+        );
       }
 
       const caseEnv = await tryGetRecord(this.runtime, sys, B15_REMEDIATIONS_COLLECTION, caseId);
@@ -1446,9 +1637,9 @@ export class QualityRemediationAndGateService {
 
     return this.runIdempotentAction(
       sys,
-      `ctrl-resume:${id}:${actor.actorId}`,
+      `ctrl-resume:${actor.actorId}`,
       idempotencyKey,
-      body,
+      { controlId: id, ...body },
       async () => {
         const env = await tryGetRecord(this.runtime, sys, B15_TRAFFIC_CONTROLS_COLLECTION, id);
         if (env === undefined) {
