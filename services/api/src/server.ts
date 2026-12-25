@@ -1306,6 +1306,13 @@ async function handleRequest(
       });
       if (handledJob !== undefined) {
         response.setHeader("cache-control", "private, no-store");
+        if (handledJob.sse !== undefined) {
+          response.statusCode = handledJob.status;
+          response.setHeader("content-type", "text/event-stream; charset=utf-8");
+          response.setHeader("x-accel-buffering", "no");
+          response.end(handledJob.sse);
+          return;
+        }
         sendJson(response, handledJob.status, { data: handledJob.data, meta: { requestId } });
         return;
       }
