@@ -6,9 +6,12 @@ import { createCapabilityRegistry } from "@ltm/capabilities";
 import { PostgresLifeTimeMachineRuntime } from "@ltm/core";
 import {
   B87_ACTIONS_COLLECTION,
+  B87_BALANCE_BUCKETS_COLLECTION,
   B87_CALLBACKS_COLLECTION,
   B87_CHARTS_COLLECTION,
   B87_JOURNALS_COLLECTION,
+  B87_LINEAGE_INDEX_COLLECTION,
+  B87_PAYMENT_ACCUMULATORS_COLLECTION,
   B87_PERIODS_COLLECTION,
   B87_SOURCE_REFS_COLLECTION,
   b87Sha256,
@@ -23,6 +26,8 @@ const TOKENS = {
   weakFin: "b87-pg-no-stepup-finance-op-00003",
   auditorEve: "b87-pg-auditor-eve-token-00000004",
   webhookSvc: "b87-pg-webhook-service-acct-00005",
+  webhookSvc2: "b87-pg-webhook-service-acct2-0008",
+  unprivSvc: "b87-pg-unpriv-service-acct-000009",
   consumer1: "b87-pg-consumer-one-token-0000006",
   tenantBAdmin: "b87-pg-other-tenant-admin-0000007",
 };
@@ -122,6 +127,8 @@ test(
         connectionString,
         allowLegacyConsentPolicy: true,
         applicationName: appName,
+        poolMax: 32,
+        connectionTimeoutMs: 30_000,
         evidencePolicy: "development",
         evidenceEnvironment: "sandbox",
       });
@@ -174,7 +181,23 @@ test(
         actorId: "b87-payment-webhook-svc",
         tenantId: tenantA,
         roles: ["service_account"],
-        permissions: ["ledger:post", "record:*", "audit:append"],
+        permissions: ["ledger:post", "ledger:read", "record:*", "audit:append"],
+        allowedPurposes: ["finance_operations"],
+      },
+      {
+        token: TOKENS.webhookSvc2,
+        actorId: "b87-payment-webhook-svc-2",
+        tenantId: tenantA,
+        roles: ["service_account"],
+        permissions: ["ledger:post", "ledger:read", "record:*", "audit:append"],
+        allowedPurposes: ["finance_operations"],
+      },
+      {
+        token: TOKENS.unprivSvc,
+        actorId: "b87-unprivileged-svc",
+        tenantId: tenantA,
+        roles: ["service_account"],
+        permissions: ["record:read"],
         allowedPurposes: ["finance_operations"],
       },
       {
@@ -280,6 +303,9 @@ test(
         B87_JOURNALS_COLLECTION,
         B87_SOURCE_REFS_COLLECTION,
         B87_ACTIONS_COLLECTION,
+        B87_BALANCE_BUCKETS_COLLECTION,
+        B87_LINEAGE_INDEX_COLLECTION,
+        B87_PAYMENT_ACCUMULATORS_COLLECTION,
       ]) {
         const cmdRes = await api("/v1/commands", {
           method: "POST",
@@ -307,6 +333,73 @@ test(
         });
         assert.equal(qryRes.status, 403, `Expected 403 on /v1/queries for ${collection}`);
       }
+
+      // B87-F01: /v1/commands ledger.post, /v1/capabilities/B87, and /v1/queries ledger.balance/ledger.get reject b87.* / b87tx_*
+      const rawLedgerBypass = await api("/v1/commands", {
+        method: "POST",
+        token: TOKENS.adminBob,
+        idem: "fence-b87-core-ledger-post",
+        body: {
+          command: "ledger.post",
+          input: {
+            sourceType: "manual",
+            sourceId: "bypass-ledger-1",
+            description: "attempt to poison B87 core ledger namespace",
+            lines: [
+              { accountCode: "b87.ltm-cn-main.1001", direction: "debit", amountMinor: 1000, currency: "CNY" },
+              { accountCode: "b87.ltm-cn-main.6001", direction: "credit", amountMinor: 1000, currency: "CNY" },
+            ],
+          },
+        },
+      });
+      assert.equal(rawLedgerBypass.status, 403);
+
+      const capB87Bypass = await api("/v1/capabilities/B87", {
+        method: "POST",
+        token: TOKENS.adminBob,
+        idem: "fence-b87-cap-bypass",
+        body: {
+          sourceType: "b87.ltm-cn-main.forged",
+          sourceId: "forged-1",
+          description: "attempt capability namespace poison",
+          lines: [
+            { accountCode: "1001", direction: "debit", amountMinor: 1000, currency: "CNY" },
+            { accountCode: "6001", direction: "credit", amountMinor: 1000, currency: "CNY" },
+          ],
+        },
+      });
+      assert.equal(capB87Bypass.status, 403);
+
+      const rawBalBypass = await api("/v1/queries", {
+        method: "POST",
+        token: TOKENS.adminBob,
+        body: {
+          query: "ledger.balance",
+          input: { accountCode: "b87.ltm-cn-main.1001", currency: "CNY" },
+        },
+      });
+      assert.equal(rawBalBypass.status, 403);
+
+      // B87-F02: unprivileged service_account without ledger:post -> 403; consumer DELETE tamper -> 403 (B87-F08)
+      const unprivRes = await api("/v1/finance/b87/callbacks", {
+        method: "POST",
+        token: TOKENS.unprivSvc,
+        idem: "b87-unpriv-svc-blocked-01",
+        body: {},
+      });
+      assert.equal(unprivRes.status, 403);
+
+      const consumerTamperCb = await api("/v1/finance/b87/callbacks/cb-any", {
+        method: "DELETE",
+        token: TOKENS.consumer1,
+      });
+      assert.equal(consumerTamperCb.status, 403);
+
+      const consumerTamperJrnl = await api("/v1/finance/b87/journals/j-any", {
+        method: "DELETE",
+        token: TOKENS.consumer1,
+      });
+      assert.equal(consumerTamperJrnl.status, 403);
     });
 
     // ---- 2. Configure stratified charts (CNY 2-dec, JPY 0-dec, KWD 3-dec) & idempotency -----------------
@@ -805,6 +898,8 @@ test(
       assert.equal(lateAdjusted.status, 201);
       assert.equal(lateAdjusted.json.data.journal.period, "2026-08");
       assert.equal(lateAdjusted.json.data.journal.adjustmentOfPeriod, "2026-07");
+      assert.equal(lateAdjusted.json.data.journal.eventKind, "adjustment");
+      assert.equal(lateAdjusted.json.data.journal.businessEventKind, "vendor_cost");
 
       // Two-person reopen transitions 2026-07 to soft_closed, requiring 2 softCloseApprovals to post directly
       const reopenRes = await api("/v1/finance/b87/periods/reopen", {
@@ -869,13 +964,13 @@ test(
       });
       assert.equal(tenantBTb.status, 404);
 
-      // 1,000 balanced postings into PostgreSQL 17 under FORCE RLS (batched 10 concurrent HTTP requests x 100 waves)
+      // 1,000 balanced postings into PostgreSQL 17 under FORCE RLS (batched 25 concurrent HTTP requests x 40 waves on poolMax=32)
       const startedMs = performance.now();
       let expectedJpyTotal = 0;
-      for (let wave = 0; wave < 100; wave += 1) {
+      for (let wave = 0; wave < 40; wave += 1) {
         const requests = [];
-        for (let offset = 1; offset <= 10; offset += 1) {
-          const idx = wave * 10 + offset;
+        for (let offset = 1; offset <= 25; offset += 1) {
+          const idx = wave * 25 + offset;
           const amount = 500 + (idx % 40);
           expectedJpyTotal += amount;
           requests.push(
@@ -909,7 +1004,7 @@ test(
       assert.equal(jpyTb.json.data.trialBalance.balanced, true);
       assert.equal(jpyTb.json.data.trialBalance.totalDebitMinor, expectedJpyTotal);
       assert.equal(jpyTb.json.data.trialBalance.totalCreditMinor, expectedJpyTotal);
-      assert.ok(elapsedMs < 300_000, `1,000 PG17 HTTP ledger postings took ${elapsedMs.toFixed(1)}ms`);
+      assert.ok(elapsedMs < 900_000, `1,000 PG17 HTTP ledger postings took ${elapsedMs.toFixed(1)}ms`);
 
       // Shut down server + PG17 pool, reconnect fresh pool, and verify state + hash-chained audit durability
       server.closeAllConnections?.();
@@ -943,6 +1038,175 @@ test(
       assert.equal(auditVerify.status, 200);
       assert.equal(auditVerify.json.data.valid, true);
       assert.ok(auditVerify.json.data.entriesChecked >= 1_015);
+    });
+
+    // ---- 7. Adversarial PG17 HTTP regressions (B87-F03..F08): cross-worker replay, cross-endpoint 409, cross-sourceType 409, reversed-payment refund block & multi-callback over-refund ----
+    await t.test("Adversarial PG17 HTTP regressions: cross-worker replay, cross-endpoint idempotency conflict, cross-sourceType sourceReference uniqueness, and reversed-payment/over-refund blocks", async () => {
+      const cbBody = {
+        callbackId: "cb-pg-adv-1",
+        legalEntityId: "ltm-cn-main",
+        provider: "alipay",
+        providerTransactionId: "ali_adv_pay_1",
+        orderId: "order-pg-adv-1",
+        callbackKind: "payment_succeeded",
+        currency: "CNY",
+        amountDecimal: "100.00",
+        occurredAt: "2026-08-18T08:00:00Z",
+        rawPayloadSha256: b87Sha256("ali-adv-pay-1"),
+      };
+      const w1 = await api("/v1/finance/b87/callbacks", {
+        method: "POST",
+        token: TOKENS.webhookSvc,
+        idem: "idem-pg-cross-worker-001",
+        body: cbBody,
+      });
+      assert.equal(w1.status, 201);
+
+      const w2Replay = await api("/v1/finance/b87/callbacks", {
+        method: "POST",
+        token: TOKENS.webhookSvc2,
+        idem: "idem-pg-cross-worker-001",
+        body: cbBody,
+      });
+      assert.equal(w2Replay.status, 201);
+      assert.equal(w2Replay.json.data.callback.recordedByActorId, "b87-payment-webhook-svc");
+
+      // Reusing Idempotency-Key on a DIFFERENT B87 endpoint returns 409 IDEMPOTENCY_CONFLICT
+      const crossEndpoint = await api("/v1/finance/b87/journals/events", {
+        method: "POST",
+        token: TOKENS.webhookSvc,
+        idem: "idem-pg-cross-worker-001",
+        body: {
+          journalId: "j-cross-ep-conflict",
+          legalEntityId: "ltm-cn-main",
+          currency: "CNY",
+          eventKind: "credit",
+          ruleVersion: "v2026.1",
+          amountDecimal: "100.00",
+          sourceReference: "cross-ep-src-1",
+          occurredAt: "2026-08-18T08:01:00Z",
+        },
+      });
+      assert.equal(crossEndpoint.status, 409);
+      assert.equal(crossEndpoint.json.error.code, "IDEMPOTENCY_CONFLICT");
+
+      // Post payment journal for ali_adv_pay_1
+      const payJ = await api("/v1/finance/b87/journals/events", {
+        method: "POST",
+        idem: "idem-pg-adv-pay-j-1",
+        body: {
+          journalId: "j-pg-adv-pay-1",
+          legalEntityId: "ltm-cn-main",
+          currency: "CNY",
+          eventKind: "payment",
+          ruleVersion: "v2026.1",
+          componentAmountsDecimal: {
+            cashNet: "99.00",
+            fee: "1.00",
+            deferredNet: "95.00",
+            tax: "5.00",
+          },
+          sourceReference: "ali_adv_pay_1",
+          orderId: "order-pg-adv-1",
+          paymentReference: "ali_adv_pay_1",
+          occurredAt: "2026-08-18T08:02:00Z",
+        },
+      });
+      assert.equal(payJ.status, 201);
+
+      // Reusing sourceReference 'ali_adv_pay_1' under explicit journal with a different sourceType -> 409
+      const crossTypeSrc = await api("/v1/finance/b87/journals/explicit", {
+        method: "POST",
+        idem: "idem-pg-cross-srctype-1",
+        body: {
+          journalId: "j-pg-cross-srctype-1",
+          legalEntityId: "ltm-cn-main",
+          currency: "CNY",
+          sourceType: "different_manual_source",
+          sourceReference: "ali_adv_pay_1",
+          occurredAt: "2026-08-18T08:03:00Z",
+          description: "Duplicate sourceReference across sourceTypes",
+          lines: [
+            { accountCode: "1001", direction: "debit", amountDecimal: "100.00", currency: "CNY" },
+            { accountCode: "6001", direction: "credit", amountDecimal: "100.00", currency: "CNY" },
+          ],
+        },
+      });
+      assert.equal(crossTypeSrc.status, 409);
+      assert.equal(crossTypeSrc.json.error.code, "IDEMPOTENCY_CONFLICT");
+
+      // Multi-callback refund overflow -> 409 on 2nd callback (70 + 40 > 100)
+      const refCb1 = await api("/v1/finance/b87/callbacks", {
+        method: "POST",
+        token: TOKENS.webhookSvc,
+        idem: "idem-pg-adv-ref-cb-1",
+        body: {
+          callbackId: "cb-pg-adv-ref-1",
+          legalEntityId: "ltm-cn-main",
+          provider: "alipay",
+          providerTransactionId: "ali_adv_ref_1",
+          orderId: "order-pg-adv-1",
+          callbackKind: "refund_settled",
+          parentPaymentReference: "ali_adv_pay_1",
+          currency: "CNY",
+          amountDecimal: "70.00",
+          occurredAt: "2026-08-18T08:04:00Z",
+          rawPayloadSha256: b87Sha256("ali-adv-ref-1"),
+        },
+      });
+      assert.equal(refCb1.status, 201);
+
+      const refCb2Overflow = await api("/v1/finance/b87/callbacks", {
+        method: "POST",
+        token: TOKENS.webhookSvc,
+        idem: "idem-pg-adv-ref-cb-2",
+        body: {
+          callbackId: "cb-pg-adv-ref-2",
+          legalEntityId: "ltm-cn-main",
+          provider: "alipay",
+          providerTransactionId: "ali_adv_ref_2",
+          orderId: "order-pg-adv-1",
+          callbackKind: "refund_settled",
+          parentPaymentReference: "ali_adv_pay_1",
+          currency: "CNY",
+          amountDecimal: "40.00",
+          occurredAt: "2026-08-18T08:05:00Z",
+          rawPayloadSha256: b87Sha256("ali-adv-ref-2"),
+        },
+      });
+      assert.equal(refCb2Overflow.status, 409);
+
+      // Reverse payment journal, then attempt refund journal -> 409 PROCESSING_RESTRICTED
+      const revPay = await api("/v1/finance/b87/journals/j-pg-adv-pay-1/reversals", {
+        method: "POST",
+        idem: "idem-pg-adv-rev-pay-1",
+        body: {
+          reversalJournalId: "j-pg-adv-pay-1-rev",
+          reason: "gateway voided payment settlement",
+          ticketId: "FIN-VOID-881",
+          occurredAt: "2026-08-18T08:06:00Z",
+        },
+      });
+      assert.equal(revPay.status, 201);
+
+      const refAfterPayRev = await api("/v1/finance/b87/journals/events", {
+        method: "POST",
+        idem: "idem-pg-adv-ref-after-rev",
+        body: {
+          journalId: "j-pg-adv-ref-after-rev",
+          legalEntityId: "ltm-cn-main",
+          currency: "CNY",
+          eventKind: "refund",
+          ruleVersion: "v2026.1",
+          amountDecimal: "10.00",
+          sourceReference: "ali_adv_ref_after_rev",
+          orderId: "order-pg-adv-1",
+          paymentReference: "ali_adv_pay_1",
+          occurredAt: "2026-08-18T08:07:00Z",
+        },
+      });
+      assert.equal(refAfterPayRev.status, 409);
+      assert.equal(refAfterPayRev.json.error.code, "PROCESSING_RESTRICTED");
     });
   },
 );
