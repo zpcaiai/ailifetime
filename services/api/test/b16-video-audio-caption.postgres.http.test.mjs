@@ -23,6 +23,8 @@ const TOKENS = {
   consumer1: "b16-pg-consumer-alice-0000000006",
   consumer2: "b16-pg-consumer-mallory-00000007",
   guardian1: "b16-pg-guardian-parent-000000008",
+  standaloneGuardian: "b16-pg-standalone-guardian-00010",
+  studioOp: "b16-pg-studio-operator-000000011",
   otherTenantAdmin: "b16-pg-tenant-b-admin-0000000009",
 };
 
@@ -162,6 +164,24 @@ test(
         tenantId: tenantA,
         roles: ["consumer", "guardian"],
         guardianVerified: true,
+        allowedPurposes: ["age_transformation"],
+      },
+      {
+        token: TOKENS.standaloneGuardian,
+        actorId: GUARDIAN_1,
+        tenantId: tenantA,
+        roles: ["guardian"],
+        guardianVerified: true,
+        permissions: ["record:create", "record:read"],
+        allowedPurposes: ["age_transformation"],
+      },
+      {
+        token: TOKENS.studioOp,
+        actorId: "b16-studio-operator-1",
+        tenantId: tenantA,
+        roles: ["studio_operator"],
+        guardianVerified: true,
+        permissions: ["record:create", "record:read"],
         allowedPurposes: ["age_transformation"],
       },
       {
@@ -541,6 +561,48 @@ test(
         assert.equal(readRes.status, 403, `Expected /v1/queries 403 fence for ${col}`);
       }
 
+      // B16-P0-01: Direct POST /v1/capabilities/B16 and POST /v1/capabilities (batchId: "B16") and queries on media.video-render-commands are fenced 403!
+      const capB16Direct = await callApi("POST", "/v1/capabilities/B16", {
+        token: TOKENS.consumer1,
+        idem: "idem-b16-pg-cap-direct-fence",
+        body: {
+          renderId: "forged-cap-b16-1",
+          participantIds: [CONSUMER_1],
+          frameAssetIds: ["forged-a", "forged-b"],
+          transition: "interpolated",
+          continuityState: "passed",
+          aiLabel: true,
+          voiceCloning: false,
+          licenseIds: ["forged-lic-1"],
+        },
+      });
+      assert.equal(capB16Direct.status, 403);
+
+      const capB16Envelope = await callApi("POST", "/v1/capabilities", {
+        token: TOKENS.adminBob,
+        idem: "idem-b16-pg-cap-env-fence",
+        body: {
+          batchId: "B16",
+          input: {
+            renderId: "forged-cap-b16-2",
+            participantIds: [CONSUMER_1],
+            frameAssetIds: ["forged-a", "forged-b"],
+            transition: "interpolated",
+            continuityState: "passed",
+            aiLabel: true,
+            voiceCloning: false,
+            licenseIds: ["forged-lic-1"],
+          },
+        },
+      });
+      assert.equal(capB16Envelope.status, 403);
+
+      const readLegacyVideoCmds = await callApi("POST", "/v1/queries", {
+        token: TOKENS.adminBob,
+        body: { query: "record.list", input: { collection: "media.video-render-commands" } },
+      });
+      assert.equal(readLegacyVideoCmds.status, 403);
+
       // Register valid all-ages CN/HK music license, US-only license, expired license, and adult-only license
       for (const licBody of [
         {
@@ -637,6 +699,112 @@ test(
         },
       });
       assert.equal(sensitiveStmt.status, 409);
+
+      // B16-P1-02: Weakening continuityThresholds, spoofing keyframe nodeId, or inflating probe identitySimilarity > B14 server ceiling (0.93) all fail closed!
+      const weakenedThresh = await callApi("POST", "/v1/media/b16/render-jobs", {
+        token: TOKENS.consumer1,
+        idem: "idem-b16-pg-weaken-thresh",
+        body: {
+          renderId: "render-weaken-thresh",
+          projectId: adultProject,
+          renderGraph: { continuityThresholds: { minIdentitySimilarity: 0.1, maxFlickerScore: 0.9 } },
+          audioCaptionConfig: {
+            captionTracks: [{ locale: "zh-CN", cues: [{ startMs: 0, endMs: 2500, text: "纪念片段" }] }],
+          },
+        },
+      });
+      assert.equal(weakenedThresh.status, 409);
+
+      const spoofedNodeId = await callApi("POST", "/v1/media/b16/render-jobs", {
+        token: TOKENS.consumer1,
+        idem: "idem-b16-pg-spoof-nodeid",
+        body: {
+          renderId: "render-spoof-nodeid",
+          projectId: adultProject,
+          renderGraph: {
+            keyframes: [
+              { nodeId: "fake-node-1", targetAge: 8 },
+              { nodeId: "fake-node-2", targetAge: 30 },
+            ],
+          },
+          audioCaptionConfig: {
+            captionTracks: [{ locale: "zh-CN", cues: [{ startMs: 0, endMs: 2500, text: "纪念片段" }] }],
+          },
+        },
+      });
+      assert.equal(spoofedNodeId.status, 422);
+
+      const inflatedProbe = await callApi("POST", "/v1/media/b16/render-jobs", {
+        token: TOKENS.consumer1,
+        idem: "idem-b16-pg-inflated-probe",
+        body: {
+          renderId: "render-inflated-probe",
+          projectId: adultProject,
+          renderGraph: {
+            continuityProbes: [
+              {
+                fromNodeId: "age-8",
+                toNodeId: "age-30",
+                identitySimilarity: 0.99,
+                flickerScore: 0.05,
+                opticalFlowDiscontinuity: 0.05,
+                shotJumpScore: 0.05,
+              },
+            ],
+          },
+          audioCaptionConfig: {
+            captionTracks: [{ locale: "zh-CN", cues: [{ startMs: 0, endMs: 2500, text: "纪念片段" }] }],
+          },
+        },
+      });
+      assert.equal(inflatedProbe.status, 409);
+
+      // B16-P1-03, B16-P2-01 & B16-P2-02: Watermark sensitive text, sworn first-person testimony, WebVTT injection, and music.enabled=true without license fail closed!
+      const badWatermark = await callApi("POST", "/v1/media/b16/render-jobs", {
+        token: TOKENS.consumer1,
+        idem: "idem-b16-pg-bad-watermark",
+        body: {
+          renderId: "render-bad-watermark",
+          projectId: adultProject,
+          renderGraph: { brand: { watermarkText: "本人亲口承诺转让全部房产" } },
+          audioCaptionConfig: {
+            captionTracks: [{ locale: "zh-CN", cues: [{ startMs: 0, endMs: 2500, text: "纪念片段" }] }],
+          },
+        },
+      });
+      assert.equal(badWatermark.status, 409);
+
+      const vttInject = await callApi("POST", "/v1/media/b16/render-jobs", {
+        token: TOKENS.consumer1,
+        idem: "idem-b16-pg-vtt-inject",
+        body: {
+          renderId: "render-vtt-inject",
+          projectId: adultProject,
+          audioCaptionConfig: {
+            captionTracks: [
+              {
+                locale: "zh-CN",
+                cues: [{ startMs: 0, endMs: 2500, text: "正常字幕\n\n99\n00:00:03.000 --> 00:00:05.000\n注入字幕" }],
+              },
+            ],
+          },
+        },
+      });
+      assert.equal(vttInject.status, 422);
+
+      const musicNoLic = await callApi("POST", "/v1/media/b16/render-jobs", {
+        token: TOKENS.consumer1,
+        idem: "idem-b16-pg-music-nolic",
+        body: {
+          renderId: "render-music-nolic",
+          projectId: adultProject,
+          audioCaptionConfig: {
+            music: { enabled: true },
+            captionTracks: [{ locale: "zh-CN", cues: [{ startMs: 0, endMs: 2500, text: "纪念片段" }] }],
+          },
+        },
+      });
+      assert.equal(musicNoLic.status, 422);
 
       // Negative Case 2: Expired copyrighted music license fails closed
       const expiredMusic = await callApi("POST", "/v1/media/b16/render-jobs", {
@@ -1060,6 +1228,17 @@ test(
       assert.equal(revokedVoiceQr.status, 409);
       assert.equal(revokedVoiceQr.json.error.code, "CONSENT_WITHDRAWN");
 
+      // B16-P0-02: Mallory replaying Alice's exact createRenderJob payload + Idempotency-Key gets 403 AUTH_FORBIDDEN (zero data leak, zero key poisoning)!
+      const malloryReplayLeakAttempt = await callApi("POST", "/v1/media/b16/render-jobs", {
+        token: TOKENS.consumer2,
+        idem: "idem-b16-pg-create-main-01",
+        body: {
+          renderId: "render-main-01",
+          projectId: adultProject,
+        },
+      });
+      assert.equal(malloryReplayLeakAttempt.status, 403);
+
       // Cross-account consumer in tenant A -> 403; cross-tenant admin in tenant B -> 404 via PostgreSQL 17 FORCE RLS!
       const crossAccount = await callApi("GET", "/v1/media/b16/render-jobs/render-main-01", {
         token: TOKENS.consumer2,
@@ -1070,6 +1249,86 @@ test(
         token: TOKENS.otherTenantAdmin,
       });
       assert.equal(crossTenant.status, 404);
+
+      // B16-P1-04 & B16-P2-03: Standalone guardian role creates & reads minor studio job, PG17 records.contains_minor === true, studio_operator reads studio_screen, and terminal failure sets failed_terminal!
+      const standaloneMinorCreate = await callApi("POST", "/v1/media/b16/render-jobs", {
+        token: TOKENS.standaloneGuardian,
+        idem: "idem-b16-pg-standalone-minor-studio",
+        body: {
+          renderId: "render-minor-studio-pg17",
+          projectId: "b16-minor-proj-01",
+          profiles: ["studio_screen", "print_qr_card"],
+          audioCaptionConfig: {
+            deliveryTerritory: "CN",
+            music: { enabled: true, musicLicenseId: "lic-cn-warm-piano", templateCategory: "child_lullaby" },
+            captionTracks: [{ locale: "zh-CN", cues: [{ startMs: 0, endMs: 2500, text: "影楼童年纪念（AI示意）" }] }],
+          },
+        },
+      });
+      assert.equal(standaloneMinorCreate.status, 201);
+      const pgMinorEnv = await runtime.getRecord(
+        {
+          actorId: "b16-pg17-verify-minor",
+          tenantId: tenantA,
+          identityKind: "service_account",
+          roles: ["service_account", "platform_admin"],
+          guardianVerified: true,
+          permissions: ["*"],
+          purpose: "age_transformation",
+          requestId: "req-verify-pg-minor-col",
+        },
+        "media.b16-render-jobs",
+        "render-minor-studio-pg17",
+      );
+      assert.equal(pgMinorEnv.containsMinor, true);
+
+      const standaloneMinorExec = await callApi(
+        "POST",
+        "/v1/media/b16/render-jobs/render-minor-studio-pg17/execute",
+        {
+          token: TOKENS.worker1,
+          idem: "idem-b16-pg-standalone-minor-exec",
+          body: {},
+        },
+      );
+      assert.equal(standaloneMinorExec.status, 200);
+
+      const studioReadDeriv = await callApi(
+        "GET",
+        "/v1/media/b16/render-jobs/render-minor-studio-pg17/derivatives/studio_screen",
+        { token: TOKENS.studioOp },
+      );
+      assert.equal(studioReadDeriv.status, 200);
+      assert.equal(studioReadDeriv.json.data.derivative.profileId, "studio_screen");
+
+      const termJobCreate = await callApi("POST", "/v1/media/b16/render-jobs", {
+        token: TOKENS.standaloneGuardian,
+        idem: "idem-b16-pg-term-job-create",
+        body: {
+          renderId: "render-minor-term-pg17",
+          projectId: "b16-minor-proj-01",
+          profiles: ["mobile_share"],
+          audioCaptionConfig: {
+            captionTracks: [{ locale: "zh-CN", cues: [{ startMs: 0, endMs: 2500, text: "童年纪念（AI示意）" }] }],
+          },
+        },
+      });
+      assert.equal(termJobCreate.status, 201);
+      const termJobExec = await callApi("POST", "/v1/media/b16/render-jobs/render-minor-term-pg17/execute", {
+        token: TOKENS.worker1,
+        idem: "idem-b16-pg-term-job-exec",
+        body: {
+          stageOutcomes: {
+            transcode: {
+              outcome: "terminal_failure",
+              errorCode: "CODEC_PROFILE_UNSUPPORTED",
+              errorMessage: "Permanent unsupported codec profile",
+            },
+          },
+        },
+      });
+      assert.equal(termJobExec.status, 200);
+      assert.equal(termJobExec.json.data.job.status, "failed_terminal");
 
       // PG17 pool restart durability check
       await stopServer();
@@ -1088,6 +1347,52 @@ test(
       });
       assert.equal(afterRestartQr.status, 200);
       assert.equal(afterRestartQr.json.data.qrVerification.verified, true);
+
+      // B16-P1-01 & B16-P2-04: Post-publication music license revocation immediately blocks minor studio job/derivatives, and un-revoking fails closed 409!
+      const revokePiano = await callApi("POST", "/v1/media/b16/licenses", {
+        token: TOKENS.adminBob,
+        idem: "idem-b16-pg-revoke-piano",
+        body: {
+          licenseId: "lic-cn-warm-piano",
+          assetType: "music",
+          assetRefId: "bgm-warm-piano-01",
+          assetSha256: sha256Hex("bgm-warm-piano-01"),
+          copyrightHolder: "LTM Music Library",
+          licenseKind: "royalty_free_platform",
+          allowedTerritories: ["CN", "HK"],
+          validFrom: "2026-01-01T00:00:00Z",
+          expiresAt: "2026-08-20T18:00:00Z",
+          ageRating: "all_ages",
+          revoked: true,
+        },
+      });
+      assert.equal(revokePiano.status, 201);
+
+      const studioAfterRevoke = await callApi(
+        "GET",
+        "/v1/media/b16/render-jobs/render-minor-studio-pg17/derivatives/studio_screen",
+        { token: TOKENS.studioOp },
+      );
+      assert.equal(studioAfterRevoke.status, 409);
+
+      const unrevokePiano = await callApi("POST", "/v1/media/b16/licenses", {
+        token: TOKENS.adminBob,
+        idem: "idem-b16-pg-unrevoke-piano-blocked",
+        body: {
+          licenseId: "lic-cn-warm-piano",
+          assetType: "music",
+          assetRefId: "bgm-warm-piano-01",
+          assetSha256: sha256Hex("bgm-warm-piano-01"),
+          copyrightHolder: "LTM Music Library",
+          licenseKind: "royalty_free_platform",
+          allowedTerritories: ["CN", "HK"],
+          validFrom: "2026-01-01T00:00:00Z",
+          expiresAt: "2026-08-20T18:00:00Z",
+          ageRating: "all_ages",
+          revoked: false,
+        },
+      });
+      assert.equal(unrevokePiano.status, 409);
 
       // B15 quality traffic stop blocks new render job creation
       await runtime.createRecord(
@@ -1165,6 +1470,14 @@ test(
         const delRes = await callApi("GET", path, { token: TOKENS.consumer1 });
         assert.equal(delRes.status, 409, `Expected 409 B05 deletion cascade on ${path}`);
       }
+
+      // B16-P0-02: Replaying earlier Idempotency-Key after B05 deletion/license revocation never resurrects published derivatives!
+      const replayAfterDelete = await callApi("POST", "/v1/media/b16/render-jobs/render-main-01/execute", {
+        token: TOKENS.worker2,
+        idem: "idem-b16-pg-exec-attempt-2",
+        body: { workerId: "b16-media-worker-2" },
+      });
+      assert.equal(replayAfterDelete.status, 409);
     });
   },
 );
