@@ -29,27 +29,104 @@ const REVIEW_ROLES = ["finance_admin", "auditor", "platform_admin"] as const;
 const POSTING_KINDS = ["payment", "refund", "credit", "gift", "tax", "fee", "partner_share", "vendor_cost"] as const;
 type PostingKind = typeof POSTING_KINDS[number];
 
-interface AccountDefinition extends JsonObject {
+const ISO_CURRENCY_MINOR_EXPONENTS: Readonly<Record<string, 0 | 2 | 3>> = Object.freeze({
+  BHD: 3,
+  CAD: 2,
+  CHF: 2,
+  CNY: 2,
+  EUR: 2,
+  GBP: 2,
+  HKD: 2,
+  IDR: 0,
+  JPY: 0,
+  JOD: 3,
+  KRW: 0,
+  KWD: 3,
+  MYR: 2,
+  OMR: 3,
+  SGD: 2,
+  TWD: 2,
+  USD: 2,
+  VND: 0,
+});
+
+export function currencyMinorExponent(currencyCodeValue: string): 0 | 2 | 3 {
+  const normalized = currency(currencyCodeValue);
+  const exponent = ISO_CURRENCY_MINOR_EXPONENTS[normalized];
+  if (exponent === undefined) {
+    throw new CommercialOperationsError(
+      "VALIDATION_FAILED",
+      `unsupported ISO-4217 currency minor-unit rule for ${normalized}`,
+      { currency: normalized },
+    );
+  }
+  return exponent;
+}
+
+export function parseExactDecimalToMinor(amountDecimalValue: string, currencyCodeValue: string, field = "amountDecimal"): number {
+  const exponent = currencyMinorExponent(currencyCodeValue);
+  if (typeof amountDecimalValue !== "string" || !/^(?:0|[1-9]\d*)(?:\.\d+)?$/.test(amountDecimalValue)) {
+    throw new CommercialOperationsError("VALIDATION_FAILED", `${field} must be an unsigned exact decimal string`);
+  }
+  const [wholeRaw = "0", fractionRaw = ""] = amountDecimalValue.split(".");
+  if (fractionRaw.length > exponent) {
+    const excessDigits = fractionRaw.slice(exponent);
+    if (!/^0+$/.test(excessDigits)) {
+      throw new CommercialOperationsError(
+        "VALIDATION_FAILED",
+        `${field} violates ${currencyCodeValue} minor-unit precision (${exponent} decimal places)`,
+      );
+    }
+  }
+  const paddedFraction = fractionRaw.slice(0, exponent).padEnd(exponent, "0");
+  const combined = `${wholeRaw}${paddedFraction}`.replace(/^0+(?=\d)/, "");
+  const parsed = Number(combined);
+  if (!Number.isSafeInteger(parsed) || parsed < 1 || String(parsed) !== combined) {
+    throw new CommercialOperationsError("VALIDATION_FAILED", `${field} must resolve to a positive safe integer in minor units`);
+  }
+  return parsed;
+}
+
+export function formatMinorToExactDecimal(amountMinorValue: number, currencyCodeValue: string): string {
+  const exponent = currencyMinorExponent(currencyCodeValue);
+  const negative = amountMinorValue < 0;
+  const abs = Math.abs(signedMinor(amountMinorValue, "amountMinor"));
+  const digits = String(abs).padStart(exponent + 1, "0");
+  if (exponent === 0) return `${negative ? "-" : ""}${digits}`;
+  const splitAt = digits.length - exponent;
+  return `${negative ? "-" : ""}${digits.slice(0, splitAt)}.${digits.slice(splitAt)}`;
+}
+
+export interface AccountDefinition extends JsonObject {
   readonly code: string;
   readonly name: string;
   readonly class: "asset" | "liability" | "equity" | "revenue" | "expense";
   readonly normalSide: "debit" | "credit";
 }
 
-interface PostingRule extends JsonObject {
+export interface PostingRuleSplitLeg extends JsonObject {
+  readonly accountCode: string;
+  readonly direction: "debit" | "credit";
+  readonly shareBps?: number;
+  readonly componentKey?: string;
+}
+
+export interface PostingRule extends JsonObject {
   readonly eventKind: PostingKind;
   readonly version: string;
-  readonly debitAccount: string;
-  readonly creditAccount: string;
+  readonly debitAccount?: string;
+  readonly creditAccount?: string;
+  readonly splitLegs?: readonly PostingRuleSplitLeg[];
   readonly effectiveFrom: string;
   readonly effectiveUntil: string | null;
 }
 
-interface JournalLine extends JsonObject {
+export interface JournalLine extends JsonObject {
   readonly accountCode: string;
   readonly debitMinor: number;
   readonly creditMinor: number;
   readonly currency: string;
+  readonly memo?: string;
 }
 
 interface JournalEntryState extends JsonObject {
@@ -59,11 +136,29 @@ interface JournalEntryState extends JsonObject {
   readonly occurredAt: string;
   readonly eventKind: PostingKind | "reversal" | "adjustment";
   readonly sourceReference: string;
+  readonly orderId: string | null;
+  readonly paymentReference: string | null;
   readonly ruleVersion: string;
   readonly lines: readonly JournalLine[];
   readonly reversalOf: string | null;
   readonly adjustmentOfPeriod: string | null;
   readonly status: "posted" | "reversed";
+}
+
+export interface RawPaymentCallbackState extends JsonObject {
+  readonly callbackId: string;
+  readonly legalEntityId: string;
+  readonly provider: string;
+  readonly providerTransactionId: string;
+  readonly orderId: string;
+  readonly callbackType: "payment_succeeded" | "refund_settled";
+  readonly parentPaymentReference: string | null;
+  readonly currency: string;
+  readonly amountMinor: number;
+  readonly amountDecimal: string;
+  readonly occurredAt: string;
+  readonly rawPayloadSha256: string;
+  readonly immutableCallbackSealSha256: string;
 }
 
 interface PeriodState extends JsonObject {
@@ -105,6 +200,7 @@ export class FinanceOperationsEngine {
     assertActor(actor, REVIEW_ROLES);
     const legalEntityId = identifier(input.legalEntityId, "legalEntityId");
     const currencyCode = currency(input.currency);
+    const minorExponent = currencyMinorExponent(currencyCode);
     const accounts = input.accounts.map((account) => validateAccount(account));
     if (accounts.length < 2 || new Set(accounts.map((account) => account.code)).size !== accounts.length) {
       throw new CommercialOperationsError("VALIDATION_FAILED", "ledger chart requires unique accounts");
@@ -115,7 +211,14 @@ export class FinanceOperationsEngine {
       throw new CommercialOperationsError("VALIDATION_FAILED", "posting rule identity is duplicated");
     }
     const id = `${legalEntityId}:${currencyCode}`;
-    const request = { legalEntityId, currency: currencyCode, chartVersion: identifier(input.chartVersion, "chartVersion"), accounts, postingRules: rules };
+    const request = {
+      legalEntityId,
+      currency: currencyCode,
+      minorExponent,
+      chartVersion: identifier(input.chartVersion, "chartVersion"),
+      accounts,
+      postingRules: rules,
+    };
     return this.#repository.execute({
       tenantId: actor.tenantId,
       idempotencyKey: input.idempotencyKey,
@@ -128,9 +231,141 @@ export class FinanceOperationsEngine {
         expectedVersion: this.#repository.get(actor.tenantId, "finance.ledgerConfig", id)?.version ?? null,
         state: { ...request, approvedBy: actor.actorId },
         eventType: "finance.ledgerConfigured",
-        event: { chartVersion: request.chartVersion, accountCount: accounts.length, ruleCount: rules.length },
+        event: { chartVersion: request.chartVersion, minorExponent, accountCount: accounts.length, ruleCount: rules.length },
       }) as unknown as JsonValue,
     }).value as unknown as AggregateSnapshot;
+  }
+
+  recordPaymentCallback(actor: CommercialActor, input: {
+    readonly callbackId: string;
+    readonly legalEntityId: string;
+    readonly provider: string;
+    readonly providerTransactionId: string;
+    readonly orderId: string;
+    readonly callbackType: "payment_succeeded" | "refund_settled";
+    readonly parentPaymentReference?: string;
+    readonly currency: string;
+    readonly amountMinor?: number;
+    readonly amountDecimal?: string;
+    readonly occurredAt: string;
+    readonly rawPayloadSha256: string;
+    readonly idempotencyKey: string;
+  }): RawPaymentCallbackState {
+    assertActor(actor, FINANCE_ROLES);
+    const legalEntityId = identifier(input.legalEntityId, "legalEntityId");
+    const currencyCode = currency(input.currency);
+    currencyMinorExponent(currencyCode);
+    const callbackId = identifier(input.callbackId, "callbackId");
+    const provider = identifier(input.provider, "provider");
+    const providerTransactionId = identifier(input.providerTransactionId, "providerTransactionId");
+    const orderId = identifier(input.orderId, "orderId");
+    if (input.callbackType !== "payment_succeeded" && input.callbackType !== "refund_settled") {
+      throw new CommercialOperationsError("VALIDATION_FAILED", "callbackType must be payment_succeeded or refund_settled");
+    }
+    const parentPaymentReference = input.parentPaymentReference === undefined
+      ? null
+      : identifier(input.parentPaymentReference, "parentPaymentReference");
+    if (input.callbackType === "refund_settled" && parentPaymentReference === null) {
+      throw new CommercialOperationsError("VALIDATION_FAILED", "refund callback requires parentPaymentReference");
+    }
+    const amountMinor = resolveExactMinorAmount(input.amountMinor, input.amountDecimal, currencyCode);
+    const occurredAt = exactUtc(input.occurredAt, "occurredAt");
+    if (!/^[a-f0-9]{64}$/.test(input.rawPayloadSha256)) {
+      throw new CommercialOperationsError("VALIDATION_FAILED", "rawPayloadSha256 must be a SHA-256 hex digest");
+    }
+    const existingById = this.#repository.get<RawPaymentCallbackState>(
+      actor.tenantId,
+      "finance.rawPaymentCallback",
+      `${legalEntityId}:${callbackId}`,
+    );
+    const seal = sha256(canonicalJson({
+      tenantId: actor.tenantId,
+      legalEntityId,
+      callbackId,
+      provider,
+      providerTransactionId,
+      orderId,
+      callbackType: input.callbackType,
+      parentPaymentReference,
+      currency: currencyCode,
+      amountMinor,
+      occurredAt,
+      rawPayloadSha256: input.rawPayloadSha256,
+    }));
+    if (existingById !== undefined && existingById.state.immutableCallbackSealSha256 !== seal) {
+      throw new CommercialOperationsError(
+        "POLICY_BLOCKED",
+        "raw payment callbacks are immutable and cannot be modified by finance administrators",
+      );
+    }
+    if (input.callbackType === "refund_settled") {
+      this.#assertRefundBackedBySettledPayment(
+        actor.tenantId,
+        legalEntityId,
+        currencyCode,
+        parentPaymentReference!,
+        amountMinor,
+        orderId,
+      );
+    }
+    const state: RawPaymentCallbackState = freeze({
+      callbackId,
+      legalEntityId,
+      provider,
+      providerTransactionId,
+      orderId,
+      callbackType: input.callbackType,
+      parentPaymentReference,
+      currency: currencyCode,
+      amountMinor,
+      amountDecimal: formatMinorToExactDecimal(amountMinor, currencyCode),
+      occurredAt,
+      rawPayloadSha256: input.rawPayloadSha256,
+      immutableCallbackSealSha256: seal,
+    });
+    return this.#repository.execute({
+      tenantId: actor.tenantId,
+      idempotencyKey: input.idempotencyKey,
+      operation: "B87.recordPaymentCallback",
+      request: state,
+      run: () => {
+        const current = this.#repository.get<RawPaymentCallbackState>(
+          actor.tenantId,
+          "finance.rawPaymentCallback",
+          `${legalEntityId}:${callbackId}`,
+        );
+        if (current !== undefined) {
+          if (current.state.immutableCallbackSealSha256 !== seal) {
+            throw new CommercialOperationsError(
+              "POLICY_BLOCKED",
+              "raw payment callbacks are immutable and cannot be modified by finance administrators",
+            );
+          }
+          return current.state;
+        }
+        return this.#repository.put({
+          tenantId: actor.tenantId,
+          aggregateType: "finance.rawPaymentCallback",
+          aggregateId: `${legalEntityId}:${callbackId}`,
+          expectedVersion: null,
+          state,
+          eventType: "finance.rawPaymentCallbackRecorded",
+          event: state,
+        }).state;
+      },
+    }).value as RawPaymentCallbackState;
+  }
+
+  mutatePaymentCallback(_actor: CommercialActor, _input: {
+    readonly legalEntityId: string;
+    readonly callbackId: string;
+    readonly patchedAmountMinor?: number;
+    readonly patchedOrderId?: string;
+  }): never {
+    throw new CommercialOperationsError(
+      "POLICY_BLOCKED",
+      "raw payment callbacks are immutable external facts; finance administrators cannot modify them",
+    );
   }
 
   postJournal(actor: CommercialActor, input: {
@@ -138,8 +373,22 @@ export class FinanceOperationsEngine {
     readonly legalEntityId: string;
     readonly currency: string;
     readonly eventKind: PostingKind;
-    readonly amountMinor: number;
+    readonly amountMinor?: number;
+    readonly amountDecimal?: string;
+    readonly componentAmountsMinor?: Readonly<Record<string, number>>;
+    readonly componentAmountsDecimal?: Readonly<Record<string, string>>;
+    readonly explicitLines?: readonly {
+      readonly accountCode: string;
+      readonly debitMinor?: number;
+      readonly creditMinor?: number;
+      readonly debitDecimal?: string;
+      readonly creditDecimal?: string;
+      readonly currency: string;
+      readonly memo?: string;
+    }[];
     readonly sourceReference: string;
+    readonly orderId?: string;
+    readonly paymentReference?: string;
     readonly occurredAt: string;
     readonly ruleVersion: string;
     readonly adjustmentPeriod?: string;
@@ -148,39 +397,75 @@ export class FinanceOperationsEngine {
   }): JournalEntryState {
     assertActor(actor, FINANCE_ROLES);
     if (!POSTING_KINDS.includes(input.eventKind)) throw new CommercialOperationsError("VALIDATION_FAILED", "posting event kind is unsupported");
+    const legalEntityId = identifier(input.legalEntityId, "legalEntityId");
+    const currencyCode = currency(input.currency);
+    currencyMinorExponent(currencyCode);
     const occurredAt = exactUtc(input.occurredAt, "occurredAt");
     const sourcePeriod = occurredAt.slice(0, 7);
-    const config = this.#required<JsonObject>(actor.tenantId, "finance.ledgerConfig", `${input.legalEntityId}:${input.currency}`);
+    const config = this.#required<JsonObject>(actor.tenantId, "finance.ledgerConfig", `${legalEntityId}:${currencyCode}`);
+    const accountSet = new Set((config.state.accounts as unknown as AccountDefinition[]).map((account) => account.code));
     const rules = config.state.postingRules as unknown as PostingRule[];
     const rule = rules.find((candidate) => candidate.eventKind === input.eventKind && candidate.version === input.ruleVersion &&
       candidate.effectiveFrom <= occurredAt && (candidate.effectiveUntil === null || candidate.effectiveUntil >= occurredAt));
     if (rule === undefined) throw new CommercialOperationsError("POLICY_BLOCKED", "no effective approved posting rule matches the event");
-    const period = this.#period(actor.tenantId, input.legalEntityId, sourcePeriod);
+    const period = this.#period(actor.tenantId, legalEntityId, sourcePeriod);
     let postingPeriod = sourcePeriod;
     let adjustmentOfPeriod: string | null = null;
     if (period.state.state === "hard_closed") {
       if (input.adjustmentPeriod === undefined) throw new CommercialOperationsError("PERIOD_LOCKED", "hard-closed period requires a formal current-period adjustment");
       postingPeriod = validPeriod(input.adjustmentPeriod);
       if (postingPeriod <= sourcePeriod) throw new CommercialOperationsError("PERIOD_LOCKED", "adjustment period must follow the locked source period");
+      const targetPeriod = this.#period(actor.tenantId, legalEntityId, postingPeriod);
+      if (targetPeriod.state.state !== "open") {
+        throw new CommercialOperationsError("PERIOD_LOCKED", "adjustment target period must be open");
+      }
       adjustmentOfPeriod = sourcePeriod;
     } else if (period.state.state === "soft_closed") {
       const approvals = sortedUnique(input.softCloseApprovals ?? [], "softCloseApprovals", 2);
       requireAuthorization(!approvals.includes(actor.actorId), "soft-close override executor must be independent");
     }
-    this.#assertSourceReferenceUnused(actor.tenantId, input.legalEntityId, input.sourceReference);
-    const amount = minor(input.amountMinor);
-    const lines: readonly JournalLine[] = freeze([
-      { accountCode: rule.debitAccount, debitMinor: amount, creditMinor: 0, currency: input.currency },
-      { accountCode: rule.creditAccount, debitMinor: 0, creditMinor: amount, currency: input.currency },
-    ]);
-    assertBalanced(lines);
+    const orderId = input.orderId === undefined ? null : identifier(input.orderId, "orderId");
+    const paymentReference = input.paymentReference === undefined
+      ? (input.eventKind === "payment" ? identifier(input.sourceReference, "sourceReference", 256) : null)
+      : identifier(input.paymentReference, "paymentReference", 256);
+
+    const lines = buildPostedLines({
+      rule,
+      accountSet,
+      currencyCode,
+      ...(input.amountMinor === undefined ? {} : { amountMinor: input.amountMinor }),
+      ...(input.amountDecimal === undefined ? {} : { amountDecimal: input.amountDecimal }),
+      ...(input.componentAmountsMinor === undefined ? {} : { componentAmountsMinor: input.componentAmountsMinor }),
+      ...(input.componentAmountsDecimal === undefined ? {} : { componentAmountsDecimal: input.componentAmountsDecimal }),
+      ...(input.explicitLines === undefined ? {} : { explicitLines: input.explicitLines }),
+    });
+    assertBalanced(lines, currencyCode);
+    const totalDebitMinor = lines.reduce((sum, line) => sum + line.debitMinor, 0);
+    if (input.eventKind === "refund") {
+      if (paymentReference === null) {
+        throw new CommercialOperationsError(
+          "STATE_TRANSITION_INVALID",
+          "refund posting requires a settled parent paymentReference (refund cannot precede payment callback)",
+        );
+      }
+      this.#assertRefundBackedBySettledPayment(
+        actor.tenantId,
+        legalEntityId,
+        currencyCode,
+        paymentReference,
+        totalDebitMinor,
+        orderId,
+      );
+    }
     const state: JournalEntryState = freeze({
       entryId: identifier(input.entryId, "entryId"),
-      legalEntityId: identifier(input.legalEntityId, "legalEntityId"),
+      legalEntityId,
       period: postingPeriod,
       occurredAt,
       eventKind: adjustmentOfPeriod === null ? input.eventKind : "adjustment",
       sourceReference: identifier(input.sourceReference, "sourceReference", 256),
+      orderId,
+      paymentReference,
       ruleVersion: identifier(input.ruleVersion, "ruleVersion"),
       lines,
       reversalOf: null,
@@ -192,16 +477,29 @@ export class FinanceOperationsEngine {
       idempotencyKey: input.idempotencyKey,
       operation: "B87.postJournal",
       request: state,
-      run: () => this.#repository.put({
-        tenantId: actor.tenantId,
-        aggregateType: "finance.journal",
-        aggregateId: state.entryId,
-        expectedVersion: null,
-        state,
-        eventType: "finance.journalPosted",
-        event: state,
-      }).state,
+      run: () => {
+        this.#assertSourceReferenceUnused(actor.tenantId, legalEntityId, state.sourceReference);
+        if (this.#repository.get(actor.tenantId, "finance.journal", state.entryId) !== undefined) {
+          conflict("journal entryId already exists and posted journals are immutable");
+        }
+        return this.#repository.put({
+          tenantId: actor.tenantId,
+          aggregateType: "finance.journal",
+          aggregateId: state.entryId,
+          expectedVersion: null,
+          state,
+          eventType: "finance.journalPosted",
+          event: state,
+        }).state;
+      },
     }).value as JournalEntryState;
+  }
+
+  mutatePostedJournal(_actor: CommercialActor, _entryId: string): never {
+    throw new CommercialOperationsError(
+      "POLICY_BLOCKED",
+      "posted journal entries cannot be modified or deleted; post a reversal or adjustment entry instead",
+    );
   }
 
   reverseJournal(actor: CommercialActor, input: {
@@ -216,17 +514,24 @@ export class FinanceOperationsEngine {
     requireState(original.state.status === "posted", "only a posted journal can be reversed once");
     const existingReversal = this.#repository.listEvents(actor.tenantId, "finance.journal").find((event) => event.payload.reversalOf === input.originalEntryId);
     if (existingReversal !== undefined) conflict("journal entry was already reversed");
+    const occurredAt = exactUtc(input.occurredAt, "occurredAt");
+    const reversalSourcePeriod = occurredAt.slice(0, 7);
+    const periodSnap = this.#period(actor.tenantId, original.state.legalEntityId, reversalSourcePeriod);
+    if (periodSnap.state.state === "hard_closed") {
+      throw new CommercialOperationsError("PERIOD_LOCKED", "cannot post a reversal into a hard-closed period");
+    }
     const state: JournalEntryState = {
       ...original.state,
       entryId: identifier(input.entryId, "entryId"),
-      occurredAt: exactUtc(input.occurredAt, "occurredAt"),
+      period: reversalSourcePeriod,
+      occurredAt,
       eventKind: "reversal",
       sourceReference: `reversal:${original.state.entryId}`,
       lines: original.state.lines.map((line) => ({ ...line, debitMinor: line.creditMinor, creditMinor: line.debitMinor })),
       reversalOf: original.state.entryId,
       status: "posted",
     };
-    assertBalanced(state.lines);
+    assertBalanced(state.lines, original.state.lines[0]?.currency);
     return this.#repository.execute({
       tenantId: actor.tenantId,
       idempotencyKey: input.idempotencyKey,
@@ -299,6 +604,143 @@ export class FinanceOperationsEngine {
         event: { from, to: input.state, approvals: input.approvals },
       }).state,
     }).value as PeriodState;
+  }
+
+  reopenHardClosedPeriod(actor: CommercialActor, input: {
+    readonly legalEntityId: string;
+    readonly period: string;
+    readonly approvals: readonly string[];
+    readonly reason: string;
+    readonly ticketId: string;
+    readonly idempotencyKey: string;
+  }): PeriodState {
+    assertActor(actor, REVIEW_ROLES, input.approvals);
+    const legalEntityId = identifier(input.legalEntityId, "legalEntityId");
+    const period = validPeriod(input.period);
+    const reason = nonEmpty(input.reason, "reason", 400);
+    const ticketId = identifier(input.ticketId, "ticketId", 128);
+    const id = `${legalEntityId}:${period}`;
+    const current = this.#required<PeriodState>(actor.tenantId, "finance.period", id);
+    requireState(current.state.state === "hard_closed", "only a hard_closed period can be reopened");
+    const approvals = sortedUnique(input.approvals, "approvals", 2);
+    const reopenedAt = this.#clock().toISOString();
+    const state: PeriodState = freeze({
+      period,
+      legalEntityId,
+      state: "soft_closed",
+      approvals,
+      checklistDigest: current.state.checklistDigest,
+      reopenedAt,
+    });
+    return this.#repository.execute({
+      tenantId: actor.tenantId,
+      idempotencyKey: input.idempotencyKey,
+      operation: "B87.reopenHardClosedPeriod",
+      request: { legalEntityId, period, approvals, reason, ticketId },
+      run: () => this.#repository.put({
+        tenantId: actor.tenantId,
+        aggregateType: "finance.period",
+        aggregateId: id,
+        expectedVersion: current.version,
+        state,
+        eventType: "finance.period.reopened",
+        event: { legalEntityId, period, approvals, reason, ticketId, reopenedAt },
+      }).state,
+    }).value as PeriodState;
+  }
+
+  accountBalance(
+    tenantId: string,
+    legalEntityIdValue: string,
+    currencyCodeValue: string,
+    accountCodeValue: string,
+    throughPeriod?: string,
+  ): Readonly<JsonObject> {
+    const legalEntityId = identifier(legalEntityIdValue, "legalEntityId");
+    const currencyCode = currency(currencyCodeValue);
+    currencyMinorExponent(currencyCode);
+    const accountCode = identifier(accountCodeValue, "accountCode", 64);
+    if (throughPeriod !== undefined) validPeriod(throughPeriod);
+    const config = this.#required<JsonObject>(tenantId, "finance.ledgerConfig", `${legalEntityId}:${currencyCode}`);
+    const account = (config.state.accounts as unknown as AccountDefinition[]).find((item) => item.code === accountCode);
+    if (account === undefined) {
+      throw new CommercialOperationsError("NOT_FOUND", `account ${accountCode} was not found in chart ${legalEntityId}:${currencyCode}`);
+    }
+    let debitMinor = 0;
+    let creditMinor = 0;
+    for (const event of this.#repository.listEvents(tenantId, "finance.journal")) {
+      if (event.eventType !== "finance.journalPosted" && event.eventType !== "finance.reversalPosted") continue;
+      const payload = event.payload as unknown as JournalEntryState;
+      if (payload.legalEntityId !== legalEntityId || (throughPeriod !== undefined && payload.period > throughPeriod)) continue;
+      for (const line of payload.lines) {
+        if (line.currency !== currencyCode || line.accountCode !== accountCode) continue;
+        debitMinor += line.debitMinor;
+        creditMinor += line.creditMinor;
+      }
+    }
+    const signedDebitMinusCredit = debitMinor - creditMinor;
+    const normalBalanceMinor = account.normalSide === "debit" ? signedDebitMinusCredit : creditMinor - debitMinor;
+    return freeze({
+      legalEntityId,
+      currency: currencyCode,
+      accountCode,
+      accountClass: account.class,
+      normalSide: account.normalSide,
+      throughPeriod: throughPeriod ?? null,
+      debitMinor,
+      creditMinor,
+      netDebitMinusCreditMinor: signedDebitMinusCredit,
+      normalBalanceMinor,
+      normalBalanceDecimal: formatMinorToExactDecimal(normalBalanceMinor, currencyCode),
+    });
+  }
+
+  traceTransactionLineage(
+    tenantId: string,
+    legalEntityIdValue: string,
+    query: { readonly orderId?: string; readonly sourceReference?: string; readonly paymentReference?: string },
+  ): Readonly<JsonObject> {
+    const legalEntityId = identifier(legalEntityIdValue, "legalEntityId");
+    const orderId = query.orderId === undefined ? undefined : identifier(query.orderId, "orderId");
+    const sourceReference = query.sourceReference === undefined ? undefined : identifier(query.sourceReference, "sourceReference", 256);
+    const paymentReference = query.paymentReference === undefined ? undefined : identifier(query.paymentReference, "paymentReference", 256);
+    if (orderId === undefined && sourceReference === undefined && paymentReference === undefined) {
+      throw new CommercialOperationsError("VALIDATION_FAILED", "lineage trace requires orderId, sourceReference, or paymentReference");
+    }
+    const callbacks: RawPaymentCallbackState[] = [];
+    for (const event of this.#repository.listEvents(tenantId, "finance.rawPaymentCallback")) {
+      if (event.eventType !== "finance.rawPaymentCallbackRecorded") continue;
+      const cb = event.payload as unknown as RawPaymentCallbackState;
+      if (cb.legalEntityId !== legalEntityId) continue;
+      if (
+        (orderId !== undefined && cb.orderId === orderId) ||
+        (sourceReference !== undefined && cb.providerTransactionId === sourceReference) ||
+        (paymentReference !== undefined && (cb.providerTransactionId === paymentReference || cb.parentPaymentReference === paymentReference))
+      ) {
+        callbacks.push(cb);
+      }
+    }
+    const entries: JournalEntryState[] = [];
+    for (const event of this.#repository.listEvents(tenantId, "finance.journal")) {
+      if (event.eventType !== "finance.journalPosted" && event.eventType !== "finance.reversalPosted") continue;
+      const entry = event.payload as unknown as JournalEntryState;
+      if (entry.legalEntityId !== legalEntityId) continue;
+      const latest = this.#repository.get<JournalEntryState>(tenantId, "finance.journal", entry.entryId)?.state ?? entry;
+      if (
+        (orderId !== undefined && latest.orderId === orderId) ||
+        (sourceReference !== undefined && (latest.sourceReference === sourceReference || latest.sourceReference === `reversal:${sourceReference}`)) ||
+        (paymentReference !== undefined && latest.paymentReference === paymentReference)
+      ) {
+        entries.push(latest);
+      }
+    }
+    return freeze({
+      legalEntityId,
+      decoupledFromMutableOrderStatus: true,
+      callbacks,
+      journals: entries,
+      entryCount: entries.length,
+    });
   }
 
   trialBalance(tenantId: string, legalEntityId: string, currencyCode: string, throughPeriod?: string): Readonly<JsonObject> {
@@ -1454,14 +1896,235 @@ export class FinanceOperationsEngine {
 
   #assertSourceReferenceUnused(tenantId: string, legalEntityId: string, sourceReference: string): void {
     const used = this.#repository.listEvents(tenantId, "finance.journal").some((event) => {
+      if (event.eventType !== "finance.journalPosted" && event.eventType !== "finance.reversalPosted") return false;
       const payload = event.payload as unknown as JournalEntryState;
       return payload.legalEntityId === legalEntityId && payload.sourceReference === sourceReference;
     });
     if (used) conflict("external transaction or business-event source reference was already posted");
   }
+
+  #assertRefundBackedBySettledPayment(
+    tenantId: string,
+    legalEntityId: string,
+    currencyCode: string,
+    paymentReference: string,
+    refundAmountMinor: number,
+    orderId: string | null,
+  ): void {
+    let settledPaymentMinor = 0;
+    let recordedPaymentOrderId: string | null = null;
+    for (const event of this.#repository.listEvents(tenantId, "finance.rawPaymentCallback")) {
+      if (event.eventType !== "finance.rawPaymentCallbackRecorded") continue;
+      const cb = event.payload as unknown as RawPaymentCallbackState;
+      if (
+        cb.legalEntityId === legalEntityId &&
+        cb.callbackType === "payment_succeeded" &&
+        cb.providerTransactionId === paymentReference
+      ) {
+        if (cb.currency !== currencyCode) {
+          throw new CommercialOperationsError("VALIDATION_FAILED", "refund currency must match parent payment currency");
+        }
+        settledPaymentMinor = Math.max(settledPaymentMinor, cb.amountMinor);
+        recordedPaymentOrderId = cb.orderId;
+      }
+    }
+    for (const event of this.#repository.listEvents(tenantId, "finance.journal")) {
+      if (event.eventType !== "finance.journalPosted") continue;
+      const entry = event.payload as unknown as JournalEntryState;
+      const latest = this.#repository.get<JournalEntryState>(tenantId, "finance.journal", entry.entryId)?.state ?? entry;
+      if (
+        latest.legalEntityId === legalEntityId &&
+        latest.status === "posted" &&
+        (entry.eventKind === "payment" || (entry.eventKind === "adjustment" && latest.paymentReference === paymentReference && latest.sourceReference === paymentReference)) &&
+        (latest.sourceReference === paymentReference || latest.paymentReference === paymentReference)
+      ) {
+        const lineCurrency = latest.lines[0]?.currency;
+        if (lineCurrency !== currencyCode) {
+          throw new CommercialOperationsError("VALIDATION_FAILED", "refund currency must match posted payment currency");
+        }
+        const entryDebit = latest.lines.reduce((sum, line) => sum + line.debitMinor, 0);
+        settledPaymentMinor = Math.max(settledPaymentMinor, entryDebit);
+        if (recordedPaymentOrderId === null && latest.orderId !== null) {
+          recordedPaymentOrderId = latest.orderId;
+        }
+      }
+    }
+    if (settledPaymentMinor < 1) {
+      throw new CommercialOperationsError(
+        "STATE_TRANSITION_INVALID",
+        `refund arrived before settled payment callback for '${paymentReference}'`,
+        { paymentReference },
+      );
+    }
+    if (orderId !== null && recordedPaymentOrderId !== null && orderId !== recordedPaymentOrderId) {
+      throw new CommercialOperationsError(
+        "CONFLICT",
+        "refund orderId conflicts with settled payment orderId",
+      );
+    }
+    let cumulativeRefundedMinor = 0;
+    for (const event of this.#repository.listEvents(tenantId, "finance.journal")) {
+      if (event.eventType !== "finance.journalPosted") continue;
+      const entry = event.payload as unknown as JournalEntryState;
+      const latest = this.#repository.get<JournalEntryState>(tenantId, "finance.journal", entry.entryId)?.state ?? entry;
+      if (
+        latest.legalEntityId === legalEntityId &&
+        latest.status === "posted" &&
+        latest.paymentReference === paymentReference &&
+        latest.sourceReference !== paymentReference
+      ) {
+        cumulativeRefundedMinor += latest.lines.reduce((sum, line) => sum + line.debitMinor, 0);
+      }
+    }
+    if (cumulativeRefundedMinor + refundAmountMinor > settledPaymentMinor) {
+      throw new CommercialOperationsError(
+        "CONFLICT",
+        "cumulative refund exceeds settled payment amount",
+        { settledPaymentMinor, cumulativeRefundedMinor, refundAmountMinor },
+      );
+    }
+  }
+}
+
+function resolveExactMinorAmount(
+  amountMinorValue: number | undefined,
+  amountDecimalValue: string | undefined,
+  currencyCode: string,
+  field = "amount",
+  allowZero = false,
+): number {
+  if (amountMinorValue === undefined && amountDecimalValue === undefined) {
+    throw new CommercialOperationsError("VALIDATION_FAILED", `${field} requires amountMinor or amountDecimal`);
+  }
+  let resolvedMinor: number;
+  if (amountDecimalValue !== undefined) {
+    if (allowZero && /^0(?:\.0+)?$/.test(amountDecimalValue)) {
+      const [, frac = ""] = amountDecimalValue.split(".");
+      const exp = currencyMinorExponent(currencyCode);
+      if (frac.length > exp && !/^0+$/.test(frac.slice(exp))) {
+        throw new CommercialOperationsError("VALIDATION_FAILED", `${field} violates ${currencyCode} minor-unit precision`);
+      }
+      resolvedMinor = 0;
+    } else {
+      resolvedMinor = parseExactDecimalToMinor(amountDecimalValue, currencyCode, `${field}Decimal`);
+    }
+    if (amountMinorValue !== undefined && minor(amountMinorValue, `${field}Minor`, allowZero) !== resolvedMinor) {
+      throw new CommercialOperationsError("VALIDATION_FAILED", `${field}Minor does not match exact ${field}Decimal`);
+    }
+    return resolvedMinor;
+  }
+  return minor(amountMinorValue!, `${field}Minor`, allowZero);
+}
+
+function buildPostedLines(input: {
+  readonly rule: PostingRule;
+  readonly accountSet: ReadonlySet<string>;
+  readonly currencyCode: string;
+  readonly amountMinor?: number;
+  readonly amountDecimal?: string;
+  readonly componentAmountsMinor?: Readonly<Record<string, number>>;
+  readonly componentAmountsDecimal?: Readonly<Record<string, string>>;
+  readonly explicitLines?: readonly {
+    readonly accountCode: string;
+    readonly debitMinor?: number;
+    readonly creditMinor?: number;
+    readonly debitDecimal?: string;
+    readonly creditDecimal?: string;
+    readonly currency: string;
+    readonly memo?: string;
+  }[];
+}): readonly JournalLine[] {
+  if (input.explicitLines !== undefined) {
+    if (input.explicitLines.length < 2) {
+      throw new CommercialOperationsError("VALIDATION_FAILED", "explicit journal lines require at least two lines");
+    }
+    return freeze(input.explicitLines.map((line, index) => {
+      const lineCurrency = currency(line.currency);
+      if (lineCurrency !== input.currencyCode) {
+        throw new CommercialOperationsError(
+          "VALIDATION_FAILED",
+          "cross-currency journal lines are prohibited; implicit FX conversion is forbidden",
+        );
+      }
+      const accountCode = identifier(line.accountCode, `explicitLines[${index}].accountCode`, 64);
+      if (!input.accountSet.has(accountCode)) {
+        throw new CommercialOperationsError("VALIDATION_FAILED", `account ${accountCode} is not in the configured chart`);
+      }
+      const debitMinor = line.debitMinor === undefined && line.debitDecimal === undefined
+        ? 0
+        : resolveExactMinorAmount(line.debitMinor, line.debitDecimal, input.currencyCode, `explicitLines[${index}].debit`, true);
+      const creditMinor = line.creditMinor === undefined && line.creditDecimal === undefined
+        ? 0
+        : resolveExactMinorAmount(line.creditMinor, line.creditDecimal, input.currencyCode, `explicitLines[${index}].credit`, true);
+      if ((debitMinor > 0 && creditMinor > 0) || (debitMinor === 0 && creditMinor === 0)) {
+        throw new CommercialOperationsError("VALIDATION_FAILED", "each journal line must have a positive amount on exactly one side");
+      }
+      return freeze({
+        accountCode,
+        debitMinor,
+        creditMinor,
+        currency: lineCurrency,
+        ...(line.memo === undefined ? {} : { memo: nonEmpty(line.memo, `explicitLines[${index}].memo`, 240) }),
+      });
+    }));
+  }
+
+  if (input.rule.splitLegs !== undefined && input.rule.splitLegs.length > 0) {
+    const usesComponents = input.rule.splitLegs.some((leg) => leg.componentKey !== undefined);
+    if (usesComponents) {
+      const lines: JournalLine[] = [];
+      for (const leg of input.rule.splitLegs) {
+        const key = leg.componentKey!;
+        const compMinor = input.componentAmountsMinor?.[key];
+        const compDecimal = input.componentAmountsDecimal?.[key];
+        if (compMinor === undefined && compDecimal === undefined) continue;
+        const resolved = resolveExactMinorAmount(compMinor, compDecimal, input.currencyCode, `component.${key}`, true);
+        if (resolved === 0) continue;
+        lines.push(freeze({
+          accountCode: leg.accountCode,
+          debitMinor: leg.direction === "debit" ? resolved : 0,
+          creditMinor: leg.direction === "credit" ? resolved : 0,
+          currency: input.currencyCode,
+          memo: `component:${key}`,
+        }));
+      }
+      return freeze(lines);
+    }
+    const grossAmount = resolveExactMinorAmount(input.amountMinor, input.amountDecimal, input.currencyCode);
+    const allocateSide = (direction: "debit" | "credit"): JournalLine[] => {
+      const legs = input.rule.splitLegs!.filter((leg) => leg.direction === direction);
+      let allocated = 0;
+      return legs.map((leg, idx) => {
+        const legMinor = idx === legs.length - 1
+          ? grossAmount - allocated
+          : Math.floor((grossAmount * (leg.shareBps ?? 0)) / 10_000);
+        allocated += legMinor;
+        if (legMinor < 1) {
+          throw new CommercialOperationsError("VALIDATION_FAILED", "compound split leg produced a zero or negative minor-unit share");
+        }
+        return freeze({
+          accountCode: leg.accountCode,
+          debitMinor: direction === "debit" ? legMinor : 0,
+          creditMinor: direction === "credit" ? legMinor : 0,
+          currency: input.currencyCode,
+        });
+      });
+    };
+    return freeze([...allocateSide("debit"), ...allocateSide("credit")]);
+  }
+
+  const amount = resolveExactMinorAmount(input.amountMinor, input.amountDecimal, input.currencyCode);
+  return freeze([
+    { accountCode: input.rule.debitAccount!, debitMinor: amount, creditMinor: 0, currency: input.currencyCode },
+    { accountCode: input.rule.creditAccount!, debitMinor: 0, creditMinor: amount, currency: input.currencyCode },
+  ]);
 }
 
 function validateAccount(account: AccountDefinition): AccountDefinition {
+  if (!["asset", "liability", "equity", "revenue", "expense"].includes(account.class) ||
+      (account.normalSide !== "debit" && account.normalSide !== "credit")) {
+    throw new CommercialOperationsError("VALIDATION_FAILED", "account class or normalSide is invalid");
+  }
   return freeze({
     code: identifier(account.code, "account code", 64),
     name: nonEmpty(account.name, "account name", 160),
@@ -1471,12 +2134,70 @@ function validateAccount(account: AccountDefinition): AccountDefinition {
 }
 
 function validatePostingRule(rule: PostingRule, accountCodes: ReadonlySet<string>): PostingRule {
-  if (!POSTING_KINDS.includes(rule.eventKind) || !accountCodes.has(rule.debitAccount) || !accountCodes.has(rule.creditAccount) || rule.debitAccount === rule.creditAccount) {
-    throw new CommercialOperationsError("VALIDATION_FAILED", "posting rule accounts or event kind are invalid");
+  if (!POSTING_KINDS.includes(rule.eventKind)) {
+    throw new CommercialOperationsError("VALIDATION_FAILED", "posting rule event kind is invalid");
   }
   const effectiveFrom = exactUtc(rule.effectiveFrom, "posting rule effectiveFrom");
   const effectiveUntil = rule.effectiveUntil === null ? null : exactUtc(rule.effectiveUntil, "posting rule effectiveUntil");
-  if (effectiveUntil !== null && effectiveUntil < effectiveFrom) throw new CommercialOperationsError("VALIDATION_FAILED", "posting rule effective range is invalid");
+  if (effectiveUntil !== null && effectiveUntil < effectiveFrom) {
+    throw new CommercialOperationsError("VALIDATION_FAILED", "posting rule effective range is invalid");
+  }
+  if (rule.splitLegs !== undefined && rule.splitLegs.length > 0) {
+    if (rule.splitLegs.length < 2) {
+      throw new CommercialOperationsError("VALIDATION_FAILED", "posting rule splitLegs requires at least two legs");
+    }
+    const usesBps = rule.splitLegs.some((leg) => leg.shareBps !== undefined);
+    const usesComponent = rule.splitLegs.some((leg) => leg.componentKey !== undefined);
+    if (usesBps === usesComponent) {
+      throw new CommercialOperationsError("VALIDATION_FAILED", "posting rule splitLegs must uniformly use shareBps or componentKey");
+    }
+    let debitBps = 0;
+    let creditBps = 0;
+    let hasDebit = false;
+    let hasCredit = false;
+    const normalizedLegs = rule.splitLegs.map((leg, index) => {
+      const accountCode = identifier(leg.accountCode, `splitLegs[${index}].accountCode`, 64);
+      if (!accountCodes.has(accountCode) || (leg.direction !== "debit" && leg.direction !== "credit")) {
+        throw new CommercialOperationsError("VALIDATION_FAILED", "posting rule split leg account or direction is invalid");
+      }
+      if (leg.direction === "debit") hasDebit = true;
+      else hasCredit = true;
+      if (usesBps) {
+        const bps = basisPoints(leg.shareBps ?? -1, `splitLegs[${index}].shareBps`);
+        if (bps < 1) throw new CommercialOperationsError("VALIDATION_FAILED", "split leg shareBps must be positive");
+        if (leg.direction === "debit") debitBps += bps;
+        else creditBps += bps;
+        return freeze({ accountCode, direction: leg.direction, shareBps: bps });
+      }
+      return freeze({
+        accountCode,
+        direction: leg.direction,
+        componentKey: identifier(leg.componentKey ?? "", `splitLegs[${index}].componentKey`, 64),
+      });
+    });
+    if (!hasDebit || !hasCredit) {
+      throw new CommercialOperationsError("VALIDATION_FAILED", "posting rule splitLegs must contain both debit and credit legs");
+    }
+    if (usesBps && (debitBps !== 10_000 || creditBps !== 10_000)) {
+      throw new CommercialOperationsError("VALIDATION_FAILED", "posting rule splitLegs shareBps must sum to 10000 on both debit and credit sides");
+    }
+    return freeze({
+      eventKind: rule.eventKind,
+      version: identifier(rule.version, "posting rule version"),
+      splitLegs: freeze(normalizedLegs),
+      effectiveFrom,
+      effectiveUntil,
+    });
+  }
+  if (
+    typeof rule.debitAccount !== "string" ||
+    typeof rule.creditAccount !== "string" ||
+    !accountCodes.has(rule.debitAccount) ||
+    !accountCodes.has(rule.creditAccount) ||
+    rule.debitAccount === rule.creditAccount
+  ) {
+    throw new CommercialOperationsError("VALIDATION_FAILED", "posting rule accounts or event kind are invalid");
+  }
   return freeze({
     eventKind: rule.eventKind,
     version: identifier(rule.version, "posting rule version"),
@@ -1487,10 +2208,12 @@ function validatePostingRule(rule: PostingRule, accountCodes: ReadonlySet<string
   });
 }
 
-function assertBalanced(lines: readonly JournalLine[]): void {
+function assertBalanced(lines: readonly JournalLine[], expectedCurrency?: string): void {
   if (lines.length < 2) throw new CommercialOperationsError("VALIDATION_FAILED", "journal entry requires at least two lines");
   const currencies = new Set(lines.map((line) => currency(line.currency)));
-  if (currencies.size !== 1) throw new CommercialOperationsError("VALIDATION_FAILED", "journal entry cannot implicitly convert currency");
+  if (currencies.size !== 1 || (expectedCurrency !== undefined && !currencies.has(expectedCurrency))) {
+    throw new CommercialOperationsError("VALIDATION_FAILED", "journal entry cannot implicitly convert currency");
+  }
   const debit = lines.reduce((sum, line) => sum + minor(line.debitMinor, "debitMinor", true), 0);
   const credit = lines.reduce((sum, line) => sum + minor(line.creditMinor, "creditMinor", true), 0);
   if (debit < 1 || debit !== credit) throw new CommercialOperationsError("VALIDATION_FAILED", "journal entry debits and credits must balance exactly");
