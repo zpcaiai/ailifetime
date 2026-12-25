@@ -88,7 +88,7 @@ const SENSITIVE_PLAINTEXT_PATTERNS: readonly RegExp[] = [
   /data:audio\//iu,
   /data:video\//iu,
   /[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/iu,
-  /\+?[0-9]{10,15}/u,
+  /(?<![A-Za-z0-9])(?:\+[1-9][0-9]{7,14}|[0-9]{3}[-.\s][0-9]{3,4}[-.\s][0-9]{4}|1[3-9][0-9]{9})(?![A-Za-z0-9])/u,
   /-----BEGIN /u,
   /\b(?:ssn|passport|id_card|face_embedding_raw)\b/iu,
 ];

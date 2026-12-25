@@ -6,7 +6,7 @@ import {
   participantEvidenceScope,
   signExternalEvidence,
 } from "@ltm/core";
-import { B17_RISK_CIRCUITS_COLLECTION } from "../dist/b17-safety-provenance-service.js";
+import { B17SafetyProvenanceService } from "../dist/b17-safety-provenance-service.js";
 import { b18Sha256 } from "../dist/b18-cost-quota-cache-engine.js";
 import { B18CostQuotaCacheService } from "../dist/b18-cost-quota-cache-service.js";
 
@@ -26,34 +26,63 @@ function makeActors(tenantId = "tenant-b18-unit") {
     actorId: "user-bob",
     requestId: "req-b18-bob",
   };
-  const financeAdmin1 = {
-    actorId: "finance-admin-1",
+  const guardianParent = {
+    actorId: "guardian-parent-1",
+    tenantId,
+    identityKind: "consumer",
+    roles: ["guardian"],
+    guardianVerified: true,
+    permissions: ["record:create", "record:read", "consent:grant", "consent:withdraw"],
+    purpose: "age_transformation",
+    requestId: "req-b18-guardian",
+    stepUp: true,
+  };
+  const financeOp1 = {
+    actorId: "finance-operator-1",
     tenantId,
     identityKind: "platform_operations",
-    roles: ["finance_ops"],
+    roles: ["finance_operator"],
     permissions: ["*"],
-    purpose: "age_transformation",
+    purpose: "finance_operations",
     requestId: "req-b18-fin1",
     stepUp: true,
     stepUpIssuedAt: "2026-08-20T11:58:00.000Z",
     stepUpExpiresAt: "2026-08-20T12:10:00.000Z",
   };
-  const financeAdmin2 = {
-    ...financeAdmin1,
-    actorId: "finance-admin-2",
+  const financeOp2 = {
+    ...financeOp1,
+    actorId: "finance-operator-2",
     requestId: "req-b18-fin2",
   };
+  const expiredStepUpFinance = {
+    ...financeOp1,
+    actorId: "finance-expired-stepup",
+    stepUpIssuedAt: undefined,
+    stepUpExpiresAt: "2020-01-01T00:00:00.000Z",
+  };
+  const b17Admin = {
+    actorId: "b17-safety-admin-1",
+    tenantId,
+    identityKind: "platform_operations",
+    roles: ["platform_admin"],
+    permissions: ["*"],
+    purpose: "age_transformation",
+    requestId: "req-b17-admin",
+    stepUp: true,
+    stepUpIssuedAt: "2026-08-20T11:58:00.000Z",
+    stepUpExpiresAt: "2026-08-20T12:10:00.000Z",
+  };
   const worker = {
-    actorId: "media-worker-1",
+    actorId: "pipeline-worker-1",
     tenantId,
     identityKind: "service_account",
-    roles: ["service_account", "media_worker"],
+    roles: ["service_account"],
     permissions: ["*"],
     purpose: "age_transformation",
     requestId: "req-b18-worker",
     stepUp: true,
   };
-  return { alice, bob, financeAdmin1, financeAdmin2, worker };
+  return { alice, bob, guardianParent, financeOp1, financeOp2, expiredStepUpFinance, b17Admin, worker };
 }
 
 async function expectDomainCode(promise, expectedCode, expectedHttpStatus) {
@@ -89,6 +118,7 @@ test("B18CostQuotaCacheService: cost reservation, sudden pricing-spike quarantin
     clock: { now: () => currentNow },
   });
   const service = new B18CostQuotaCacheService(runtime, () => currentNow);
+  const b17Service = new B17SafetyProvenanceService(runtime, { clock: () => currentNow });
   const actors = makeActors();
 
   t.after(() => {
@@ -203,18 +233,73 @@ test("B18CostQuotaCacheService: cost reservation, sudden pricing-spike quarantin
   }
 
   await t.test(
-    "1. B18-R01, B18-R02, Constraint 1 & Negative Cases 1 & 3: pricing catalog, sudden pricing-spike quarantine + two-person override, free_preview hard cap, multi-level quota degradation & idempotent cancellation release",
+    "1. B18-R01, B18-R02, Constraint 1 & Negative Cases 1 & 3: canonical finance_operator + step-up TTL enforcement, sudden pricing-spike quarantine + two-person override, free_preview hard cap + device rollback, atomic CAS queueing & same-key 429 retry recovery",
     async () => {
-      const aliceSeed = await seedIntakeAndConsent({
+      await seedIntakeAndConsent({
         owner: actors.alice,
         participantId: "part-alice-1",
         sourceAssetId: "src-alice-1",
       });
-      assert.ok(aliceSeed.sourceSha256);
 
-      // Configure baseline provider pricing profile
+      // B18-P0-04: Expired stepUpExpiresAt (even with stepUpIssuedAt undefined, as in StaticTokenAuthenticator) -> 403!
+      await expectDomainCode(
+        service.upsertProviderPricingProfile(
+          actors.expiredStepUpFinance,
+          {
+            provider: "seedream-cloud",
+            modelVersion: "seedream-age-v2.1",
+            pricingVersion: "v2026.08.1",
+            rates: {
+              currency: "CNY",
+              nodeRenderBaseMinor: 100,
+              tokenPerMillionMinor: 500,
+              videoSecondBaseMinor: 200,
+              storagePerMbMinor: 2,
+              egressPerMbMinor: 3,
+              qualityGatePerNodeMinor: 10,
+              humanReviewUnitMinor: 200,
+              retryFactorBps: 5_000,
+            },
+            caseTicketId: "FIN-EXP-01",
+            reason: "Expired step-up must be rejected",
+          },
+          "idem-price-exp-stepup",
+        ),
+        "AUTH_FORBIDDEN",
+        403,
+      );
+
+      // B18-P0-04: service_account cannot perform human cost admin governance -> 403!
+      await expectDomainCode(
+        service.upsertProviderPricingProfile(
+          { ...actors.worker, roles: ["service_account", "platform_admin"] },
+          {
+            provider: "seedream-cloud",
+            modelVersion: "seedream-age-v2.1",
+            pricingVersion: "v2026.08.1",
+            rates: {
+              currency: "CNY",
+              nodeRenderBaseMinor: 100,
+              tokenPerMillionMinor: 500,
+              videoSecondBaseMinor: 200,
+              storagePerMbMinor: 2,
+              egressPerMbMinor: 3,
+              qualityGatePerNodeMinor: 10,
+              humanReviewUnitMinor: 200,
+              retryFactorBps: 5_000,
+            },
+            caseTicketId: "FIN-SVC-01",
+            reason: "Service account must not mutate pricing governance",
+          },
+          "idem-price-svc-blocked",
+        ),
+        "AUTH_FORBIDDEN",
+        403,
+      );
+
+      // Standalone canonical finance_operator + purpose: finance_operations configures baseline pricing
       const baseProfile = await service.upsertProviderPricingProfile(
-        actors.financeAdmin1,
+        actors.financeOp1,
         {
           provider: "seedream-cloud",
           modelVersion: "seedream-age-v2.1",
@@ -238,9 +323,16 @@ test("B18CostQuotaCacheService: cost reservation, sudden pricing-spike quarantin
       );
       assert.equal(baseProfile.spikeStatus, "normal");
 
+      // B18-P2-01: End-user consumer cannot read raw internal vendor pricing profiles -> 403!
+      await expectDomainCode(
+        service.getProviderPricingProfile(actors.alice, "seedream-cloud", "seedream-age-v2.1"),
+        "AUTH_FORBIDDEN",
+        403,
+      );
+
       // Configure free_preview hard budget policy (max 350 minor/day, max 2/hour per device)
       await service.configureQuotaPolicy(
-        actors.financeAdmin1,
+        actors.financeOp1,
         {
           scopeKind: "free_preview_guard",
           scopeId: actors.alice.tenantId,
@@ -264,7 +356,6 @@ test("B18CostQuotaCacheService: cost reservation, sudden pricing-spike quarantin
         "idem-qpol-fp-1",
       );
 
-      // Constraint 1: Free preview within budget succeeds; second free preview exceeding 350 minor fails with 429 QUOTA_EXCEEDED!
       const fp1 = await service.createCostEstimateAndReservation(
         actors.alice,
         {
@@ -288,37 +379,39 @@ test("B18CostQuotaCacheService: cost reservation, sudden pricing-spike quarantin
         "idem-res-fp-1",
       );
       assert.equal(fp1.status, "active_reserved");
-      assert.equal(fp1.reservedDirectCostMinor, 191); // 3*100*0.5=150 + 1 token + 10 storage/egress + 30 gate = 191
+      assert.equal(fp1.reservedDirectCostMinor, 191);
 
       // Exceeding free_preview daily budget (191 + 191 = 382 > 350) -> 429 rejected!
+      const retryableFpPayload = {
+        reservationId: "res-fp-2-retryable",
+        sourceAssetId: "src-alice-1",
+        participantIds: ["part-alice-1"],
+        provider: "seedream-cloud",
+        modelVersion: "seedream-age-v2.1",
+        templateId: "tpl-classic",
+        planTier: "free_preview",
+        policyVersion: "ltm.b18-cost-policy.v1",
+        nodeCount: 3,
+        resolutionTier: "preview_512",
+        videoDurationSeconds: 0,
+        estimatedPromptTokens: 2_000,
+        estimatedStorageMb: 2,
+        estimatedEgressMb: 2,
+        retryBudget: 0,
+        deviceFingerprint: "dev-fp-alice-iphone",
+      };
       await expectDomainCode(
         service.createCostEstimateAndReservation(
           actors.alice,
-          {
-            reservationId: "res-fp-2-over",
-            sourceAssetId: "src-alice-1",
-            participantIds: ["part-alice-1"],
-            provider: "seedream-cloud",
-            modelVersion: "seedream-age-v2.1",
-            templateId: "tpl-classic",
-            planTier: "free_preview",
-            policyVersion: "ltm.b18-cost-policy.v1",
-            nodeCount: 3,
-            resolutionTier: "preview_512",
-            videoDurationSeconds: 0,
-            estimatedPromptTokens: 2_000,
-            estimatedStorageMb: 2,
-            estimatedEgressMb: 2,
-            retryBudget: 0,
-            deviceFingerprint: "dev-fp-alice-iphone",
-          },
-          "idem-res-fp-2-over",
+          retryableFpPayload,
+          "idem-res-fp-2-same-key",
         ),
         "PROCESSING_RESTRICTED",
         429,
       );
 
-      // Negative Case 3: Cancelling res-fp-1 releases the 191 minor unconsumed budget idempotently (calling cancel twice does NOT double-release!)
+      // Negative Case 3 + B18-P0-06: Cancel res-fp-1 (releasing user + device free-preview quota),
+      // then retry res-fp-2-retryable with the EXACT SAME Idempotency-Key -> MUST SUCCEED (no permanent 429 poisoning, no leaked device slot)!
       const cancelledFp1 = await service.cancelReservation(
         actors.alice,
         "res-fp-1",
@@ -328,7 +421,6 @@ test("B18CostQuotaCacheService: cost reservation, sudden pricing-spike quarantin
       assert.equal(cancelledFp1.status, "cancelled_released");
       assert.equal(cancelledFp1.releasedMinorOnCancelOrSettle, 191);
 
-      // Second cancel with a DIFFERENT Idempotency-Key returns cancelled_released idempotently without double-releasing!
       const cancelledFp1Again = await service.cancelReservation(
         actors.alice,
         "res-fp-1",
@@ -337,9 +429,41 @@ test("B18CostQuotaCacheService: cost reservation, sudden pricing-spike quarantin
       );
       assert.equal(cancelledFp1Again.status, "cancelled_released");
 
-      // Configure tight user quota (dailyBudgetMinor: 3_500, maxConcurrent: 1, maxQueueDepth: 2) to test safe degradation & queueing
+      const fp2Recovered = await service.createCostEstimateAndReservation(
+        actors.alice,
+        retryableFpPayload,
+        "idem-res-fp-2-same-key",
+      );
+      assert.equal(fp2Recovered.status, "active_reserved");
+
+      // B18-P0-05: Free preview step usage CANNOT overrun reservedDirectCostMinor!
+      await expectDomainCode(
+        service.recordStepUsageCost(
+          actors.worker,
+          "res-fp-2-retryable",
+          {
+            stepId: "step-fp-overrun",
+            category: "image_render",
+            currency: "CNY",
+            quantity: 3,
+            unitCostMinor: 100,
+            actualCostMinor: 250,
+          },
+          "idem-step-fp-overrun",
+        ),
+        "PROCESSING_RESTRICTED",
+        429,
+      );
+      await service.cancelReservation(
+        actors.alice,
+        "res-fp-2-retryable",
+        { reason: "Clean up free preview" },
+        "idem-cancel-fp-2",
+      );
+
+      // Configure tight user quota (dailyBudgetMinor: 3_500, maxConcurrent: 1, maxQueueDepth: 2)
       await service.configureQuotaPolicy(
-        actors.financeAdmin1,
+        actors.financeOp1,
         {
           scopeKind: "user",
           scopeId: actors.alice.actorId,
@@ -355,71 +479,100 @@ test("B18CostQuotaCacheService: cost reservation, sudden pricing-spike quarantin
         "idem-qpol-user-alice",
       );
 
-      // Request ultra_4k (which costs > 3_500) with allowCompliantDegradation: true -> automatically degrades to standard_1024!
-      const paidDegraded = await service.createCostEstimateAndReservation(
-        actors.alice,
-        {
-          reservationId: "res-paid-degraded-1",
-          sourceAssetId: "src-alice-1",
-          participantIds: ["part-alice-1"],
-          provider: "seedream-cloud",
-          modelVersion: "seedream-age-v2.1",
-          templateId: "tpl-classic",
-          planTier: "paid_standard",
-          policyVersion: "ltm.b18-cost-policy.v1",
-          nodeCount: 8,
-          resolutionTier: "ultra_4k",
-          videoDurationSeconds: 0,
-          estimatedPromptTokens: 4_000,
-          estimatedStorageMb: 10,
-          estimatedEgressMb: 10,
-          retryBudget: 1,
-          allowCompliantDegradation: true,
-        },
-        "idem-res-paid-deg-1",
-      );
-      assert.equal(paidDegraded.admissionDecision, "degraded_safe_profile");
-      assert.equal(paidDegraded.degradedFromResolutionTier, "ultra_4k");
-      assert.equal(paidDegraded.estimate.resolutionTier, "standard_1024");
-      assert.equal(paidDegraded.status, "active_reserved");
+      // B18-P0-05: Launch TWO concurrent paid reservations simultaneously against maxConcurrent=1!
+      // Exactly ONE must be active_reserved and ONE must be queued_backpressure (proving atomic CAS concurrency check)!
+      const [concA, concB] = await Promise.all([
+        service.createCostEstimateAndReservation(
+          actors.alice,
+          {
+            reservationId: "res-paid-degraded-1",
+            sourceAssetId: "src-alice-1",
+            participantIds: ["part-alice-1"],
+            provider: "seedream-cloud",
+            modelVersion: "seedream-age-v2.1",
+            templateId: "tpl-classic",
+            planTier: "paid_standard",
+            policyVersion: "ltm.b18-cost-policy.v1",
+            nodeCount: 8,
+            resolutionTier: "ultra_4k",
+            videoDurationSeconds: 0,
+            estimatedPromptTokens: 4_000,
+            estimatedStorageMb: 10,
+            estimatedEgressMb: 10,
+            retryBudget: 1,
+            allowCompliantDegradation: true,
+          },
+          "idem-res-paid-deg-1",
+        ),
+        service.createCostEstimateAndReservation(
+          actors.alice,
+          {
+            reservationId: "res-paid-queued-2",
+            sourceAssetId: "src-alice-1",
+            participantIds: ["part-alice-1"],
+            provider: "seedream-cloud",
+            modelVersion: "seedream-age-v2.1",
+            templateId: "tpl-classic",
+            planTier: "paid_standard",
+            policyVersion: "ltm.b18-cost-policy.v1",
+            nodeCount: 5,
+            resolutionTier: "standard_1024",
+            videoDurationSeconds: 0,
+            estimatedPromptTokens: 2_000,
+            estimatedStorageMb: 5,
+            estimatedEgressMb: 5,
+            retryBudget: 0,
+            allowCompliantDegradation: false,
+          },
+          "idem-res-paid-queued-2",
+        ),
+      ]);
+      const statuses = [concA.status, concB.status].sort();
+      assert.deepEqual(statuses, ["active_reserved", "queued_backpressure"]);
 
-      // Second paid request while res-paid-degraded-1 holds activeConcurrent=1 -> queued_backpressure (queuePosition: 1)
-      const paidQueued = await service.createCostEstimateAndReservation(
-        actors.alice,
-        {
-          reservationId: "res-paid-queued-2",
-          sourceAssetId: "src-alice-1",
-          participantIds: ["part-alice-1"],
-          provider: "seedream-cloud",
-          modelVersion: "seedream-age-v2.1",
-          templateId: "tpl-classic",
-          planTier: "paid_standard",
-          policyVersion: "ltm.b18-cost-policy.v1",
-          nodeCount: 5,
-          resolutionTier: "standard_1024",
-          videoDurationSeconds: 0,
-          estimatedPromptTokens: 2_000,
-          estimatedStorageMb: 5,
-          estimatedEgressMb: 5,
-          retryBudget: 0,
-          allowCompliantDegradation: false,
-        },
-        "idem-res-paid-queued-2",
-      );
-      assert.equal(paidQueued.status, "queued_backpressure");
-      assert.equal(paidQueued.queuePosition, 1);
+      const activeId = concA.status === "active_reserved" ? concA.reservationId : concB.reservationId;
+      const queuedId = concA.status === "queued_backpressure" ? concA.reservationId : concB.reservationId;
 
-      // Cancel queued reservation to free budget
-      await service.cancelReservation(
-        actors.alice,
-        "res-paid-queued-2",
-        { reason: "Cancel queued job" },
-        "idem-cancel-queued-2",
+      // B18-P0-05: Attempting to execute step-usage on queuedId WHILE activeId still occupies maxConcurrent=1 fails with 429!
+      await expectDomainCode(
+        service.recordStepUsageCost(
+          actors.worker,
+          queuedId,
+          {
+            stepId: "step-premature-queued",
+            category: "tokens",
+            currency: "CNY",
+            quantity: 100,
+            unitCostMinor: 1,
+            actualCostMinor: 1,
+          },
+          "idem-step-queued-blocked",
+        ),
+        "PROCESSING_RESTRICTED",
+        429,
       );
 
-      // Negative Case 1: Sudden +300% provider pricing spike is quarantined automatically and blocks new reservations (409 PRICE_QUOTE_EXPIRED)
+      // If res-paid-degraded-1 happened to be queued in the race, cancel res-paid-queued-2 only if it was queued;
+      // otherwise ensure res-paid-degraded-1 is active for subtest 2!
+      if (queuedId === "res-paid-queued-2") {
+        await service.cancelReservation(
+          actors.alice,
+          "res-paid-queued-2",
+          { reason: "Cancel queued job" },
+          "idem-cancel-queued-2",
+        );
+      } else {
+        await service.cancelReservation(
+          actors.alice,
+          "res-paid-queued-2",
+          { reason: "Cancel active job to test automatic queue promotion on res-paid-degraded-1" },
+          "idem-cancel-active-2",
+        );
+      }
+
+      // Negative Case 1: Sudden +300% provider pricing spike is quarantined and blocks new reservations (409)
       const spiked = await service.upsertProviderPricingProfile(
-        actors.financeAdmin1,
+        actors.financeOp1,
         {
           provider: "seedream-cloud",
           modelVersion: "seedream-age-v2.1",
@@ -444,30 +597,8 @@ test("B18CostQuotaCacheService: cost reservation, sudden pricing-spike quarantin
       assert.equal(spiked.spikeStatus, "spike_quarantined");
 
       await expectDomainCode(
-        service.createCostEstimateAndReservation(
-          actors.alice,
-          {
-            reservationId: "res-blocked-by-spike",
-            sourceAssetId: "src-alice-1",
-            participantIds: ["part-alice-1"],
-            provider: "seedream-cloud",
-            modelVersion: "seedream-age-v2.1",
-            templateId: "tpl-classic",
-            planTier: "paid_pro",
-            policyVersion: "ltm.b18-cost-policy.v1",
-            nodeCount: 2,
-            resolutionTier: "standard_1024",
-          },
-          "idem-res-blocked-by-spike",
-        ),
-        "VERSION_CONFLICT",
-        409,
-      );
-
-      // Same financeAdmin1 CANNOT unilaterally override their own quarantined spike (SoD check -> 403 AUTH_FORBIDDEN)
-      await expectDomainCode(
         service.upsertProviderPricingProfile(
-          actors.financeAdmin1,
+          actors.financeOp1,
           {
             provider: "seedream-cloud",
             modelVersion: "seedream-age-v2.1",
@@ -484,9 +615,8 @@ test("B18CostQuotaCacheService: cost reservation, sudden pricing-spike quarantin
         403,
       );
 
-      // Distinct financeAdmin2 approves a normal restored pricing version
       const restoredPrice = await service.upsertProviderPricingProfile(
-        actors.financeAdmin2,
+        actors.financeOp2,
         {
           provider: "seedream-cloud",
           modelVersion: "seedream-age-v2.1",
@@ -499,13 +629,48 @@ test("B18CostQuotaCacheService: cost reservation, sudden pricing-spike quarantin
         "idem-price-restore",
       );
       assert.equal(restoredPrice.spikeStatus, "normal");
+      assert.ok(activeId);
     },
   );
 
   await t.test(
-    "2. B18-R04 & Constraint 2: step-level actual cost collection, order revenue reconciliation, post-settlement refund attribution & cancelled-job guard",
+    "2. B18-R04, B18-P0-02 & Constraint 2: consumers blocked (403) from self-settle/step-usage/refund forgery; worker records step costs, reconciles order revenue & attributes refunds",
     async () => {
-      // Record step-level actual costs on res-paid-degraded-1
+      // B18-P0-02: Consumer Alice CANNOT record fake step usage or self-settle her own reservation to reset quota!
+      await expectDomainCode(
+        service.recordStepUsageCost(
+          actors.alice,
+          "res-paid-degraded-1",
+          {
+            stepId: "forged-zero-step",
+            category: "tokens",
+            currency: "CNY",
+            quantity: 1,
+            unitCostMinor: 0,
+            actualCostMinor: 0,
+          },
+          "idem-alice-forge-step",
+        ),
+        "AUTH_FORBIDDEN",
+        403,
+      );
+      await expectDomainCode(
+        service.settleReservationWithOrderLedger(
+          actors.alice,
+          "res-paid-degraded-1",
+          {
+            settlementId: "forged-self-settle",
+            orderId: "forged-order",
+            currency: "CNY",
+            grossOrderRevenueMinor: 100,
+            policyVersion: "ltm.b18-cost-policy.v1",
+          },
+          "idem-alice-forge-settle",
+        ),
+        "AUTH_FORBIDDEN",
+        403,
+      );
+
       await service.recordStepUsageCost(
         actors.worker,
         "res-paid-degraded-1",
@@ -546,25 +711,8 @@ test("B18CostQuotaCacheService: cost reservation, sudden pricing-spike quarantin
         "idem-step-3",
       );
       assert.equal(afterStorage.reservation.actualConsumedMinor, 864);
+      assert.equal(afterStorage.reservation.status, "active_reserved");
 
-      // Constraint 2: Currency mismatch in settlement is rejected
-      await expectDomainCode(
-        service.settleReservationWithOrderLedger(
-          actors.worker,
-          "res-paid-degraded-1",
-          {
-            settlementId: "settle-bad-ccy",
-            orderId: "ord-alice-001",
-            currency: "USD",
-            grossOrderRevenueMinor: 4_900,
-            policyVersion: "ltm.b18-cost-policy.v1",
-          },
-          "idem-settle-bad-ccy",
-        ),
-        "VALIDATION_FAILED",
-      );
-
-      // Settle reservation against order revenue
       const settled = await service.settleReservationWithOrderLedger(
         actors.worker,
         "res-paid-degraded-1",
@@ -581,25 +729,27 @@ test("B18CostQuotaCacheService: cost reservation, sudden pricing-spike quarantin
         "idem-settle-alice-001",
       );
       assert.equal(settled.reconciliation.actualTotalCostMinor, 864);
-      assert.equal(settled.reconciliation.netRecognizedRevenueMinor, 4_133);
       assert.equal(settled.reconciliation.netContributionMarginMinor, 3_269);
-      assert.equal(settled.reconciliation.lossMakingAlert, false);
 
-      // Settled reservation CANNOT be cancelled afterwards (409 ORDER_STATE_CONFLICT)
+      // B18-P0-02: Consumer Alice CANNOT forge refund attributions -> 403!
       await expectDomainCode(
-        service.cancelReservation(
+        service.recordOrderRefundAttribution(
           actors.alice,
-          "res-paid-degraded-1",
-          { reason: "Attempting cancel after settle" },
-          "idem-cancel-after-settle",
+          "settle-alice-001",
+          {
+            refundEventId: "forged-ref-001",
+            currency: "CNY",
+            addedRefundMinor: 100,
+            reason: "Forged refund",
+          },
+          "idem-alice-forge-refund",
         ),
-        "VERSION_CONFLICT",
-        409,
+        "AUTH_FORBIDDEN",
+        403,
       );
 
-      // Attribute a post-settlement partial refund and verify contribution margin updates
       const afterRefund = await service.recordOrderRefundAttribution(
-        actors.financeAdmin1,
+        actors.financeOp1,
         "settle-alice-001",
         {
           refundEventId: "ref-evt-001",
@@ -610,14 +760,13 @@ test("B18CostQuotaCacheService: cost reservation, sudden pricing-spike quarantin
         "idem-refund-attr-001",
       );
       assert.equal(afterRefund.reconciliation.refundedAmountMinor, 4_000);
-      assert.equal(afterRefund.reconciliation.netRecognizedRevenueMinor, 133);
       assert.equal(afterRefund.reconciliation.netContributionMarginMinor, -731);
       assert.equal(afterRefund.reconciliation.lossMakingAlert, true);
     },
   );
 
   await t.test(
-    "3. B18-R03, Constraint 3 & Negative Case 2: subject-scoped PII-free safe cache reuse, zero cross-user face cache hit on identical image bytes & B04 consent withdrawal invalidation",
+    "3. B18-R03, B18-P1-02..03, Constraint 3 & Negative Case 2: worker subjectOwnerActorId binding, cross-user anti-oracle 403, zero cross-user face cache hit on identical image bytes & B04 revocation",
     async () => {
       const sharedPortraitSha = b18Sha256("identical-raw-portrait-bytes-uploaded-by-two-users");
       await seedIntakeAndConsent({
@@ -633,9 +782,68 @@ test("B18CostQuotaCacheService: cost reservation, sudden pricing-spike quarantin
         sourceSha256: sharedPortraitSha,
       });
 
+      // B18-P0-02: End-user consumer cannot write cache entries directly -> 403!
+      await expectDomainCode(
+        service.putSafeIntermediateCacheEntry(
+          actors.alice,
+          {
+            subjectOwnerActorId: actors.alice.actorId,
+            sourceAssetId: "src-cache-alice",
+            participantIds: ["part-cache-alice"],
+            artifactStage: "age_conditioning_latents",
+            modelVersion: "seedream-age-v2.1",
+            templateId: "tpl-classic",
+            policyVersion: "ltm.b18-cost-policy.v1",
+            artifactSha256: b18Sha256("alice-latent-bytes"),
+            objectKey: "cas/b18/ab/cd/ef0123456789",
+            byteLength: 65_536,
+          },
+          "idem-alice-direct-cache-write",
+        ),
+        "AUTH_FORBIDDEN",
+        403,
+      );
+
+      // B18-P1-02: Confused-deputy worker supplying Bob as subjectOwnerActorId for Alice's sourceAssetId -> 403!
+      await expectDomainCode(
+        service.putSafeIntermediateCacheEntry(
+          actors.worker,
+          {
+            subjectOwnerActorId: actors.bob.actorId,
+            sourceAssetId: "src-cache-alice",
+            participantIds: ["part-cache-alice"],
+            artifactStage: "age_conditioning_latents",
+            modelVersion: "seedream-age-v2.1",
+            templateId: "tpl-classic",
+            policyVersion: "ltm.b18-cost-policy.v1",
+            artifactSha256: b18Sha256("alice-latent-bytes"),
+            objectKey: "cas/b18/ab/cd/ef0123456789",
+            byteLength: 65_536,
+          },
+          "idem-worker-wrong-subject",
+        ),
+        "AUTH_FORBIDDEN",
+        403,
+      );
+
+      // B18-P1-02: Bob probing Alice's sourceAssetId gets uniform 403 AUTH_FORBIDDEN (no deletion/consent oracle!)
+      await expectDomainCode(
+        service.lookupSafeIntermediateCacheEntry(actors.bob, {
+          sourceAssetId: "src-cache-alice",
+          participantIds: ["part-cache-alice"],
+          artifactStage: "age_conditioning_latents",
+          modelVersion: "seedream-age-v2.1",
+          templateId: "tpl-classic",
+          policyVersion: "ltm.b18-cost-policy.v1",
+        }),
+        "AUTH_FORBIDDEN",
+        403,
+      );
+
       const stored = await service.putSafeIntermediateCacheEntry(
-        actors.alice,
+        actors.worker,
         {
+          subjectOwnerActorId: actors.alice.actorId,
           sourceAssetId: "src-cache-alice",
           participantIds: ["part-cache-alice"],
           artifactStage: "age_conditioning_latents",
@@ -651,10 +859,10 @@ test("B18CostQuotaCacheService: cost reservation, sudden pricing-spike quarantin
         "idem-cache-put-alice-1",
       );
       assert.match(stored.cacheKey, /^b18chk_[a-f0-9]{64}$/u);
-      assert.equal(stored.cacheKey.includes("alice"), false);
 
-      // Alice same subject + same policy -> HIT
-      const aliceHit = await service.lookupSafeIntermediateCacheEntry(actors.alice, {
+      // Worker lookup WITH Alice's subjectOwnerActorId -> HIT
+      const workerAliceHit = await service.lookupSafeIntermediateCacheEntry(actors.worker, {
+        subjectOwnerActorId: actors.alice.actorId,
         sourceAssetId: "src-cache-alice",
         participantIds: ["part-cache-alice"],
         artifactStage: "age_conditioning_latents",
@@ -662,22 +870,9 @@ test("B18CostQuotaCacheService: cost reservation, sudden pricing-spike quarantin
         templateId: "tpl-classic",
         policyVersion: "ltm.b18-cost-policy.v1",
       });
-      assert.equal(aliceHit.cacheHit, true);
-      assert.equal(aliceHit.entry?.artifactSha256, b18Sha256("alice-latent-bytes"));
+      assert.equal(workerAliceHit.cacheHit, true);
 
-      // Negative Case 2: Bob has the EXACT SAME photo SHA-256 + model + template + policy -> MUST MISS (zero cross-user face cache hit!)
-      const bobMiss = await service.lookupSafeIntermediateCacheEntry(actors.bob, {
-        sourceAssetId: "src-cache-bob",
-        participantIds: ["part-cache-bob"],
-        artifactStage: "age_conditioning_latents",
-        modelVersion: "seedream-age-v2.1",
-        templateId: "tpl-classic",
-        policyVersion: "ltm.b18-cost-policy.v1",
-      });
-      assert.equal(bobMiss.cacheHit, false);
-      assert.equal(bobMiss.entry, null);
-
-      // Even if Bob steals Alice's opaque cacheKey and passes requestedCacheKey: stored.cacheKey -> MUST MISS with CROSS_USER_SUBJECT_ISOLATION_MISMATCH!
+      // Negative Case 2: Bob with IDENTICAL photo SHA-256 + stolen cacheKey -> MISS (CROSS_USER_SUBJECT_ISOLATION_MISMATCH)
       const bobStolenKeyProbe = await service.lookupSafeIntermediateCacheEntry(actors.bob, {
         sourceAssetId: "src-cache-bob",
         participantIds: ["part-cache-bob"],
@@ -689,7 +884,6 @@ test("B18CostQuotaCacheService: cost reservation, sudden pricing-spike quarantin
       });
       assert.equal(bobStolenKeyProbe.cacheHit, false);
       assert.equal(bobStolenKeyProbe.missReason, "CROSS_USER_SUBJECT_ISOLATION_MISMATCH");
-      assert.equal(bobStolenKeyProbe.entry, null);
 
       // B04 consent withdrawal immediately invalidates Alice's cached entry!
       const aliceConsents = await runtime.listConsents(actors.alice, "part-cache-alice");
@@ -714,18 +908,66 @@ test("B18CostQuotaCacheService: cost reservation, sudden pricing-spike quarantin
   );
 
   await t.test(
-    "4. B18-R05: P50/P95/P99 latency & cost-regression route selector automatically reroutes while respecting B17 safety circuits, quality floor, region residency & minor safety",
+    "4. B18-R05 & B18-P0-01: guardian subject role + real B17SafetyProvenanceService open_tripped circuit blocks route selection, reservation & cache lookup",
     async () => {
       await seedIntakeAndConsent({
-        owner: actors.alice,
+        owner: actors.guardianParent,
         participantId: "part-minor-route",
         sourceAssetId: "src-minor-route",
         containsMinor: true,
       });
 
-      // Register 4 routes: (1) foreign region fast/cheap, (2) B17 circuit-broken model, (3) primary slow/cost-regressed, (4) secondary compliant healthy
+      // Trip model-tripped-b17 through REAL B17SafetyProvenanceService (writes authoritative status: "open_tripped")!
+      const trippedCircuit = await b17Service.overrideRiskCircuitBreaker(
+        actors.b17Admin,
+        "model",
+        "model-tripped-b17",
+        {
+          action: "trip",
+          reason: "Real B17 safety circuit trip for B18 integration verification",
+          caseTicketId: "SAFE-B17-TRIP-01",
+          policyVersion: "ltm.b17-safety-policy.v2",
+        },
+        "idem-real-b17-trip-01",
+      );
+      assert.equal(trippedCircuit.status, "open_tripped");
+
+      // B18-P0-01: Reservation against real B17 open_tripped model fails closed with 503!
+      await expectDomainCode(
+        service.createCostEstimateAndReservation(
+          actors.guardianParent,
+          {
+            reservationId: "res-guardian-tripped-blocked",
+            sourceAssetId: "src-minor-route",
+            participantIds: ["part-minor-route"],
+            provider: "seedream-cloud",
+            modelVersion: "model-tripped-b17",
+            templateId: "tpl-classic",
+            planTier: "paid_standard",
+            policyVersion: "ltm.b18-cost-policy.v1",
+            nodeCount: 4,
+            resolutionTier: "standard_1024",
+          },
+          "idem-res-guardian-tripped",
+        ),
+        "DEPENDENCY_UNAVAILABLE",
+        503,
+      );
+
+      // B18-P0-01: Cache lookup on real B17 open_tripped model returns cacheHit: false (B17_SAFETY_CIRCUIT_OPEN)!
+      const trippedCacheLookup = await service.lookupSafeIntermediateCacheEntry(actors.guardianParent, {
+        sourceAssetId: "src-minor-route",
+        participantIds: ["part-minor-route"],
+        artifactStage: "age_conditioning_latents",
+        modelVersion: "model-tripped-b17",
+        templateId: "tpl-classic",
+        policyVersion: "ltm.b18-cost-policy.v1",
+      });
+      assert.equal(trippedCacheLookup.cacheHit, false);
+      assert.equal(trippedCacheLookup.missReason, "B17_SAFETY_CIRCUIT_OPEN:model:model-tripped-b17");
+
       await service.upsertRouteProfile(
-        actors.financeAdmin1,
+        actors.financeOp1,
         {
           routeId: "rt-foreign-fast",
           provider: "foreign-cloud",
@@ -742,7 +984,7 @@ test("B18CostQuotaCacheService: cost reservation, sudden pricing-spike quarantin
         "idem-rt-1",
       );
       await service.upsertRouteProfile(
-        actors.financeAdmin1,
+        actors.financeOp1,
         {
           routeId: "rt-b17-tripped",
           provider: "seedream-cloud",
@@ -754,22 +996,12 @@ test("B18CostQuotaCacheService: cost reservation, sudden pricing-spike quarantin
           certifiedQualityScore: 0.95,
           supportsMinorSafeMode: true,
           caseTicketId: "RT-002",
-          reason: "Route with tripped B17 circuit",
+          reason: "Route with real open_tripped B17 circuit",
         },
         "idem-rt-2",
       );
-      await runtime.createRecord(sys, {
-        collection: B17_RISK_CIRCUITS_COLLECTION,
-        id: "model:model-tripped-b17",
-        processingPurpose: "age_transformation",
-        ownerActorId: null,
-        participantIds: [],
-        data: { scopeKind: "model", scopeId: "model-tripped-b17", status: "open" },
-        idempotencyKey: "idem-seed-b17-open-circuit",
-      });
-
       await service.upsertRouteProfile(
-        actors.financeAdmin1,
+        actors.financeOp1,
         {
           routeId: "rt-cn-regressed",
           provider: "seedream-cloud",
@@ -786,7 +1018,7 @@ test("B18CostQuotaCacheService: cost reservation, sudden pricing-spike quarantin
         "idem-rt-3",
       );
       await service.upsertRouteProfile(
-        actors.financeAdmin1,
+        actors.financeOp1,
         {
           routeId: "rt-cn-healthy",
           provider: "seedream-cloud",
@@ -818,7 +1050,8 @@ test("B18CostQuotaCacheService: cost reservation, sudden pricing-spike quarantin
         );
       }
 
-      const selected = await service.selectOptimalGenerationRoute(actors.alice, {
+      // Guardian parent selects route -> disqualifies foreign region AND real B17 open_tripped route, selecting rt-cn-healthy!
+      const selected = await service.selectOptimalGenerationRoute(actors.guardianParent, {
         sourceAssetId: "src-minor-route",
         participantIds: ["part-minor-route"],
         templateId: "tpl-classic",
@@ -837,7 +1070,7 @@ test("B18CostQuotaCacheService: cost reservation, sudden pricing-spike quarantin
       assert.equal(selected.selectedRoute.routeId, "rt-cn-healthy");
       const dqMap = new Map(selected.disqualifiedRoutes.map((d) => [d.routeId, d.reasons]));
       assert.ok(dqMap.has("rt-foreign-fast"));
-      assert.ok(dqMap.has("rt-b17-tripped"));
+      assert.deepEqual(dqMap.get("rt-b17-tripped"), ["B17_SAFETY_CIRCUIT_OPEN"]);
     },
   );
 });

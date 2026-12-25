@@ -11,8 +11,11 @@ import {
 } from "@ltm/core";
 import { B17_RISK_CIRCUITS_COLLECTION } from "./b17-safety-provenance-service.js";
 import {
+  B18_MIN_CERTIFIED_QUALITY_FLOOR,
   B18_QUOTA_SCOPES,
   assertB18ClosedObjectKeys,
+  assertB18NoPlaintextSensitiveMaterial,
+  b18CanonicalJson,
   b18HmacSha256,
   b18Sha256,
   computeB18RoutePercentiles,
@@ -27,6 +30,7 @@ import {
   parseB18ResolutionTier,
   parseB18SafeCacheStage,
   reconcileB18ActualCostAndRevenue,
+  requireB18IdempotencyKey,
   requireB18Identifier,
   requireB18Sha256,
   selectB18CompliantRoute,
@@ -39,6 +43,7 @@ import {
   type B18FreePreviewGuardInput,
   type B18LatencyCostSample,
   type B18PlanTier,
+  type B18PolicyVersion,
   type B18ProviderPricingDriftResult,
   type B18ProviderPricingProfile,
   type B18ProviderPricingRates,
@@ -66,11 +71,21 @@ export const B18_SAFE_CACHE_COLLECTION = "media.b18-safe-cache";
 export const B18_ROUTE_PROFILES_COLLECTION = "media.b18-route-profiles";
 export const B18_ACTIONS_COLLECTION = "media.b18-actions";
 
-const ALLOWED_B18_PURPOSES = new Set([
+export const ALLOWED_B18_PURPOSES = new Set([
   "age_transformation",
   "product_operation",
   "partner_contract_execution",
   "compliance_audit",
+  "finance_operations",
+]);
+
+const SUBJECT_OWNER_ROLES = new Set([
+  "consumer",
+  "guardian",
+  "household_admin",
+  "studio_operator",
+  "partner_employee",
+  "partner_admin",
 ]);
 
 export interface B18PersistedPricingProfile extends B18ProviderPricingProfile {
@@ -89,7 +104,7 @@ export interface B18QuotaPolicyRecord {
   readonly tenantId: string;
   readonly scopeKind: B18QuotaScopeKind | "free_preview_guard";
   readonly scopeId: string;
-  readonly policyVersion: string;
+  readonly policyVersion: B18PolicyVersion;
   readonly maxConcurrent: number;
   readonly maxRequestsPerMinute: number;
   readonly dailyBudgetMinor: number;
@@ -113,9 +128,12 @@ export interface B18ScopeDebitReceipt {
   readonly counterId: string;
   readonly scopeKind: B18QuotaScopeKind;
   readonly scopeId: string;
+  readonly maxConcurrent: number;
+  readonly maxQueueDepth: number;
   readonly reservedMinor: number;
   readonly concurrencyDebited: number;
   readonly queuedDebited: number;
+  readonly windowToken: string;
 }
 
 export interface B18ReservationRecord {
@@ -130,7 +148,7 @@ export interface B18ReservationRecord {
   readonly channel: string;
   readonly templateId: string;
   readonly planTier: B18PlanTier;
-  readonly policyVersion: string;
+  readonly policyVersion: B18PolicyVersion;
   readonly status:
     | "active_reserved"
     | "queued_backpressure"
@@ -151,6 +169,7 @@ export interface B18ReservationRecord {
   readonly stepRecordIds: readonly string[];
   readonly debitedScopes: readonly B18ScopeDebitReceipt[];
   readonly freePreviewUserCounterId: string | null;
+  readonly freePreviewDeviceCounterId: string | null;
   readonly settlementId: string | null;
   readonly cancellationReason: string | null;
   readonly createdAt: string;
@@ -174,7 +193,7 @@ export interface B18SettlementRecord {
   readonly orderId: string;
   readonly tenantId: string;
   readonly ownerActorId: string;
-  readonly policyVersion: string;
+  readonly policyVersion: B18PolicyVersion;
   readonly reconciliation: B18CostRevenueReconciliationResult;
   readonly refundAdjustments: readonly {
     readonly refundEventId: string;
@@ -191,9 +210,11 @@ export interface B18SafeCacheRecord extends B18StoredCacheDescriptor {
   readonly tenantId: string;
   readonly sourceAssetId: string;
   readonly containsMinor: boolean;
+  readonly provider: string;
   readonly modelVersion: string;
   readonly templateId: string;
-  readonly policyVersion: string;
+  readonly channel: string;
+  readonly policyVersion: B18PolicyVersion;
   readonly objectKey: string;
   readonly byteLength: number;
   readonly savedComputeMinor: number;
@@ -216,15 +237,6 @@ export interface B18PersistedRouteProfile {
   readonly enabled: boolean;
   readonly samples: readonly B18LatencyCostSample[];
   readonly updatedAt: string;
-}
-
-class B18CommittedRejectionError extends Error {
-  readonly domainError: DomainError;
-  constructor(domainError: DomainError) {
-    super(domainError.message);
-    this.name = "B18CommittedRejectionError";
-    this.domainError = domainError;
-  }
 }
 
 function b18SystemActor(
@@ -279,41 +291,139 @@ function requireSafeInt(value: unknown, label: string, min: number, max: number)
   return value;
 }
 
-function assertFreshStepUp(actor: ActorContext, now: Date, actionLabel: string): void {
-  if (actor.identityKind === "service_account") {
-    return;
+/**
+ * B18-P0-04: Enforce fresh human step-up independently across stepUpExpiresAt and stepUpIssuedAt;
+ * service_account principals can NEVER satisfy human step-up governance!
+ */
+function assertFreshHumanStepUp(actor: ActorContext, now: Date, actionLabel: string): void {
+  if (actor.identityKind === "service_account" || actor.roles.includes("service_account")) {
+    throw new DomainError(
+      "AUTH_FORBIDDEN",
+      `${actionLabel} requires a human operator with fresh step-up authentication; service_account is forbidden`,
+    );
   }
   if (actor.stepUp !== true) {
     throw new DomainError("AUTH_FORBIDDEN", `${actionLabel} requires fresh step-up authentication`);
   }
+  const nowMs = now.getTime();
+  if (actor.stepUpExpiresAt !== undefined) {
+    const expiresMs = Date.parse(actor.stepUpExpiresAt);
+    if (!Number.isFinite(expiresMs) || nowMs > expiresMs || expiresMs - nowMs > MAX_STEP_UP_TTL_MS) {
+      throw new DomainError("AUTH_FORBIDDEN", `${actionLabel} step-up authentication has expired or exceeds max TTL`);
+    }
+  }
+  if (actor.stepUpIssuedAt !== undefined) {
+    const issuedMs = Date.parse(actor.stepUpIssuedAt);
+    if (!Number.isFinite(issuedMs) || nowMs < issuedMs || nowMs - issuedMs > MAX_STEP_UP_TTL_MS) {
+      throw new DomainError("AUTH_FORBIDDEN", `${actionLabel} step-up issued timestamp is expired or invalid`);
+    }
+  }
   if (actor.stepUpIssuedAt !== undefined && actor.stepUpExpiresAt !== undefined) {
     const issuedMs = Date.parse(actor.stepUpIssuedAt);
     const expiresMs = Date.parse(actor.stepUpExpiresAt);
-    const nowMs = now.getTime();
-    if (
-      !Number.isFinite(issuedMs) ||
-      !Number.isFinite(expiresMs) ||
-      nowMs < issuedMs ||
-      nowMs > expiresMs ||
-      expiresMs - issuedMs > MAX_STEP_UP_TTL_MS
-    ) {
-      throw new DomainError("AUTH_FORBIDDEN", `${actionLabel} step-up window is expired or invalid`);
+    if (expiresMs < issuedMs || expiresMs - issuedMs > MAX_STEP_UP_TTL_MS) {
+      throw new DomainError("AUTH_FORBIDDEN", `${actionLabel} step-up window exceeds maximum allowed TTL`);
     }
   }
 }
 
-function assertCostAdminGovernance(actor: ActorContext, now: Date, actionLabel: string): void {
-  const allowed = actor.roles.some((r) => ["platform_admin", "finance_ops"].includes(r));
+/**
+ * B18-P0-03 & B18-P0-04: Human cost/quota/routing governance requires platform_admin or canonical finance_operator + fresh step-up.
+ */
+function assertHumanCostAdminGovernance(actor: ActorContext, now: Date, actionLabel: string): void {
+  if (actor.identityKind === "anonymous_guest") {
+    throw new DomainError("AUTH_FORBIDDEN", `Anonymous guests cannot perform ${actionLabel}`);
+  }
+  const allowed = actor.roles.some((r) => r === "platform_admin" || r === "finance_operator");
   if (!allowed) {
     throw new DomainError(
       "AUTH_FORBIDDEN",
-      `${actionLabel} requires platform_admin or finance_ops authority`,
+      `${actionLabel} requires platform_admin or finance_operator authority`,
     );
   }
-  assertFreshStepUp(actor, now, actionLabel);
+  assertFreshHumanStepUp(actor, now, actionLabel);
 }
 
-function assertReservationCreatorOrWorker(
+/**
+ * B18-P0-02 & B18-P0-03: Pipeline execution & financial settlement/refund/cache-write operations are strictly
+ * restricted to trusted service_account workers or human step-up platform_admin / finance_operator — NEVER end-user consumers!
+ */
+function assertPipelineWorkerOrCostAdmin(actor: ActorContext, now: Date, actionLabel: string): void {
+  if (actor.identityKind === "anonymous_guest") {
+    throw new DomainError("AUTH_FORBIDDEN", `Anonymous guests cannot perform ${actionLabel}`);
+  }
+  if (actor.roles.includes("service_account")) {
+    return;
+  }
+  if (actor.roles.some((r) => r === "platform_admin" || r === "finance_operator")) {
+    assertFreshHumanStepUp(actor, now, actionLabel);
+    return;
+  }
+  throw new DomainError(
+    "AUTH_FORBIDDEN",
+    `${actionLabel} requires trusted service_account worker or step-up platform_admin/finance_operator authority`,
+  );
+}
+
+/**
+ * B18-P0-03 & B18-P1-02: Resolve the exact expected subject owner BEFORE inspecting any asset/consent/deletion state.
+ * - Non-subject callers (service_account, platform_admin, finance_operator) MUST pass explicit subjectOwnerActorId.
+ * - Subject callers (consumer, guardian, household_admin, studio_operator, partner_employee, partner_admin) may ONLY act on actor.actorId.
+ */
+function resolveRequiredSubjectOwner(
+  actor: ActorContext,
+  rawSubjectOwnerActorId: unknown,
+  now: Date,
+  actionLabel: string,
+): string {
+  if (actor.identityKind === "anonymous_guest") {
+    throw new DomainError("AUTH_FORBIDDEN", `Anonymous guests cannot perform ${actionLabel}`);
+  }
+  const explicitSubject =
+    rawSubjectOwnerActorId === undefined || rawSubjectOwnerActorId === null
+      ? undefined
+      : requireB18Identifier(rawSubjectOwnerActorId, "subjectOwnerActorId");
+
+  const isServiceWorker = actor.roles.includes("service_account");
+  const isCostAdmin =
+    !isServiceWorker && actor.roles.some((r) => r === "platform_admin" || r === "finance_operator");
+  const hasSubjectRole = actor.roles.some((r) => SUBJECT_OWNER_ROLES.has(r));
+
+  if (isServiceWorker) {
+    if (explicitSubject === undefined) {
+      throw new DomainError(
+        "VALIDATION_FAILED",
+        `subjectOwnerActorId is required when service_account invokes ${actionLabel}`,
+      );
+    }
+    return explicitSubject;
+  }
+
+  if (isCostAdmin && (!hasSubjectRole || (explicitSubject !== undefined && explicitSubject !== actor.actorId))) {
+    assertFreshHumanStepUp(actor, now, actionLabel);
+    if (explicitSubject === undefined) {
+      throw new DomainError(
+        "VALIDATION_FAILED",
+        `subjectOwnerActorId is required when admin/finance operator invokes ${actionLabel}`,
+      );
+    }
+    return explicitSubject;
+  }
+
+  if (!hasSubjectRole) {
+    throw new DomainError("AUTH_FORBIDDEN", `Caller role is not authorized for ${actionLabel}`);
+  }
+
+  if (explicitSubject !== undefined && explicitSubject !== actor.actorId) {
+    throw new DomainError(
+      "AUTH_FORBIDDEN",
+      "SOURCE_ASSET_ACCESS_DENIED: caller is not authorized for sourceAssetId",
+    );
+  }
+  return actor.actorId;
+}
+
+function assertReservationCancelAuthority(
   actor: ActorContext,
   ownerActorId: string,
   now: Date,
@@ -322,14 +432,14 @@ function assertReservationCreatorOrWorker(
   if (actor.identityKind === "anonymous_guest") {
     throw new DomainError("AUTH_FORBIDDEN", `Anonymous guests cannot perform ${actionLabel}`);
   }
-  if (actor.actorId === ownerActorId && actor.roles.includes("consumer")) {
+  if (actor.actorId === ownerActorId && actor.roles.some((r) => SUBJECT_OWNER_ROLES.has(r))) {
     return;
   }
-  if (actor.roles.some((r) => ["service_account", "media_worker"].includes(r))) {
+  if (actor.roles.includes("service_account")) {
     return;
   }
-  if (actor.roles.some((r) => ["platform_admin", "finance_ops"].includes(r))) {
-    assertFreshStepUp(actor, now, actionLabel);
+  if (actor.roles.some((r) => r === "platform_admin" || r === "finance_operator")) {
+    assertFreshHumanStepUp(actor, now, actionLabel);
     return;
   }
   throw new DomainError("AUTH_FORBIDDEN", `Caller is not authorized for ${actionLabel}`);
@@ -339,17 +449,43 @@ function assertReservationReader(actor: ActorContext, ownerActorId: string): voi
   if (actor.identityKind === "anonymous_guest") {
     throw new DomainError("AUTH_FORBIDDEN", "Anonymous guests cannot read B18 cost/reservation records");
   }
-  if (actor.actorId === ownerActorId) {
+  if (actor.actorId === ownerActorId && actor.roles.some((r) => SUBJECT_OWNER_ROLES.has(r))) {
     return;
   }
   if (
     actor.roles.some((r) =>
-      ["platform_admin", "finance_ops", "auditor", "privacy_officer", "service_account", "media_worker"].includes(r),
+      ["platform_admin", "finance_operator", "auditor", "privacy_officer", "service_account"].includes(r),
     )
   ) {
     return;
   }
   throw new DomainError("AUTH_FORBIDDEN", "Caller is not authorized to read another user's B18 record");
+}
+
+/**
+ * B18-P2-01: Restrict raw internal vendor pricing profiles & governance ticket metadata to authorized operators/workers.
+ */
+function assertPricingProfileReader(actor: ActorContext): void {
+  if (actor.identityKind === "anonymous_guest") {
+    throw new DomainError("AUTH_FORBIDDEN", "Anonymous guests cannot read B18 pricing profiles");
+  }
+  const allowed = actor.roles.some((r) =>
+    ["platform_admin", "finance_operator", "auditor", "service_account"].includes(r),
+  );
+  if (!allowed) {
+    throw new DomainError(
+      "AUTH_FORBIDDEN",
+      "Reading raw B18 vendor pricing profiles requires platform_admin, finance_operator, auditor, or service_account",
+    );
+  }
+}
+
+/**
+ * B18-P0-01: Fail closed whenever a B17 risk circuit exists and its status is anything other than "closed"
+ * (covering B17's authoritative "open_tripped" state as well as any future non-closed state).
+ */
+function isB17CircuitTripped(env: RecordEnvelope<JsonObject> | undefined): boolean {
+  return env !== undefined && env.data.status !== "closed";
 }
 
 async function tryGetRecord(
@@ -440,6 +576,30 @@ function defaultQuotaLimitForScope(scopeKind: B18QuotaScopeKind, scopeId: string
   }
 }
 
+interface WindowEntry {
+  readonly ts: number;
+  readonly token: string;
+}
+
+function readWindowEntries(cur: Record<string, unknown> | null, nowMs: number): WindowEntry[] {
+  if (Array.isArray(cur?.recentMinuteEntries)) {
+    return (cur!.recentMinuteEntries as WindowEntry[]).filter(
+      (e) =>
+        e !== null &&
+        typeof e === "object" &&
+        typeof e.ts === "number" &&
+        typeof e.token === "string" &&
+        nowMs - e.ts < 60_000,
+    );
+  }
+  if (Array.isArray(cur?.recentMinuteRequestTimestampsMs)) {
+    return (cur!.recentMinuteRequestTimestampsMs as number[])
+      .filter((ts) => typeof ts === "number" && nowMs - ts < 60_000)
+      .map((ts, idx) => ({ ts, token: `legacy-${ts}-${idx}` }));
+  }
+  return [];
+}
+
 export class B18CostQuotaCacheService {
   private readonly runtime: LifeTimeMachineRuntimePort;
   private readonly clock: () => Date;
@@ -449,6 +609,11 @@ export class B18CostQuotaCacheService {
     this.clock = clock;
   }
 
+  /**
+   * B18-P0-06 & B18-P2-02: Race-free claimNonce + failed_rolled_back updateRecord idempotency state machine.
+   * Never calls deleteRecord on B18_ACTIONS_COLLECTION (avoiding soft-delete tombstones) and never freezes
+   * retryable transient errors (such as 429 QUOTA_EXCEEDED) into permanent rejections.
+   */
   private async runIdempotentAction<T>(
     sys: ActorContext,
     actorId: string,
@@ -458,59 +623,82 @@ export class B18CostQuotaCacheService {
     compute: () => Promise<T>,
     onReplayVerify?: (cachedResult: T) => Promise<void>,
   ): Promise<T> {
-    const idempotencyKey = requireB18Identifier(idempotencyKeyValue, "Idempotency-Key");
-    const actionId = `b18act_${b18Sha256(`${sys.tenantId}:${actorId}:${operation}:${idempotencyKey}`).slice(0, 40)}`;
-    const payloadSha256 = b18Sha256(JSON.stringify(requestPayload));
+    const idempotencyKey = requireB18IdempotencyKey(idempotencyKeyValue);
+    const actionId = `b18act_${b18Sha256(`${sys.tenantId}:${actorId}:${idempotencyKey}`).slice(0, 40)}`;
+    const payloadSha256 = b18Sha256(b18CanonicalJson({ operation, payload: requestPayload }));
 
-    const replayOrThrow = async (env: RecordEnvelope<JsonObject>): Promise<T> => {
-      if (env.data.payloadSha256 !== payloadSha256) {
+    const assertPayloadMatches = (env: RecordEnvelope<JsonObject>): void => {
+      if (env.data.payloadSha256 !== payloadSha256 || env.data.operation !== operation) {
         throw new DomainError(
           "IDEMPOTENCY_CONFLICT",
-          `Idempotency-Key '${idempotencyKey}' was already used with a different ${operation} payload`,
+          `Idempotency-Key '${idempotencyKey}' was already used with a different B18 operation or payload`,
         );
       }
-      if (env.data.status === "completed") {
-        const result = env.data.result as unknown as T;
-        if (onReplayVerify !== undefined) {
-          await onReplayVerify(result);
+    };
+
+    const waitForInFlight = async (): Promise<RecordEnvelope<JsonObject>> => {
+      for (let poll = 0; poll < 16; poll += 1) {
+        await delay(Math.min(120, 10 * (poll + 1)));
+        const polled = await tryGetRecord(this.runtime, sys, B18_ACTIONS_COLLECTION, actionId);
+        if (polled !== undefined && polled.data.status !== "in_progress") {
+          return polled;
         }
-        return result;
-      }
-      if (env.data.status === "completed_rejected") {
-        const errObj = env.data.rejection as {
-          readonly code: ConstructorParameters<typeof DomainError>[0];
-          readonly message: string;
-          readonly httpStatus: number;
-          readonly retryable?: boolean;
-          readonly details?: JsonObject;
-        };
-        throw new DomainError(errObj.code, errObj.message, {
-          httpStatus: errObj.httpStatus,
-          ...(errObj.retryable === undefined ? {} : { retryable: errObj.retryable }),
-          ...(errObj.details === undefined ? {} : { details: errObj.details }),
-        });
       }
       throw new DomainError("IDEMPOTENCY_CONFLICT", `Operation '${operation}' is currently in progress`);
     };
 
-    const existing = await tryGetRecord(this.runtime, sys, B18_ACTIONS_COLLECTION, actionId);
-    if (existing !== undefined) {
-      if (existing.data.status === "in_progress") {
-        for (let poll = 0; poll < 8; poll += 1) {
-          await delay(15 * (poll + 1));
-          const polled = await tryGetRecord(this.runtime, sys, B18_ACTIONS_COLLECTION, actionId);
-          if (polled !== undefined && polled.data.status !== "in_progress") {
-            return replayOrThrow(polled);
-          }
+    let claimEnv: RecordEnvelope<JsonObject> | null = null;
+    for (let claimAttempt = 0; claimAttempt < 6; claimAttempt += 1) {
+      let existing = await tryGetRecord(this.runtime, sys, B18_ACTIONS_COLLECTION, actionId);
+      if (existing !== undefined) {
+        assertPayloadMatches(existing);
+        if (existing.data.status === "in_progress") {
+          existing = await waitForInFlight();
+          assertPayloadMatches(existing);
         }
+        if (existing.data.status === "completed") {
+          const result = existing.data.result as unknown as T;
+          if (onReplayVerify !== undefined) {
+            await onReplayVerify(result);
+          }
+          return result;
+        }
+        // existing.data.status === "failed_rolled_back": atomically reclaim via expectedVersion + fresh claimNonce!
+        const claimNonce = randomUUID();
+        try {
+          const updated = await this.runtime.updateRecord<JsonObject>(sys, {
+            collection: B18_ACTIONS_COLLECTION,
+            id: actionId,
+            expectedVersion: existing.version,
+            ownerActorId: null,
+            participantIds: [],
+            data: {
+              actionId,
+              operation,
+              actorId,
+              payloadSha256,
+              claimNonce,
+              status: "in_progress",
+              claimedAt: this.clock().toISOString(),
+            },
+            idempotencyKey: `b18-reclaim:${actionId}:${claimNonce}`,
+          });
+          if (!updated.replayed && updated.value.data.claimNonce === claimNonce) {
+            claimEnv = updated.value;
+            break;
+          }
+        } catch (error) {
+          if (error instanceof DomainError && ["VERSION_CONFLICT", "IDEMPOTENCY_CONFLICT"].includes(error.code)) {
+            continue;
+          }
+          throw error;
+        }
+        continue;
       }
-      return replayOrThrow(existing);
-    }
 
-    let claimEnv: RecordEnvelope<JsonObject>;
-    try {
-      claimEnv = (
-        await this.runtime.createRecord<JsonObject>(sys, {
+      const claimNonce = randomUUID();
+      try {
+        const created = await this.runtime.createRecord<JsonObject>(sys, {
           collection: B18_ACTIONS_COLLECTION,
           id: actionId,
           processingPurpose: "age_transformation",
@@ -521,20 +709,26 @@ export class B18CostQuotaCacheService {
             operation,
             actorId,
             payloadSha256,
+            claimNonce,
             status: "in_progress",
             claimedAt: this.clock().toISOString(),
           },
-          idempotencyKey: `b18-claim:${actionId}`,
-        })
-      ).value;
-    } catch (error) {
-      if (error instanceof DomainError && ["VERSION_CONFLICT", "IDEMPOTENCY_CONFLICT"].includes(error.code)) {
-        const afterRace = await tryGetRecord(this.runtime, sys, B18_ACTIONS_COLLECTION, actionId);
-        if (afterRace !== undefined) {
-          return replayOrThrow(afterRace);
+          idempotencyKey: `b18-claim:${actionId}:${claimNonce}`,
+        });
+        if (!created.replayed && created.value.data.claimNonce === claimNonce) {
+          claimEnv = created.value;
+          break;
         }
+      } catch (error) {
+        if (error instanceof DomainError && ["VERSION_CONFLICT", "IDEMPOTENCY_CONFLICT"].includes(error.code)) {
+          continue;
+        }
+        throw error;
       }
-      throw error;
+    }
+
+    if (claimEnv === null) {
+      throw new DomainError("IDEMPOTENCY_CONFLICT", `Unable to acquire idempotency claim for '${idempotencyKey}'`);
     }
 
     try {
@@ -550,16 +744,16 @@ export class B18CostQuotaCacheService {
           operation,
           actorId,
           payloadSha256,
+          claimNonce: claimEnv.data.claimNonce ?? null,
           status: "completed",
           result: result as unknown as JsonObject,
           completedAt: this.clock().toISOString(),
         },
-        idempotencyKey: `b18-complete:${actionId}`,
+        idempotencyKey: `b18-complete:${actionId}:v${claimEnv.version}`,
       });
       return result;
     } catch (error) {
-      if (error instanceof B18CommittedRejectionError) {
-        const dom = error.domainError;
+      try {
         await this.runtime.updateRecord(sys, {
           collection: B18_ACTIONS_COLLECTION,
           id: actionId,
@@ -571,26 +765,11 @@ export class B18CostQuotaCacheService {
             operation,
             actorId,
             payloadSha256,
-            status: "completed_rejected",
-            rejection: {
-              code: dom.code,
-              message: dom.message,
-              httpStatus: dom.httpStatus,
-              retryable: dom.retryable,
-              details: dom.details,
-            },
-            completedAt: this.clock().toISOString(),
+            claimNonce: claimEnv.data.claimNonce ?? null,
+            status: "failed_rolled_back",
+            failedAt: this.clock().toISOString(),
           },
-          idempotencyKey: `b18-reject:${actionId}`,
-        });
-        throw dom;
-      }
-      try {
-        await this.runtime.deleteRecord(sys, {
-          collection: B18_ACTIONS_COLLECTION,
-          id: actionId,
-          expectedVersion: claimEnv.version,
-          idempotencyKey: `b18-release:${actionId}:${randomUUID().slice(0, 8)}`,
+          idempotencyKey: `b18-fail-rb:${actionId}:v${claimEnv.version}`,
         });
       } catch {
         // Ignore cleanup races
@@ -632,11 +811,38 @@ export class B18CostQuotaCacheService {
     }
   }
 
+  private async assertB17CircuitsClosed(
+    sys: ActorContext,
+    scopes: readonly { readonly scopeKind: "model" | "template" | "channel"; readonly scopeId: string }[],
+  ): Promise<void> {
+    for (const s of scopes) {
+      const circuitEnv = await tryGetRecord(
+        this.runtime,
+        sys,
+        B17_RISK_CIRCUITS_COLLECTION,
+        `${s.scopeKind}:${s.scopeId}`,
+      );
+      if (isB17CircuitTripped(circuitEnv)) {
+        throw new DomainError(
+          "DEPENDENCY_UNAVAILABLE",
+          `B17_RISK_CIRCUIT_OPEN: '${s.scopeKind}:${s.scopeId}' is circuit-broken by B17 content safety (status=${String(circuitEnv?.data.status)})`,
+          { httpStatus: 503, retryable: true },
+        );
+      }
+    }
+  }
+
+  /**
+   * B18-P1-02 & B18-P1-03:
+   * 1. Enforces intake existence + exact expectedOwnerActorId match FIRST before touching deletion-receipts,
+   *    participantIds, or B04 consent (eliminating cross-user deletion/consent metadata oracles).
+   * 2. Binds consent policyVersion, grantorCapacity, and containsMinor into activeConsentSignatures.
+   */
   private async verifyLiveIntakeAndConsents(input: {
     readonly sys: ActorContext;
     readonly sourceAssetId: string;
     readonly participantIds: readonly string[];
-    readonly expectedOwnerActorId?: string;
+    readonly expectedOwnerActorId: string;
     readonly checkQualityGate?: {
       readonly templateId: string;
       readonly provider: string;
@@ -648,27 +854,30 @@ export class B18CostQuotaCacheService {
     readonly sourceSha256: string;
     readonly activeConsentSignatures: readonly string[];
   }> {
-    const prodSys = b18SystemActor(input.sys.tenantId, input.sys.requestId, "product_operation");
-    const deleted = await tryGetRecord(this.runtime, prodSys, "media.deletion-receipts", input.sourceAssetId);
-    if (deleted !== undefined) {
+    const intake = await tryGetRecord(this.runtime, input.sys, "media.intake-results", input.sourceAssetId);
+    if (intake === undefined || intake.ownerActorId === null || intake.ownerActorId !== input.expectedOwnerActorId) {
       throw new DomainError(
-        "PROCESSING_RESTRICTED",
-        `SOURCE_ASSET_DELETED: sourceAssetId '${input.sourceAssetId}' has been deleted under B05`,
+        "AUTH_FORBIDDEN",
+        "SOURCE_ASSET_ACCESS_DENIED: caller is not authorized for sourceAssetId",
       );
     }
-
-    const intake = await tryGetRecord(this.runtime, input.sys, "media.intake-results", input.sourceAssetId);
     if (
-      intake === undefined ||
-      intake.ownerActorId === null ||
-      (input.expectedOwnerActorId !== undefined && intake.ownerActorId !== input.expectedOwnerActorId) ||
       intake.data.executionState !== "persisted" ||
       intake.data.malwareState !== "clean" ||
       intake.data.magicVerified !== true
     ) {
       throw new DomainError(
         "VALIDATION_FAILED",
-        `sourceAssetId '${input.sourceAssetId}' must reference a clean, persisted B07 intake record owned by subject`,
+        `sourceAssetId '${input.sourceAssetId}' must reference a clean, persisted B07 intake record`,
+      );
+    }
+
+    const prodSys = b18SystemActor(input.sys.tenantId, input.sys.requestId, "product_operation");
+    const deleted = await tryGetRecord(this.runtime, prodSys, "media.deletion-receipts", input.sourceAssetId);
+    if (deleted !== undefined) {
+      throw new DomainError(
+        "PROCESSING_RESTRICTED",
+        `SOURCE_ASSET_DELETED: sourceAssetId '${input.sourceAssetId}' has been deleted under B05`,
       );
     }
 
@@ -720,7 +929,12 @@ export class B18CostQuotaCacheService {
           : b18Sha256(input.sourceAssetId);
 
     const activeConsentSignatures = consents
-      .map((c) => `${c.id}:v${c.version}:${c.purpose}`)
+      .map((c) => {
+        const rec = c as unknown as Record<string, unknown>;
+        const cPol = typeof rec.policyVersion === "string" ? rec.policyVersion : "legacy";
+        const cCap = typeof c.grantorCapacity === "string" ? c.grantorCapacity : "self";
+        return `${c.id}:v${c.version}:${c.purpose}:${cPol}:${cCap}`;
+      })
       .sort();
 
     return Object.freeze({
@@ -741,7 +955,7 @@ export class B18CostQuotaCacheService {
   ): Promise<B18PersistedPricingProfile> {
     assertAllowedB18Purpose(actor);
     const now = this.clock();
-    assertCostAdminGovernance(actor, now, "B18 provider pricing profile update");
+    assertHumanCostAdminGovernance(actor, now, "B18 provider pricing profile update");
 
     const body = asPlainObject(rawBody, "pricingProfileInput");
     assertB18ClosedObjectKeys(
@@ -816,21 +1030,6 @@ export class B18CostQuotaCacheService {
         );
         const existing = existingEnv?.data as unknown as B18PersistedPricingProfile | undefined;
 
-        // Separation of duties: overriding a quarantined pricing spike requires a distinct finance/admin approver!
-        if (
-          approvedSpikeOverride &&
-          existing !== undefined &&
-          existing.spikeStatus === "spike_quarantined" &&
-          existing.updatedByActorId === actor.actorId &&
-          actor.identityKind !== "service_account"
-        ) {
-          throw new DomainError(
-            "AUTH_FORBIDDEN",
-            "PRICING_SPIKE_SOD_VIOLATION: overriding a quarantined provider pricing spike requires two-person approval by a distinct admin/finance actor",
-          );
-        }
-
-        // Compare against last non-quarantined baseline rates so a spike cannot be normalized by double-submitting
         const baselineRates =
           existing === undefined
             ? null
@@ -838,6 +1037,28 @@ export class B18CostQuotaCacheService {
                 (existingEnv?.data as Record<string, unknown>).lastApprovedRates !== undefined
               ? ((existingEnv!.data as Record<string, unknown>).lastApprovedRates as B18ProviderPricingRates)
               : existing.rates;
+
+        const preDrift = evaluateB18ProviderPricingDrift({
+          previousRates: baselineRates,
+          nextRates: rates,
+          maxAllowedUnitDriftBps,
+          approvedSpikeOverride: false,
+        });
+
+        // B18-P0-04: Two-person SoD — overriding a provider pricing spike requires an existing quarantined record
+        // submitted by a DISTINCT human finance/admin actor!
+        if (approvedSpikeOverride && preDrift.spikeDetected) {
+          if (
+            existing === undefined ||
+            existing.spikeStatus !== "spike_quarantined" ||
+            existing.updatedByActorId === actor.actorId
+          ) {
+            throw new DomainError(
+              "AUTH_FORBIDDEN",
+              "PRICING_SPIKE_SOD_VIOLATION: overriding a provider pricing spike requires prior quarantine and two-person approval by a distinct human admin/finance_operator",
+            );
+          }
+        }
 
         const driftEvaluation = evaluateB18ProviderPricingDrift({
           previousRates: baselineRates,
@@ -884,7 +1105,7 @@ export class B18CostQuotaCacheService {
             ownerActorId: null,
             participantIds: [],
             data: record as unknown as JsonObject,
-            idempotencyKey: `b18-price-create:${profileId}:${idempotencyKey}`,
+            idempotencyKey: `b18-price-create:${profileId}:${randomUUID().slice(0, 12)}`,
           });
         } else {
           await this.runtime.updateRecord(sys, {
@@ -894,7 +1115,7 @@ export class B18CostQuotaCacheService {
             ownerActorId: null,
             participantIds: [],
             data: record as unknown as JsonObject,
-            idempotencyKey: `b18-price-upd:${profileId}:v${existingEnv.version}:${idempotencyKey}`,
+            idempotencyKey: `b18-price-upd:${profileId}:v${existingEnv.version}:${randomUUID().slice(0, 12)}`,
           });
         }
 
@@ -926,9 +1147,7 @@ export class B18CostQuotaCacheService {
     modelVersionValue: unknown,
   ): Promise<B18PersistedPricingProfile> {
     assertAllowedB18Purpose(actor);
-    if (actor.identityKind === "anonymous_guest") {
-      throw new DomainError("AUTH_FORBIDDEN", "Anonymous guests cannot read B18 pricing profiles");
-    }
+    assertPricingProfileReader(actor);
     const provider = requireB18Identifier(providerValue, "provider");
     const modelVersion = requireB18Identifier(modelVersionValue, "modelVersion");
     const profileId = `${provider}::${modelVersion}`;
@@ -953,7 +1172,7 @@ export class B18CostQuotaCacheService {
   ): Promise<B18QuotaPolicyRecord> {
     assertAllowedB18Purpose(actor);
     const now = this.clock();
-    assertCostAdminGovernance(actor, now, "B18 quota policy configuration");
+    assertHumanCostAdminGovernance(actor, now, "B18 quota policy configuration");
 
     const body = asPlainObject(rawBody, "quotaPolicyInput");
     assertB18ClosedObjectKeys(
@@ -1108,7 +1327,7 @@ export class B18CostQuotaCacheService {
             ownerActorId: null,
             participantIds: [],
             data: record as unknown as JsonObject,
-            idempotencyKey: `b18-qpol-create:${policyRecordId}:${idempotencyKey}`,
+            idempotencyKey: `b18-qpol-create:${policyRecordId}:${randomUUID().slice(0, 12)}`,
           });
         } else {
           await this.runtime.updateRecord(sys, {
@@ -1118,7 +1337,7 @@ export class B18CostQuotaCacheService {
             ownerActorId: null,
             participantIds: [],
             data: record as unknown as JsonObject,
-            idempotencyKey: `b18-qpol-upd:${policyRecordId}:v${existingEnv.version}:${idempotencyKey}`,
+            idempotencyKey: `b18-qpol-upd:${policyRecordId}:v${existingEnv.version}:${randomUUID().slice(0, 12)}`,
           });
         }
 
@@ -1140,41 +1359,52 @@ export class B18CostQuotaCacheService {
     );
   }
 
-  private async mutateCounterCas(
+  private async mutateCounterCas<TMeta = void>(
     sys: ActorContext,
     collection: string,
     counterId: string,
-    mutate: (current: Record<string, unknown> | null) => Record<string, unknown>,
-  ): Promise<Record<string, unknown>> {
-    for (let attempt = 0; attempt < 10; attempt += 1) {
+    mutate: (current: Record<string, unknown> | null) => {
+      readonly next: Record<string, unknown>;
+      readonly meta: TMeta;
+    },
+  ): Promise<{ readonly next: Record<string, unknown>; readonly meta: TMeta }> {
+    for (let attempt = 0; attempt < 12; attempt += 1) {
       const existing = await tryGetRecord(this.runtime, sys, collection, counterId);
-      const next = mutate(existing === undefined ? null : (existing.data as Record<string, unknown>));
+      const { next, meta } = mutate(
+        existing === undefined ? null : (existing.data as Record<string, unknown>),
+      );
       try {
         if (existing === undefined) {
-          await this.runtime.createRecord(sys, {
+          const created = await this.runtime.createRecord(sys, {
             collection,
             id: counterId,
             processingPurpose: "age_transformation",
             ownerActorId: null,
             participantIds: [],
             data: next as JsonObject,
-            idempotencyKey: `b18-cnt-create:${counterId}:${randomUUID().slice(0, 12)}`,
+            idempotencyKey: `b18-cnt-create:${counterId}:${randomUUID()}`,
           });
+          if (created.replayed) {
+            continue;
+          }
         } else {
-          await this.runtime.updateRecord(sys, {
+          const updated = await this.runtime.updateRecord(sys, {
             collection,
             id: counterId,
             expectedVersion: existing.version,
             ownerActorId: null,
             participantIds: [],
             data: next as JsonObject,
-            idempotencyKey: `b18-cnt-upd:${counterId}:v${existing.version}:${randomUUID().slice(0, 12)}`,
+            idempotencyKey: `b18-cnt-upd:${counterId}:v${existing.version}:${randomUUID()}`,
           });
+          if (updated.replayed) {
+            continue;
+          }
         }
-        return next;
+        return { next, meta };
       } catch (error) {
         if (
-          attempt < 9 &&
+          attempt < 11 &&
           error instanceof DomainError &&
           ["VERSION_CONFLICT", "IDEMPOTENCY_CONFLICT"].includes(error.code)
         ) {
@@ -1202,6 +1432,7 @@ export class B18CostQuotaCacheService {
       body,
       [
         "reservationId",
+        "subjectOwnerActorId",
         "sourceAssetId",
         "participantIds",
         "provider",
@@ -1229,6 +1460,12 @@ export class B18CostQuotaCacheService {
       "createReservationInput",
     );
 
+    const expectedOwnerActorId = resolveRequiredSubjectOwner(
+      actor,
+      body.subjectOwnerActorId,
+      now,
+      "B18 cost reservation",
+    );
     const reservationId = requireB18Identifier(body.reservationId, "reservationId");
     const sourceAssetId = requireB18Identifier(body.sourceAssetId, "sourceAssetId");
     if (!Array.isArray(body.participantIds) || body.participantIds.length === 0 || body.participantIds.length > 16) {
@@ -1251,7 +1488,7 @@ export class B18CostQuotaCacheService {
     const allowCompliantDegradation = body.allowCompliantDegradation !== false;
     const rawDeviceFingerprint =
       body.deviceFingerprint === undefined
-        ? actor.actorId
+        ? expectedOwnerActorId
         : requireSafeText(body.deviceFingerprint, "deviceFingerprint", 4, 256);
 
     const sys = b18SystemActor(actor.tenantId, actor.requestId);
@@ -1259,30 +1496,16 @@ export class B18CostQuotaCacheService {
       sys,
       sourceAssetId,
       participantIds,
+      expectedOwnerActorId,
       checkQualityGate: { templateId, provider, modelVersion },
     });
-    assertReservationCreatorOrWorker(actor, liveIntake.ownerActorId, now, "B18 cost reservation");
 
-    // Enforce B17 risk circuits closed before reserving compute!
-    for (const [scopeKind, scopeId] of [
-      ["model", modelVersion],
-      ["template", templateId],
-      ["channel", channel],
-    ] as const) {
-      const circuitEnv = await tryGetRecord(
-        this.runtime,
-        sys,
-        B17_RISK_CIRCUITS_COLLECTION,
-        `${scopeKind}:${scopeId}`,
-      );
-      if (circuitEnv !== undefined && circuitEnv.data.status === "open") {
-        throw new DomainError(
-          "DEPENDENCY_UNAVAILABLE",
-          `B17_RISK_CIRCUIT_OPEN: '${scopeKind}:${scopeId}' is circuit-broken by B17 content safety`,
-          { httpStatus: 503 },
-        );
-      }
-    }
+    // B18-P0-01: Enforce B17 risk circuits closed (status === "closed", blocking "open_tripped"!)
+    await this.assertB17CircuitsClosed(sys, [
+      { scopeKind: "model", scopeId: modelVersion },
+      { scopeKind: "template", scopeId: templateId },
+      { scopeKind: "channel", scopeId: channel },
+    ]);
 
     return this.runIdempotentAction(
       sys,
@@ -1443,20 +1666,21 @@ export class B18CostQuotaCacheService {
           };
         }
 
-        // Snapshot current scope counters, evaluate decision, and apply atomic CAS debits with rollback on concurrent breach!
         const currentStates: B18ScopeQuotaUsageState[] = [];
         for (const t of scopeTargets) {
           const cntId = `${t.scopeKind}::${t.scopeId}::${dayKey}`;
           const cntEnv = await tryGetRecord(this.runtime, sys, B18_QUOTA_COUNTERS_COLLECTION, cntId);
+          const entries = readWindowEntries(
+            cntEnv === undefined ? null : (cntEnv.data as Record<string, unknown>),
+            nowMs,
+          );
           currentStates.push({
             scopeKind: t.scopeKind,
             scopeId: t.scopeId,
             activeConcurrent:
               typeof cntEnv?.data.activeConcurrent === "number" ? cntEnv.data.activeConcurrent : 0,
             queuedCount: typeof cntEnv?.data.queuedCount === "number" ? cntEnv.data.queuedCount : 0,
-            recentMinuteRequestTimestampsMs: Array.isArray(cntEnv?.data.recentMinuteRequestTimestampsMs)
-              ? (cntEnv!.data.recentMinuteRequestTimestampsMs as number[])
-              : [],
+            recentMinuteRequestTimestampsMs: entries.map((e) => e.ts),
             consumedAndReservedDailyMinor:
               typeof cntEnv?.data.consumedAndReservedDailyMinor === "number"
                 ? cntEnv.data.consumedAndReservedDailyMinor
@@ -1464,7 +1688,7 @@ export class B18CostQuotaCacheService {
           });
         }
 
-        const admission = evaluateB18MultiLevelQuota({
+        const preAdmission = evaluateB18MultiLevelQuota({
           nowMs,
           planTier,
           estimate: primaryEstimate,
@@ -1475,32 +1699,41 @@ export class B18CostQuotaCacheService {
           ...(freePreviewGuard === undefined ? {} : { freePreviewGuard }),
         });
 
-        if (admission.decision === "rejected_hard_cap") {
-          throw new B18CommittedRejectionError(
-            new DomainError(
-              "PROCESSING_RESTRICTED",
-              `QUOTA_EXCEEDED: B18 multi-level quota rejected reservation (${admission.reasons.join(", ")})`,
-              {
-                httpStatus: 429,
-                retryable: true,
-                details: {
-                  catalogCode: "QUOTA_EXCEEDED",
-                  limitingScopes: [...admission.limitingScopes],
-                  reasons: [...admission.reasons],
-                },
+        if (preAdmission.decision === "rejected_hard_cap") {
+          throw new DomainError(
+            "PROCESSING_RESTRICTED",
+            `QUOTA_EXCEEDED: B18 multi-level quota rejected reservation (${preAdmission.reasons.join(", ")})`,
+            {
+              httpStatus: 429,
+              retryable: true,
+              details: {
+                catalogCode: "QUOTA_EXCEEDED",
+                limitingScopes: [...preAdmission.limitingScopes],
+                reasons: [...preAdmission.reasons],
               },
-            ),
+            },
           );
         }
 
-        const effectiveEstimate = admission.effectiveEstimate;
-        const isQueued =
-          admission.decision === "queued_backpressure" || admission.queuePosition !== null;
-        const concurrencyDebit = isQueued ? 0 : 1;
-        const queuedDebit = isQueued ? 1 : 0;
-
-        const appliedDebits: B18ScopeDebitReceipt[] = [];
+        const effectiveEstimate = preAdmission.effectiveEstimate;
+        const appliedDebits: Array<{
+          counterId: string;
+          scopeKind: B18QuotaScopeKind;
+          scopeId: string;
+          maxConcurrent: number;
+          maxQueueDepth: number;
+          reservedMinor: number;
+          concurrencyDebited: number;
+          queuedDebited: number;
+          windowToken: string;
+        }> = [];
+        let fpDeviceDebited = false;
         let fpUserDebited = false;
+        let anyScopeQueued =
+          preAdmission.decision === "queued_backpressure" || preAdmission.queuePosition !== null;
+        let maxObservedQueuePosition = preAdmission.queuePosition ?? 0;
+        const dynamicLimitingScopes = new Set<string>(preAdmission.limitingScopes);
+        const dynamicReasons = new Set<string>(preAdmission.reasons);
 
         try {
           if (planTier === "free_preview" && fpUserCounterId !== null && fpDeviceCounterId !== null) {
@@ -1511,17 +1744,17 @@ export class B18CostQuotaCacheService {
               (cur) => {
                 const countUsed = typeof cur?.countUsed === "number" ? cur.countUsed : 0;
                 if (countUsed >= fpConfig.maxFreePreviewHourlyBurstCount) {
-                  throw new B18CommittedRejectionError(
-                    new DomainError(
-                      "PROCESSING_RESTRICTED",
-                      "QUOTA_EXCEEDED: FREE_PREVIEW_ANTI_ABUSE_BURST_EXCEEDED",
-                      { httpStatus: 429, retryable: true, details: { catalogCode: "QUOTA_EXCEEDED" } },
-                    ),
+                  throw new DomainError(
+                    "PROCESSING_RESTRICTED",
+                    "QUOTA_EXCEEDED: FREE_PREVIEW_ANTI_ABUSE_BURST_EXCEEDED",
+                    { httpStatus: 429, retryable: true, details: { catalogCode: "QUOTA_EXCEEDED" } },
                   );
                 }
-                return { countUsed: countUsed + 1, updatedAt: nowIso };
+                return { next: { countUsed: countUsed + 1, updatedAt: nowIso }, meta: undefined };
               },
             );
+            fpDeviceDebited = true;
+
             await this.mutateCounterCas(
               sys,
               B18_FREE_PREVIEW_USAGE_COLLECTION,
@@ -1534,82 +1767,162 @@ export class B18CostQuotaCacheService {
                   minorUsed + effectiveEstimate.totalReservedDirectCostMinor >
                     fpConfig.maxFreePreviewDailyMinor
                 ) {
-                  throw new B18CommittedRejectionError(
-                    new DomainError(
-                      "PROCESSING_RESTRICTED",
-                      "QUOTA_EXCEEDED: FREE_PREVIEW_HARD_BUDGET_EXCEEDED",
-                      { httpStatus: 429, retryable: true, details: { catalogCode: "QUOTA_EXCEEDED" } },
-                    ),
+                  throw new DomainError(
+                    "PROCESSING_RESTRICTED",
+                    "QUOTA_EXCEEDED: FREE_PREVIEW_HARD_BUDGET_EXCEEDED",
+                    { httpStatus: 429, retryable: true, details: { catalogCode: "QUOTA_EXCEEDED" } },
                   );
                 }
                 return {
-                  minorUsed: minorUsed + effectiveEstimate.totalReservedDirectCostMinor,
-                  countUsed: countUsed + 1,
-                  updatedAt: nowIso,
+                  next: {
+                    minorUsed: minorUsed + effectiveEstimate.totalReservedDirectCostMinor,
+                    countUsed: countUsed + 1,
+                    updatedAt: nowIso,
+                  },
+                  meta: undefined,
                 };
               },
             );
             fpUserDebited = true;
           }
 
+          // B18-P0-05: Atomically enforce dailyBudgetMinor, maxConcurrent, AND maxRequestsPerMinute inside CAS!
           for (const limit of limits) {
             const counterId = `${limit.scopeKind}::${limit.scopeId}::${dayKey}`;
-            await this.mutateCounterCas(
-              sys,
-              B18_QUOTA_COUNTERS_COLLECTION,
-              counterId,
-              (cur) => {
-                const curActive = typeof cur?.activeConcurrent === "number" ? cur.activeConcurrent : 0;
-                const curQueued = typeof cur?.queuedCount === "number" ? cur.queuedCount : 0;
-                const curMinor =
-                  typeof cur?.consumedAndReservedDailyMinor === "number"
-                    ? cur.consumedAndReservedDailyMinor
-                    : 0;
-                const curWindow = Array.isArray(cur?.recentMinuteRequestTimestampsMs)
-                  ? (cur!.recentMinuteRequestTimestampsMs as number[]).filter((ts) => nowMs - ts < 60_000)
-                  : [];
+            const windowToken = `${reservationId}:${randomUUID().slice(0, 8)}`;
+            const casRes = await this.mutateCounterCas<{
+              readonly concurrencyDebited: number;
+              readonly queuedDebited: number;
+              readonly queuePosition: number | null;
+            }>(sys, B18_QUOTA_COUNTERS_COLLECTION, counterId, (cur) => {
+              const curActive = typeof cur?.activeConcurrent === "number" ? cur.activeConcurrent : 0;
+              const curQueued = typeof cur?.queuedCount === "number" ? cur.queuedCount : 0;
+              const curMinor =
+                typeof cur?.consumedAndReservedDailyMinor === "number"
+                  ? cur.consumedAndReservedDailyMinor
+                  : 0;
+              const curEntries = readWindowEntries(cur, nowMs);
 
-                if (curMinor + effectiveEstimate.totalReservedDirectCostMinor > limit.dailyBudgetMinor) {
-                  throw new B18CommittedRejectionError(
-                    new DomainError(
-                      "PROCESSING_RESTRICTED",
-                      `QUOTA_EXCEEDED: daily budget exceeded on '${limit.scopeKind}:${limit.scopeId}'`,
-                      { httpStatus: 429, retryable: true, details: { catalogCode: "QUOTA_EXCEEDED" } },
-                    ),
+              if (curMinor + effectiveEstimate.totalReservedDirectCostMinor > limit.dailyBudgetMinor) {
+                throw new DomainError(
+                  "PROCESSING_RESTRICTED",
+                  `QUOTA_EXCEEDED: daily budget exceeded on '${limit.scopeKind}:${limit.scopeId}'`,
+                  { httpStatus: 429, retryable: true, details: { catalogCode: "QUOTA_EXCEEDED" } },
+                );
+              }
+
+              const mustQueueHere =
+                anyScopeQueued ||
+                curActive + 1 > limit.maxConcurrent ||
+                curEntries.length >= limit.maxRequestsPerMinute;
+
+              let concurrencyDebited = 1;
+              let queuedDebited = 0;
+              let queuePosition: number | null = null;
+
+              if (mustQueueHere) {
+                if (
+                  planTier === "free_preview" ||
+                  limit.maxQueueDepth <= 0 ||
+                  curQueued + 1 > limit.maxQueueDepth
+                ) {
+                  throw new DomainError(
+                    "PROCESSING_RESTRICTED",
+                    `QUOTA_EXCEEDED: concurrency/rate cap and queue depth exceeded on '${limit.scopeKind}:${limit.scopeId}'`,
+                    { httpStatus: 429, retryable: true, details: { catalogCode: "QUOTA_EXCEEDED" } },
                   );
                 }
-                if (queuedDebit > 0 && curQueued + queuedDebit > limit.maxQueueDepth) {
-                  throw new B18CommittedRejectionError(
-                    new DomainError(
-                      "PROCESSING_RESTRICTED",
-                      `QUOTA_EXCEEDED: queue depth exceeded on '${limit.scopeKind}:${limit.scopeId}'`,
-                      { httpStatus: 429, retryable: true, details: { catalogCode: "QUOTA_EXCEEDED" } },
-                    ),
-                  );
-                }
+                concurrencyDebited = 0;
+                queuedDebited = 1;
+                queuePosition = curQueued + 1;
+              }
 
-                return {
+              const nextEntries: WindowEntry[] = [...curEntries, { ts: nowMs, token: windowToken }];
+              return {
+                next: {
                   scopeKind: limit.scopeKind,
                   scopeId: limit.scopeId,
                   dayKey,
-                  activeConcurrent: curActive + concurrencyDebit,
-                  queuedCount: curQueued + queuedDebit,
+                  activeConcurrent: curActive + concurrencyDebited,
+                  queuedCount: curQueued + queuedDebited,
                   consumedAndReservedDailyMinor:
                     curMinor + effectiveEstimate.totalReservedDirectCostMinor,
-                  recentMinuteRequestTimestampsMs: [...curWindow, nowMs],
+                  recentMinuteEntries: nextEntries,
+                  recentMinuteRequestTimestampsMs: nextEntries.map((e) => e.ts),
                   updatedAt: nowIso,
-                };
-              },
-            );
+                },
+                meta: { concurrencyDebited, queuedDebited, queuePosition },
+              };
+            });
+
             appliedDebits.push({
               counterId,
               scopeKind: limit.scopeKind,
               scopeId: limit.scopeId,
+              maxConcurrent: limit.maxConcurrent,
+              maxQueueDepth: limit.maxQueueDepth,
               reservedMinor: effectiveEstimate.totalReservedDirectCostMinor,
-              concurrencyDebited: concurrencyDebit,
-              queuedDebited: queuedDebit,
+              concurrencyDebited: casRes.meta.concurrencyDebited,
+              queuedDebited: casRes.meta.queuedDebited,
+              windowToken,
             });
+
+            if (casRes.meta.queuedDebited > 0) {
+              anyScopeQueued = true;
+              dynamicLimitingScopes.add(`${limit.scopeKind}:${limit.scopeId}`);
+              dynamicReasons.add("CONCURRENCY_OR_RATE_BACKPRESSURE_QUEUED");
+              if (casRes.meta.queuePosition !== null && casRes.meta.queuePosition > maxObservedQueuePosition) {
+                maxObservedQueuePosition = casRes.meta.queuePosition;
+              }
+            }
           }
+
+          // If a later scope queued during concurrent contention, demote any earlier scope's activeConcurrent -> queuedCount
+          // so queued reservations never hold active execution slots while waiting in backpressure!
+          if (anyScopeQueued) {
+            for (const d of appliedDebits) {
+              if (d.concurrencyDebited === 1 && d.queuedDebited === 0) {
+                const demoted = await this.mutateCounterCas<number>(
+                  sys,
+                  B18_QUOTA_COUNTERS_COLLECTION,
+                  d.counterId,
+                  (cur) => {
+                    const curActive = typeof cur?.activeConcurrent === "number" ? cur.activeConcurrent : 0;
+                    const curQueued = typeof cur?.queuedCount === "number" ? cur.queuedCount : 0;
+                    if (d.maxQueueDepth <= 0 || curQueued + 1 > d.maxQueueDepth) {
+                      throw new DomainError(
+                        "PROCESSING_RESTRICTED",
+                        `QUOTA_EXCEEDED: queue depth exceeded on '${d.scopeKind}:${d.scopeId}'`,
+                        { httpStatus: 429, retryable: true, details: { catalogCode: "QUOTA_EXCEEDED" } },
+                      );
+                    }
+                    return {
+                      next: {
+                        ...(cur ?? {}),
+                        activeConcurrent: Math.max(0, curActive - 1),
+                        queuedCount: curQueued + 1,
+                        updatedAt: nowIso,
+                      },
+                      meta: curQueued + 1,
+                    };
+                  },
+                );
+                d.concurrencyDebited = 0;
+                d.queuedDebited = 1;
+                if (demoted.meta > maxObservedQueuePosition) {
+                  maxObservedQueuePosition = demoted.meta;
+                }
+              }
+            }
+          }
+
+          const finalDecision: B18AdmissionDecision =
+            preAdmission.degradedFromResolutionTier !== null
+              ? "degraded_safe_profile"
+              : anyScopeQueued
+                ? "queued_backpressure"
+                : "admitted";
+          const finalQueuePos = anyScopeQueued ? Math.max(1, maxObservedQueuePosition) : null;
 
           const reservation: B18ReservationRecord = {
             reservationId,
@@ -1624,22 +1937,23 @@ export class B18CostQuotaCacheService {
             templateId,
             planTier,
             policyVersion,
-            status: isQueued ? "queued_backpressure" : "active_reserved",
-            admissionDecision: admission.decision,
+            status: anyScopeQueued ? "queued_backpressure" : "active_reserved",
+            admissionDecision: finalDecision,
             requestedResolutionTier: resolutionTier,
-            degradedFromResolutionTier: admission.degradedFromResolutionTier,
-            queuePosition: admission.queuePosition,
-            estimatedQueueWaitMs: admission.estimatedQueueWaitMs,
-            limitingScopes: admission.limitingScopes,
-            admissionReasons: admission.reasons,
+            degradedFromResolutionTier: preAdmission.degradedFromResolutionTier,
+            queuePosition: finalQueuePos,
+            estimatedQueueWaitMs: finalQueuePos === null ? null : finalQueuePos * 1_500,
+            limitingScopes: Object.freeze([...dynamicLimitingScopes]),
+            admissionReasons: Object.freeze([...dynamicReasons]),
             estimate: effectiveEstimate,
             currency: effectiveEstimate.currency,
             reservedDirectCostMinor: effectiveEstimate.totalReservedDirectCostMinor,
             actualConsumedMinor: 0,
             releasedMinorOnCancelOrSettle: 0,
             stepRecordIds: [],
-            debitedScopes: appliedDebits,
+            debitedScopes: Object.freeze(appliedDebits.map((d) => Object.freeze({ ...d }))),
             freePreviewUserCounterId: fpUserDebited ? fpUserCounterId : null,
+            freePreviewDeviceCounterId: fpDeviceDebited ? fpDeviceCounterId : null,
             settlementId: null,
             cancellationReason: null,
             createdAt: nowIso,
@@ -1654,7 +1968,7 @@ export class B18CostQuotaCacheService {
             participantIds: [],
             containsMinor: liveIntake.containsMinor,
             data: reservation as unknown as JsonObject,
-            idempotencyKey: `b18-res-create:${reservationId}:${idempotencyKey}`,
+            idempotencyKey: `b18-res-create:${reservationId}:${randomUUID().slice(0, 12)}`,
           });
 
           await this.runtime.appendAudit(sys, {
@@ -1664,7 +1978,8 @@ export class B18CostQuotaCacheService {
             details: {
               ownerActorId: liveIntake.ownerActorId,
               planTier,
-              admissionDecision: admission.decision,
+              admissionDecision: finalDecision,
+              status: reservation.status,
               currency: effectiveEstimate.currency,
               reservedDirectCostMinor: effectiveEstimate.totalReservedDirectCostMinor,
               provider,
@@ -1674,26 +1989,36 @@ export class B18CostQuotaCacheService {
 
           return reservation;
         } catch (error) {
-          // Rollback any partially applied counter debits on concurrent breach or create collision!
           for (const d of appliedDebits) {
-            await this.mutateCounterCas(sys, B18_QUOTA_COUNTERS_COLLECTION, d.counterId, (cur) => ({
-              ...(cur ?? {}),
-              activeConcurrent: Math.max(
-                0,
-                (typeof cur?.activeConcurrent === "number" ? cur.activeConcurrent : 0) - d.concurrencyDebited,
-              ),
-              queuedCount: Math.max(
-                0,
-                (typeof cur?.queuedCount === "number" ? cur.queuedCount : 0) - d.queuedDebited,
-              ),
-              consumedAndReservedDailyMinor: Math.max(
-                0,
-                (typeof cur?.consumedAndReservedDailyMinor === "number"
-                  ? cur.consumedAndReservedDailyMinor
-                  : 0) - d.reservedMinor,
-              ),
-              updatedAt: nowIso,
-            }));
+            await this.mutateCounterCas(sys, B18_QUOTA_COUNTERS_COLLECTION, d.counterId, (cur) => {
+              const filteredEntries = readWindowEntries(cur, nowMs).filter(
+                (e) => e.token !== d.windowToken,
+              );
+              return {
+                next: {
+                  ...(cur ?? {}),
+                  activeConcurrent: Math.max(
+                    0,
+                    (typeof cur?.activeConcurrent === "number" ? cur.activeConcurrent : 0) -
+                      d.concurrencyDebited,
+                  ),
+                  queuedCount: Math.max(
+                    0,
+                    (typeof cur?.queuedCount === "number" ? cur.queuedCount : 0) - d.queuedDebited,
+                  ),
+                  consumedAndReservedDailyMinor: Math.max(
+                    0,
+                    (typeof cur?.consumedAndReservedDailyMinor === "number"
+                      ? cur.consumedAndReservedDailyMinor
+                      : 0) - d.reservedMinor,
+                  ),
+                  recentMinuteEntries: filteredEntries,
+                  recentMinuteRequestTimestampsMs: filteredEntries.map((e) => e.ts),
+                  updatedAt: nowIso,
+                },
+                meta: undefined,
+              };
+            });
           }
           if (fpUserDebited && fpUserCounterId !== null) {
             await this.mutateCounterCas(
@@ -1701,13 +2026,30 @@ export class B18CostQuotaCacheService {
               B18_FREE_PREVIEW_USAGE_COLLECTION,
               fpUserCounterId,
               (cur) => ({
-                minorUsed: Math.max(
-                  0,
-                  (typeof cur?.minorUsed === "number" ? cur.minorUsed : 0) -
-                    effectiveEstimate.totalReservedDirectCostMinor,
-                ),
-                countUsed: Math.max(0, (typeof cur?.countUsed === "number" ? cur.countUsed : 0) - 1),
-                updatedAt: nowIso,
+                next: {
+                  minorUsed: Math.max(
+                    0,
+                    (typeof cur?.minorUsed === "number" ? cur.minorUsed : 0) -
+                      effectiveEstimate.totalReservedDirectCostMinor,
+                  ),
+                  countUsed: Math.max(0, (typeof cur?.countUsed === "number" ? cur.countUsed : 0) - 1),
+                  updatedAt: nowIso,
+                },
+                meta: undefined,
+              }),
+            );
+          }
+          if (fpDeviceDebited && fpDeviceCounterId !== null) {
+            await this.mutateCounterCas(
+              sys,
+              B18_FREE_PREVIEW_USAGE_COLLECTION,
+              fpDeviceCounterId,
+              (cur) => ({
+                next: {
+                  countUsed: Math.max(0, (typeof cur?.countUsed === "number" ? cur.countUsed : 0) - 1),
+                  updatedAt: nowIso,
+                },
+                meta: undefined,
               }),
             );
           }
@@ -1719,6 +2061,7 @@ export class B18CostQuotaCacheService {
           sys,
           sourceAssetId: cached.sourceAssetId,
           participantIds: cached.participantIds,
+          expectedOwnerActorId: cached.ownerActorId,
         });
       },
     );
@@ -1760,7 +2103,7 @@ export class B18CostQuotaCacheService {
       throw new DomainError("RESOURCE_NOT_FOUND", `B18 reservation '${reservationId}' was not found`);
     }
     const preRec = preEnv.data as unknown as B18ReservationRecord;
-    assertReservationCreatorOrWorker(actor, preRec.ownerActorId, now, "B18 reservation cancellation");
+    assertReservationCancelAuthority(actor, preRec.ownerActorId, now, "B18 reservation cancellation");
 
     return this.runIdempotentAction(
       sys,
@@ -1800,7 +2143,6 @@ export class B18CostQuotaCacheService {
           updatedAt: nowIso,
         };
 
-        // Atomically transition reservation status FIRST with expectedVersion so at most ONE caller wins!
         await this.runtime.updateRecord(sys, {
           collection: B18_RESERVATIONS_COLLECTION,
           id: reservationId,
@@ -1814,22 +2156,25 @@ export class B18CostQuotaCacheService {
 
         for (const d of latest.debitedScopes) {
           await this.mutateCounterCas(sys, B18_QUOTA_COUNTERS_COLLECTION, d.counterId, (cur) => ({
-            ...(cur ?? {}),
-            activeConcurrent: Math.max(
-              0,
-              (typeof cur?.activeConcurrent === "number" ? cur.activeConcurrent : 0) - d.concurrencyDebited,
-            ),
-            queuedCount: Math.max(
-              0,
-              (typeof cur?.queuedCount === "number" ? cur.queuedCount : 0) - d.queuedDebited,
-            ),
-            consumedAndReservedDailyMinor: Math.max(
-              0,
-              (typeof cur?.consumedAndReservedDailyMinor === "number"
-                ? cur.consumedAndReservedDailyMinor
-                : 0) - unconsumedReleaseMinor,
-            ),
-            updatedAt: nowIso,
+            next: {
+              ...(cur ?? {}),
+              activeConcurrent: Math.max(
+                0,
+                (typeof cur?.activeConcurrent === "number" ? cur.activeConcurrent : 0) - d.concurrencyDebited,
+              ),
+              queuedCount: Math.max(
+                0,
+                (typeof cur?.queuedCount === "number" ? cur.queuedCount : 0) - d.queuedDebited,
+              ),
+              consumedAndReservedDailyMinor: Math.max(
+                0,
+                (typeof cur?.consumedAndReservedDailyMinor === "number"
+                  ? cur.consumedAndReservedDailyMinor
+                  : 0) - unconsumedReleaseMinor,
+              ),
+              updatedAt: nowIso,
+            },
+            meta: undefined,
           }));
         }
 
@@ -1840,15 +2185,33 @@ export class B18CostQuotaCacheService {
             B18_FREE_PREVIEW_USAGE_COLLECTION,
             latest.freePreviewUserCounterId,
             (cur) => ({
-              minorUsed: Math.max(
-                0,
-                (typeof cur?.minorUsed === "number" ? cur.minorUsed : 0) - unconsumedReleaseMinor,
-              ),
-              countUsed: Math.max(
-                0,
-                (typeof cur?.countUsed === "number" ? cur.countUsed : 0) - releaseCount,
-              ),
-              updatedAt: nowIso,
+              next: {
+                minorUsed: Math.max(
+                  0,
+                  (typeof cur?.minorUsed === "number" ? cur.minorUsed : 0) - unconsumedReleaseMinor,
+                ),
+                countUsed: Math.max(
+                  0,
+                  (typeof cur?.countUsed === "number" ? cur.countUsed : 0) - releaseCount,
+                ),
+                updatedAt: nowIso,
+              },
+              meta: undefined,
+            }),
+          );
+        }
+
+        if (latest.freePreviewDeviceCounterId !== null && latest.actualConsumedMinor === 0) {
+          await this.mutateCounterCas(
+            sys,
+            B18_FREE_PREVIEW_USAGE_COLLECTION,
+            latest.freePreviewDeviceCounterId,
+            (cur) => ({
+              next: {
+                countUsed: Math.max(0, (typeof cur?.countUsed === "number" ? cur.countUsed : 0) - 1),
+                updatedAt: nowIso,
+              },
+              meta: undefined,
             }),
           );
         }
@@ -1870,6 +2233,107 @@ export class B18CostQuotaCacheService {
     );
   }
 
+  /**
+   * B18-P0-05: Atomically promote a queued_backpressure reservation into active_reserved by acquiring
+   * an activeConcurrent < maxConcurrent slot across every debited scope (rolling back if any scope is full).
+   */
+  private async promoteQueuedReservationToActive(
+    sys: ActorContext,
+    latestEnv: RecordEnvelope<JsonObject>,
+    nowIso: string,
+  ): Promise<RecordEnvelope<JsonObject>> {
+    const latest = latestEnv.data as unknown as B18ReservationRecord;
+    if (latest.status !== "queued_backpressure") {
+      return latestEnv;
+    }
+
+    const promotedScopes: B18ScopeDebitReceipt[] = [];
+    const revertedOnFailure: B18ScopeDebitReceipt[] = [];
+    try {
+      for (const d of latest.debitedScopes) {
+        if (d.queuedDebited > 0) {
+          const polEnv = await tryGetRecord(
+            this.runtime,
+            sys,
+            B18_QUOTA_POLICIES_COLLECTION,
+            `${d.scopeKind}::${d.scopeId}`,
+          );
+          const effectiveMaxConcurrent =
+            polEnv !== undefined
+              ? (polEnv.data as unknown as B18QuotaPolicyRecord).maxConcurrent
+              : d.maxConcurrent;
+
+          await this.mutateCounterCas(sys, B18_QUOTA_COUNTERS_COLLECTION, d.counterId, (cur) => {
+            const curActive = typeof cur?.activeConcurrent === "number" ? cur.activeConcurrent : 0;
+            const curQueued = typeof cur?.queuedCount === "number" ? cur.queuedCount : 0;
+            if (curActive + 1 > effectiveMaxConcurrent) {
+              throw new DomainError(
+                "PROCESSING_RESTRICTED",
+                `QUOTA_EXCEEDED: QUEUED_RESERVATION_AWAITING_CONCURRENCY_SLOT on '${d.scopeKind}:${d.scopeId}'`,
+                { httpStatus: 429, retryable: true, details: { catalogCode: "QUOTA_EXCEEDED" } },
+              );
+            }
+            return {
+              next: {
+                ...(cur ?? {}),
+                activeConcurrent: curActive + 1,
+                queuedCount: Math.max(0, curQueued - d.queuedDebited),
+                updatedAt: nowIso,
+              },
+              meta: undefined,
+            };
+          });
+          revertedOnFailure.push(d);
+          promotedScopes.push({
+            ...d,
+            maxConcurrent: effectiveMaxConcurrent,
+            concurrencyDebited: 1,
+            queuedDebited: 0,
+          });
+        } else {
+          promotedScopes.push(d);
+        }
+      }
+
+      const promotedRes: B18ReservationRecord = {
+        ...latest,
+        status: "active_reserved",
+        queuePosition: null,
+        estimatedQueueWaitMs: null,
+        debitedScopes: Object.freeze(promotedScopes),
+        updatedAt: nowIso,
+      };
+
+      const updated = await this.runtime.updateRecord<JsonObject>(sys, {
+        collection: B18_RESERVATIONS_COLLECTION,
+        id: latest.reservationId,
+        expectedVersion: latestEnv.version,
+        ownerActorId: latest.ownerActorId,
+        participantIds: [],
+        containsMinor: latest.containsMinor,
+        data: promotedRes as unknown as JsonObject,
+        idempotencyKey: `b18-res-promote:${latest.reservationId}:v${latestEnv.version}`,
+      });
+      return updated.value;
+    } catch (error) {
+      for (const d of revertedOnFailure) {
+        await this.mutateCounterCas(sys, B18_QUOTA_COUNTERS_COLLECTION, d.counterId, (cur) => ({
+          next: {
+            ...(cur ?? {}),
+            activeConcurrent: Math.max(
+              0,
+              (typeof cur?.activeConcurrent === "number" ? cur.activeConcurrent : 0) - 1,
+            ),
+            queuedCount: (typeof cur?.queuedCount === "number" ? cur.queuedCount : 0) + d.queuedDebited,
+            updatedAt: nowIso,
+          },
+          meta: undefined,
+        }));
+      }
+      throw error;
+    }
+  }
+
   // =========================================================================
   // 4. Step-Level Actual Usage Cost Ledger & Order/Refund Reconciliation (B18-R04, Constraint 2)
   // =========================================================================
@@ -1884,6 +2348,9 @@ export class B18CostQuotaCacheService {
   }> {
     assertAllowedB18Purpose(actor);
     const now = this.clock();
+    // B18-P0-02: End-user consumers can NEVER forge step-usage costs!
+    assertPipelineWorkerOrCostAdmin(actor, now, "B18 step usage recording");
+
     const reservationId = requireB18Identifier(reservationIdValue, "reservationId");
     const body = asPlainObject(rawBody, "recordStepUsageInput");
     assertB18ClosedObjectKeys(
@@ -1904,8 +2371,6 @@ export class B18CostQuotaCacheService {
     if (preEnv === undefined) {
       throw new DomainError("RESOURCE_NOT_FOUND", `B18 reservation '${reservationId}' was not found`);
     }
-    const preRes = preEnv.data as unknown as B18ReservationRecord;
-    assertReservationCreatorOrWorker(actor, preRes.ownerActorId, now, "B18 step usage recording");
 
     return this.runIdempotentAction(
       sys,
@@ -1927,12 +2392,12 @@ export class B18CostQuotaCacheService {
         let createdStep: B18StepUsageRecord | null = null;
 
         for (let attempt = 0; attempt < 8; attempt += 1) {
-          const latestEnv = await this.runtime.getRecord<JsonObject>(
+          let latestEnv = await this.runtime.getRecord<JsonObject>(
             sys,
             B18_RESERVATIONS_COLLECTION,
             reservationId,
           );
-          const latest = latestEnv.data as unknown as B18ReservationRecord;
+          let latest = latestEnv.data as unknown as B18ReservationRecord;
           if (latest.status === "cancelled_released") {
             throw new DomainError(
               "VERSION_CONFLICT",
@@ -1953,8 +2418,25 @@ export class B18CostQuotaCacheService {
               `CURRENCY_UNIT_MISMATCH: step currency '${currency}' must match reservation currency '${latest.currency}'`,
             );
           }
+          // B18-P0-05 & Constraint 1: Free preview reservations have a hard non-overrunable budget ceiling!
+          if (
+            latest.planTier === "free_preview" &&
+            latest.actualConsumedMinor + actualCostMinor > latest.reservedDirectCostMinor
+          ) {
+            throw new DomainError(
+              "PROCESSING_RESTRICTED",
+              `QUOTA_EXCEEDED: FREE_PREVIEW_HARD_BUDGET_OVERRUN_FORBIDDEN (${latest.actualConsumedMinor + actualCostMinor} > ${latest.reservedDirectCostMinor})`,
+              { httpStatus: 429, retryable: false, details: { catalogCode: "QUOTA_EXCEEDED" } },
+            );
+          }
 
           const nowIso = now.toISOString();
+          // B18-P0-05: Queued reservations MUST acquire an active concurrency slot before executing steps!
+          if (latest.status === "queued_backpressure") {
+            latestEnv = await this.promoteQueuedReservationToActive(sys, latestEnv, nowIso);
+            latest = latestEnv.data as unknown as B18ReservationRecord;
+          }
+
           if (createdStep === null) {
             const stepRec: B18StepUsageRecord = {
               stepRecordId,
@@ -1979,7 +2461,7 @@ export class B18CostQuotaCacheService {
               ownerActorId: latest.ownerActorId,
               participantIds: [],
               data: stepRec as unknown as JsonObject,
-              idempotencyKey: `b18-step-create:${stepRecordId}:${idempotencyKey}`,
+              idempotencyKey: `b18-step-create:${stepRecordId}:${randomUUID().slice(0, 12)}`,
             });
             createdStep = stepRec;
           }
@@ -2036,6 +2518,9 @@ export class B18CostQuotaCacheService {
   ): Promise<B18SettlementRecord> {
     assertAllowedB18Purpose(actor);
     const now = this.clock();
+    // B18-P0-02: End-user consumers can NEVER self-settle reservations to reset quota!
+    assertPipelineWorkerOrCostAdmin(actor, now, "B18 reservation settlement");
+
     const reservationId = requireB18Identifier(reservationIdValue, "reservationId");
     const body = asPlainObject(rawBody, "settleReservationInput");
     assertB18ClosedObjectKeys(
@@ -2087,8 +2572,6 @@ export class B18CostQuotaCacheService {
     if (preEnv === undefined) {
       throw new DomainError("RESOURCE_NOT_FOUND", `B18 reservation '${reservationId}' was not found`);
     }
-    const preRes = preEnv.data as unknown as B18ReservationRecord;
-    assertReservationCreatorOrWorker(actor, preRes.ownerActorId, now, "B18 reservation settlement");
 
     return this.runIdempotentAction(
       sys,
@@ -2158,7 +2641,6 @@ export class B18CostQuotaCacheService {
           updatedAt: nowIso,
         };
 
-        // CAS-transition reservation to settled FIRST so concurrent cancel/settle cannot race!
         await this.runtime.updateRecord(sys, {
           collection: B18_RESERVATIONS_COLLECTION,
           id: reservationId,
@@ -2174,23 +2656,46 @@ export class B18CostQuotaCacheService {
           reconciliation.overrunAdditionalDebitMinor - reconciliation.unconsumedQuotaReleaseMinor;
         for (const d of latest.debitedScopes) {
           await this.mutateCounterCas(sys, B18_QUOTA_COUNTERS_COLLECTION, d.counterId, (cur) => ({
-            ...(cur ?? {}),
-            activeConcurrent: Math.max(
-              0,
-              (typeof cur?.activeConcurrent === "number" ? cur.activeConcurrent : 0) - d.concurrencyDebited,
-            ),
-            queuedCount: Math.max(
-              0,
-              (typeof cur?.queuedCount === "number" ? cur.queuedCount : 0) - d.queuedDebited,
-            ),
-            consumedAndReservedDailyMinor: Math.max(
-              0,
-              (typeof cur?.consumedAndReservedDailyMinor === "number"
-                ? cur.consumedAndReservedDailyMinor
-                : 0) + netDeltaMinor,
-            ),
-            updatedAt: nowIso,
+            next: {
+              ...(cur ?? {}),
+              activeConcurrent: Math.max(
+                0,
+                (typeof cur?.activeConcurrent === "number" ? cur.activeConcurrent : 0) - d.concurrencyDebited,
+              ),
+              queuedCount: Math.max(
+                0,
+                (typeof cur?.queuedCount === "number" ? cur.queuedCount : 0) - d.queuedDebited,
+              ),
+              consumedAndReservedDailyMinor: Math.max(
+                0,
+                (typeof cur?.consumedAndReservedDailyMinor === "number"
+                  ? cur.consumedAndReservedDailyMinor
+                  : 0) + netDeltaMinor,
+              ),
+              updatedAt: nowIso,
+            },
+            meta: undefined,
           }));
+        }
+
+        if (latest.freePreviewUserCounterId !== null && netDeltaMinor !== 0) {
+          await this.mutateCounterCas(
+            sys,
+            B18_FREE_PREVIEW_USAGE_COLLECTION,
+            latest.freePreviewUserCounterId,
+            (cur) => ({
+              next: {
+                ...(cur ?? {}),
+                minorUsed: Math.max(
+                  0,
+                  (typeof cur?.minorUsed === "number" ? cur.minorUsed : 0) + netDeltaMinor,
+                ),
+                countUsed: typeof cur?.countUsed === "number" ? cur.countUsed : 1,
+                updatedAt: nowIso,
+              },
+              meta: undefined,
+            }),
+          );
         }
 
         const settlement: B18SettlementRecord = {
@@ -2213,7 +2718,7 @@ export class B18CostQuotaCacheService {
           ownerActorId: latest.ownerActorId,
           participantIds: [],
           data: settlement as unknown as JsonObject,
-          idempotencyKey: `b18-settle-create:${settlementId}:${idempotencyKey}`,
+          idempotencyKey: `b18-settle-create:${settlementId}:${randomUUID().slice(0, 12)}`,
         });
 
         await this.runtime.appendAudit(sys, {
@@ -2244,6 +2749,9 @@ export class B18CostQuotaCacheService {
   ): Promise<B18SettlementRecord> {
     assertAllowedB18Purpose(actor);
     const now = this.clock();
+    // B18-P0-02: End-user consumers can NEVER forge order refund attributions!
+    assertPipelineWorkerOrCostAdmin(actor, now, "B18 order refund attribution");
+
     const settlementId = requireB18Identifier(settlementIdValue, "settlementId");
     const body = asPlainObject(rawBody, "recordRefundAttributionInput");
     assertB18ClosedObjectKeys(
@@ -2262,8 +2770,6 @@ export class B18CostQuotaCacheService {
     if (preEnv === undefined) {
       throw new DomainError("RESOURCE_NOT_FOUND", `B18 settlement '${settlementId}' was not found`);
     }
-    const preSettle = preEnv.data as unknown as B18SettlementRecord;
-    assertReservationCreatorOrWorker(actor, preSettle.ownerActorId, now, "B18 order refund attribution");
 
     return this.runIdempotentAction(
       sys,
@@ -2398,15 +2904,21 @@ export class B18CostQuotaCacheService {
   ): Promise<B18SafeCacheRecord> {
     assertAllowedB18Purpose(actor);
     const now = this.clock();
+    // B18-P0-02: Only trusted pipeline service_account workers or step-up admins may write CAS cache objects!
+    assertPipelineWorkerOrCostAdmin(actor, now, "B18 safe intermediate cache write");
+
     const body = asPlainObject(rawBody, "putSafeCacheInput");
     assertB18ClosedObjectKeys(
       body,
       [
+        "subjectOwnerActorId",
         "sourceAssetId",
         "participantIds",
         "artifactStage",
+        "provider",
         "modelVersion",
         "templateId",
+        "channel",
         "policyVersion",
         "artifactSha256",
         "objectKey",
@@ -2418,6 +2930,7 @@ export class B18CostQuotaCacheService {
       "putSafeCacheInput",
     );
 
+    const subjectOwnerActorId = requireB18Identifier(body.subjectOwnerActorId, "subjectOwnerActorId");
     const sourceAssetId = requireB18Identifier(body.sourceAssetId, "sourceAssetId");
     if (!Array.isArray(body.participantIds) || body.participantIds.length === 0 || body.participantIds.length > 16) {
       throw new DomainError("VALIDATION_FAILED", "participantIds must be a non-empty array of <= 16 IDs");
@@ -2426,14 +2939,15 @@ export class B18CostQuotaCacheService {
       ...new Set(body.participantIds.map((p, i) => requireB18Identifier(p, `participantIds[${i}]`))),
     ];
     const artifactStage: B18SafeCacheStage = parseB18SafeCacheStage(body.artifactStage, "artifactStage");
+    const provider = requireB18Identifier(body.provider ?? "seedream-cloud", "provider");
     const modelVersion = requireB18Identifier(body.modelVersion, "modelVersion");
     const templateId = requireB18Identifier(body.templateId, "templateId");
+    const channel = requireB18Identifier(body.channel ?? "consumer_app", "channel");
     const policyVersion = parseB18PolicyVersion(body.policyVersion);
     const artifactSha256 = requireB18Sha256(body.artifactSha256, "artifactSha256");
     const objectKey = requireSafeText(body.objectKey, "objectKey", 8, 256);
-    if (/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/iu.test(objectKey)) {
-      throw new DomainError("VALIDATION_FAILED", "objectKey must be content-addressed and free of PII");
-    }
+    assertB18NoPlaintextSensitiveMaterial(objectKey, "objectKey");
+
     const byteLength = requireSafeInt(body.byteLength, "byteLength", 1, 500_000_000);
     const savedComputeMinor = requireSafeInt(body.savedComputeMinor ?? 0, "savedComputeMinor", 0, 100_000_000);
     const ttlSeconds = requireSafeInt(body.ttlSeconds ?? 3_600, "ttlSeconds", 60, 7 * 24 * 3_600);
@@ -2450,13 +2964,20 @@ export class B18CostQuotaCacheService {
       sys,
       sourceAssetId,
       participantIds,
+      expectedOwnerActorId: subjectOwnerActorId,
+      checkQualityGate: { templateId, provider, modelVersion },
     });
-    assertReservationCreatorOrWorker(actor, liveIntake.ownerActorId, now, "B18 safe intermediate cache write");
+    // B18-P0-01: Reject cache writes when B17 safety circuits are tripped!
+    await this.assertB17CircuitsClosed(sys, [
+      { scopeKind: "model", scopeId: modelVersion },
+      { scopeKind: "template", scopeId: templateId },
+      { scopeKind: "channel", scopeId: channel },
+    ]);
 
     return this.runIdempotentAction(
       sys,
       actor.actorId,
-      `putSafeCache:${sourceAssetId}:${artifactStage}:${modelVersion}:${templateId}`,
+      `putSafeCache:${subjectOwnerActorId}:${sourceAssetId}:${artifactStage}:${modelVersion}:${templateId}`,
       idempotencyKey,
       body,
       async () => {
@@ -2467,6 +2988,7 @@ export class B18CostQuotaCacheService {
           ownerActorId: liveIntake.ownerActorId,
           participantIds,
           activeConsentSignatures: liveIntake.activeConsentSignatures,
+          containsMinor: liveIntake.containsMinor,
           sourceSha256: liveIntake.sourceSha256,
           artifactStage,
           modelVersion,
@@ -2491,8 +3013,10 @@ export class B18CostQuotaCacheService {
           policyDigestSha256: derived.policyDigestSha256,
           sourceSha256: liveIntake.sourceSha256,
           artifactSha256,
+          provider,
           modelVersion,
           templateId,
+          channel,
           policyVersion,
           objectKey,
           byteLength,
@@ -2519,7 +3043,7 @@ export class B18CostQuotaCacheService {
             participantIds: [],
             containsMinor: liveIntake.containsMinor,
             data: record as unknown as JsonObject,
-            idempotencyKey: `b18-cache-put:${derived.cacheKey}:${idempotencyKey}`,
+            idempotencyKey: `b18-cache-put:${derived.cacheKey}:${randomUUID().slice(0, 12)}`,
           });
         } else {
           await this.runtime.updateRecord(sys, {
@@ -2530,7 +3054,7 @@ export class B18CostQuotaCacheService {
             participantIds: [],
             containsMinor: liveIntake.containsMinor,
             data: record as unknown as JsonObject,
-            idempotencyKey: `b18-cache-upd:${derived.cacheKey}:v${existing.version}:${idempotencyKey}`,
+            idempotencyKey: `b18-cache-upd:${derived.cacheKey}:v${existing.version}:${randomUUID().slice(0, 12)}`,
           });
         }
 
@@ -2540,6 +3064,7 @@ export class B18CostQuotaCacheService {
           resourceId: derived.cacheKey,
           details: {
             artifactStage,
+            provider,
             modelVersion,
             templateId,
             policyVersion,
@@ -2555,7 +3080,13 @@ export class B18CostQuotaCacheService {
           sys,
           sourceAssetId: cached.sourceAssetId,
           participantIds,
+          expectedOwnerActorId: subjectOwnerActorId,
         });
+        await this.assertB17CircuitsClosed(sys, [
+          { scopeKind: "model", scopeId: cached.modelVersion },
+          { scopeKind: "template", scopeId: cached.templateId },
+          { scopeKind: "channel", scopeId: cached.channel },
+        ]);
       },
     );
   }
@@ -2587,11 +3118,14 @@ export class B18CostQuotaCacheService {
     assertB18ClosedObjectKeys(
       body,
       [
+        "subjectOwnerActorId",
         "sourceAssetId",
         "participantIds",
         "artifactStage",
+        "provider",
         "modelVersion",
         "templateId",
+        "channel",
         "policyVersion",
         "extraSafeParams",
         "requestedCacheKey",
@@ -2599,6 +3133,12 @@ export class B18CostQuotaCacheService {
       "lookupSafeCacheInput",
     );
 
+    const expectedOwnerActorId = resolveRequiredSubjectOwner(
+      actor,
+      body.subjectOwnerActorId,
+      now,
+      "B18 safe intermediate cache lookup",
+    );
     const sourceAssetId = requireB18Identifier(body.sourceAssetId, "sourceAssetId");
     if (!Array.isArray(body.participantIds) || body.participantIds.length === 0 || body.participantIds.length > 16) {
       throw new DomainError("VALIDATION_FAILED", "participantIds must be a non-empty array of <= 16 IDs");
@@ -2607,8 +3147,10 @@ export class B18CostQuotaCacheService {
       ...new Set(body.participantIds.map((p, i) => requireB18Identifier(p, `participantIds[${i}]`))),
     ];
     const artifactStage = parseB18SafeCacheStage(body.artifactStage, "artifactStage");
+    const provider = requireB18Identifier(body.provider ?? "seedream-cloud", "provider");
     const modelVersion = requireB18Identifier(body.modelVersion, "modelVersion");
     const templateId = requireB18Identifier(body.templateId, "templateId");
+    const channel = requireB18Identifier(body.channel ?? "consumer_app", "channel");
     const policyVersion = parseB18PolicyVersion(body.policyVersion);
     const requestedCacheKey =
       body.requestedCacheKey === undefined
@@ -2624,20 +3166,44 @@ export class B18CostQuotaCacheService {
 
     const sys = b18SystemActor(actor.tenantId, actor.requestId);
 
-    // Resolve caller's authorized subject identity: consumer callers may ONLY resolve their own actor.actorId!
-    const expectedSubjectOwner = actor.roles.includes("consumer") ? actor.actorId : undefined;
+    // B18-P0-01: Never serve cached intermediate latents for a model/template/channel with an open B17 safety circuit!
+    for (const [scopeKind, scopeId] of [
+      ["model", modelVersion],
+      ["template", templateId],
+      ["channel", channel],
+    ] as const) {
+      const circuitEnv = await tryGetRecord(
+        this.runtime,
+        sys,
+        B17_RISK_CIRCUITS_COLLECTION,
+        `${scopeKind}:${scopeId}`,
+      );
+      if (isB17CircuitTripped(circuitEnv)) {
+        return Object.freeze({
+          cacheHit: false,
+          derivedCacheKey: null,
+          missReason: `B17_SAFETY_CIRCUIT_OPEN:${scopeKind}:${scopeId}`,
+          entry: null,
+        });
+      }
+    }
+
     let liveIntake: Awaited<ReturnType<typeof this.verifyLiveIntakeAndConsents>>;
     try {
       liveIntake = await this.verifyLiveIntakeAndConsents({
         sys,
         sourceAssetId,
         participantIds,
-        ...(expectedSubjectOwner === undefined ? {} : { expectedOwnerActorId: expectedSubjectOwner }),
+        expectedOwnerActorId,
+        checkQualityGate: { templateId, provider, modelVersion },
       });
     } catch (error) {
+      if (error instanceof DomainError && error.code === "AUTH_FORBIDDEN") {
+        throw error;
+      }
       if (
         error instanceof DomainError &&
-        ["CONSENT_REQUIRED", "CONSENT_WITHDRAWN", "PROCESSING_RESTRICTED", "TENANT_SCOPE_MISMATCH", "VALIDATION_FAILED"].includes(
+        ["CONSENT_REQUIRED", "CONSENT_WITHDRAWN", "PROCESSING_RESTRICTED", "TENANT_SCOPE_MISMATCH", "VALIDATION_FAILED", "DEPENDENCY_UNAVAILABLE"].includes(
           error.code,
         )
       ) {
@@ -2651,8 +3217,6 @@ export class B18CostQuotaCacheService {
       throw error;
     }
 
-    assertReservationCreatorOrWorker(actor, liveIntake.ownerActorId, now, "B18 safe intermediate cache lookup");
-
     const pepper = await this.ensureTenantCacheSecret(sys);
     const expectedIdentity = deriveB18SafeCacheKey({
       cachePepperSecret: pepper,
@@ -2660,6 +3224,7 @@ export class B18CostQuotaCacheService {
       ownerActorId: liveIntake.ownerActorId,
       participantIds,
       activeConsentSignatures: liveIntake.activeConsentSignatures,
+      containsMinor: liveIntake.containsMinor,
       sourceSha256: liveIntake.sourceSha256,
       artifactStage,
       modelVersion,
@@ -2695,7 +3260,6 @@ export class B18CostQuotaCacheService {
       });
     }
 
-    // Re-verify stored record's own sourceAssetId is also not deleted under B05
     const prodSys = b18SystemActor(actor.tenantId, actor.requestId, "product_operation");
     const storedAssetDeleted = await tryGetRecord(
       this.runtime,
@@ -2759,7 +3323,7 @@ export class B18CostQuotaCacheService {
   ): Promise<B18PersistedRouteProfile> {
     assertAllowedB18Purpose(actor);
     const now = this.clock();
-    assertCostAdminGovernance(actor, now, "B18 route profile configuration");
+    assertHumanCostAdminGovernance(actor, now, "B18 route profile configuration");
 
     const body = asPlainObject(rawBody, "upsertRouteProfileInput");
     assertB18ClosedObjectKeys(
@@ -2837,7 +3401,7 @@ export class B18CostQuotaCacheService {
             ownerActorId: null,
             participantIds: [],
             data: record as unknown as JsonObject,
-            idempotencyKey: `b18-route-create:${routeId}:${idempotencyKey}`,
+            idempotencyKey: `b18-route-create:${routeId}:${randomUUID().slice(0, 12)}`,
           });
         } else {
           await this.runtime.updateRecord(sys, {
@@ -2847,7 +3411,7 @@ export class B18CostQuotaCacheService {
             ownerActorId: null,
             participantIds: [],
             data: record as unknown as JsonObject,
-            idempotencyKey: `b18-route-upd:${routeId}:v${existingEnv.version}:${idempotencyKey}`,
+            idempotencyKey: `b18-route-upd:${routeId}:v${existingEnv.version}:${randomUUID().slice(0, 12)}`,
           });
         }
 
@@ -2880,15 +3444,7 @@ export class B18CostQuotaCacheService {
   }> {
     assertAllowedB18Purpose(actor);
     const now = this.clock();
-    const canRecord = actor.roles.some((r) =>
-      ["platform_admin", "finance_ops", "service_account", "media_worker"].includes(r),
-    );
-    if (!canRecord) {
-      throw new DomainError(
-        "AUTH_FORBIDDEN",
-        "Only platform_admin, finance_ops, service_account, or media_worker may record B18 route telemetry",
-      );
-    }
+    assertPipelineWorkerOrCostAdmin(actor, now, "B18 route telemetry recording");
 
     const routeId = requireB18Identifier(routeIdValue, "routeId");
     const body = asPlainObject(rawBody, "routeTelemetryInput");
@@ -2946,7 +3502,7 @@ export class B18CostQuotaCacheService {
               ownerActorId: null,
               participantIds: [],
               data: updated as unknown as JsonObject,
-              idempotencyKey: `b18-route-tel:${routeId}:v${env.version}:${idempotencyKey}`,
+              idempotencyKey: `b18-route-tel:${routeId}:v${env.version}:${randomUUID().slice(0, 12)}`,
             });
             const percentiles = computeB18RoutePercentiles({
               samples: nextSamples,
@@ -2984,6 +3540,7 @@ export class B18CostQuotaCacheService {
     assertB18ClosedObjectKeys(
       body,
       [
+        "subjectOwnerActorId",
         "sourceAssetId",
         "participantIds",
         "templateId",
@@ -3001,6 +3558,12 @@ export class B18CostQuotaCacheService {
       "selectRouteInput",
     );
 
+    const expectedOwnerActorId = resolveRequiredSubjectOwner(
+      actor,
+      body.subjectOwnerActorId,
+      now,
+      "B18 route selection",
+    );
     const sourceAssetId = requireB18Identifier(body.sourceAssetId, "sourceAssetId");
     if (!Array.isArray(body.participantIds) || body.participantIds.length === 0 || body.participantIds.length > 16) {
       throw new DomainError("VALIDATION_FAILED", "participantIds must be a non-empty array of <= 16 IDs");
@@ -3016,11 +3579,23 @@ export class B18CostQuotaCacheService {
       "requestedResolutionTier",
     );
     const allowSafeResolutionDowngrade = body.allowSafeResolutionDowngrade !== false;
+    const defaultFloor: B18ResolutionTier =
+      requestedResolutionTier === "preview_512" ? "preview_512" : "standard_1024";
     const minResolutionTierFloor = parseB18ResolutionTier(
-      body.minResolutionTierFloor ?? "standard_1024",
+      body.minResolutionTierFloor ?? defaultFloor,
       "minResolutionTierFloor",
     );
     const requiredQualityFloor = Number(body.requiredQualityFloor ?? 0.85);
+    if (
+      !Number.isFinite(requiredQualityFloor) ||
+      requiredQualityFloor < B18_MIN_CERTIFIED_QUALITY_FLOOR ||
+      requiredQualityFloor > 1
+    ) {
+      throw new DomainError(
+        "VALIDATION_FAILED",
+        `requiredQualityFloor must be in [${B18_MIN_CERTIFIED_QUALITY_FLOOR}, 1]`,
+      );
+    }
     if (!Array.isArray(body.allowedRegions) || body.allowedRegions.length === 0 || body.allowedRegions.length > 16) {
       throw new DomainError("VALIDATION_FAILED", "allowedRegions must be a non-empty array");
     }
@@ -3041,16 +3616,16 @@ export class B18CostQuotaCacheService {
       sys,
       sourceAssetId,
       participantIds,
+      expectedOwnerActorId,
     });
-    assertReservationCreatorOrWorker(actor, liveIntake.ownerActorId, now, "B18 route selection");
 
-    // Check template/channel B17 safety circuits first
+    // B18-P0-01: Check template & channel B17 safety circuits using isB17CircuitTripped (status !== "closed")!
     const [tplCircuit, chCircuit] = await Promise.all([
       tryGetRecord(this.runtime, sys, B17_RISK_CIRCUITS_COLLECTION, `template:${templateId}`),
       tryGetRecord(this.runtime, sys, B17_RISK_CIRCUITS_COLLECTION, `channel:${channel}`),
     ]);
     const globalTemplateOrChannelBlocked =
-      tplCircuit?.data.status === "open" || chCircuit?.data.status === "open";
+      isB17CircuitTripped(tplCircuit) || isB17CircuitTripped(chCircuit);
 
     const routeProfiles: B18PersistedRouteProfile[] = [];
     let cursor: string | undefined;
@@ -3082,7 +3657,7 @@ export class B18CostQuotaCacheService {
         ),
       ]);
       const b17SafetyCircuitOpen =
-        globalTemplateOrChannelBlocked || modelCircuitEnv?.data.status === "open";
+        globalTemplateOrChannelBlocked || isB17CircuitTripped(modelCircuitEnv);
       const pricingSpikeQuarantined =
         pricingEnv !== undefined && pricingEnv.data.spikeStatus === "spike_quarantined";
 

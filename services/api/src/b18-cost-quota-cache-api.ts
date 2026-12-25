@@ -7,12 +7,18 @@ import {
   B18_CACHE_KEY_VERSION,
   B18_COST_STEP_CATEGORIES,
   B18_CURRENCIES,
+  B18_MIN_CERTIFIED_QUALITY_FLOOR,
   B18_PLAN_TIERS,
   B18_QUOTA_SCOPES,
   B18_RESOLUTION_TIERS,
   B18_SAFE_CACHE_STAGES,
+  B18_SUPPORTED_POLICY_VERSIONS,
+  requireB18IdempotencyKey,
 } from "./b18-cost-quota-cache-engine.js";
-import { B18CostQuotaCacheService } from "./b18-cost-quota-cache-service.js";
+import {
+  ALLOWED_B18_PURPOSES,
+  B18CostQuotaCacheService,
+} from "./b18-cost-quota-cache-service.js";
 
 export interface B18CostQuotaCacheHttpInput {
   readonly method: string;
@@ -49,16 +55,6 @@ function assertAllowedQueryParams(url: URL, allowed: readonly string[], label: s
   }
 }
 
-function requireIdempotencyHeader(key: string | undefined): string {
-  if (typeof key !== "string" || key.trim().length < 8 || key.trim().length > 200) {
-    throw new DomainError(
-      "IDEMPOTENCY_CONFLICT",
-      "Idempotency-Key header (8..200 chars) is required for B18 cost/quota/cache mutations",
-    );
-  }
-  return key.trim();
-}
-
 export async function handleB18CostQuotaCacheRequest(
   input: B18CostQuotaCacheHttpInput,
 ): Promise<B18CostQuotaCacheHttpResult | undefined> {
@@ -67,16 +63,10 @@ export async function handleB18CostQuotaCacheRequest(
     return undefined;
   }
 
-  const allowedPurposes = new Set([
-    "age_transformation",
-    "product_operation",
-    "partner_contract_execution",
-    "compliance_audit",
-  ]);
-  if (!allowedPurposes.has(context.purpose)) {
+  if (!ALLOWED_B18_PURPOSES.has(context.purpose)) {
     throw new DomainError(
       "AUTH_FORBIDDEN",
-      `PURPOSE_MISMATCH: B18 cost/quota/cache routes require authorized purpose, received '${context.purpose}'`,
+      `PURPOSE_MISMATCH: B18 cost/quota/cache routes require authorized purpose (${[...ALLOWED_B18_PURPOSES].join(", ")}), received '${context.purpose}'`,
     );
   }
 
@@ -91,6 +81,8 @@ export async function handleB18CostQuotaCacheRequest(
     return {
       status: 200,
       data: {
+        supportedPolicyVersions: B18_SUPPORTED_POLICY_VERSIONS,
+        minCertifiedQualityFloor: B18_MIN_CERTIFIED_QUALITY_FLOOR,
         currencies: B18_CURRENCIES,
         unit: "minor",
         resolutionTiers: B18_RESOLUTION_TIERS,
@@ -113,7 +105,7 @@ export async function handleB18CostQuotaCacheRequest(
   // 2. Provider Pricing Catalog & Spike Governance (B18-R01, Negative Case 1)
   if (method === "POST" && path === "/v1/cost/b18/pricing-profiles") {
     assertAllowedQueryParams(url, [], `${method} ${path}`);
-    const key = requireIdempotencyHeader(input.idempotencyKey);
+    const key = requireB18IdempotencyKey(input.idempotencyKey);
     const body = await input.readBody();
     const pricingProfile = await service.upsertProviderPricingProfile(context, body, key);
     return { status: 201, data: { pricingProfile } };
@@ -133,7 +125,7 @@ export async function handleB18CostQuotaCacheRequest(
   // 3. Multi-Level Quota Policy Configuration (B18-R02, Constraint 1)
   if (method === "POST" && path === "/v1/cost/b18/quota-policies") {
     assertAllowedQueryParams(url, [], `${method} ${path}`);
-    const key = requireIdempotencyHeader(input.idempotencyKey);
+    const key = requireB18IdempotencyKey(input.idempotencyKey);
     const body = await input.readBody();
     const quotaPolicy = await service.configureQuotaPolicy(context, body, key);
     return { status: 201, data: { quotaPolicy } };
@@ -142,7 +134,7 @@ export async function handleB18CostQuotaCacheRequest(
   // 4. Cost Estimation, Quota Reservation & Cancellation (B18-R01, B18-R02, Negative Case 3)
   if (method === "POST" && path === "/v1/cost/b18/reservations") {
     assertAllowedQueryParams(url, [], `${method} ${path}`);
-    const key = requireIdempotencyHeader(input.idempotencyKey);
+    const key = requireB18IdempotencyKey(input.idempotencyKey);
     const body = await input.readBody();
     const reservation = await service.createCostEstimateAndReservation(context, body, key);
     return {
@@ -166,7 +158,7 @@ export async function handleB18CostQuotaCacheRequest(
   const cancelMatch = RESERVATION_CANCEL_ROUTE.exec(path);
   if (method === "POST" && cancelMatch !== null) {
     assertAllowedQueryParams(url, [], `${method} ${path}`);
-    const key = requireIdempotencyHeader(input.idempotencyKey);
+    const key = requireB18IdempotencyKey(input.idempotencyKey);
     const body = await input.readBody();
     const reservation = await service.cancelReservation(context, cancelMatch[1]!, body, key);
     return { status: 200, data: { reservation } };
@@ -176,7 +168,7 @@ export async function handleB18CostQuotaCacheRequest(
   const stepMatch = RESERVATION_STEP_ROUTE.exec(path);
   if (method === "POST" && stepMatch !== null) {
     assertAllowedQueryParams(url, [], `${method} ${path}`);
-    const key = requireIdempotencyHeader(input.idempotencyKey);
+    const key = requireB18IdempotencyKey(input.idempotencyKey);
     const body = await input.readBody();
     const result = await service.recordStepUsageCost(context, stepMatch[1]!, body, key);
     return { status: 201, data: result };
@@ -185,7 +177,7 @@ export async function handleB18CostQuotaCacheRequest(
   const settleMatch = RESERVATION_SETTLE_ROUTE.exec(path);
   if (method === "POST" && settleMatch !== null) {
     assertAllowedQueryParams(url, [], `${method} ${path}`);
-    const key = requireIdempotencyHeader(input.idempotencyKey);
+    const key = requireB18IdempotencyKey(input.idempotencyKey);
     const body = await input.readBody();
     const settlement = await service.settleReservationWithOrderLedger(context, settleMatch[1]!, body, key);
     return { status: 201, data: { settlement } };
@@ -201,7 +193,7 @@ export async function handleB18CostQuotaCacheRequest(
   const refundMatch = SETTLEMENT_REFUND_ROUTE.exec(path);
   if (method === "POST" && refundMatch !== null) {
     assertAllowedQueryParams(url, [], `${method} ${path}`);
-    const key = requireIdempotencyHeader(input.idempotencyKey);
+    const key = requireB18IdempotencyKey(input.idempotencyKey);
     const body = await input.readBody();
     const settlement = await service.recordOrderRefundAttribution(context, refundMatch[1]!, body, key);
     return { status: 200, data: { settlement } };
@@ -210,7 +202,7 @@ export async function handleB18CostQuotaCacheRequest(
   // 6. Subject-Scoped PII-Free Safe Intermediate Cache (B18-R03, Constraint 3, Negative Case 2)
   if (method === "POST" && path === "/v1/cost/b18/cache/store") {
     assertAllowedQueryParams(url, [], `${method} ${path}`);
-    const key = requireIdempotencyHeader(input.idempotencyKey);
+    const key = requireB18IdempotencyKey(input.idempotencyKey);
     const body = await input.readBody();
     const cacheEntry = await service.putSafeIntermediateCacheEntry(context, body, key);
     return { status: 201, data: { cacheEntry } };
@@ -226,7 +218,7 @@ export async function handleB18CostQuotaCacheRequest(
   // 7. P50/P95/P99 Latency & Cost-Regression Compliant Routing (B18-R05)
   if (method === "POST" && path === "/v1/cost/b18/routes") {
     assertAllowedQueryParams(url, [], `${method} ${path}`);
-    const key = requireIdempotencyHeader(input.idempotencyKey);
+    const key = requireB18IdempotencyKey(input.idempotencyKey);
     const body = await input.readBody();
     const routeProfile = await service.upsertRouteProfile(context, body, key);
     return { status: 201, data: { routeProfile } };
@@ -235,7 +227,7 @@ export async function handleB18CostQuotaCacheRequest(
   const telemetryMatch = ROUTE_TELEMETRY_ROUTE.exec(path);
   if (method === "POST" && telemetryMatch !== null) {
     assertAllowedQueryParams(url, [], `${method} ${path}`);
-    const key = requireIdempotencyHeader(input.idempotencyKey);
+    const key = requireB18IdempotencyKey(input.idempotencyKey);
     const body = await input.readBody();
     const telemetry = await service.recordRouteTelemetrySample(context, telemetryMatch[1]!, body, key);
     return { status: 200, data: telemetry };
