@@ -72,6 +72,7 @@ import { handlePartnerSettlementRequest } from "./partner-settlement-api.js";
 import { handleGenerationJobRequest } from "./generation-job-api.js";
 import { handleB15QualityGateRequest } from "./b15-quality-gate-api.js";
 import { handleB16VideoPipelineRequest } from "./b16-video-pipeline-api.js";
+import { handleB17SafetyProvenanceRequest } from "./b17-safety-provenance-api.js";
 import { handleB87DoubleEntryLedgerRequest } from "./b87-double-entry-ledger-api.js";
 import { TimelineDeliveryService } from "./timeline-delivery.js";
 import type { TimelinePhotoQualityService } from "./timeline-photo-quality.js";
@@ -1338,6 +1339,33 @@ async function handleRequest(
           }
         }
         sendJson(response, handledB16.status, { data: handledB16.data, meta: { requestId } });
+        return;
+      }
+    }
+
+    if (path === "/v1/safety/b17" || path.startsWith("/v1/safety/b17/")) {
+      const b17RequiresIdempotency =
+        method === "POST" && path !== "/v1/safety/b17/provenance/verify";
+      const b17Context = await authenticate(options, request, requestId, "age_transformation");
+      const b17IdempotencyKey = b17RequiresIdempotency ? requireIdempotencyKey(request) : undefined;
+      const handledB17 = await handleB17SafetyProvenanceRequest({
+        method,
+        path,
+        url,
+        context: b17Context,
+        ...(b17IdempotencyKey === undefined ? {} : { idempotencyKey: b17IdempotencyKey }),
+        readBody: () => readJsonBody(request, bodyLimit),
+        runtime: options.runtime,
+        ...(options.clock === undefined ? {} : { now: options.clock }),
+      });
+      if (handledB17 !== undefined) {
+        response.setHeader("cache-control", "private, no-store");
+        if (handledB17.headers !== undefined) {
+          for (const [headerName, headerVal] of Object.entries(handledB17.headers)) {
+            response.setHeader(headerName, headerVal);
+          }
+        }
+        sendJson(response, handledB17.status, { data: handledB17.data, meta: { requestId } });
         return;
       }
     }
