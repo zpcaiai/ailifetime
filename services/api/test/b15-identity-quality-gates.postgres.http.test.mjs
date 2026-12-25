@@ -249,10 +249,10 @@ test(
       await runtime.close();
     });
 
-    async function api(path, { method = "GET", token = TOKENS.adminBob, idem, body } = {}) {
+    async function api(path, { method = "GET", token = TOKENS.adminBob, idem, body, purpose = "quality_assurance" } = {}) {
       const headers = {
         authorization: `Bearer ${token}`,
-        "x-purpose": "quality_assurance",
+        "x-purpose": purpose,
       };
       if (idem !== undefined) headers["idempotency-key"] = idem;
       if (body !== undefined) headers["content-type"] = "application/json";
@@ -417,7 +417,12 @@ test(
       };
     }
 
-    // ---- 1. RBAC & Stratified Calibrations (B15-R02: no single black-box score) ---------------------
+    // ---- 1. RBAC, Purpose & Stratified Calibrations (B15-R02: no single black-box score) ------------
+    assert.equal(
+      (await api("/v1/quality/b15/calibrations", { token: TOKENS.adminBob, purpose: "age_transformation" })).status,
+      403,
+      "unrelated X-Purpose header on B15 quality gate route must fail closed",
+    );
     assert.equal(
       (await api("/v1/quality/b15/calibrations", { method: "POST", token: TOKENS.consumer1, idem: "cal-c1-deny", body: makeCalibration("cal-x") })).status,
       403,
@@ -850,12 +855,19 @@ test(
     assert.equal(overBeauty.json.data.remediationCase.evaluation.overBeautificationIdentityDrift, true);
     assert.equal(overBeauty.json.data.remediationCase.evaluation.eligibleForHumanAestheticOverride, false);
 
-    await api("/v1/quality/b15/remediations/case-overbeauty/dispatch", {
-      method: "POST",
-      token: TOKENS.worker,
-      idem: "disp-ob-r1",
-      body: { path: "auto_retry" },
-    });
+    // Concurrent same-key dispatch burst serializes via in_flight lock, increments attempt count ONCE, and returns 200 to all callers!
+    const obBurst = await Promise.all(
+      [1, 2, 3].map(() =>
+        api("/v1/quality/b15/remediations/case-overbeauty/dispatch", {
+          method: "POST",
+          token: TOKENS.worker,
+          idem: "disp-ob-r1",
+          body: { path: "auto_retry" },
+        }),
+      ),
+    );
+    assert.ok(obBurst.every((r) => r.status === 200), JSON.stringify(obBurst.map((r) => r.status)));
+    assert.equal(obBurst[0].json.data.remediationCase.totalAttemptsUsed, 1);
     await api("/v1/quality/b15/remediations/case-overbeauty/dispatch", {
       method: "POST",
       token: TOKENS.worker,

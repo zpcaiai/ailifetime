@@ -137,6 +137,12 @@ export async function handleB15QualityGateRequest(
   const { method, path, url, context, runtime } = input;
   if (path !== "/v1/quality/b15" && !path.startsWith("/v1/quality/b15/")) return undefined;
   assertNoQueryParams(url, `${method} ${path}`);
+  if (context.purpose !== "quality_assurance") {
+    throw new DomainError(
+      "AUTH_FORBIDDEN",
+      `PURPOSE_MISMATCH: B15 quality gate routes require purpose 'quality_assurance', received '${context.purpose}'`,
+    );
+  }
 
   const clock = input.now ?? (() => new Date());
   const suite = new GoldenAndSyntheticSuiteService(runtime, clock);

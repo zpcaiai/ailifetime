@@ -1,3 +1,5 @@
+import { randomUUID } from "node:crypto";
+import { setTimeout as delay } from "node:timers/promises";
 import {
   canonicalJson,
   DomainError,
@@ -463,6 +465,9 @@ export class QualityRemediationAndGateService {
     }
     const actionId = `b15act_${b15Sha256(`${sys.tenantId}\u0000${scopeKey}\u0000${idempotencyKey}`).slice(0, 44)}`;
     const fingerprint = b15Sha256(requestPayload);
+    const claimNonce = randomUUID().replace(/-/gu, "").slice(0, 12);
+    let ownsClaim = false;
+
     const existing = await tryGetRecord(this.runtime, sys, B15_ACTIONS_COLLECTION, actionId);
     if (existing !== undefined) {
       if (existing.data.fingerprint !== fingerprint) {
@@ -471,38 +476,104 @@ export class QualityRemediationAndGateService {
           "Idempotency-Key was reused with a different quality operation payload",
         );
       }
-      return existing.data.result as unknown as T;
+      if (existing.data.status === "completed") {
+        return existing.data.result as unknown as T;
+      }
+      if (existing.data.status === "failed_rolled_back") {
+        try {
+          await this.runtime.updateRecord(sys, {
+            collection: B15_ACTIONS_COLLECTION,
+            id: actionId,
+            expectedVersion: existing.version,
+            data: { fingerprint, status: "in_flight", claimNonce },
+            idempotencyKey: `reclaim:${actionId}:${claimNonce}`,
+          });
+          ownsClaim = true;
+        } catch (error) {
+          if (!(error instanceof DomainError && error.code === "VERSION_CONFLICT")) throw error;
+        }
+      }
+    } else {
+      try {
+        await this.runtime.createRecord(sys, {
+          collection: B15_ACTIONS_COLLECTION,
+          id: actionId,
+          processingPurpose: "quality_assurance",
+          ownerActorId: null,
+          participantIds: [],
+          data: { fingerprint, status: "in_flight", claimNonce },
+          idempotencyKey: `claim:${actionId}`,
+        });
+        ownsClaim = true;
+      } catch (error) {
+        if (
+          !(error instanceof DomainError && ["VERSION_CONFLICT", "IDEMPOTENCY_CONFLICT"].includes(error.code))
+        ) {
+          throw error;
+        }
+      }
     }
-    const result = await execute();
-    try {
-      await this.runtime.createRecord(sys, {
-        collection: B15_ACTIONS_COLLECTION,
-        id: actionId,
-        processingPurpose: "quality_assurance",
-        ownerActorId: null,
-        participantIds: [],
-        data: {
-          fingerprint,
-          result: JSON.parse(canonicalJson(result)) as JsonObject,
-        },
-        idempotencyKey: `create:${actionId}`,
-      });
-    } catch (error) {
-      if (error instanceof DomainError && ["VERSION_CONFLICT", "IDEMPOTENCY_CONFLICT"].includes(error.code)) {
-        const raced = await tryGetRecord(this.runtime, sys, B15_ACTIONS_COLLECTION, actionId);
-        if (raced !== undefined) {
-          if (raced.data.fingerprint !== fingerprint) {
+
+    if (!ownsClaim) {
+      for (let poll = 0; poll < 40; poll += 1) {
+        const current = await tryGetRecord(this.runtime, sys, B15_ACTIONS_COLLECTION, actionId);
+        if (current !== undefined) {
+          if (current.data.fingerprint !== fingerprint) {
             throw new DomainError(
               "IDEMPOTENCY_CONFLICT",
               "Idempotency-Key was reused with a different quality operation payload",
             );
           }
-          return raced.data.result as unknown as T;
+          if (current.data.status === "completed") {
+            return current.data.result as unknown as T;
+          }
+          if (current.data.status === "failed_rolled_back") {
+            throw new DomainError("VERSION_CONFLICT", "Concurrent quality operation rolled back; retry the request");
+          }
+        }
+        await delay(15);
+      }
+      const finalEnv = await tryGetRecord(this.runtime, sys, B15_ACTIONS_COLLECTION, actionId);
+      if (finalEnv?.data.status === "completed") {
+        return finalEnv.data.result as unknown as T;
+      }
+      throw new DomainError("VERSION_CONFLICT", "Quality operation is currently in flight; retry shortly");
+    }
+
+    try {
+      const result = await execute();
+      const claimEnv = await tryGetRecord(this.runtime, sys, B15_ACTIONS_COLLECTION, actionId);
+      if (claimEnv !== undefined) {
+        await this.runtime.updateRecord(sys, {
+          collection: B15_ACTIONS_COLLECTION,
+          id: actionId,
+          expectedVersion: claimEnv.version,
+          data: {
+            fingerprint,
+            status: "completed",
+            result: JSON.parse(canonicalJson(result)) as JsonObject,
+          },
+          idempotencyKey: `done:${actionId}:${claimNonce}`,
+        });
+      }
+      return result;
+    } catch (error) {
+      const claimEnv = await tryGetRecord(this.runtime, sys, B15_ACTIONS_COLLECTION, actionId);
+      if (claimEnv !== undefined && claimEnv.data.status === "in_flight") {
+        try {
+          await this.runtime.updateRecord(sys, {
+            collection: B15_ACTIONS_COLLECTION,
+            id: actionId,
+            expectedVersion: claimEnv.version,
+            data: { fingerprint, status: "failed_rolled_back", claimNonce },
+            idempotencyKey: `rb:${actionId}:${claimNonce}`,
+          });
+        } catch {
+          // Best-effort status rollback
         }
       }
       throw error;
     }
-    return result;
   }
 
   async assertTrafficAllowed(
