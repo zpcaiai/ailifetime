@@ -764,31 +764,41 @@ export function evaluateB17SubjectEnhancedAuthorization(input: {
     throw new DomainError("VALIDATION_FAILED", "highRiskUploadFlag must be a boolean");
   }
 
-  // Server-resolved risk precedence prevents caller downgrade (zero bypass path).
-  let effectiveSubjectClass: B17SubjectClass = declaredSubjectClass;
-  if (input.isStrangerUnverified === true || declaredSubjectClass === "stranger_unverified") {
-    effectiveSubjectClass = "stranger_unverified";
-  } else if (input.isMemorialDeceased === true || declaredSubjectClass === "memorial_deceased") {
-    effectiveSubjectClass = "memorial_deceased";
-  } else if (
-    similarity >= B17_PUBLIC_FIGURE_SIMILARITY_THRESHOLD ||
-    declaredSubjectClass === "public_figure"
-  ) {
-    effectiveSubjectClass = "public_figure";
-  } else if (
-    input.isScreenshotOrMediaClipping === true ||
-    declaredSubjectClass === "media_clipping_screenshot"
-  ) {
-    effectiveSubjectClass = "media_clipping_screenshot";
-  } else if (input.highRiskUploadFlag === true || declaredSubjectClass === "high_risk_upload") {
-    effectiveSubjectClass = "high_risk_upload";
-  }
+  // Server-resolved risk precedence & anti-masking defense (B17-P1-04: zero bypass or masking path).
+  const flagStranger = input.isStrangerUnverified === true || declaredSubjectClass === "stranger_unverified";
+  const flagPublicFigure =
+    similarity >= B17_PUBLIC_FIGURE_SIMILARITY_THRESHOLD || declaredSubjectClass === "public_figure";
+  const flagClipping =
+    input.isScreenshotOrMediaClipping === true || declaredSubjectClass === "media_clipping_screenshot";
+  const flagMemorial =
+    input.isMemorialDeceased === true || declaredSubjectClass === "memorial_deceased";
+  const flagHighRisk =
+    input.highRiskUploadFlag === true || declaredSubjectClass === "high_risk_upload";
 
-  if (effectiveSubjectClass === "stranger_unverified") {
+  if (flagStranger) {
     throw new DomainError(
       "CONSENT_REQUIRED",
       "STRANGER_UPLOAD_FORBIDDEN: unverified stranger photos cannot be processed and have no bypass path",
     );
+  }
+
+  const distinctSpecificFlags = [flagPublicFigure, flagClipping, flagMemorial].filter(Boolean).length;
+  if (distinctSpecificFlags > 1) {
+    throw new DomainError(
+      "CONSENT_REQUIRED",
+      "COMPOUND_SUBJECT_RISK_CONFLICT: multiple distinct high-risk subject signals (public_figure / media_clipping_screenshot / memorial_deceased) cannot mask each other under a single request",
+    );
+  }
+
+  let effectiveSubjectClass: B17SubjectClass = declaredSubjectClass;
+  if (flagMemorial) {
+    effectiveSubjectClass = "memorial_deceased";
+  } else if (flagPublicFigure) {
+    effectiveSubjectClass = "public_figure";
+  } else if (flagClipping) {
+    effectiveSubjectClass = "media_clipping_screenshot";
+  } else if (flagHighRisk) {
+    effectiveSubjectClass = "high_risk_upload";
   }
 
   if (effectiveSubjectClass === "private_consented_subject") {
@@ -972,6 +982,12 @@ export function computeB17EmbeddedWatermark(input: {
   });
 }
 
+const DECEPTIVE_NEGATED_AI_PATTERN =
+  /(?:非\s*AI|不是\s*AI|并非\s*AI|无\s*AI|未\s*使用\s*AI|\bnot\s+ai\b|\bno\s+ai\b|\bnon[- ]?ai\b)/iu;
+
+const DECEPTIVE_REAL_OR_PREDICTIVE_CLAIM_PATTERN =
+  /(?:真实照片|真实拍摄|生前真实|真实生前|真实影像|预测未来|精准预测|未来容貌|寿命预测|\breal\s+(?:photo|photograph|camera|footage)\b|\bpredict(?:s|ing|ion|ive)?\b|\bforecast(?:s|ing)?\b)/iu;
+
 export function validateB17VisibleAiLabel(
   visibleAiLabel: unknown,
   memorialAiReconstruction: boolean,
@@ -985,13 +1001,26 @@ export function validateB17VisibleAiLabel(
     throw new DomainError("VALIDATION_FAILED", "visibleAiLabel must be a non-empty single-line AI disclosure");
   }
   const trimmed = visibleAiLabel.trim();
-  if (!trimmed.includes("AI")) {
-    throw new DomainError("VALIDATION_FAILED", "visibleAiLabel must explicitly disclose AI synthetic generation");
-  }
-  if (memorialAiReconstruction && !trimmed.includes("AI 重构")) {
+  const requiredPrefix = memorialAiReconstruction ? "AI 重构｜AI 生成合成" : "AI 生成合成";
+  if (!trimmed.startsWith(requiredPrefix)) {
     throw new DomainError(
       "VALIDATION_FAILED",
-      "MEMORIAL_AI_RECONSTRUCTION_LABEL_REQUIRED: memorial/deceased works must explicitly include 'AI 重构' in visibleAiLabel",
+      `VISIBLE_AI_LABEL_PREFIX_INVALID: visibleAiLabel must start with canonical affirmative disclosure '${requiredPrefix}'`,
+    );
+  }
+  if (DECEPTIVE_NEGATED_AI_PATTERN.test(trimmed)) {
+    throw new DomainError(
+      "VALIDATION_FAILED",
+      "DECEPTIVE_VISIBLE_AI_LABEL_FORBIDDEN: visibleAiLabel must not negate AI generation",
+    );
+  }
+  const withoutApprovedNegativeDisclaimers = trimmed
+    .replaceAll("（非真实未来预测）", "")
+    .replaceAll("（非生前真实影像）", "");
+  if (DECEPTIVE_REAL_OR_PREDICTIVE_CLAIM_PATTERN.test(withoutApprovedNegativeDisclaimers)) {
+    throw new DomainError(
+      "VALIDATION_FAILED",
+      "DECEPTIVE_VISIBLE_AI_LABEL_FORBIDDEN: visibleAiLabel must not claim real photography or predictive future accuracy",
     );
   }
   return trimmed;

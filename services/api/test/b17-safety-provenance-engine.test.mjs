@@ -269,6 +269,24 @@ describe("B17 safety, provenance & synthetic AI labeling deterministic engine", 
     assert.equal(memorialApproved.requiresMemorialAiReconstructionLabel, true);
     assert.equal(memorialApproved.requiredVisibleAiLabel, B17_MEMORIAL_AI_RECONSTRUCTION_LABEL);
     assert.ok(memorialApproved.requiredVisibleAiLabel.includes("AI 重构"));
+
+    // B17-P1-04: Declaring memorial_deceased or media_clipping_screenshot cannot mask server-detected celebrity similarity >= 0.82!
+    assert.throws(
+      () =>
+        evaluateB17SubjectEnhancedAuthorization({
+          tenantId: "tenant-a",
+          requesterActorId: "user-1",
+          participantIds: ["p-grandparent"],
+          sourceAssetId: "asset-memorial-1",
+          sourceSha256: memorialSha,
+          declaredSubjectClass: "memorial_deceased",
+          publicFigureSimilarity: 0.92,
+          memorialAiReconstructionLabelConfirmed: true,
+          dossier: memorialDossier,
+          now,
+        }),
+      (err) => err instanceof DomainError && err.code === "CONSENT_REQUIRED",
+    );
   });
 
   it("B17-R03: mints 192-bit CSPRNG trace IDs, signs Ed25519 C2PA provenance manifests & detects byte/watermark/signature tampering", () => {
@@ -338,6 +356,36 @@ describe("B17 safety, provenance & synthetic AI labeling deterministic engine", 
     });
     assert.equal(forgedKey.valid, false);
     assert.ok(forgedKey.reasons.includes("SIGNATURE_VERIFICATION_FAILED"));
+
+    // B17-P1-02: Deceptive negated or predictive visibleAiLabel cannot be signed!
+    for (const deceptiveLabel of [
+      "非 AI 生成真实照片 (Not AI generated real photo)",
+      "并非 AI 重构，真实生前影像",
+      "AI 生成合成内容｜可精准预测未来容貌与寿命",
+      "AI 重构｜AI 生成合成｜属于生前真实拍摄",
+    ]) {
+      assert.throws(
+        () =>
+          signB17ProvenanceManifest({
+            tenantId: "tenant-a",
+            workId: "work-deceptive-label",
+            workKind: "timeline_image",
+            sourceAssetId: "asset-memorial-1",
+            sourceSha256: b17Sha256("source-bytes"),
+            outputSha256: outputSha,
+            modelVersion: "seedream-v2.1",
+            templateId: "tpl-memorial-classic",
+            channel: "consumer_web",
+            subjectClass: deceptiveLabel.startsWith("AI 重构") ? "memorial_deceased" : "private_consented_subject",
+            memorialAiReconstruction: deceptiveLabel.startsWith("AI 重构"),
+            visibleAiLabel: deceptiveLabel,
+            policyVersion: "ltm.b17-safety-policy.v2",
+            issuedAt: "2026-12-25T14:05:00.000Z",
+            signingKey: keyA,
+          }),
+        (err) => err instanceof DomainError && err.code === "VALIDATION_FAILED",
+      );
+    }
   });
 
   it("B17-R05: computes rolling model/template/channel risk scores and trips circuit breakers on zero-tolerance or high-risk drift", () => {
