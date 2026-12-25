@@ -206,7 +206,12 @@ export async function dispatchCapability(
   }
   const input = jsonObject(inputValue ?? {}, "input") as Record<string, CapabilityJsonValue>;
   if (batchId === "B87") {
-    assertNotB87ReservedLedgerNamespace(input.sourceType, input.lines);
+    assertNotB87ReservedLedgerNamespace(
+      input.sourceType,
+      input.lines,
+      typeof input.journalId === "string" ? input.journalId : undefined,
+      typeof input.reversedTransactionId === "string" ? input.reversedTransactionId : undefined,
+    );
   }
   return registry.execute(runtime, batchId, { actor: context, idempotencyKey, input });
 }
@@ -453,7 +458,12 @@ export async function dispatchCommand(
           ...(line.memo === undefined ? {} : { memo: string(line.memo, `input.lines[${index}].memo`, 500) }),
         };
       });
-      assertNotB87ReservedLedgerNamespace(sourceType, lines, transactionId);
+      assertNotB87ReservedLedgerNamespace(
+        sourceType,
+        lines,
+        transactionId,
+        typeof input.reversedTransactionId === "string" ? input.reversedTransactionId : undefined,
+      );
       return runtime.postLedgerTransaction(context, {
         sourceType,
         sourceId: string(input.sourceId, "input.sourceId", 128),
@@ -606,14 +616,14 @@ export async function dispatchQuery(
       });
     case "ledger.get": {
       const transactionId = string(input.transactionId, "input.transactionId", 128);
-      if (transactionId.startsWith("b87tx_")) {
+      if (transactionId.trim().toLowerCase().startsWith("b87tx_")) {
         throw new DomainError("AUTH_FORBIDDEN", "B87 subledger transactions must be read via /v1/finance/b87/journals");
       }
       return runtime.getLedgerTransaction(context, transactionId);
     }
     case "ledger.balance": {
       const accountCode = string(input.accountCode, "input.accountCode", 80);
-      if (accountCode.startsWith("b87.")) {
+      if (accountCode.trim().toLowerCase().startsWith("b87.")) {
         throw new DomainError("AUTH_FORBIDDEN", "B87 subledger balances must be read via /v1/finance/b87/balances");
       }
       return runtime.getAccountBalance(
@@ -624,7 +634,7 @@ export async function dispatchQuery(
     }
     case "ledger.trialBalance": {
       const rows = await runtime.getTrialBalance(context);
-      return rows.filter((row) => !row.accountCode.startsWith("b87."));
+      return rows.filter((row) => !row.accountCode.trim().toLowerCase().startsWith("b87."));
     }
     case "inbox.get":
       return runtime.getInboxEvent(context, string(input.eventId, "input.eventId", 128));
@@ -676,6 +686,7 @@ function assertNotB87ReservedLedgerNamespace(
   sourceTypeValue: unknown,
   linesValue: unknown,
   transactionIdValue?: string,
+  reversedTransactionIdValue?: string,
 ): void {
   if (typeof sourceTypeValue === "string" && sourceTypeValue.trim().toLowerCase().startsWith("b87.")) {
     throw new DomainError(
@@ -683,10 +694,22 @@ function assertNotB87ReservedLedgerNamespace(
       "B87 subledger namespace ('b87.*') is server-managed; use /v1/finance/b87",
     );
   }
-  if (typeof transactionIdValue === "string" && transactionIdValue.startsWith("b87tx_")) {
+  if (
+    typeof transactionIdValue === "string" &&
+    transactionIdValue.trim().toLowerCase().startsWith("b87tx_")
+  ) {
     throw new DomainError(
       "AUTH_FORBIDDEN",
       "B87 subledger transaction IDs ('b87tx_*') are server-managed; use /v1/finance/b87",
+    );
+  }
+  if (
+    typeof reversedTransactionIdValue === "string" &&
+    reversedTransactionIdValue.trim().toLowerCase().startsWith("b87tx_")
+  ) {
+    throw new DomainError(
+      "AUTH_FORBIDDEN",
+      "B87 subledger transaction IDs ('b87tx_*') cannot be reversed via generic ledger endpoints; use /v1/finance/b87",
     );
   }
   if (Array.isArray(linesValue)) {

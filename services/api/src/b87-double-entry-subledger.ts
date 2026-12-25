@@ -163,7 +163,7 @@ export interface B87JournalIndexRecord {
   readonly lines: readonly B87JournalLineView[];
   readonly reversalOfJournalId: string | null;
   readonly reversedByJournalId: string | null;
-  readonly status: "staging" | "posted" | "reversed";
+  readonly status: "staging" | "posted" | "reversed" | "aborted";
   readonly postedByActorId: string;
   readonly postedAt: string;
   readonly journalSha256: string;
@@ -1095,7 +1095,7 @@ export class B87DoubleEntrySubledgerService {
       const cbId = callbackDocId(legalEntityId, callbackId);
       const txId = callbackTxLookupId(legalEntityId, providerTransactionId);
       const existingCb = await tryGetRecord(this.runtime, sys, B87_CALLBACKS_COLLECTION, cbId);
-      if (existingCb !== undefined) {
+      if (existingCb !== undefined && existingCb.data.recordState !== "aborted") {
         const prev = existingCb.data as unknown as B87SealedPaymentCallback;
         if (prev.immutableSealSha256 !== immutableSealSha256) {
           throw new DomainError(
@@ -1105,29 +1105,6 @@ export class B87DoubleEntrySubledgerService {
         }
         return prev;
       }
-      const existingTx = await tryGetRecord(this.runtime, sys, B87_CALLBACKS_COLLECTION, txId);
-      if (existingTx !== undefined) {
-        const prev = existingTx.data as unknown as B87SealedPaymentCallback;
-        if (prev.immutableSealSha256 !== immutableSealSha256) {
-          throw new DomainError(
-            "IDEMPOTENCY_CONFLICT",
-            `providerTransactionId '${providerTransactionId}' was already recorded with a different callback payload`,
-          );
-        }
-        return prev;
-      }
-
-      // Reserve & validate payment/refund accumulator BEFORE creating callback documents
-      const targetPaymentRef = callbackKind === "payment_succeeded" ? providerTransactionId : parentPaymentReference!;
-      await this.applyCallbackToPaymentAccumulator(sys, {
-        legalEntityId,
-        paymentReference: targetPaymentRef,
-        currency: currencyCode,
-        orderId,
-        callbackId,
-        callbackKind,
-        amountMinor: resolved.amountMinor,
-      });
 
       const recordedAt = this.clock().toISOString();
       const record: B87SealedPaymentCallback = Object.freeze({
@@ -1138,29 +1115,109 @@ export class B87DoubleEntrySubledgerService {
         recordedAt,
       });
 
-      // Claim cbtx_ uniqueness BEFORE cb_ so concurrent distinct callbackIds for the same providerTransactionId never orphan a cb_ doc
+      // Step 1: Claim cbtx_ uniqueness BEFORE mutating payment accumulator or cb_ (prevents B87-P2-02 ceiling leak & cb_ orphans)
+      let claimedTxHere = false;
+      const existingTx = await tryGetRecord(this.runtime, sys, B87_CALLBACKS_COLLECTION, txId);
+      if (existingTx !== undefined) {
+        if (existingTx.data.recordState === "aborted") {
+          await this.runtime.updateRecord(sys, {
+            collection: B87_CALLBACKS_COLLECTION,
+            id: txId,
+            expectedVersion: existingTx.version,
+            data: { ...(record as unknown as JsonObject), recordState: "staging" },
+            idempotencyKey: `b87-cbtx-reclaim:${txId}:${existingTx.version}`,
+          });
+          claimedTxHere = true;
+        } else {
+          const prev = existingTx.data as unknown as B87SealedPaymentCallback;
+          if (prev.immutableSealSha256 !== immutableSealSha256) {
+            throw new DomainError(
+              "IDEMPOTENCY_CONFLICT",
+              `providerTransactionId '${providerTransactionId}' was already recorded with a different callback payload`,
+            );
+          }
+          if (existingTx.data.recordState !== "staging") {
+            return prev;
+          }
+        }
+      } else {
+        try {
+          await this.runtime.createRecord(sys, {
+            collection: B87_CALLBACKS_COLLECTION,
+            id: txId,
+            processingPurpose: "finance_operations",
+            ownerActorId: null,
+            participantIds: [],
+            data: { ...(record as unknown as JsonObject), recordState: "staging" },
+            idempotencyKey: `b87-cbtx:${txId}`,
+          });
+          claimedTxHere = true;
+        } catch (error) {
+          if (error instanceof DomainError && ["VERSION_CONFLICT", "IDEMPOTENCY_CONFLICT"].includes(error.code)) {
+            const racedTx = await tryGetRecord(this.runtime, sys, B87_CALLBACKS_COLLECTION, txId);
+            if (
+              racedTx !== undefined &&
+              racedTx.data.recordState !== "aborted" &&
+              (racedTx.data as unknown as B87SealedPaymentCallback).immutableSealSha256 === immutableSealSha256
+            ) {
+              if (racedTx.data.recordState !== "staging") {
+                return racedTx.data as unknown as B87SealedPaymentCallback;
+              }
+            } else {
+              throw new DomainError(
+                "IDEMPOTENCY_CONFLICT",
+                `providerTransactionId '${providerTransactionId}' was concurrently claimed by another callback`,
+              );
+            }
+          } else {
+            throw error;
+          }
+        }
+      }
+
+      // Step 2: Reserve & validate payment/refund accumulator (deduplicated by providerTransactionId). On failure, abort cbtx_ lock!
+      const targetPaymentRef = callbackKind === "payment_succeeded" ? providerTransactionId : parentPaymentReference!;
       try {
-        await this.runtime.createRecord(sys, {
-          collection: B87_CALLBACKS_COLLECTION,
-          id: txId,
-          processingPurpose: "finance_operations",
-          ownerActorId: null,
-          participantIds: [],
-          data: record as unknown as JsonObject,
-          idempotencyKey: `b87-cbtx:${txId}`,
+        await this.applyCallbackToPaymentAccumulator(sys, {
+          legalEntityId,
+          paymentReference: targetPaymentRef,
+          currency: currencyCode,
+          orderId,
+          callbackId,
+          providerTransactionId,
+          callbackKind,
+          amountMinor: resolved.amountMinor,
         });
       } catch (error) {
-        if (error instanceof DomainError && ["VERSION_CONFLICT", "IDEMPOTENCY_CONFLICT"].includes(error.code)) {
-          const racedTx = await tryGetRecord(this.runtime, sys, B87_CALLBACKS_COLLECTION, txId);
-          if (racedTx !== undefined && (racedTx.data as unknown as B87SealedPaymentCallback).immutableSealSha256 === immutableSealSha256) {
-            return racedTx.data as unknown as B87SealedPaymentCallback;
+        if (claimedTxHere) {
+          const curTx = await tryGetRecord(this.runtime, sys, B87_CALLBACKS_COLLECTION, txId);
+          if (curTx !== undefined && curTx.data.recordState === "staging") {
+            try {
+              await this.runtime.updateRecord(sys, {
+                collection: B87_CALLBACKS_COLLECTION,
+                id: txId,
+                expectedVersion: curTx.version,
+                data: { ...curTx.data, recordState: "aborted" },
+                idempotencyKey: `b87-cbtx-abort:${txId}:${curTx.version}`,
+              });
+            } catch {
+              // Best-effort unlock
+            }
           }
-          throw new DomainError(
-            "IDEMPOTENCY_CONFLICT",
-            `providerTransactionId '${providerTransactionId}' was concurrently claimed by another callback`,
-          );
         }
         throw error;
+      }
+
+      // Step 3: Seal cbtx_ and cb_ documents + lineage index
+      const stagedTx = await tryGetRecord(this.runtime, sys, B87_CALLBACKS_COLLECTION, txId);
+      if (stagedTx !== undefined && stagedTx.data.recordState !== "sealed") {
+        await this.runtime.updateRecord(sys, {
+          collection: B87_CALLBACKS_COLLECTION,
+          id: txId,
+          expectedVersion: stagedTx.version,
+          data: { ...(record as unknown as JsonObject), recordState: "sealed" },
+          idempotencyKey: `b87-cbtx-seal:${txId}:${stagedTx.version}`,
+        });
       }
 
       const lateCb = await tryGetRecord(this.runtime, sys, B87_CALLBACKS_COLLECTION, cbId);
@@ -1171,8 +1228,16 @@ export class B87DoubleEntrySubledgerService {
           processingPurpose: "finance_operations",
           ownerActorId: null,
           participantIds: [],
-          data: record as unknown as JsonObject,
+          data: { ...(record as unknown as JsonObject), recordState: "sealed" },
           idempotencyKey: `b87-cb:${cbId}`,
+        });
+      } else if (lateCb.data.recordState === "aborted") {
+        await this.runtime.updateRecord(sys, {
+          collection: B87_CALLBACKS_COLLECTION,
+          id: cbId,
+          expectedVersion: lateCb.version,
+          data: { ...(record as unknown as JsonObject), recordState: "sealed" },
+          idempotencyKey: `b87-cb-reclaim:${cbId}:${lateCb.version}`,
         });
       }
 
@@ -1639,7 +1704,7 @@ export class B87DoubleEntrySubledgerService {
 
     return this.runIdempotentAction(sys, "b87.reversePostedJournal", idempotencyKey, requestEnvelope, async () => {
       const origEnv = await tryGetRecord(this.runtime, sys, B87_JOURNALS_COLLECTION, originalJournalId);
-      if (origEnv === undefined) {
+      if (origEnv === undefined || (origEnv.data as unknown as B87JournalIndexRecord).status === "aborted") {
         throw new DomainError("RESOURCE_NOT_FOUND", `Journal '${originalJournalId}' was not found`);
       }
       const orig = origEnv.data as unknown as B87JournalIndexRecord;
@@ -1649,6 +1714,12 @@ export class B87DoubleEntrySubledgerService {
       if (orig.eventKind === "reversal") {
         throw new DomainError("LEDGER_IMMUTABLE", "Reversal entries cannot be reversed again; post a new entry");
       }
+      if (Date.parse(occurredAt) < Date.parse(orig.occurredAt)) {
+        throw new DomainError(
+          "VALIDATION_FAILED",
+          `Reversal occurredAt (${occurredAt}) cannot precede original journal occurredAt (${orig.occurredAt})`,
+        );
+      }
       if (orig.status === "reversed" || orig.reversedByJournalId !== null) {
         if (orig.reversedByJournalId === reversalJournalId) {
           const existingRevEnv = await tryGetRecord(this.runtime, sys, B87_JOURNALS_COLLECTION, reversalJournalId);
@@ -1657,6 +1728,42 @@ export class B87DoubleEntrySubledgerService {
           }
         } else {
           throw new DomainError("LEDGER_IMMUTABLE", `Journal '${originalJournalId}' has already been reversed`);
+        }
+      }
+
+      // Pre-check reversalJournalId collision BEFORE locking orig.reversedByJournalId (prevents B87-P2-02 permanent wedge)
+      const preExistingRev = await tryGetRecord(this.runtime, sys, B87_JOURNALS_COLLECTION, reversalJournalId);
+      if (preExistingRev !== undefined) {
+        const prevRev = preExistingRev.data as unknown as B87JournalIndexRecord;
+        if (prevRev.status !== "aborted" && prevRev.reversalOfJournalId !== originalJournalId) {
+          throw new DomainError(
+            "VERSION_CONFLICT",
+            `Reversal journalId '${reversalJournalId}' already exists for another journal`,
+          );
+        }
+      }
+
+      // Pre-check payment reversal vs active refunds BEFORE locking orig.reversedByJournalId (B87-P2-01)
+      if (orig.businessEventKind === "payment") {
+        const paymentRef = orig.paymentReference ?? orig.sourceReference;
+        const accEnv = await tryGetRecord(
+          this.runtime,
+          sys,
+          B87_PAYMENT_ACCUMULATORS_COLLECTION,
+          paymentAccumulatorDocId(orig.legalEntityId, paymentRef),
+        );
+        if (accEnv !== undefined) {
+          const acc = accEnv.data as unknown as B87PaymentAccumulatorRecord;
+          if (!acc.appliedJournalIds.includes(reversalJournalId)) {
+            const remainingNetPayment = acc.postedPaymentMinor - (acc.reversedPaymentMinor + orig.debitTotalMinor);
+            const activeNetRefund = acc.postedRefundMinor - acc.reversedRefundMinor;
+            if (remainingNetPayment < activeNetRefund || remainingNetPayment < acc.callbackRefundedMinor) {
+              throw new DomainError(
+                "PROCESSING_RESTRICTED",
+                `PAYMENT_HAS_ACTIVE_REFUNDS: cannot reverse payment '${paymentRef}' while active refunds (${activeNetRefund}) or settled refund callbacks (${acc.callbackRefundedMinor}) exceed remaining net payment (${remainingNetPayment})`,
+              );
+            }
+          }
         }
       }
 
@@ -1670,6 +1777,7 @@ export class B87DoubleEntrySubledgerService {
       );
 
       // Lock original journal reversal pointer BEFORE committing core ledger contra-transaction (prevents B87-F04 split-brain)
+      let lockedHere = false;
       if (orig.reversedByJournalId === null) {
         const lockedOrig: B87JournalIndexRecord = Object.freeze({
           ...orig,
@@ -1680,8 +1788,9 @@ export class B87DoubleEntrySubledgerService {
           id: originalJournalId,
           expectedVersion: origEnv.version,
           data: lockedOrig as unknown as JsonObject,
-          idempotencyKey: `b87-lock-rev:${originalJournalId}:${reversalJournalId}`,
+          idempotencyKey: `b87-lock-rev:${originalJournalId}:${reversalJournalId}:${origEnv.version}`,
         });
+        lockedHere = true;
       }
 
       const invertedLines: B87JournalLineView[] = orig.lines.map((line) =>
@@ -1693,29 +1802,65 @@ export class B87DoubleEntrySubledgerService {
       );
       const { debitTotalMinor, creditTotalMinor } = assertBalancedJournalLines(invertedLines, orig.currency);
 
-      const reversalRecord = await this.commitBalancedJournal(sys, {
-        journalId: reversalJournalId,
-        legalEntityId: orig.legalEntityId,
-        currency: orig.currency,
-        period: postingPeriod,
-        sourcePeriod,
-        adjustmentOfPeriod,
-        occurredAt,
-        eventKind: "reversal",
-        businessEventKind: orig.businessEventKind,
-        sourceType: "b87_reversal",
-        sourceReference: `reversal:${originalJournalId}`,
-        orderId: orig.orderId,
-        paymentReference: orig.paymentReference,
-        ruleVersion: orig.ruleVersion,
-        description: `Reversal of ${originalJournalId} (${ticketId}): ${reason}`,
-        lineViews: invertedLines,
-        debitTotalMinor,
-        creditTotalMinor,
-        postedByActorId: actor.actorId,
-        reversalOfJournalId: originalJournalId,
-        reversedLedgerTransactionId: orig.ledgerTransactionId,
-      });
+      let reversalRecord: B87JournalIndexRecord;
+      try {
+        reversalRecord = await this.commitBalancedJournal(sys, {
+          journalId: reversalJournalId,
+          legalEntityId: orig.legalEntityId,
+          currency: orig.currency,
+          period: postingPeriod,
+          sourcePeriod,
+          adjustmentOfPeriod,
+          occurredAt,
+          eventKind: "reversal",
+          businessEventKind: orig.businessEventKind,
+          sourceType: "b87_reversal",
+          sourceReference: `reversal:${originalJournalId}`,
+          orderId: orig.orderId,
+          paymentReference: orig.paymentReference,
+          ruleVersion: orig.ruleVersion,
+          description: `Reversal of ${originalJournalId} (${ticketId}): ${reason}`,
+          lineViews: invertedLines,
+          debitTotalMinor,
+          creditTotalMinor,
+          postedByActorId: actor.actorId,
+          reversalOfJournalId: originalJournalId,
+          reversedLedgerTransactionId: orig.ledgerTransactionId,
+        });
+      } catch (error) {
+        if (lockedHere) {
+          const revLedgerTxId = `b87tx_${b87Sha256(`${orig.legalEntityId}\u0000${reversalJournalId}`).slice(0, 36)}`;
+          let coreCommitted = false;
+          try {
+            await this.runtime.getLedgerTransaction(sys, revLedgerTxId);
+            coreCommitted = true;
+          } catch (txErr) {
+            if (!(txErr instanceof DomainError && txErr.code === "RESOURCE_NOT_FOUND")) {
+              coreCommitted = true;
+            }
+          }
+          if (!coreCommitted) {
+            const curOrig = await tryGetRecord(this.runtime, sys, B87_JOURNALS_COLLECTION, originalJournalId);
+            if (curOrig !== undefined) {
+              const curOrigData = curOrig.data as unknown as B87JournalIndexRecord;
+              if (curOrigData.status === "posted" && curOrigData.reversedByJournalId === reversalJournalId) {
+                try {
+                  await this.runtime.updateRecord(sys, {
+                    collection: B87_JOURNALS_COLLECTION,
+                    id: originalJournalId,
+                    expectedVersion: curOrig.version,
+                    data: Object.freeze({ ...curOrigData, reversedByJournalId: null }) as unknown as JsonObject,
+                    idempotencyKey: `b87-unlock-rev:${originalJournalId}:${curOrig.version}`,
+                  });
+                } catch {
+                  // Best-effort unlock
+                }
+              }
+            }
+          }
+        }
+        throw error;
+      }
 
       const refreshedOrig = await tryGetRecord(this.runtime, sys, B87_JOURNALS_COLLECTION, originalJournalId);
       if (refreshedOrig !== undefined && (refreshedOrig.data as unknown as B87JournalIndexRecord).status !== "reversed") {
@@ -1781,7 +1926,11 @@ export class B87DoubleEntrySubledgerService {
     const journalId = requireIdentifier(journalIdValue, "journalId", 120);
     const sys = subledgerSystemActor(actor.tenantId, actor.requestId);
     const env = await tryGetRecord(this.runtime, sys, B87_JOURNALS_COLLECTION, journalId);
-    if (env === undefined || (env.data as unknown as B87JournalIndexRecord).status === "staging") {
+    if (
+      env === undefined ||
+      (env.data as unknown as B87JournalIndexRecord).status === "staging" ||
+      (env.data as unknown as B87JournalIndexRecord).status === "aborted"
+    ) {
       throw new DomainError("RESOURCE_NOT_FOUND", `Journal '${journalId}' was not found`);
     }
     const journal = env.data as unknown as B87JournalIndexRecord;
@@ -2117,7 +2266,7 @@ export class B87DoubleEntrySubledgerService {
     const callbacks: B87SealedPaymentCallback[] = [];
     for (const cid of cbDocIds) {
       const env = await tryGetRecord(this.runtime, sys, B87_CALLBACKS_COLLECTION, cid);
-      if (env === undefined) continue;
+      if (env === undefined || env.data.recordState === "aborted" || env.data.recordState === "staging") continue;
       const cb = env.data as unknown as B87SealedPaymentCallback;
       if (
         (orderId === undefined || cb.orderId === orderId) &&
@@ -2136,7 +2285,7 @@ export class B87DoubleEntrySubledgerService {
       const env = await tryGetRecord(this.runtime, sys, B87_JOURNALS_COLLECTION, jid);
       if (env === undefined) continue;
       const j = env.data as unknown as B87JournalIndexRecord;
-      if (j.status === "staging") continue;
+      if (j.status === "staging" || j.status === "aborted") continue;
       if (
         (orderId === undefined || j.orderId === orderId) &&
         (sourceReference === undefined ||
@@ -2432,6 +2581,7 @@ export class B87DoubleEntrySubledgerService {
       readonly currency: string;
       readonly orderId: string;
       readonly callbackId: string;
+      readonly providerTransactionId: string;
       readonly callbackKind: B87CallbackKind;
       readonly amountMinor: number;
     },
@@ -2514,7 +2664,12 @@ export class B87DoubleEntrySubledgerService {
         }
       }
 
-      if (cur.callbackRefundIds.includes(input.callbackId)) return;
+      if (
+        cur.callbackRefundIds.includes(input.providerTransactionId) ||
+        cur.callbackRefundIds.includes(input.callbackId)
+      ) {
+        return;
+      }
 
       const netPostedPayment = cur.postedPaymentMinor - cur.reversedPaymentMinor;
       if (cur.reversedPaymentMinor > 0 && netPostedPayment < 1) {
@@ -2544,7 +2699,7 @@ export class B87DoubleEntrySubledgerService {
       const next: B87PaymentAccumulatorRecord = Object.freeze({
         ...cur,
         callbackRefundedMinor: cur.callbackRefundedMinor + input.amountMinor,
-        callbackRefundIds: [...cur.callbackRefundIds, input.callbackId],
+        callbackRefundIds: [...cur.callbackRefundIds, input.providerTransactionId],
       });
       try {
         await this.runtime.updateRecord(sys, {
@@ -2684,8 +2839,20 @@ export class B87DoubleEntrySubledgerService {
       let reversedRefundMinor = cur.reversedRefundMinor;
 
       if (journal.businessEventKind === "payment") {
-        if (isReversal) reversedPaymentMinor += journal.debitTotalMinor;
-        else postedPaymentMinor += journal.debitTotalMinor;
+        if (isReversal) {
+          const nextReversedPayment = reversedPaymentMinor + journal.debitTotalMinor;
+          const remainingNetPayment = postedPaymentMinor - nextReversedPayment;
+          const activeNetRefund = postedRefundMinor - reversedRefundMinor;
+          if (remainingNetPayment < activeNetRefund || remainingNetPayment < cur.callbackRefundedMinor) {
+            throw new DomainError(
+              "PROCESSING_RESTRICTED",
+              `PAYMENT_HAS_ACTIVE_REFUNDS: cannot reverse payment '${paymentRef}' while active refunds (${activeNetRefund}) or settled refund callbacks (${cur.callbackRefundedMinor}) exceed remaining net payment (${remainingNetPayment})`,
+            );
+          }
+          reversedPaymentMinor = nextReversedPayment;
+        } else {
+          postedPaymentMinor += journal.debitTotalMinor;
+        }
       } else if (journal.businessEventKind === "refund") {
         if (isReversal) {
           reversedRefundMinor += journal.debitTotalMinor;
@@ -3064,50 +3231,20 @@ export class B87DoubleEntrySubledgerService {
     };
     const journalSha256 = b87Sha256(canonicalIdentityPayload);
 
-    // Step 1: Claim (legalEntityId, sourceReference) uniqueness across ALL sourceTypes/eventKinds (B87-F05)
-    const srcRefId = sourceRefDocId(input.legalEntityId, input.sourceReference);
-    const existingRef = await tryGetRecord(this.runtime, sys, B87_SOURCE_REFS_COLLECTION, srcRefId);
-    if (existingRef !== undefined) {
-      if (existingRef.data.journalId !== input.journalId || existingRef.data.journalSha256 !== journalSha256) {
-        throw new DomainError(
-          "IDEMPOTENCY_CONFLICT",
-          `DUPLICATE_SOURCE_REFERENCE: (${input.legalEntityId}, ${input.sourceReference}) has already been posted`,
-        );
-      }
-    } else {
-      try {
-        await this.runtime.createRecord(sys, {
-          collection: B87_SOURCE_REFS_COLLECTION,
-          id: srcRefId,
-          processingPurpose: "finance_operations",
-          ownerActorId: null,
-          participantIds: [],
-          data: {
-            journalId: input.journalId,
-            journalSha256,
-            ledgerTransactionId: ledgerTxId,
-            legalEntityId: input.legalEntityId,
-            sourceType: input.sourceType,
-            sourceReference: input.sourceReference,
-          },
-          idempotencyKey: `b87-srcref:${srcRefId}`,
-        });
-      } catch (error) {
-        if (error instanceof DomainError && ["VERSION_CONFLICT", "IDEMPOTENCY_CONFLICT"].includes(error.code)) {
-          const racedRef = await tryGetRecord(this.runtime, sys, B87_SOURCE_REFS_COLLECTION, srcRefId);
-          if (racedRef === undefined || racedRef.data.journalSha256 !== journalSha256) {
-            throw new DomainError(
-              "IDEMPOTENCY_CONFLICT",
-              `DUPLICATE_SOURCE_REFERENCE: (${input.legalEntityId}, ${input.sourceReference}) has already been posted`,
-            );
-          }
-        } else {
-          throw error;
+    // Step 0: Check journalId collision upfront BEFORE claiming sourceRef (prevents B87-P2-02 sourceReference poisoning!)
+    const preJournalEnv = await tryGetRecord(this.runtime, sys, B87_JOURNALS_COLLECTION, input.journalId);
+    if (preJournalEnv !== undefined) {
+      const prev = preJournalEnv.data as unknown as B87JournalIndexRecord;
+      if (prev.status !== "aborted") {
+        if (prev.journalSha256 !== journalSha256) {
+          throw new DomainError("VERSION_CONFLICT", `Journal ID '${input.journalId}' already exists with different data`);
+        }
+        if (prev.status === "posted" || prev.status === "reversed") {
+          return prev;
         }
       }
     }
 
-    // Step 2: Stage journal index record BEFORE committing immutable core ledger lines (B87-F04)
     const stagedRecord: B87JournalIndexRecord = Object.freeze({
       ...canonicalIdentityPayload,
       reversedByJournalId: null,
@@ -3117,30 +3254,147 @@ export class B87DoubleEntrySubledgerService {
       journalSha256,
     });
 
-    let journalEnv = await tryGetRecord(this.runtime, sys, B87_JOURNALS_COLLECTION, input.journalId);
-    if (journalEnv !== undefined) {
-      const prev = journalEnv.data as unknown as B87JournalIndexRecord;
-      if (prev.journalSha256 !== journalSha256) {
-        throw new DomainError("VERSION_CONFLICT", `Journal ID '${input.journalId}' already exists with different data`);
-      }
-      if (prev.status === "posted" || prev.status === "reversed") {
-        return prev;
-      }
-    } else {
-      await this.runtime.createRecord(sys, {
-        collection: B87_JOURNALS_COLLECTION,
-        id: input.journalId,
-        processingPurpose: "finance_operations",
-        ownerActorId: null,
-        participantIds: [],
-        data: stagedRecord as unknown as JsonObject,
-        idempotencyKey: `b87-jstage:${input.journalId}`,
-      });
-      journalEnv = await tryGetRecord(this.runtime, sys, B87_JOURNALS_COLLECTION, input.journalId);
-    }
+    const srcRefId = sourceRefDocId(input.legalEntityId, input.sourceReference);
+    let claimedSrcRefHere = false;
+    let stagedJournalHere = false;
 
-    // Step 3: Atomically reserve payment/refund accumulator BEFORE posting immutable core ledger lines
-    await this.applyJournalToPaymentAccumulator(sys, stagedRecord);
+    try {
+      // Step 1: Claim (legalEntityId, sourceReference) uniqueness across ALL sourceTypes/eventKinds (B87-F05)
+      const existingRef = await tryGetRecord(this.runtime, sys, B87_SOURCE_REFS_COLLECTION, srcRefId);
+      if (existingRef !== undefined) {
+        if (existingRef.data.status === "aborted") {
+          await this.runtime.updateRecord(sys, {
+            collection: B87_SOURCE_REFS_COLLECTION,
+            id: srcRefId,
+            expectedVersion: existingRef.version,
+            data: {
+              journalId: input.journalId,
+              journalSha256,
+              ledgerTransactionId: ledgerTxId,
+              legalEntityId: input.legalEntityId,
+              sourceType: input.sourceType,
+              sourceReference: input.sourceReference,
+              status: "claimed",
+            },
+            idempotencyKey: `b87-srcref-reclaim:${srcRefId}:${existingRef.version}`,
+          });
+          claimedSrcRefHere = true;
+        } else if (existingRef.data.journalId !== input.journalId || existingRef.data.journalSha256 !== journalSha256) {
+          throw new DomainError(
+            "IDEMPOTENCY_CONFLICT",
+            `DUPLICATE_SOURCE_REFERENCE: (${input.legalEntityId}, ${input.sourceReference}) has already been posted`,
+          );
+        }
+      } else {
+        try {
+          await this.runtime.createRecord(sys, {
+            collection: B87_SOURCE_REFS_COLLECTION,
+            id: srcRefId,
+            processingPurpose: "finance_operations",
+            ownerActorId: null,
+            participantIds: [],
+            data: {
+              journalId: input.journalId,
+              journalSha256,
+              ledgerTransactionId: ledgerTxId,
+              legalEntityId: input.legalEntityId,
+              sourceType: input.sourceType,
+              sourceReference: input.sourceReference,
+              status: "claimed",
+            },
+            idempotencyKey: `b87-srcref:${srcRefId}`,
+          });
+          claimedSrcRefHere = true;
+        } catch (error) {
+          if (error instanceof DomainError && ["VERSION_CONFLICT", "IDEMPOTENCY_CONFLICT"].includes(error.code)) {
+            const racedRef = await tryGetRecord(this.runtime, sys, B87_SOURCE_REFS_COLLECTION, srcRefId);
+            if (
+              racedRef === undefined ||
+              racedRef.data.status === "aborted" ||
+              racedRef.data.journalSha256 !== journalSha256
+            ) {
+              throw new DomainError(
+                "IDEMPOTENCY_CONFLICT",
+                `DUPLICATE_SOURCE_REFERENCE: (${input.legalEntityId}, ${input.sourceReference}) has already been posted`,
+              );
+            }
+          } else {
+            throw error;
+          }
+        }
+      }
+
+      // Step 2: Stage journal index record BEFORE committing immutable core ledger lines (B87-F04)
+      const journalEnv = await tryGetRecord(this.runtime, sys, B87_JOURNALS_COLLECTION, input.journalId);
+      if (journalEnv !== undefined) {
+        const prev = journalEnv.data as unknown as B87JournalIndexRecord;
+        if (prev.status === "aborted") {
+          await this.runtime.updateRecord(sys, {
+            collection: B87_JOURNALS_COLLECTION,
+            id: input.journalId,
+            expectedVersion: journalEnv.version,
+            data: stagedRecord as unknown as JsonObject,
+            idempotencyKey: `b87-jstage-reclaim:${input.journalId}:${journalEnv.version}`,
+          });
+          stagedJournalHere = true;
+        } else {
+          if (prev.journalSha256 !== journalSha256) {
+            throw new DomainError("VERSION_CONFLICT", `Journal ID '${input.journalId}' already exists with different data`);
+          }
+          if (prev.status === "posted" || prev.status === "reversed") {
+            return prev;
+          }
+        }
+      } else {
+        await this.runtime.createRecord(sys, {
+          collection: B87_JOURNALS_COLLECTION,
+          id: input.journalId,
+          processingPurpose: "finance_operations",
+          ownerActorId: null,
+          participantIds: [],
+          data: stagedRecord as unknown as JsonObject,
+          idempotencyKey: `b87-jstage:${input.journalId}`,
+        });
+        stagedJournalHere = true;
+      }
+
+      // Step 3: Atomically reserve payment/refund accumulator BEFORE posting immutable core ledger lines
+      await this.applyJournalToPaymentAccumulator(sys, stagedRecord);
+    } catch (preLedgerError) {
+      if (stagedJournalHere) {
+        const curJ = await tryGetRecord(this.runtime, sys, B87_JOURNALS_COLLECTION, input.journalId);
+        if (curJ !== undefined && (curJ.data as unknown as B87JournalIndexRecord).status === "staging") {
+          try {
+            await this.runtime.updateRecord(sys, {
+              collection: B87_JOURNALS_COLLECTION,
+              id: input.journalId,
+              expectedVersion: curJ.version,
+              data: Object.freeze({ ...(curJ.data as unknown as B87JournalIndexRecord), status: "aborted" }) as unknown as JsonObject,
+              idempotencyKey: `b87-jabort:${input.journalId}:${curJ.version}`,
+            });
+          } catch {
+            // Best-effort abort cleanup
+          }
+        }
+      }
+      if (claimedSrcRefHere) {
+        const curRef = await tryGetRecord(this.runtime, sys, B87_SOURCE_REFS_COLLECTION, srcRefId);
+        if (curRef !== undefined && curRef.data.status === "claimed") {
+          try {
+            await this.runtime.updateRecord(sys, {
+              collection: B87_SOURCE_REFS_COLLECTION,
+              id: srcRefId,
+              expectedVersion: curRef.version,
+              data: { ...curRef.data, status: "aborted" },
+              idempotencyKey: `b87-srcref-abort:${srcRefId}:${curRef.version}`,
+            });
+          } catch {
+            // Best-effort abort cleanup
+          }
+        }
+      }
+      throw preLedgerError;
+    }
 
     // Step 4: Post immutable transaction into isolated b87.<legalEntityId>.* core SQL ledger namespace
     const coreLines: LedgerLine[] = input.lineViews.map((l) => ({
@@ -3161,6 +3415,17 @@ export class B87DoubleEntrySubledgerService {
       lines: coreLines,
       idempotencyKey: `b87-core-ledger:${ledgerTxId}`,
     });
+
+    const curRefAfterLedger = await tryGetRecord(this.runtime, sys, B87_SOURCE_REFS_COLLECTION, srcRefId);
+    if (curRefAfterLedger !== undefined && curRefAfterLedger.data.status !== "committed") {
+      await this.runtime.updateRecord(sys, {
+        collection: B87_SOURCE_REFS_COLLECTION,
+        id: srcRefId,
+        expectedVersion: curRefAfterLedger.version,
+        data: { ...curRefAfterLedger.data, status: "committed" },
+        idempotencyKey: `b87-srcref-commit:${srcRefId}:${curRefAfterLedger.version}`,
+      });
+    }
 
     const finalizedRecord: B87JournalIndexRecord = Object.freeze({
       ...stagedRecord,

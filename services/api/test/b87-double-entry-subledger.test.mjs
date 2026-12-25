@@ -877,7 +877,7 @@ test("B87DoubleEntrySubledgerService enforces B87-R01..R05, 3 deterministic cons
       "PROCESSING_RESTRICTED",
     );
 
-    // Full 100.00 refund journal succeeds despite 30.00 sibling fee; then reversing refund frees ceiling; reversing payment blocks any new refund!
+    // Full 100.00 refund journal succeeds despite 30.00 sibling fee; reversing payment BEFORE reversing refund fails closed (B87-P2-01)!
     await service.postBusinessEventJournal(
       actor(),
       {
@@ -894,6 +894,21 @@ test("B87DoubleEntrySubledgerService enforces B87-R01..R05, 3 deterministic cons
       },
       "idem-j-f05-ref-full",
     );
+    // B87-P2-01: Out-of-order payment->refund->reverse(payment) MUST fail closed!
+    await expectDomainCode(
+      service.reversePostedJournal(
+        actor(),
+        "j-f05-pay-1",
+        {
+          reversalJournalId: "j-f05-pay-illegal-early-rev",
+          reason: "attempt out-of-order payment reversal while refund is active",
+          ticketId: "FIN-REV-EARLY-1",
+          occurredAt: "2026-08-15T10:18:30Z",
+        },
+        "idem-rev-f05-pay-early",
+      ),
+      "PROCESSING_RESTRICTED",
+    );
     await service.reversePostedJournal(
       actor(),
       "j-f05-ref-full",
@@ -905,19 +920,57 @@ test("B87DoubleEntrySubledgerService enforces B87-R01..R05, 3 deterministic cons
       },
       "idem-rev-f05-ref",
     );
-    await service.reversePostedJournal(
-      actor(),
-      "j-f05-pay-1",
-      {
-        reversalJournalId: "j-f05-pay-1-rev",
-        reason: "payment reversed after gateway void",
-        ticketId: "FIN-REV-F05-2",
-        occurredAt: "2026-08-15T10:20:00Z",
-      },
-      "idem-rev-f05-pay",
+    // Note: pi_f05_pay_1 still has a 60.00 settled refund_settled callback (`cb-f05-ref-1`), so reversing payment while settled refund callback exists ALSO fails closed!
+    await expectDomainCode(
+      service.reversePostedJournal(
+        actor(),
+        "j-f05-pay-1",
+        {
+          reversalJournalId: "j-f05-pay-1-rev",
+          reason: "payment reversed after gateway void",
+          ticketId: "FIN-REV-F05-2",
+          occurredAt: "2026-08-15T10:20:00Z",
+        },
+        "idem-rev-f05-pay",
+      ),
+      "PROCESSING_RESTRICTED",
     );
 
-    // Now payment is reversed -> both refund journal AND explicit refund journal fail closed!
+    // Create a clean unrefunded payment pi_f05_pay_clean, reverse it, and verify refund after payment reversal fails closed!
+    await service.postBusinessEventJournal(
+      actor(),
+      {
+        journalId: "j-f05-pay-clean",
+        legalEntityId: "entity-cn",
+        currency: "CNY",
+        eventKind: "payment",
+        ruleVersion: "v2026.1",
+        componentAmountsDecimal: {
+          cashNet: "49.00",
+          fee: "1.00",
+          deferredNet: "47.00",
+          tax: "3.00",
+        },
+        sourceReference: "pi_f05_pay_clean",
+        orderId: "ord-f05-clean",
+        paymentReference: "pi_f05_pay_clean",
+        occurredAt: "2026-08-15T10:20:10Z",
+      },
+      "idem-j-f05-pay-clean",
+    );
+    await service.reversePostedJournal(
+      actor(),
+      "j-f05-pay-clean",
+      {
+        reversalJournalId: "j-f05-pay-clean-rev",
+        reason: "clean payment reversed after gateway void",
+        ticketId: "FIN-REV-CLEAN-1",
+        occurredAt: "2026-08-15T10:20:30Z",
+      },
+      "idem-rev-f05-pay-clean",
+    );
+
+    // Now pi_f05_pay_clean is reversed -> both refund journal AND explicit refund journal fail closed!
     await expectDomainCode(
       service.postBusinessEventJournal(
         actor(),
@@ -929,8 +982,8 @@ test("B87DoubleEntrySubledgerService enforces B87-R01..R05, 3 deterministic cons
           ruleVersion: "v2026.1",
           amountDecimal: "10.00",
           sourceReference: "re_after_pay_rev",
-          orderId: "ord-f05-1",
-          paymentReference: "pi_f05_pay_1",
+          orderId: "ord-f05-clean",
+          paymentReference: "pi_f05_pay_clean",
           occurredAt: "2026-08-15T10:21:00Z",
         },
         "idem-ref-after-pay-rev",
@@ -947,7 +1000,7 @@ test("B87DoubleEntrySubledgerService enforces B87-R01..R05, 3 deterministic cons
           businessEventKind: "refund",
           sourceType: "manual_refund",
           sourceReference: "man_ref_bypass_1",
-          paymentReference: "pi_f05_pay_1",
+          paymentReference: "pi_f05_pay_clean",
           occurredAt: "2026-08-15T10:22:00Z",
           description: "attempt explicit refund after payment reversal",
           lines: [
@@ -959,6 +1012,85 @@ test("B87DoubleEntrySubledgerService enforces B87-R01..R05, 3 deterministic cons
       ),
       "PROCESSING_RESTRICTED",
     );
+
+    // B87-P2-02 & B87-P2-04: Pre-ledger lock poisoning prevention & reversal occurredAt floor
+    // 1) Backdated reversal (occurredAt < original.occurredAt) fails with VALIDATION_FAILED
+    await expectDomainCode(
+      service.reversePostedJournal(
+        actor(),
+        "j-f05-sibling-fee",
+        {
+          reversalJournalId: "j-f05-sibling-fee-backdated-rev",
+          reason: "backdated reversal before original journal",
+          ticketId: "FIN-BACKDATE-1",
+          occurredAt: "2026-08-15T09:00:00Z",
+        },
+        "idem-backdated-rev-1",
+      ),
+      "VALIDATION_FAILED",
+    );
+
+    // 2) Colliding reversalJournalId ('j-pay-9001') throws VERSION_CONFLICT WITHOUT permanently wedging 'j-f05-sibling-fee'
+    await expectDomainCode(
+      service.reversePostedJournal(
+        actor(),
+        "j-f05-sibling-fee",
+        {
+          reversalJournalId: "j-pay-9001",
+          reason: "accidental colliding reversalJournalId",
+          ticketId: "FIN-COLLIDE-1",
+          occurredAt: "2026-08-15T10:30:00Z",
+        },
+        "idem-colliding-rev-id-1",
+      ),
+      "VERSION_CONFLICT",
+    );
+    const unwedgedRev = await service.reversePostedJournal(
+      actor(),
+      "j-f05-sibling-fee",
+      {
+        reversalJournalId: "j-f05-sibling-fee-valid-rev",
+        reason: "retry reversal with fresh reversalJournalId succeeds",
+        ticketId: "FIN-COLLIDE-RECOVER-1",
+        occurredAt: "2026-08-15T10:31:00Z",
+      },
+      "idem-colliding-rev-recover-1",
+    );
+    assert.equal(unwedgedRev.reversalOfJournalId, "j-f05-sibling-fee");
+
+    // 3) Colliding journalId ('j-pay-9001') on a brand-new sourceReference ('fresh-src-after-jcollide') does NOT poison sourceReference!
+    await expectDomainCode(
+      service.postBusinessEventJournal(
+        actor(),
+        {
+          journalId: "j-pay-9001",
+          legalEntityId: "entity-cn",
+          currency: "CNY",
+          eventKind: "gift",
+          ruleVersion: "v2026.1",
+          amountDecimal: "25.00",
+          sourceReference: "fresh-src-after-jcollide",
+          occurredAt: "2026-08-15T10:32:00Z",
+        },
+        "idem-jcollide-attempt-1",
+      ),
+      "VERSION_CONFLICT",
+    );
+    const recoveredSrcPost = await service.postBusinessEventJournal(
+      actor(),
+      {
+        journalId: "j-fresh-after-jcollide",
+        legalEntityId: "entity-cn",
+        currency: "CNY",
+        eventKind: "gift",
+        ruleVersion: "v2026.1",
+        amountDecimal: "25.00",
+        sourceReference: "fresh-src-after-jcollide",
+        occurredAt: "2026-08-15T10:32:00Z",
+      },
+      "idem-jcollide-recover-1",
+    );
+    assert.equal(recoveredSrcPost.sourceReference, "fresh-src-after-jcollide");
 
     // B87-F06: Chart upgrade cannot mutate normalSide or delete historical posting rules
     await expectDomainCode(
