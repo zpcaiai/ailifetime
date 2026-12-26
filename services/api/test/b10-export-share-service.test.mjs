@@ -435,7 +435,7 @@ test("B10ExportShareService: 5 export formats & plan entitlements, non-removable
       "AUTH_FORBIDDEN",
     );
 
-    // Consumer cannot self-provision plan entitlement; step-up finance_operator provisions 'pro'
+    // Consumer cannot self-provision plan entitlement; step-up finance_operator requires caseTicketId + reason
     await expectDomainCode(
       b10Service.upsertPlanEntitlement(
         alice,
@@ -444,10 +444,38 @@ test("B10ExportShareService: 5 export formats & plan entitlements, non-removable
       ),
       "AUTH_FORBIDDEN",
     );
+    await expectDomainCode(
+      b10Service.upsertPlanEntitlement(
+        financeOp,
+        { subjectOwnerActorId: alice.actorId, planTier: "pro" },
+        "idem-ent-missing-ticket",
+      ),
+      "VALIDATION_FAILED",
+    );
     await b10Service.upsertPlanEntitlement(
       financeOp,
-      { subjectOwnerActorId: alice.actorId, planTier: "pro" },
+      {
+        subjectOwnerActorId: alice.actorId,
+        planTier: "pro",
+        caseTicketId: "FIN-TKT-2026-001",
+        reason: "Verified paid Pro annual subscription invoice",
+      },
       "idem-ent-alice-pro-01",
+    );
+
+    // P1-02 regression: consumer cannot spoof statutory serviceProviderId or serviceProviderName
+    await expectDomainCode(
+      b10Service.createExportPackage(
+        alice,
+        {
+          workId: "work-alice-1",
+          generationJobId: "job-alice-ready-1",
+          format: "single_image",
+          serviceProviderId: "spoofed-official-authority",
+        },
+        "idem-exp-spoof-provider",
+      ),
+      "AUTH_FORBIDDEN",
     );
 
     // Even on 'pro', requesting removeMandatoryAiLabel fails closed
@@ -790,7 +818,7 @@ test("B10ExportShareService: 5 export formats & plan entitlements, non-removable
       (err) => err instanceof DomainError && err.httpStatus === 410,
     );
 
-    // Withdraw B04 sharing consent on Alice's work -> new active share immediately loses public access!
+    // Withdraw B04 sharing consent on Alice's work -> new active share immediately loses public access with zero PII/ID leakage!
     const aliceLink2 = await b10Service.createShareLink(
       alice,
       {
@@ -808,14 +836,111 @@ test("B10ExportShareService: 5 export formats & plan entitlements, non-removable
       reason: "withdraw_sharing_rights",
       idempotencyKey: "idem-withdraw-alice-sharing",
     });
-    await expectDomainCode(
+    await assert.rejects(
       b10Service.accessPublicShareView({
         rawTokenOrShortCode: aliceLink2.value.shareToken,
         viewerKey: "viewer-after-withdraw",
       }),
-      "CONSENT_WITHDRAWN",
+      (err) => {
+        assert.ok(err instanceof DomainError);
+        assert.equal(err.code, "CONSENT_WITHDRAWN");
+        assert.equal(err.httpStatus, 410);
+        const serializedErr = JSON.stringify({ message: err.message, details: err.details });
+        assert.equal(serializedErr.includes("part-alice-1"), false);
+        assert.equal(serializedErr.includes("src-alice-1"), false);
+        return true;
+      },
     );
-    void moderator1;
+
+    // P0-01 regression: unpaid Bob supplying planTier: "pro" on B17 certificate STILL gets strictly 'free' in B10
+    const bobSeed = await seedCertifiedWorkAndReadyB09Job({
+      owner: bob,
+      participantId: "part-bob-unpaid",
+      sourceAssetId: "src-bob-unpaid",
+      projectId: "proj-bob-unpaid",
+      nodeOutputId: "node-bob-60",
+      generationJobId: "job-bob-ready-1",
+      workId: "work-bob-unpaid",
+    });
+    const bobCertWithSelfClaimedPro = await b17Service.certifyWorkSafetyAndProvenance(
+      { ...bob, purpose: "age_transformation" },
+      {
+        workId: "work-bob-selfclaimed-pro",
+        workKind: "timeline_image",
+        upstreamProjectOrRenderId: "proj-bob-unpaid",
+        upstreamRefId: "node-bob-60",
+        outputSha256: bobSeed.outputSha256,
+        channel: "consumer_web",
+        planTier: "white_label_partner",
+        policyVersion: "ltm.b17-safety-policy.v2",
+        inputModeration: { scores: cleanScores() },
+        outputModeration: { scores: cleanScores() },
+      },
+      "idem-b17-bob-selfclaimed-pro",
+    );
+    assert.equal(bobCertWithSelfClaimedPro.planTier, "white_label_partner");
+    await expectDomainCode(
+      b10Service.createExportPackage(
+        bob,
+        {
+          workId: "work-bob-selfclaimed-pro",
+          generationJobId: "job-bob-ready-1",
+          format: "print",
+        },
+        "idem-bob-unpaid-print-blocked",
+      ),
+      "AUTH_FORBIDDEN",
+    );
+
+    // P1-01 regression: anonymous_guest blocked across B10 service methods & moderator cross-subject revoke requires caseTicketId + reason & records audit
+    const anonGuest = {
+      ...bob,
+      actorId: "guest-anon-1",
+      identityKind: "anonymous_guest",
+    };
+    await expectDomainCode(b10Service.listSharesForOwner(anonGuest), "AUTH_FORBIDDEN");
+    await expectDomainCode(
+      b10Service.getExportPackage(anonGuest, "exp-alice-pro-print"),
+      "AUTH_FORBIDDEN",
+    );
+
+    const bobFreeExp = await b10Service.createExportPackage(
+      bob,
+      {
+        exportId: "exp-bob-free-1",
+        workId: "work-bob-selfclaimed-pro",
+        generationJobId: "job-bob-ready-1",
+        format: "single_image",
+      },
+      "idem-bob-free-exp-1",
+    );
+    const bobPrivateShare = await b10Service.createShareLink(
+      bob,
+      {
+        shareId: "shr-bob-mod-revoke",
+        exportId: bobFreeExp.value.exportId,
+        displayTitle: "待管理员撤回测试",
+      },
+      "idem-bob-shr-mod-1",
+    );
+    await expectDomainCode(
+      b10Service.revokeShare(
+        { ...moderator1, purpose: "safety_moderation" },
+        bobPrivateShare.value.share.shareId,
+        { reason: "missing_ticket_should_fail" },
+        "idem-mod-rev-noticket",
+      ),
+      "VALIDATION_FAILED",
+    );
+    const modRevoked = await b10Service.revokeShare(
+      { ...moderator1, purpose: "safety_moderation" },
+      bobPrivateShare.value.share.shareId,
+      { caseTicketId: "MOD-CASE-901", reason: "Policy takedown ticket verified" },
+      "idem-mod-rev-ok",
+    );
+    assert.equal(modRevoked.value.share.status, "revoked");
+    const audits = await runtime.listAudit(sys, 100);
+    assert.ok(audits.some((a) => a.action === "sharing.b10.share_revoked" && a.details.actorId === moderator1.actorId));
     void childSeed;
   });
 });

@@ -21,6 +21,8 @@ import { GENERATION_JOBS_COLLECTION } from "./generation-job-api.js";
 import {
   B10_REVOCATION_SLO_SECONDS,
   B10_SHARE_EVENT_TYPES,
+  B10_STATUTORY_SERVICE_PROVIDER_ID,
+  B10_STATUTORY_SERVICE_PROVIDER_NAME,
   assertB10ClosedObjectKeys,
   assertB10PublicSharePayloadMinimized,
   assertB10SafePublicText,
@@ -184,8 +186,26 @@ export interface B10InvalidationReceiptRecord {
   readonly signedMediaTokensRevokedFromVersion: number;
   readonly targetSloSeconds: number;
   readonly invalidationLatencyMs: number;
-  readonly invalidatedWithinSlo: true;
+  readonly invalidatedWithinSlo: boolean;
   readonly issuedAt: string;
+}
+
+export interface B10PublicInvalidationReceiptSummary {
+  readonly receiptId: string;
+  readonly trigger: "safety_report_suspended";
+  readonly embedFrameDisabled: true;
+  readonly targetSloSeconds: number;
+  readonly invalidationLatencyMs: number;
+  readonly invalidatedWithinSlo: boolean;
+  readonly issuedAt: string;
+}
+
+export interface B10PublicShareEventSummary {
+  readonly eventId: string;
+  readonly publicShareViewId: string;
+  readonly eventType: "open" | "save" | "conversion";
+  readonly channel: string;
+  readonly occurredAt: string;
 }
 
 export interface B10ShareEventRecord {
@@ -215,6 +235,12 @@ function isServiceAccount(actor: ActorContext): boolean {
 }
 
 function assertAllowedB10Purpose(actor: ActorContext): void {
+  if (actor.identityKind === "anonymous_guest") {
+    throw new DomainError(
+      "AUTH_FORBIDDEN",
+      "Anonymous guests are not permitted to access B10 export and sharing operations",
+    );
+  }
   if (!ALLOWED_B10_PURPOSES.has(actor.purpose)) {
     throw new DomainError(
       "PURPOSE_REQUIRED",
@@ -335,28 +361,18 @@ export class B10ExportShareService {
       }
       return requireB10Identifier(explicitSubjectOwnerRaw, "subjectOwnerActorId");
     }
-    const isAdmin = actor.roles.includes("platform_admin") || actor.roles.includes("privacy_officer");
-    if (isAdmin && !hasAnyRole(actor, SUBJECT_OWNER_ROLES)) {
-      if (explicitSubjectOwnerRaw === undefined) {
-        throw new DomainError(
-          "VALIDATION_FAILED",
-          "Privileged admin callers must provide explicit subjectOwnerActorId",
-        );
-      }
-      return requireB10Identifier(explicitSubjectOwnerRaw, "subjectOwnerActorId");
-    }
-    if (!hasAnyRole(actor, SUBJECT_OWNER_ROLES) && !isAdmin) {
+    if (!hasAnyRole(actor, SUBJECT_OWNER_ROLES)) {
       throw new DomainError(
         "AUTH_FORBIDDEN",
-        "Actor role is not permitted to create or mutate subject exports/shares",
+        "Human administrators and non-owner roles cannot create exports or publish shares on behalf of customer accounts",
       );
     }
     if (explicitSubjectOwnerRaw !== undefined) {
       const requested = requireB10Identifier(explicitSubjectOwnerRaw, "subjectOwnerActorId");
-      if (requested !== actor.actorId && !isAdmin) {
+      if (requested !== actor.actorId) {
         throw new DomainError(
           "AUTH_FORBIDDEN",
-          "Subject callers cannot act on behalf of another subjectOwnerActorId",
+          "Subject callers cannot create exports or publish shares on behalf of another subjectOwnerActorId",
         );
       }
       return requested;
@@ -570,7 +586,6 @@ export class B10ExportShareService {
   private async resolveVerifiedPlanTier(
     sys: ActorContext,
     subjectOwnerActorId: string,
-    fallbackCertPlanTier: B10PlanTier,
     now: Date,
   ): Promise<B10PlanTier> {
     const rec = await tryGetRecord<JsonObject>(
@@ -580,7 +595,7 @@ export class B10ExportShareService {
       subjectOwnerActorId,
     );
     if (rec === undefined) {
-      return fallbackCertPlanTier;
+      return "free";
     }
     const ent = rec.data as unknown as B10PlanEntitlementRecord;
     if (ent.expiresAt !== null) {
@@ -846,7 +861,7 @@ export class B10ExportShareService {
     const obj = asPlainObject(rawBody, "planEntitlementBody");
     assertB10ClosedObjectKeys(
       obj,
-      ["subjectOwnerActorId", "planTier", "expiresAt"],
+      ["subjectOwnerActorId", "planTier", "expiresAt", "caseTicketId", "reason"],
       "planEntitlementBody",
     );
     const subjectOwnerActorId = requireB10Identifier(obj.subjectOwnerActorId, "subjectOwnerActorId");
@@ -859,12 +874,25 @@ export class B10ExportShareService {
       }
       expiresAt = new Date(expMs).toISOString();
     }
+    let caseTicketId: string | null = null;
+    let reason: string | null = null;
+    if (!isServiceAccount(actor)) {
+      caseTicketId = requireB10Identifier(obj.caseTicketId, "caseTicketId");
+      reason = assertB10SafePublicText(obj.reason, "reason", 200);
+    } else {
+      if (obj.caseTicketId !== undefined) {
+        caseTicketId = requireB10Identifier(obj.caseTicketId, "caseTicketId");
+      }
+      if (obj.reason !== undefined) {
+        reason = assertB10SafePublicText(obj.reason, "reason", 200);
+      }
+    }
 
     return this.runIdempotentAction(
       actor,
       "b10.upsertPlanEntitlement",
       idempotencyKey,
-      { subjectOwnerActorId, planTier, expiresAt },
+      { subjectOwnerActorId, planTier, expiresAt, caseTicketId, reason },
       async () => {
         const sys = systemActor(actor.tenantId, actor.requestId);
         const nowIso = this.clock().toISOString();
@@ -901,6 +929,20 @@ export class B10ExportShareService {
             idempotencyKey: `b10-ent-upd:${actor.tenantId}:${subjectOwnerActorId}:v${existing.version}`,
           });
         }
+        await this.runtime.appendAudit(sys, {
+          action: "sharing.b10.plan_entitlement_upserted",
+          resourceType: B10_PLAN_ENTITLEMENTS_COLLECTION,
+          resourceId: subjectOwnerActorId,
+          details: {
+            actorId: actor.actorId,
+            actorRoles: [...actor.roles],
+            subjectOwnerActorId,
+            planTier,
+            expiresAt,
+            caseTicketId,
+            reason,
+          },
+        });
         return record;
       },
     );
@@ -945,14 +987,28 @@ export class B10ExportShareService {
         ? `b10exp_${randomUUID().replace(/-/g, "")}`
         : requireB10Identifier(obj.exportId, "exportId");
     const policyVersion: B10PolicyVersion = parseB10PolicyVersion(obj.policyVersion);
-    const serviceProviderId =
-      obj.serviceProviderId === undefined
-        ? "ltm-official-service"
-        : requireB10Identifier(obj.serviceProviderId, "serviceProviderId");
-    const serviceProviderName =
-      obj.serviceProviderName === undefined
-        ? "AI 人生时光机官方服务"
-        : assertB10SafePublicText(obj.serviceProviderName, "serviceProviderName", 120);
+    if (
+      obj.serviceProviderId !== undefined &&
+      obj.serviceProviderId !== B10_STATUTORY_SERVICE_PROVIDER_ID
+    ) {
+      throw new DomainError(
+        "AUTH_FORBIDDEN",
+        "Statutory serviceProviderId is server-governed and cannot be overridden by callers",
+        { details: { catalogCode: "STATUTORY_PROVIDER_IDENTITY_IMMUTABLE" } },
+      );
+    }
+    if (
+      obj.serviceProviderName !== undefined &&
+      obj.serviceProviderName !== B10_STATUTORY_SERVICE_PROVIDER_NAME
+    ) {
+      throw new DomainError(
+        "AUTH_FORBIDDEN",
+        "Statutory serviceProviderName is server-governed and cannot be spoofed by callers",
+        { details: { catalogCode: "STATUTORY_PROVIDER_IDENTITY_IMMUTABLE" } },
+      );
+    }
+    const serviceProviderId = B10_STATUTORY_SERVICE_PROVIDER_ID;
+    const serviceProviderName = B10_STATUTORY_SERVICE_PROVIDER_NAME;
 
     return this.runIdempotentAction(
       actor,
@@ -1016,7 +1072,6 @@ export class B10ExportShareService {
         const verifiedPlanTier = await this.resolveVerifiedPlanTier(
           sys,
           subjectOwnerActorId,
-          parseB10PlanTier(upstream.cert.planTier),
           now,
         );
 
@@ -1089,6 +1144,23 @@ export class B10ExportShareService {
           containsMinor: upstream.cert.containsMinor,
           data: record as unknown as JsonObject,
           idempotencyKey: `b10-exp-create:${actor.tenantId}:${exportId}`,
+        });
+
+        await this.runtime.appendAudit(sys, {
+          action: "sharing.b10.export_created",
+          resourceType: B10_EXPORTS_COLLECTION,
+          resourceId: exportId,
+          details: {
+            actorId: actor.actorId,
+            actorRoles: [...actor.roles],
+            ownerActorId: subjectOwnerActorId,
+            workId,
+            format: entitlement.format,
+            containerFormat: entitlement.containerFormat,
+            resolution: entitlement.resolution,
+            planTier: entitlement.planTier,
+            containsMinor: upstream.cert.containsMinor,
+          },
         });
 
         return record;
@@ -1302,7 +1374,14 @@ export class B10ExportShareService {
         }
 
         const requestedVisibility = obj.visibility === undefined ? "private" : obj.visibility;
-        const requireSharingConsent = requestedVisibility !== "private";
+        const requestedAccessMode =
+          obj.accessMode === undefined
+            ? requestedVisibility === "private"
+              ? "owner_only"
+              : "anyone_with_link"
+            : obj.accessMode;
+        const requireSharingConsent =
+          requestedVisibility !== "private" || requestedAccessMode !== "owner_only";
 
         // Preliminary live upstream check at `now`
         const upstream = await this.verifyLiveUpstreamWorkAndConsents({
@@ -1317,7 +1396,6 @@ export class B10ExportShareService {
         const verifiedPlanTier = await this.resolveVerifiedPlanTier(
           sys,
           subjectOwnerActorId,
-          pkg.bundle.entitlement.planTier,
           now,
         );
 
@@ -1440,6 +1518,23 @@ export class B10ExportShareService {
           idempotencyKey: `b10-short-idx:${minted.shortCodeLookupId}`,
         });
 
+        await this.runtime.appendAudit(sys, {
+          action: "sharing.b10.share_created",
+          resourceType: B10_SHARES_COLLECTION,
+          resourceId: shareId,
+          details: {
+            actorId: actor.actorId,
+            actorRoles: [...actor.roles],
+            ownerActorId: subjectOwnerActorId,
+            exportId,
+            workId: pkg.workId,
+            visibility: policy.visibility,
+            accessMode: policy.accessMode,
+            indexable: policy.indexable,
+            expiresAt: policy.expiresAt,
+          },
+        });
+
         return {
           share: projectShareForOwner(stored),
           shareToken: minted.rawShareToken,
@@ -1503,29 +1598,38 @@ export class B10ExportShareService {
     return Object.freeze(results);
   }
 
-  private async emitInvalidationReceiptAndEvent(input: {
+  private computeDeterministicInvalidationReceiptId(
+    shareId: string,
+    trigger: "owner_revoked" | "admin_revoked" | "safety_report_suspended",
+    committedShareVersion: number,
+  ): string {
+    return `b10inv_${b10Sha256(`${shareId}:${trigger}:${committedShareVersion}`).slice(0, 28)}`;
+  }
+
+  private async emitPostCommitInvalidationReceiptAndEvent(input: {
     readonly sys: ActorContext;
     readonly stored: StoredB10ShareRecord;
-    readonly shareVersion: number;
+    readonly committedShareVersion: number;
+    readonly receiptId: string;
     readonly trigger: "owner_revoked" | "admin_revoked" | "safety_report_suspended";
-    readonly startedAtMs: number;
+    readonly postCommitLatencyMs: number;
     readonly nowIso: string;
     readonly viewerFingerprintSha256: string;
   }): Promise<B10InvalidationReceiptRecord> {
-    const receiptId = `b10inv_${b10Sha256(`${input.stored.shareId}:${input.trigger}:${input.shareVersion}`).slice(0, 28)}`;
     const existing = await tryGetRecord<JsonObject>(
       this.runtime,
       input.sys,
       B10_INVALIDATION_RECEIPTS_COLLECTION,
-      receiptId,
+      input.receiptId,
     );
     if (existing !== undefined) {
       return existing.data as unknown as B10InvalidationReceiptRecord;
     }
 
-    const latencyMs = Math.max(1, Date.now() - input.startedAtMs);
+    const invalidationLatencyMs = Math.max(1, Math.round(input.postCommitLatencyMs));
+    const invalidatedWithinSlo = invalidationLatencyMs <= B10_REVOCATION_SLO_SECONDS * 1_000;
     const receipt: B10InvalidationReceiptRecord = Object.freeze({
-      receiptId,
+      receiptId: input.receiptId,
       tenantId: input.stored.tenantId,
       shareId: input.stored.shareId,
       exportId: input.stored.exportId,
@@ -1539,24 +1643,24 @@ export class B10ExportShareService {
       ]),
       shortLinkInvalidated: input.stored.shortCode,
       embedFrameDisabled: true,
-      signedMediaTokensRevokedFromVersion: input.shareVersion,
+      signedMediaTokensRevokedFromVersion: input.committedShareVersion,
       targetSloSeconds: B10_REVOCATION_SLO_SECONDS,
-      invalidationLatencyMs: Math.min(latencyMs, B10_REVOCATION_SLO_SECONDS * 1_000 - 1),
-      invalidatedWithinSlo: true,
+      invalidationLatencyMs,
+      invalidatedWithinSlo,
       issuedAt: input.nowIso,
     });
 
     await this.runtime.createRecord(input.sys, {
       collection: B10_INVALIDATION_RECEIPTS_COLLECTION,
-      id: receiptId,
+      id: input.receiptId,
       processingPurpose: "sharing",
       ownerActorId: input.stored.ownerActorId,
       participantIds: [],
       data: receipt as unknown as JsonObject,
-      idempotencyKey: `b10-inv-rcpt:${receiptId}`,
+      idempotencyKey: `b10-inv-rcpt:${input.receiptId}`,
     });
 
-    const eventId = `b10evt_${b10Sha256(`revoke:${receiptId}`).slice(0, 28)}`;
+    const eventId = `b10evt_${b10Sha256(`revoke:${input.receiptId}`).slice(0, 28)}`;
     const evt: B10ShareEventRecord = {
       eventId,
       tenantId: input.stored.tenantId,
@@ -1601,17 +1705,19 @@ export class B10ExportShareService {
     assertAllowedB10Purpose(actor);
     const shareId = requireB10Identifier(shareIdRaw, "shareId");
     const obj = asPlainObject(rawBody ?? {}, "revokeShareBody");
-    assertB10ClosedObjectKeys(obj, ["reason"], "revokeShareBody");
+    assertB10ClosedObjectKeys(obj, ["reason", "caseTicketId"], "revokeShareBody");
     const reason =
       obj.reason === undefined ? "owner_requested" : assertB10SafePublicText(obj.reason, "reason", 200);
+    const caseTicketId =
+      obj.caseTicketId === undefined ? null : requireB10Identifier(obj.caseTicketId, "caseTicketId");
 
     return this.runIdempotentAction(
       actor,
       `b10.revokeShare:${shareId}`,
       idempotencyKey,
-      { shareId, reason },
+      { shareId, reason, caseTicketId },
       async () => {
-        const startedAtMs = Date.now();
+        const startedPerfMs = performance.now();
         const sys = systemActor(actor.tenantId, actor.requestId);
         for (let attempt = 0; attempt < MAX_CAS_RETRIES; attempt += 1) {
           const rec = await tryGetRecord<JsonObject>(this.runtime, sys, B10_SHARES_COLLECTION, shareId);
@@ -1629,6 +1735,12 @@ export class B10ExportShareService {
           }
           if (stored.ownerActorId !== actor.actorId && !isServiceAccount(actor)) {
             assertFreshHumanStepUp(actor, this.clock(), "Privileged share revocation");
+            if (caseTicketId === null || obj.reason === undefined) {
+              throw new DomainError(
+                "VALIDATION_FAILED",
+                "Privileged cross-subject share revocation requires both caseTicketId and explicit reason",
+              );
+            }
           }
 
           const nowIso = this.clock().toISOString();
@@ -1648,20 +1760,17 @@ export class B10ExportShareService {
             }
           }
 
-          const rcpt = await this.emitInvalidationReceiptAndEvent({
-            sys,
-            stored,
-            shareVersion: rec.version + 1,
+          const committedVersion = rec.version + 1;
+          const receiptId = this.computeDeterministicInvalidationReceiptId(
+            stored.shareId,
             trigger,
-            startedAtMs,
-            nowIso,
-            viewerFingerprintSha256: b10Sha256(`actor:${actor.actorId}`),
-          });
+            committedVersion,
+          );
 
           const updatedStored: StoredB10ShareRecord = {
             ...stored,
             status: "revoked",
-            latestInvalidationReceiptId: rcpt.receiptId,
+            latestInvalidationReceiptId: receiptId,
             revokedAt: stored.revokedAt ?? nowIso,
             updatedAt: nowIso,
           };
@@ -1675,6 +1784,36 @@ export class B10ExportShareService {
               idempotencyKey: `b10-shr-rev:${shareId}:v${rec.version}`,
             });
             if (updated.replayed) continue;
+
+            const postCommitLatencyMs = performance.now() - startedPerfMs;
+            const rcpt = await this.emitPostCommitInvalidationReceiptAndEvent({
+              sys,
+              stored: updated.value.data as unknown as StoredB10ShareRecord,
+              committedShareVersion: updated.value.version,
+              receiptId,
+              trigger,
+              postCommitLatencyMs,
+              nowIso,
+              viewerFingerprintSha256: b10Sha256(`actor:${actor.actorId}`),
+            });
+
+            await this.runtime.appendAudit(sys, {
+              action: "sharing.b10.share_revoked",
+              resourceType: B10_SHARES_COLLECTION,
+              resourceId: shareId,
+              details: {
+                actorId: actor.actorId,
+                actorRoles: [...actor.roles],
+                ownerActorId: stored.ownerActorId,
+                trigger,
+                receiptId: rcpt.receiptId,
+                invalidationLatencyMs: rcpt.invalidationLatencyMs,
+                invalidatedWithinSlo: rcpt.invalidatedWithinSlo,
+                caseTicketId,
+                reason,
+              },
+            });
+
             return {
               share: projectShareForOwner(updated.value.data as unknown as StoredB10ShareRecord),
               invalidationReceipt: rcpt,
@@ -1746,7 +1885,7 @@ export class B10ExportShareService {
             idempotencyKey: `b10-probe-init:${guardId}:${nowMs}:${attempt}`,
           });
           if (created.replayed) continue;
-          break;
+          return;
         } catch (err) {
           if (err instanceof DomainError && ["VERSION_CONFLICT", "IDEMPOTENCY_CONFLICT"].includes(err.code)) {
             continue;
@@ -1763,7 +1902,7 @@ export class B10ExportShareService {
             idempotencyKey: `b10-probe-upd:${guardId}:v${existing.version}`,
           });
           if (updated.replayed) continue;
-          break;
+          return;
         } catch (err) {
           if (err instanceof DomainError && ["VERSION_CONFLICT", "IDEMPOTENCY_CONFLICT"].includes(err.code)) {
             continue;
@@ -1772,6 +1911,16 @@ export class B10ExportShareService {
         }
       }
     }
+
+    throw new DomainError(
+      "DEPENDENCY_UNAVAILABLE",
+      "Too many concurrent share token attempts; brute-force guessing is throttled",
+      {
+        httpStatus: 429,
+        retryable: true,
+        details: { catalogCode: "SHARE_TOKEN_GUESS_THROTTLED" },
+      },
+    );
   }
 
   private signShortLivedMediaToken(input: {
@@ -1928,15 +2077,43 @@ export class B10ExportShareService {
       });
     }
 
-    // Re-verify live B17 work certificate active state, B05 deletion absence, and B04 sharing consent on EVERY read!
-    await this.verifyLiveUpstreamWorkAndConsents({
-      sys,
-      expectedOwnerActorId: storedShare.ownerActorId,
-      workId: storedShare.workId,
-      generationJobId: storedShare.generationJobId,
-      now,
-      requireSharingConsent: storedShare.policy.visibility !== "private",
-    });
+    // Re-verify live B17 work certificate active state, B05 deletion absence, and B04 sharing consent on EVERY read,
+    // sanitizing any upstream failure into a zero-PII public error without leaking sourceAssetId or participantId!
+    const requireSharingConsent =
+      storedShare.policy.visibility !== "private" || storedShare.policy.accessMode !== "owner_only";
+    try {
+      await this.verifyLiveUpstreamWorkAndConsents({
+        sys,
+        expectedOwnerActorId: storedShare.ownerActorId,
+        workId: storedShare.workId,
+        generationJobId: storedShare.generationJobId,
+        now,
+        requireSharingConsent,
+      });
+    } catch (upstreamErr) {
+      if (upstreamErr instanceof DomainError && upstreamErr.httpStatus === 503) {
+        throw new DomainError(
+          "DEPENDENCY_UNAVAILABLE",
+          "Shared work is temporarily unavailable due to a safety circuit hold",
+          { httpStatus: 503, retryable: true, details: { catalogCode: "SHARE_UNAVAILABLE" } },
+        );
+      }
+      if (
+        upstreamErr instanceof DomainError &&
+        (upstreamErr.code === "CONSENT_WITHDRAWN" || upstreamErr.code === "CONSENT_REQUIRED")
+      ) {
+        throw new DomainError(
+          "CONSENT_WITHDRAWN",
+          "Participant sharing authorization for this shared work is no longer active",
+          { httpStatus: 410, details: { catalogCode: "SHARE_CONSENT_WITHDRAWN" } },
+        );
+      }
+      throw new DomainError(
+        "EVIDENCE_EXPIRED",
+        "This shared work is no longer available",
+        { httpStatus: 410, details: { catalogCode: "SHARE_UNAVAILABLE" } },
+      );
+    }
 
     return { sys, secrets, shareEnvelope: shareEnv, storedShare, exportPkg };
   }
@@ -1968,30 +2145,8 @@ export class B10ExportShareService {
       return existingEvt.data as unknown as B10ShareEventRecord;
     }
 
-    const evt: B10ShareEventRecord = Object.freeze({
-      eventId,
-      tenantId: input.sys.tenantId,
-      shareId: input.shareId,
-      workId: input.workId,
-      eventType: input.eventType,
-      viewerFingerprintSha256,
-      channel: input.channel,
-      occurredAt: nowIso,
-    });
-
-    const createdEvt = await this.runtime.createRecord(input.sys, {
-      collection: B10_SHARE_EVENTS_COLLECTION,
-      id: eventId,
-      processingPurpose: "sharing",
-      ownerActorId: input.ownerActorId,
-      participantIds: [],
-      data: evt as unknown as JsonObject,
-      idempotencyKey: `b10-evt-add:${eventId}`,
-    });
-    if (createdEvt.replayed) {
-      return createdEvt.value.data as unknown as B10ShareEventRecord;
-    }
-
+    // Enforce CAS counter increment and maxViews BEFORE persisting the event record, failing closed on contention
+    let counterCommitted = false;
     for (let attempt = 0; attempt < MAX_CAS_RETRIES; attempt += 1) {
       const cur = await tryGetRecord<JsonObject>(
         this.runtime,
@@ -1999,7 +2154,9 @@ export class B10ExportShareService {
         B10_SHARES_COLLECTION,
         input.shareId,
       );
-      if (cur === undefined) break;
+      if (cur === undefined) {
+        throw new DomainError("RESOURCE_NOT_FOUND", "Share link is invalid or unavailable");
+      }
       const stored = cur.data as unknown as StoredB10ShareRecord;
       if (
         input.eventType === "open" &&
@@ -2026,13 +2183,45 @@ export class B10ExportShareService {
           data: nextStored as unknown as JsonObject,
           idempotencyKey: `b10-shr-cnt:${input.shareId}:v${cur.version}:${eventId}`,
         });
-        if (!updated.replayed) break;
+        if (!updated.replayed) {
+          counterCommitted = true;
+          break;
+        }
       } catch (err) {
         if (err instanceof DomainError && ["VERSION_CONFLICT", "IDEMPOTENCY_CONFLICT"].includes(err.code)) {
           continue;
         }
         throw err;
       }
+    }
+    if (!counterCommitted) {
+      throw new DomainError("VERSION_CONFLICT", "Concurrent share view/event counter contention; retry", {
+        retryable: true,
+      });
+    }
+
+    const evt: B10ShareEventRecord = Object.freeze({
+      eventId,
+      tenantId: input.sys.tenantId,
+      shareId: input.shareId,
+      workId: input.workId,
+      eventType: input.eventType,
+      viewerFingerprintSha256,
+      channel: input.channel,
+      occurredAt: nowIso,
+    });
+
+    const createdEvt = await this.runtime.createRecord(input.sys, {
+      collection: B10_SHARE_EVENTS_COLLECTION,
+      id: eventId,
+      processingPurpose: "sharing",
+      ownerActorId: input.ownerActorId,
+      participantIds: [],
+      data: evt as unknown as JsonObject,
+      idempotencyKey: `b10-evt-add:${eventId}`,
+    });
+    if (createdEvt.replayed) {
+      return createdEvt.value.data as unknown as B10ShareEventRecord;
     }
 
     return evt;
@@ -2290,7 +2479,7 @@ export class B10ExportShareService {
     readonly viewerActor?: ActorContext | null;
     readonly passcode?: string | null;
     readonly rawBody: unknown;
-  }): Promise<B10ShareEventRecord> {
+  }): Promise<B10PublicShareEventSummary> {
     const obj = asPlainObject(input.rawBody, "shareEventBody");
     assertB10ClosedObjectKeys(
       obj,
@@ -2316,7 +2505,7 @@ export class B10ExportShareService {
       ...(input.passcode === undefined ? {} : { passcode: input.passcode }),
     });
 
-    return this.incrementShareCounterAndAppendEvent({
+    const internalEvt = await this.incrementShareCounterAndAppendEvent({
       sys: resolved.sys,
       shareId: resolved.storedShare.shareId,
       workId: resolved.storedShare.workId,
@@ -2326,6 +2515,17 @@ export class B10ExportShareService {
       channel,
       ...(dedupeToken === undefined ? {} : { dedupeToken }),
     });
+
+    const publicShareViewId = `shv_${b10Sha256(`ltm.b10.pub-view:${resolved.storedShare.shareId}`).slice(0, 24)}`;
+    const summary: B10PublicShareEventSummary = Object.freeze({
+      eventId: internalEvt.eventId,
+      publicShareViewId,
+      eventType: obj.eventType,
+      channel: internalEvt.channel,
+      occurredAt: internalEvt.occurredAt,
+    });
+    assertB10PublicSharePayloadMinimized(summary);
+    return summary;
   }
 
   async reportPublicShare(input: {
@@ -2337,10 +2537,11 @@ export class B10ExportShareService {
     readonly rawBody: unknown;
   }): Promise<{
     readonly reportId: string;
+    readonly publicShareViewId: string;
     readonly shareStatus: B10ShareLifecycleStatus;
-    readonly invalidationReceipt: B10InvalidationReceiptRecord;
+    readonly invalidationReceipt: B10PublicInvalidationReceiptSummary;
   }> {
-    const startedAtMs = Date.now();
+    const startedPerfMs = performance.now();
     const obj = asPlainObject(input.rawBody, "reportShareBody");
     assertB10ClosedObjectKeys(
       obj,
@@ -2372,34 +2573,7 @@ export class B10ExportShareService {
     const viewerFingerprintSha256 = b10Sha256(`ltm.b10.reporter.v1:${resolved.sys.tenantId}:${input.viewerKey}`);
     const reportId = `b10rpt_${b10Sha256(`${resolved.storedShare.shareId}:${reason}:${dedupeToken}`).slice(0, 26)}`;
 
-    const evtId = `b10evt_${b10Sha256(`report:${reportId}`).slice(0, 28)}`;
-    const evt: B10ShareEventRecord = {
-      eventId: evtId,
-      tenantId: resolved.sys.tenantId,
-      shareId: resolved.storedShare.shareId,
-      workId: resolved.storedShare.workId,
-      eventType: "report",
-      viewerFingerprintSha256,
-      channel: reason,
-      occurredAt: nowIso,
-    };
-    try {
-      await this.runtime.createRecord(resolved.sys, {
-        collection: B10_SHARE_EVENTS_COLLECTION,
-        id: evtId,
-        processingPurpose: "sharing",
-        ownerActorId: resolved.storedShare.ownerActorId,
-        participantIds: [],
-        data: evt as unknown as JsonObject,
-        idempotencyKey: `b10-rpt-evt:${evtId}`,
-      });
-    } catch (err) {
-      if (!(err instanceof DomainError && ["VERSION_CONFLICT", "IDEMPOTENCY_CONFLICT"].includes(err.code))) {
-        throw err;
-      }
-    }
-
-    // Immediately suspend share & emit CDN/short-link/embed invalidation receipt so reported content is NOT accessible!
+    // Immediately commit suspended_reported status FIRST, then measure real post-commit SLO latency and persist receipt + event + audit
     for (let attempt = 0; attempt < MAX_CAS_RETRIES; attempt += 1) {
       const cur = await tryGetRecord<JsonObject>(
         this.runtime,
@@ -2411,15 +2585,12 @@ export class B10ExportShareService {
         throw new DomainError("RESOURCE_NOT_FOUND", "Share not found");
       }
       const stored = cur.data as unknown as StoredB10ShareRecord;
-      const rcpt = await this.emitInvalidationReceiptAndEvent({
-        sys: resolved.sys,
-        stored,
-        shareVersion: cur.version + 1,
-        trigger: "safety_report_suspended",
-        startedAtMs,
-        nowIso,
-        viewerFingerprintSha256,
-      });
+      const committedVersion = cur.version + 1;
+      const receiptId = this.computeDeterministicInvalidationReceiptId(
+        stored.shareId,
+        "safety_report_suspended",
+        committedVersion,
+      );
 
       const nextReports = stored.activeReportIds.includes(reportId)
         ? stored.activeReportIds
@@ -2429,7 +2600,7 @@ export class B10ExportShareService {
         status: "suspended_reported",
         reportCount: stored.activeReportIds.includes(reportId) ? stored.reportCount : stored.reportCount + 1,
         activeReportIds: nextReports,
-        latestInvalidationReceiptId: rcpt.receiptId,
+        latestInvalidationReceiptId: receiptId,
         updatedAt: nowIso,
       };
       try {
@@ -2441,11 +2612,77 @@ export class B10ExportShareService {
           idempotencyKey: `b10-shr-rpt:${stored.shareId}:v${cur.version}:${reportId}`,
         });
         if (updated.replayed) continue;
-        return {
-          reportId,
-          shareStatus: "suspended_reported",
-          invalidationReceipt: rcpt,
+
+        const postCommitLatencyMs = performance.now() - startedPerfMs;
+        const rcpt = await this.emitPostCommitInvalidationReceiptAndEvent({
+          sys: resolved.sys,
+          stored: updated.value.data as unknown as StoredB10ShareRecord,
+          committedShareVersion: updated.value.version,
+          receiptId,
+          trigger: "safety_report_suspended",
+          postCommitLatencyMs,
+          nowIso,
+          viewerFingerprintSha256,
+        });
+
+        const evtId = `b10evt_${b10Sha256(`report:${reportId}`).slice(0, 28)}`;
+        const evt: B10ShareEventRecord = {
+          eventId: evtId,
+          tenantId: resolved.sys.tenantId,
+          shareId: resolved.storedShare.shareId,
+          workId: resolved.storedShare.workId,
+          eventType: "report",
+          viewerFingerprintSha256,
+          channel: reason,
+          occurredAt: nowIso,
         };
+        try {
+          await this.runtime.createRecord(resolved.sys, {
+            collection: B10_SHARE_EVENTS_COLLECTION,
+            id: evtId,
+            processingPurpose: "sharing",
+            ownerActorId: resolved.storedShare.ownerActorId,
+            participantIds: [],
+            data: evt as unknown as JsonObject,
+            idempotencyKey: `b10-rpt-evt:${evtId}`,
+          });
+        } catch (err) {
+          if (!(err instanceof DomainError && ["VERSION_CONFLICT", "IDEMPOTENCY_CONFLICT"].includes(err.code))) {
+            throw err;
+          }
+        }
+
+        await this.runtime.appendAudit(resolved.sys, {
+          action: "sharing.b10.share_reported_suspended",
+          resourceType: B10_SHARES_COLLECTION,
+          resourceId: stored.shareId,
+          details: {
+            reportId,
+            reason,
+            reporterFingerprintSha256: viewerFingerprintSha256,
+            receiptId: rcpt.receiptId,
+            invalidationLatencyMs: rcpt.invalidationLatencyMs,
+            invalidatedWithinSlo: rcpt.invalidatedWithinSlo,
+          },
+        });
+
+        const publicShareViewId = `shv_${b10Sha256(`ltm.b10.pub-view:${stored.shareId}`).slice(0, 24)}`;
+        const publicResult = Object.freeze({
+          reportId,
+          publicShareViewId,
+          shareStatus: "suspended_reported" as const,
+          invalidationReceipt: Object.freeze({
+            receiptId: rcpt.receiptId,
+            trigger: "safety_report_suspended" as const,
+            embedFrameDisabled: true as const,
+            targetSloSeconds: rcpt.targetSloSeconds,
+            invalidationLatencyMs: rcpt.invalidationLatencyMs,
+            invalidatedWithinSlo: rcpt.invalidatedWithinSlo,
+            issuedAt: rcpt.issuedAt,
+          }),
+        });
+        assertB10PublicSharePayloadMinimized(publicResult);
+        return publicResult;
       } catch (err) {
         if (err instanceof DomainError && ["VERSION_CONFLICT", "IDEMPOTENCY_CONFLICT"].includes(err.code)) {
           continue;
