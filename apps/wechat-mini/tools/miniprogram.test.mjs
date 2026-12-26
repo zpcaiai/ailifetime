@@ -696,7 +696,7 @@ function loadJobPage(request) {
   return { page, timers };
 }
 
-function loadEditorPage(request) {
+function loadEditorPage(request, redirect = ({ success }) => success?.()) {
   const purchaseCatalog=loadMiniCommonJs('../miniprogram/services/photo-purchases.js',{require:()=>({})});
   let page;
   let nextId = 0;
@@ -730,7 +730,10 @@ function loadEditorPage(request) {
     },
     wx: {
       navigateTo() {},
-      redirectTo: (input) => redirects.push(input),
+      redirectTo: (input) => {
+        redirects.push({ url: input.url });
+        redirect(input);
+      },
     },
     URL,
     Promise,
@@ -741,11 +744,44 @@ function loadEditorPage(request) {
     Error,
     Number,
     encodeURIComponent,
-  }, { filename: "miniprogram/pages/editor/index.js" });
+  }, { filename: fileURLToPath(new URL("../miniprogram/pages/editor/index.js", import.meta.url)) });
   assert.ok(page);
   page.setData = function setData(update) { Object.assign(this.data, update); };
   return { page, redirects };
 }
+
+test("editor retries a failed progress redirect without submitting the order again", async () => {
+  const requests = [];
+  let finishRedirect;
+  const editor = loadEditorPage(async (path) => {
+    requests.push(path);
+    if (path.endsWith("/B07")) return { data: { state: "persisted" } };
+    if (path === "/v1/photo-purchases") return { data: { purchaseId: "photo-retry" } };
+    if (path.endsWith("/fulfill")) return { data: { commandId: "verified-job" } };
+    return { data: {} };
+  }, (options) => {
+    if (editor.redirects.length === 1) options.fail?.({ errMsg: "redirectTo:fail temporary failure" });
+    else finishRedirect = options.success;
+  });
+  editor.page.setData({ assetId: "source", participantId: "consumer-1", currentAge: "35", consentAccepted: true });
+  await editor.page.generate();
+  assert.match(editor.page.data.error, /已提交.*重试/);
+  assert.equal(editor.page.data.busy, false);
+  assert.deepEqual(requests, [
+    "/v1/commands", "/v1/capabilities/B07", "/v1/capabilities/B08", "/v1/photo-purchases", "/v1/photo-purchases/photo-retry/fulfill",
+  ]);
+  const retry = editor.page.generate();
+  await editor.page.generate();
+  assert.equal(editor.page.data.busy, true);
+  assert.equal(editor.redirects.length, 2);
+  finishRedirect();
+  await retry;
+  assert.equal(requests.length, 5);
+  assert.deepEqual(editor.redirects, [
+    { url: "/pages/job/index?commandId=verified-job" }, { url: "/pages/job/index?commandId=verified-job" },
+  ]);
+  assert.equal(editor.page.data.error, "");
+});
 
 test("a late timeline fetch after hide cannot restore private image metadata", async () => {
   let resolvePending;

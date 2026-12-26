@@ -130,11 +130,39 @@ export class WechatIdentityAuthority {
     : {appid:this.config.appId,secret,js_code:input.code as string,grant_type:'authorization_code'}).toString();
    const rejection=this.provider==='xhs'?'XHS_LOGIN_REJECTED':'WECHAT_LOGIN_REJECTED';
    const response=await fetch(url,{redirect:'error',signal:AbortSignal.timeout(8000)});
-   if(!response.ok){await response.body?.cancel();reject(rejection,502);}
-   const chunks:Uint8Array[]=[];let size=0;
-   if(!response.body)reject(rejection,502);
-   for await(const chunk of response.body!){size+=chunk.byteLength;if(size>16384){reject(rejection,502);}chunks.push(chunk);}
-   const result=JSON.parse(Buffer.concat(chunks).toString('utf8'));
+   if(!response.ok){await response.body?.cancel().catch(()=>undefined);reject(rejection,502);}
+   const declaredLength=response.headers.get('content-length');
+   if(declaredLength!==null&&(!/^\d+$/.test(declaredLength)||Number(declaredLength)>16384)){
+    await response.body?.cancel().catch(()=>undefined);
+    reject(rejection,502);
+   }
+   const reader=response.body?.getReader();
+   if(!reader)reject(rejection,502);
+   const chunks:Buffer[]=[];let size=0;let completed=false;let cancelled=false;
+   const result=await(async()=>{
+    try{
+     for(;;){
+      const next=await reader.read();
+      if(next.done){completed=true;break;}
+      const copy=Buffer.from(next.value);
+      size+=copy.byteLength;
+      if(size>16384){
+       copy.fill(0);
+       await reader.cancel().catch(()=>undefined);
+       cancelled=true;
+       reject(rejection,502);
+      }
+      chunks.push(copy);
+     }
+     const rawBytes=Buffer.concat(chunks,size);
+     try{return JSON.parse(rawBytes.toString('utf8'));}
+     finally{rawBytes.fill(0);}
+    }finally{
+     if(!completed&&!cancelled)await reader.cancel().catch(()=>undefined);
+     for(const chunk of chunks)chunk.fill(0);
+     reader.releaseLock();
+    }
+   })();
    if(this.provider==='xhs'){
     const data=result?.data;
     if(result?.success!==true||result.code!==0||typeof data?.open_id!=='string'||

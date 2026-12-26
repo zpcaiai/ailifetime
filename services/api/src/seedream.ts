@@ -61,16 +61,38 @@ export class SeedreamImageGenerator {
       await input.beforeSubmit?.();
       const response = await fetch(this.endpoint, { method: "POST", redirect: "error", signal: AbortSignal.timeout(120_000),
         headers: { authorization: `Bearer ${this.apiKey}`, "content-type": "application/json" }, body: JSON.stringify(request) });
-      if (!response.ok) { await response.body?.cancel(); throw new Error("SEEDREAM_PROVIDER_REJECTED"); }
-      const reader = response.body?.getReader(); if (!reader) throw new Error("SEEDREAM_EMPTY_RESPONSE");
-      const chunks: Uint8Array[] = []; let length = 0;
-      for (;;) {
-        const next = await reader.read(); if (next.done) break;
-        length += next.value.byteLength;
-        if (length > MAX_IMAGE * 4 / 3 + 65536) { await reader.cancel(); throw new Error("SEEDREAM_RESPONSE_TOO_LARGE"); }
-        chunks.push(next.value);
+      if (!response.ok) { await response.body?.cancel().catch(() => undefined); throw new Error("SEEDREAM_PROVIDER_REJECTED"); }
+      const maxResponseBytes = Math.ceil(MAX_IMAGE * 4 / 3) + 65536;
+      const declaredLength = response.headers.get("content-length");
+      if (declaredLength !== null && (!/^\d+$/.test(declaredLength) || Number(declaredLength) > maxResponseBytes)) {
+        await response.body?.cancel().catch(() => undefined);
+        throw new Error("SEEDREAM_RESPONSE_TOO_LARGE");
       }
-      const result = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+      const reader = response.body?.getReader(); if (!reader) throw new Error("SEEDREAM_EMPTY_RESPONSE");
+      const chunks: Buffer[] = []; let length = 0; let completed = false; let cancelled = false;
+      const result = await (async () => {
+        try {
+          for (;;) {
+            const next = await reader.read(); if (next.done) { completed = true; break; }
+            const copy = Buffer.from(next.value);
+            length += copy.byteLength;
+            if (length > maxResponseBytes) {
+              copy.fill(0);
+              await reader.cancel().catch(() => undefined);
+              cancelled = true;
+              throw new Error("SEEDREAM_RESPONSE_TOO_LARGE");
+            }
+            chunks.push(copy);
+          }
+          const rawBytes = Buffer.concat(chunks, length);
+          try { return JSON.parse(rawBytes.toString("utf8")); }
+          finally { rawBytes.fill(0); }
+        } finally {
+          if (!completed && !cancelled) await reader.cancel().catch(() => undefined);
+          for (const chunk of chunks) chunk.fill(0);
+          reader.releaseLock();
+        }
+      })();
       const image = result?.data?.[0];
       if (result?.model !== SEEDREAM_MODEL || !Array.isArray(result.data) || result.data.length !== 1 || image.error || image.size !== size || typeof image.b64_json !== "string" || image.b64_json.length > Math.ceil(MAX_IMAGE/3)*4) throw new Error("SEEDREAM_RESPONSE_INVALID");
       const bytes = Buffer.from(image.b64_json,"base64");

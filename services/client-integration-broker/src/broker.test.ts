@@ -12,6 +12,7 @@ import {
   conflict,
   dependency,
   sha256,
+  validateMediaAssetRecord,
   type EnterpriseIdentityPort,
   type IdempotencyStore,
   type JsonValue,
@@ -716,6 +717,40 @@ test("durable asset registry survives upload-state expiry and deletion removes t
   assert.equal(objects.deleted.has(asset.objectKey), true);
   assert.equal(store.assets.get(completed.mediaReference)?.state, "deleted");
   assert.equal(store.assets.get(completed.mediaReference)?.deletion?.auditId, receipt.auditId);
+  const tombstone = store.assets.get(completed.mediaReference);
+  assert.ok(tombstone?.deletion);
+  const deletion = tombstone.deletion;
+  assert.ok(deletion.targetReceipts);
+  const [primary, ...others] = deletion.targetReceipts;
+  assert.ok(primary);
+  validateMediaAssetRecord(tombstone);
+  validateMediaAssetRecord({
+    ...tombstone,
+    deletion: { ...deletion, targetReceipts: [...others, primary] },
+  });
+  const withoutAbsence = { ...primary };
+  delete withoutAbsence.verifiedAbsent;
+  const withoutMarkers = { ...primary };
+  delete withoutMarkers.deletedMarkers;
+  for (const invalid of [
+    { ...primary, targetKind: "s3-prefix" as const },
+    withoutAbsence,
+    withoutMarkers,
+    { ...primary, deletedVersions: -1 },
+    { ...primary, providerReceiptId: "provider-proof-for-wrong-kind" },
+  ]) {
+    assert.throws(() => validateMediaAssetRecord({
+      ...tombstone,
+      deletion: { ...deletion, targetReceipts: [invalid, ...others] },
+    }), { code: "DEPENDENCY_UNAVAILABLE" });
+  }
+  const incomplete = { ...deletion, targetReceipts: [withoutAbsence] };
+  delete incomplete.deletedAt;
+  assert.throws(() => validateMediaAssetRecord({
+    ...tombstone,
+    state: "deletion_pending",
+    deletion: incomplete,
+  }), { code: "DEPENDENCY_UNAVAILABLE" });
   await assert.rejects(
     broker.resolveMediaIntake(PRINCIPAL, completed.mediaReference, ["participant-1"], cachedIntakeKey),
     (error: unknown) => error instanceof BrokerError && error.code === "RESOURCE_NOT_FOUND",
@@ -724,6 +759,83 @@ test("durable asset registry survives upload-state expiry and deletion removes t
     await broker.deleteMediaAsset(admin, completed.mediaReference, "B05 retention expired", "asset-delete-key"),
     receipt,
   );
+});
+
+test("B05 HTTP deletion authorizes before persisting the legacy lifecycle binding", async (context) => {
+  const { broker, objects, store } = fixture();
+  const bytes = await validJpeg();
+  const fileDigest = sha256(bytes);
+  const { uploadId } = await broker.createUpload(PRINCIPAL, {
+    fileSize: bytes.byteLength, fileDigest, digestAlgorithm: "sha256", contentType: "image/jpeg",
+    clientRequestId: "legacy-delete-create", idempotencyKey: "legacy-delete-create-key",
+  });
+  await broker.appendUpload(PRINCIPAL, {
+    uploadId, bytes, start: 0, end: bytes.byteLength - 1, total: bytes.byteLength,
+    idempotencyKey: "legacy-delete-part-key",
+  });
+  const { mediaReference } = await broker.completeUpload(PRINCIPAL, {
+    uploadId, fileDigest, digestAlgorithm: "sha256", idempotencyKey: "legacy-delete-complete-key",
+  });
+  const original = await store.getAsset(mediaReference);
+  assert.ok(original);
+  const legacy = { ...original, schemaVersion: "ltm.media-asset.v1" as const };
+  delete legacy.lifecycle;
+  validateMediaAssetRecord(legacy);
+  store.assets.set(mediaReference, legacy);
+  const originalState = structuredClone(legacy);
+
+  const token = "broker-workload-token-legacy-deletion-12345";
+  const server = createBrokerHttpServer({ broker, workloadAuthenticator: new DigestBearerAuthenticator([sha256(token)]) });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  context.after(async () => {
+    server.closeAllConnections();
+    await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
+  });
+  const address = server.address();
+  assert.ok(address && typeof address !== "string");
+  const deletion = (principal: Principal, key: string) => fetch(
+    `http://127.0.0.1:${address.port}/v1/media/assets/${mediaReference}/delete`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${token}`, "content-type": "application/json",
+        "idempotency-key": key, "x-request-id": `request-${key}`,
+      },
+      body: JSON.stringify({ principal, reason: "legacy asset erasure" }),
+    },
+  );
+  const owner: Principal = { ...PRINCIPAL, purpose: "data_deletion" };
+  for (const [principal, key] of [
+    [{ ...owner, actorId: "another-owner" }, "legacy-other-owner"],
+    [PRINCIPAL, "legacy-owner-upload-purpose"],
+  ] as const) {
+    const rejected = await deletion(principal, key);
+    assert.equal(rejected.status, 404);
+    await rejected.json();
+    assert.deepEqual(await store.getAsset(mediaReference), originalState);
+    assert.equal(objects.deleteVerifiedCalls, 0);
+    assert.equal(objects.objects.has(legacy.objectKey), true);
+  }
+
+  const compareAndSwap = store.compareAndSwapAsset.bind(store);
+  store.compareAndSwapAsset = async () => false;
+  const concurrent = await deletion(owner, "legacy-owner-deletion");
+  assert.equal(concurrent.status, 409);
+  await concurrent.json();
+  assert.deepEqual(await store.getAsset(mediaReference), originalState);
+  assert.equal(objects.deleteVerifiedCalls, 0);
+  store.compareAndSwapAsset = compareAndSwap;
+
+  const accepted = await deletion(owner, "legacy-owner-deletion");
+  assert.equal(accepted.status, 200);
+  const receipt = await accepted.json() as { state: string; targetReceipts: unknown[] };
+  assert.equal(receipt.state, "deleted");
+  assert.equal(receipt.targetReceipts.length, 2);
+  assert.equal(objects.deleteVerifiedCalls, 2);
+  assert.equal(objects.objects.has(legacy.objectKey), false);
+  const tombstone = await store.getAsset(mediaReference);
+  assert.equal(tombstone?.schemaVersion, "ltm.media-asset.v2");
+  assert.equal(tombstone?.state, "deleted");
 });
 
 test("media deletion resumes from its durable pending record after an S3 response is lost", async () => {
@@ -772,7 +884,7 @@ test("media deletion resumes from its durable pending record after an S3 respons
   assert.equal(store.assets.get(completed.mediaReference)?.state, "deleted");
 });
 
-test("maintenance CAS-quarantines a resurrected tombstone and honors nextRetryAt before reconciliation", async () => {
+test("maintenance CAS-quarantines a resurrected tombstone and honors nextRetryAt before reconciliation", async (context) => {
   let clock = new Date(NOW);
   const { broker, store, objects } = fixture(new FakeSafetyScanner(), { clock: () => new Date(clock) });
   const bytes = await validJpeg();
@@ -803,7 +915,7 @@ test("maintenance CAS-quarantines a resurrected tombstone and honors nextRetryAt
   assert.ok(stored);
   const canonical = Buffer.from(objects.objects.get(stored.objectKey) ?? Buffer.alloc(0));
   const admin: Principal = { ...PRINCIPAL, actorId: "admin-1", roles: ["platform_admin"], purpose: "product_operation" };
-  await broker.deleteMediaAsset(admin, completed.mediaReference, "initial deletion", "resurrection-delete-key");
+  const initial = await broker.deleteMediaAsset(admin, completed.mediaReference, "initial deletion", "resurrection-delete-key");
   assert.equal(store.assets.get(completed.mediaReference)?.state, "deleted");
 
   objects.objects.set(stored.objectKey, canonical);
@@ -825,6 +937,12 @@ test("maintenance CAS-quarantines a resurrected tombstone and honors nextRetryAt
   assert.equal(quarantined?.deletion?.alert?.code, "TARGET_PENDING");
   assert.ok(Date.parse(quarantined?.deletion?.nextRetryAt ?? "") > clock.getTime());
 
+  await assert.rejects(
+    broker.deleteMediaAsset(admin, completed.mediaReference, "initial deletion", "resurrection-delete-key"),
+    (error: unknown) => error instanceof BrokerError && error.code === "DELETION_PENDING" && error.retryable,
+  );
+  assert.equal(objects.deleteVerifiedCalls, beforeQuarantine + 1);
+
   await broker.runMediaLifecycleMaintenance(maintenance, { limit: 100 });
   assert.equal(objects.deleteVerifiedCalls, beforeQuarantine + 1);
   assert.equal(store.assets.get(completed.mediaReference)?.state, "deletion_pending");
@@ -832,8 +950,179 @@ test("maintenance CAS-quarantines a resurrected tombstone and honors nextRetryAt
   clock = new Date(Date.parse(quarantined?.deletion?.nextRetryAt ?? "") + 1);
   const reconciled = await broker.runMediaLifecycleMaintenance(maintenance, { limit: 100 });
   assert.equal(reconciled.reconciled, 1);
-  assert.equal(store.assets.get(completed.mediaReference)?.state, "deleted");
-  assert.equal(store.assets.get(completed.mediaReference)?.deletion?.targetReceipts?.length, 2);
+  const recovered = await store.getAsset(completed.mediaReference);
+  assert.equal(recovered?.state, "deleted");
+  assert.ok(recovered.deletion?.targetReceipts);
+  assert.deepEqual(recovered.deletion.targetReceipts.map(receipt => receipt.targetId), initial.deletionTargets);
+  assert.equal(recovered.deletion.deletionRequestId, initial.deletionRequestId);
+  assert.deepEqual(recovered.deletion.targetReceipts[1], initial.targetReceipts[1]);
+
+  // Read an existing tombstone written before receipt ordering was enforced.
+  assert.equal(await store.compareAndSwapAsset(recovered.mediaReference, recovered.version, {
+    ...recovered,
+    version: recovered.version + 1,
+    deletion: { ...recovered.deletion, targetReceipts: [...recovered.deletion.targetReceipts].reverse() },
+  }), true);
+  const token = "broker-workload-token-resurrection-123456789";
+  const server = createBrokerHttpServer({ broker, workloadAuthenticator: new DigestBearerAuthenticator([sha256(token)]) });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  context.after(async () => {
+    server.closeAllConnections();
+    await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
+  });
+  const address = server.address();
+  assert.ok(address && typeof address !== "string");
+  const deletionResponse = (key: string) => fetch(`http://127.0.0.1:${address.port}/v1/media/assets/${completed.mediaReference}/delete`, {
+    method: "POST",
+    headers: {
+      authorization: `Bearer ${token}`, "content-type": "application/json",
+      "idempotency-key": key, "x-request-id": `request-${key}`,
+    },
+    body: JSON.stringify({ principal: admin, reason: "initial deletion" }),
+  });
+  const response = await deletionResponse("verify-recovered-receipts");
+  assert.equal(response.status, 200);
+  const projection = await response.json() as typeof initial;
+  assert.deepEqual(projection.targetReceipts, recovered.deletion.targetReceipts);
+  assert.deepEqual(projection.deletionTargets, initial.deletionTargets);
+  const replay = await deletionResponse("resurrection-delete-key");
+  assert.equal(replay.status, 200);
+  assert.deepEqual(await replay.json(), projection);
+  assert.equal(objects.deleteVerifiedCalls, beforeQuarantine + 2);
+});
+
+test("B05 HTTP maintenance defers a leased asset and reconciles the rest of its page", async (context) => {
+  let clock = new Date(NOW);
+  const { broker, objects, store } = fixture(new FakeSafetyScanner(), { clock: () => new Date(clock) });
+  const bytes = await validJpeg();
+  const fileDigest = sha256(bytes);
+  const admin: Principal = { ...PRINCIPAL, actorId: "admin-1", roles: ["platform_admin"], purpose: "product_operation" };
+  for (const label of ["first", "second"]) {
+    const { uploadId } = await broker.createUpload(PRINCIPAL, {
+      fileSize: bytes.byteLength, fileDigest, digestAlgorithm: "sha256", contentType: "image/jpeg",
+      clientRequestId: `maintenance-busy-${label}`, idempotencyKey: `maintenance-busy-create-${label}`,
+    });
+    await broker.appendUpload(PRINCIPAL, {
+      uploadId, bytes, start: 0, end: bytes.byteLength - 1, total: bytes.byteLength,
+      idempotencyKey: `maintenance-busy-part-${label}`,
+    });
+    const { mediaReference } = await broker.completeUpload(PRINCIPAL, {
+      uploadId, fileDigest, digestAlgorithm: "sha256", idempotencyKey: `maintenance-busy-complete-${label}`,
+    });
+    objects.loseNextDeleteResponse = true;
+    await assert.rejects(broker.deleteMediaAsset(admin, mediaReference, "test pending recovery", `maintenance-busy-delete-${label}`),
+      { code: "DEPENDENCY_UNAVAILABLE" });
+  }
+  const [busy, reachable] = (await store.listAssets({ limit: 2 })).assets;
+  assert.ok(busy?.deletion?.nextRetryAt && reachable?.deletion?.nextRetryAt);
+  clock = new Date(Math.max(Date.parse(busy.deletion.nextRetryAt), Date.parse(reachable.deletion.nextRetryAt)) + 1);
+
+  const token = "broker-workload-token-maintenance-123456789";
+  const server = createBrokerHttpServer({ broker, workloadAuthenticator: new DigestBearerAuthenticator([sha256(token)]) });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  context.after(async () => {
+    server.closeAllConnections();
+    await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
+  });
+  const address = server.address();
+  assert.ok(address && typeof address !== "string");
+  const principal: Principal = { ...PRINCIPAL, actorId: "maintainer", roles: ["service_account"], purpose: "privacy_compliance" };
+  const maintain = (key: string) => fetch(`http://127.0.0.1:${address.port}/v1/media/lifecycle/maintenance`, {
+    method: "POST",
+    headers: {
+      authorization: `Bearer ${token}`, "content-type": "application/json", "idempotency-key": key, "x-request-id": key,
+    },
+    body: JSON.stringify({ principal, limit: 2 }),
+  });
+
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const held = store.withAssetLease(busy.mediaReference, async () => {
+    entered.resolve();
+    await release.promise;
+  });
+  const before = objects.deleteVerifiedCalls;
+  try {
+    await entered.promise;
+    const page = await maintain("maintenance-while-busy");
+    assert.equal(page.status, 200);
+    assert.deepEqual(await page.json(), { inspected: 2, expiredQueued: 0, reconciled: 1, pending: 1, resurrectionDetected: 0 });
+    assert.deepEqual(await store.getAsset(busy.mediaReference), busy);
+    assert.equal((await store.getAsset(reachable.mediaReference))?.state, "deleted");
+    assert.equal(objects.deleteVerifiedCalls - before, 2);
+  } finally {
+    release.resolve();
+    await held;
+  }
+  const recovery = await maintain("maintenance-after-release");
+  assert.equal(recovery.status, 200);
+  assert.deepEqual(await recovery.json(), { inspected: 2, expiredQueued: 0, reconciled: 1, pending: 0, resurrectionDetected: 0 });
+  const recovered = await store.getAsset(busy.mediaReference);
+  assert.equal(recovered?.state, "deleted");
+  assert.equal(recovered.deletion?.auditId, busy.deletion.auditId);
+  assert.equal(recovered.deletion?.targetReceipts?.length, 2);
+  assert.equal(objects.deleteVerifiedCalls - before, 4);
+
+  store.withAssetLease = async () => { throw dependency("test asset lease store is unavailable"); };
+  const unavailable = await maintain("maintenance-storage-unavailable");
+  assert.equal(unavailable.status, 503);
+});
+
+test("B05 S3 revalidation failure is recorded per asset and maintenance continues", async () => {
+  let clock = new Date(NOW);
+  const { broker, objects, store } = fixture(new FakeSafetyScanner(), { clock: () => new Date(clock) });
+  const bytes = await validJpeg();
+  const fileDigest = sha256(bytes);
+  const admin: Principal = { ...PRINCIPAL, actorId: "admin-1", roles: ["platform_admin"], purpose: "product_operation" };
+  for (const label of ["first", "second"]) {
+    const { uploadId } = await broker.createUpload(PRINCIPAL, {
+      fileSize: bytes.byteLength, fileDigest, digestAlgorithm: "sha256", contentType: "image/jpeg",
+      clientRequestId: `verify-storage-${label}`, idempotencyKey: `verify-storage-create-${label}`,
+    });
+    await broker.appendUpload(PRINCIPAL, {
+      uploadId, bytes, start: 0, end: bytes.byteLength - 1, total: bytes.byteLength,
+      idempotencyKey: `verify-storage-append-${label}`,
+    });
+    const { mediaReference } = await broker.completeUpload(PRINCIPAL, {
+      uploadId, fileDigest, digestAlgorithm: "sha256", idempotencyKey: `verify-storage-complete-${label}`,
+    });
+    await broker.deleteMediaAsset(admin, mediaReference, "delete test object", `verify-storage-delete-${label}`);
+  }
+  const [unavailable, reachable] = (await store.listAssets({ limit: 100 })).assets;
+  assert.ok(unavailable && reachable);
+  const verifyAbsent = objects.verifyAbsent.bind(objects);
+  const checks: string[] = [];
+  objects.verifyAbsent = async (input) => {
+    if (input.objectKey !== undefined) checks.push(input.objectKey);
+    if (input.objectKey === unavailable.objectKey) throw dependency("temporary inventory read failure");
+    return verifyAbsent(input);
+  };
+  const service: Principal = { ...PRINCIPAL, actorId: "maintenance-actor", roles: ["service_account"], purpose: "privacy_compliance" };
+  const result = await broker.runMediaLifecycleMaintenance(service, { limit: 100 });
+  assert.equal(result.inspected, 2);
+  assert.equal(result.pending, 1);
+  assert.equal(result.resurrectionDetected, 0);
+  assert.deepEqual(checks, [unavailable.objectKey, reachable.objectKey]);
+  const quarantined = await store.getAsset(unavailable.mediaReference);
+  assert.equal(quarantined?.state, "deletion_pending");
+  assert.equal(quarantined.deletion?.alert?.code, "TARGET_PENDING");
+  assert.equal(quarantined.deletion?.attempts?.at(-1)?.outcome, "pending");
+  assert.equal(quarantined.deletion?.targetReceipts?.length, 1);
+  const retryAt = Date.parse(quarantined.deletion?.nextRetryAt ?? "");
+  assert.ok(retryAt > clock.getTime());
+  assert.equal((await store.getAsset(reachable.mediaReference))?.state, "deleted");
+  const deletes = objects.deleteVerifiedCalls;
+  await broker.runMediaLifecycleMaintenance(service, { limit: 100 });
+  assert.equal(objects.deleteVerifiedCalls, deletes);
+
+  objects.verifyAbsent = verifyAbsent;
+  clock = new Date(retryAt + 1);
+  const recovered = await broker.runMediaLifecycleMaintenance(service, { limit: 100 });
+  assert.equal(recovered.reconciled, 1);
+  assert.equal(objects.deleteVerifiedCalls, deletes + 1);
+  assert.equal((await store.getAsset(unavailable.mediaReference))?.state, "deleted");
 });
 
 test("remote backup revalidation failure durably reopens the tombstone and retries only after its deadline", async (context) => {
@@ -936,6 +1225,29 @@ test("remote backup revalidation failure durably reopens the tombstone and retri
   const admin: Principal = { ...PRINCIPAL, actorId: "admin-1", roles: ["platform_admin"], purpose: "product_operation" };
   await broker.deleteMediaAsset(admin, completed.mediaReference, "delete every copy", "remote-revalidation-delete-key");
   assert.equal(store.assets.get(completed.mediaReference)?.deletion?.targetReceipts?.length, 3);
+  const tombstone = store.assets.get(completed.mediaReference);
+  assert.ok(tombstone?.deletion);
+  const deletion = tombstone.deletion;
+  const targetReceipts = deletion.targetReceipts;
+  assert.ok(targetReceipts);
+  const remoteReceipt = targetReceipts.find((receipt) => receipt.targetKind === "https");
+  assert.ok(remoteReceipt);
+  validateMediaAssetRecord(tombstone);
+  const withoutProviderId = { ...remoteReceipt };
+  delete withoutProviderId.providerReceiptId;
+  for (const invalid of [
+    withoutProviderId,
+    { ...remoteReceipt, providerReceiptId: "invalid receipt id" },
+    { ...remoteReceipt, verifiedAbsent: true as const },
+  ]) {
+    assert.throws(() => validateMediaAssetRecord({
+      ...tombstone,
+      deletion: {
+        ...deletion,
+        targetReceipts: targetReceipts.map((receipt) => receipt.targetId === remoteReceipt.targetId ? invalid : receipt),
+      },
+    }), { code: "DEPENDENCY_UNAVAILABLE" });
+  }
   const maintenance: Principal = {
     actorId: "media-maintenance-1",
     tenantId: PRINCIPAL.tenantId,
@@ -1286,6 +1598,146 @@ test("HTTP media intake resolution retries failures, replays once, and rejects o
   assert.equal(store.assets.get(completed.mediaReference)?.state, "deleted");
 });
 
+test("B05 orphan inventory only reports unregistered objects under the requesting tenant", async (context) => {
+  const { broker, objects, store } = fixture();
+  const bytes = await validJpeg();
+  const fileDigest = sha256(bytes);
+  const tenantB: Principal = { ...PRINCIPAL, tenantId: "tenant-2", actorId: "actor-2" };
+  const storedKeys: string[] = [];
+  for (const [principal, label] of [[PRINCIPAL, "first"], [tenantB, "second"]] as const) {
+    const { uploadId } = await broker.createUpload(principal, {
+      fileSize: bytes.byteLength,
+      fileDigest,
+      digestAlgorithm: "sha256",
+      contentType: "image/jpeg",
+      clientRequestId: `orphan-scan-${label}`,
+      idempotencyKey: `orphan-create-${label}`,
+    });
+    await broker.appendUpload(principal, {
+      uploadId, bytes, start: 0, end: bytes.byteLength - 1, total: bytes.byteLength, idempotencyKey: `orphan-part-${label}`,
+    });
+    const { mediaReference } = await broker.completeUpload(principal, {
+      uploadId, fileDigest, digestAlgorithm: "sha256", idempotencyKey: `orphan-complete-${label}`,
+    });
+    const asset = await store.getAsset(mediaReference);
+    assert.ok(asset);
+    storedKeys.push(asset.objectKey);
+  }
+  const [registeredA, registeredB] = storedKeys;
+  assert.ok(registeredA && registeredB);
+  const folder = (key: string) => key.slice(0, key.lastIndexOf("/") + 1);
+  const orphanA = `${folder(registeredA)}orphan-a.jpeg`;
+  const orphanB = `${folder(registeredB)}orphan-b.jpeg`;
+  objects.objects.set(`${registeredA}.derived/preview.jpeg`, bytes);
+  objects.objects.set(orphanA, bytes);
+  objects.objects.set(orphanB, bytes);
+
+  const token = "broker-workload-token-value-123456789";
+  const server = createBrokerHttpServer({
+    broker,
+    workloadAuthenticator: new DigestBearerAuthenticator([sha256(token)]),
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  context.after(() => server.close());
+  const address = server.address();
+  assert.ok(address !== null && typeof address !== "string");
+
+  const scan = (principal: Principal): Promise<Response> =>
+    fetch(`http://127.0.0.1:${address.port}/v1/media/lifecycle/orphan-scan`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${token}`, "content-type": "application/json",
+        "idempotency-key": "orphan-scan-http", "x-request-id": "orphan-scan-http",
+      },
+      body: JSON.stringify({
+        principal: { ...principal, roles: ["service_account"], purpose: "privacy_compliance" },
+        maximumObjects: 10,
+      }),
+    });
+  for (const [principal, orphanObjectKeys, inspectedObjects] of [
+    [PRINCIPAL, [orphanA], 3],
+    [tenantB, [orphanB], 2],
+  ] as const) {
+    const response = await scan(principal);
+    assert.equal(response.status, 200);
+    const report = await response.json() as Awaited<ReturnType<ClientIntegrationBroker["scanMediaOrphans"]>>;
+    assert.equal(report.inspectedObjects, inspectedObjects);
+    assert.deepEqual(report.orphanObjectKeys, orphanObjectKeys);
+    assert.match(report.evidenceSha256, /^[a-f0-9]{64}$/u);
+  }
+
+  objects.listObjectKeys = async ({ prefix }) => {
+    assert.equal(prefix, folder(registeredA));
+    return [orphanA, orphanB];
+  };
+  const malformedInventory = await scan(PRINCIPAL);
+  assert.equal(malformedInventory.status, 503);
+  const rejected = await malformedInventory.json() as { error: { code: string }; orphanObjectKeys?: unknown };
+  assert.equal(rejected.error.code, "DEPENDENCY_UNAVAILABLE");
+  assert.equal(rejected.orphanObjectKeys, undefined);
+});
+
+test("B05 HTTP orphan scan requires unique registry continuations before reading object inventory", async (context) => {
+  const { broker, objects, store } = fixture();
+  const token = "broker-workload-token-orphan-paging-123456789";
+  const server = createBrokerHttpServer({ broker, workloadAuthenticator: new DigestBearerAuthenticator([sha256(token)]) });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  context.after(async () => {
+    server.closeAllConnections();
+    await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
+  });
+  const address = server.address();
+  assert.ok(address && typeof address !== "string");
+  const principal: Principal = { ...PRINCIPAL, actorId: "maintainer", roles: ["service_account"], purpose: "privacy_compliance" };
+  for (const cyclic of [true, false] as const) {
+    await context.test(cyclic ? "repeated cursor" : "distinct nonmonotone cursor", async () => {
+      const continuations = cyclic ? ["11", "7", "11", undefined] : ["11", "7", undefined];
+      const registryReads: Array<string | undefined> = [];
+      const objectReads: string[] = [];
+      store.listAssets = async ({ cursor }) => {
+        registryReads.push(cursor);
+        const next = continuations[registryReads.length - 1];
+        return { assets: [], ...(next === undefined ? {} : { cursor: next }) };
+      };
+      objects.listObjectKeys = async ({ prefix }) => {
+        const key = `${prefix}unregistered.jpeg`;
+        objectReads.push(key);
+        return [key];
+      };
+      const key = cyclic ? "orphan-repeated-cursor" : "orphan-distinct-cursors";
+      const response = await fetch(`http://127.0.0.1:${address.port}/v1/media/lifecycle/orphan-scan`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${token}`, "content-type": "application/json", "idempotency-key": key, "x-request-id": key,
+        },
+        body: JSON.stringify({ principal, maximumObjects: 10 }),
+      });
+      const body = await response.json() as {
+        error?: { code: string; message: string; retryable: boolean };
+        orphanObjectKeys?: string[];
+        evidenceSha256?: string;
+      };
+      assert.deepEqual(registryReads, [undefined, "11", "7"]);
+      if (cyclic) {
+        assert.equal(response.status, 503);
+        assert.deepEqual(body.error, {
+          code: "DEPENDENCY_UNAVAILABLE", message: "asset inventory pagination did not advance", retryable: false,
+        });
+        assert.deepEqual(objectReads, []);
+        assert.equal(body.orphanObjectKeys, undefined);
+        assert.equal(body.evidenceSha256, undefined);
+      } else {
+        assert.equal(response.status, 200);
+        assert.equal(objectReads.length, 1);
+        assert.deepEqual(body.orphanObjectKeys, objectReads);
+        assert.match(body.evidenceSha256 ?? "", /^[a-f0-9]{64}$/u);
+      }
+    });
+  }
+});
+
 test("HTTP wire contract enforces workload bearer digest and never authenticates a client locally", async (context) => {
   const { broker, identity } = fixture();
   const token = "broker-workload-token-value-123456789";
@@ -1345,4 +1797,108 @@ test("HTTP wire contract enforces workload bearer digest and never authenticates
   });
   assert.equal(truncatedDigest.status, 400);
   assert.equal((await truncatedDigest.json() as { error: { code: string } }).error.code, "VALIDATION_FAILED");
+});
+
+test("owned upload copy stays intact while the synthetic provider is pending and clears after acknowledgement", async () => {
+  const { broker, objects } = fixture();
+  const source = await validJpeg();
+  const expected = sha256(source);
+  const upload = await broker.createUpload(PRINCIPAL, { fileSize: source.length, fileDigest: expected, digestAlgorithm: "sha256", contentType: "image/jpeg", clientRequestId: "owned-upload-ack", idempotencyKey: "owned-upload-create-ack" });
+  const entered = Promise.withResolvers<Uint8Array>();
+  const release = Promise.withResolvers<void>();
+  const put = objects.putPart.bind(objects);
+  objects.putPart = async input => { entered.resolve(input.bytes); await release.promise; return put(input); };
+  const pending = broker.appendUpload(PRINCIPAL, { uploadId: upload.uploadId, bytes: source, start: 0, end: source.length - 1, total: source.length, idempotencyKey: "owned-upload-part-ack" });
+  try {
+    const owned = await entered.promise;
+    assert.notEqual(owned, source);
+    assert.equal(sha256(owned), expected);
+    assert.equal(sha256(source), expected);
+    release.resolve();
+    assert.deepEqual(await pending, { nextOffset: source.length });
+    assert.ok(owned.every(value => value === 0));
+    assert.equal(sha256(source), expected);
+    console.log(JSON.stringify({ event: "broker_owned_upload_copy", pid: process.pid, bytes: source.length, copied_buffer_wiped: true, caller_original_preserved: true, dependency_scope: "synthetic-unit-port" }));
+  } finally { release.resolve(); await pending.catch(() => undefined); }
+});
+
+test("owned upload copy clears when the synthetic provider rejects without replacing its error", async () => {
+  const { broker, objects } = fixture();
+  const source = await validJpeg();
+  const expected = sha256(source);
+  const upload = await broker.createUpload(PRINCIPAL, { fileSize: source.length, fileDigest: expected, digestAlgorithm: "sha256", contentType: "image/jpeg", clientRequestId: "owned-upload-reject", idempotencyKey: "owned-upload-create-reject" });
+  let owned: Uint8Array | undefined;
+  const failure = dependency("synthetic provider rejection");
+  objects.putPart = async input => { owned = input.bytes; await Promise.resolve(); throw failure; };
+  await assert.rejects(broker.appendUpload(PRINCIPAL, { uploadId: upload.uploadId, bytes: source, start: 0, end: source.length - 1, total: source.length, idempotencyKey: "owned-upload-part-reject" }), error => error === failure);
+  assert.ok(owned);
+  assert.ok(owned.every(value => value === 0));
+  assert.equal(sha256(source), expected);
+});
+
+test("owned buffers acquired during native file streaming clear when the operation rejects", async () => {
+  const { withPrivateBuffers } = await import("./private-request-body.js");
+  const { createReadStream } = await import("node:fs");
+  const { readFile } = await import("node:fs/promises");
+  const directory = mkdtempSync(join(tmpdir(), "ltm-owned-native-stream-"));
+  const path = join(directory, "synthetic-private.bin");
+  const original = Buffer.alloc(128, 0x5c);
+  writeFileSync(path, original);
+  const owned: Buffer[] = [];
+  const failure = new Error("synthetic consumer stream rejection");
+  const stream = createReadStream(path, { highWaterMark: 64 });
+  try {
+    await assert.rejects(withPrivateBuffers(owned, async () => {
+      for await (const chunk of stream.iterator({ destroyOnReturn: false })) {
+        assert.ok(Buffer.isBuffer(chunk));
+        owned.push(Buffer.from(chunk));
+        if (owned.length === 2) throw failure;
+      }
+    }), error => error === failure);
+    assert.equal(owned.length, 2);
+    assert.ok(owned.every(bytes => bytes.every(value => value === 0)));
+    assert.equal(sha256(await readFile(path)), sha256(original));
+  } finally {
+    stream.destroy();
+    if (!stream.closed) await once(stream, "close");
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("owned buffer validation failure clears only the declared copies and preserves its error", async () => {
+  const { withPrivateBuffers } = await import("./private-request-body.js");
+  const original = Buffer.alloc(256, 0x6c);
+  const owned = Buffer.from(original);
+  const failure = new RangeError("synthetic operation validation");
+  await assert.rejects(withPrivateBuffers([owned], () => { throw failure; }), error => error === failure);
+  assert.ok(owned.every(value => value === 0));
+  assert.ok(original.every(value => value === 0x6c));
+});
+
+test("object stream rejection preserves provider-owned chunks and the original failure", async () => {
+  const { broker, objects } = fixture();
+  const original = await validJpeg();
+  const expected = sha256(original);
+  const upload = await broker.createUpload(PRINCIPAL, { fileSize: original.length, fileDigest: expected, digestAlgorithm: "sha256", contentType: "image/jpeg", clientRequestId: "owned-object-stream", idempotencyKey: "owned-object-create" });
+  await broker.appendUpload(PRINCIPAL, { uploadId: upload.uploadId, bytes: original, start: 0, end: original.length - 1, total: original.length, idempotencyKey: "owned-object-part" });
+  const failure = dependency("synthetic object stream interruption");
+  objects.read = async () => (async function* () { yield original; await Promise.resolve(); throw failure; })();
+  await assert.rejects(broker.completeUpload(PRINCIPAL, { uploadId: upload.uploadId, fileDigest: expected, digestAlgorithm: "sha256", idempotencyKey: "owned-object-complete" }), error => error === failure);
+  assert.equal(sha256(original), expected);
+});
+
+test("oversized object stream read during completion rejects fail-closed and preserves provider chunk buffers", async () => {
+  const { broker, objects } = fixture();
+  const original = await validJpeg();
+  const expected = sha256(original);
+  const upload = await broker.createUpload(PRINCIPAL, { fileSize: original.length, fileDigest: expected, digestAlgorithm: "sha256", contentType: "image/jpeg", clientRequestId: "owned-object-oversize", idempotencyKey: "owned-object-oversize-create" });
+  await broker.appendUpload(PRINCIPAL, { uploadId: upload.uploadId, bytes: original, start: 0, end: original.length - 1, total: original.length, idempotencyKey: "owned-object-oversize-part" });
+  const extra = Buffer.alloc(64, 0x7d);
+  objects.read = async () => (async function* () { yield original; yield extra; })();
+  await assert.rejects(
+    broker.completeUpload(PRINCIPAL, { uploadId: upload.uploadId, fileDigest: expected, digestAlgorithm: "sha256", idempotencyKey: "owned-object-oversize-complete" }),
+    (error: unknown) => error instanceof BrokerError && error.code === "DEPENDENCY_UNAVAILABLE" && error.message === "object store returned oversized media",
+  );
+  assert.equal(sha256(original), expected);
+  assert.ok(extra.every(value => value === 0x7d));
 });
