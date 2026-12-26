@@ -504,10 +504,9 @@ export function assertB11NoAdultProxyMarketingOrPublicShare(input: {
       }
       continue;
     }
-    // Adult participant: Constraint 1 — another member CANNOT consent on their behalf!
-    const hasDirectSelfConsent =
-      part.activeSelfPurposes.includes(requiredPurpose) ||
-      (input.requestedAction === "public_share_publish" && part.activeSelfPurposes.includes("sharing") && part.ownerActorId === input.actingActorId);
+    // Adult participant: Constraint 1 — another member CANNOT consent on their behalf,
+    // and private "sharing" never satisfies "public_sharing"!
+    const hasDirectSelfConsent = part.activeSelfPurposes.includes(requiredPurpose);
 
     if (part.ownerActorId !== input.actingActorId && !part.activeSelfPurposes.includes(requiredPurpose)) {
       throw new DomainError(
@@ -784,6 +783,7 @@ export interface B11AssetRecordProjectionInput {
     readonly status: B11PaidOrderStatus;
   }[];
   readonly activeShareIds: readonly string[];
+  readonly externalRedistributionRestricted?: boolean;
   readonly activeRetentionUntil: string;
   readonly archiveRetentionUntil: string;
   readonly createdAt: string;
@@ -912,6 +912,7 @@ export interface B11AssetGovernanceCard {
   readonly layer: B11AssetLayer;
   readonly lifecycleState: B11AssetLifecycleState;
   readonly purposes: readonly string[];
+  readonly externalRedistributionRestricted: boolean;
   readonly sharedTargets: {
     readonly scopeKind: "personal" | "household";
     readonly householdMemberActorIds: readonly string[];
@@ -953,37 +954,64 @@ export function buildB11AssetGovernanceCard(input: {
     readonly status: "active" | "withdrawn" | "missing";
   }[];
   readonly signedDownloadPath: string | null;
+  readonly viewingActorId?: string;
+  readonly coParticipantOwnerActorIds?: readonly string[];
+  readonly upstreamRevokedOrDeletedReason?: string | null;
+  readonly revokedAccessForViewer?: boolean;
 }): B11AssetGovernanceCard {
   const activePaidPrintOrders = input.asset.boundOrders.filter(
     (o) => o.orderKind === "print" && ACTIVE_PRINT_HOLD_STATUSES.has(o.status),
   );
   const paidPrintOrderHoldActive = activePaidPrintOrders.length > 0;
-  const anyRequiredConsentWithdrawn = input.consentStatuses.some(
-    (c) => c.purpose === "age_transformation" && c.status !== "active",
+  const missingParticipantTransformConsent = input.asset.participantIds.some(
+    (pid) =>
+      !input.consentStatuses.some(
+        (c) => c.participantId === pid && c.purpose === "age_transformation" && c.status === "active",
+      ),
   );
+  const anyRequiredConsentWithdrawn =
+    missingParticipantTransformConsent ||
+    input.consentStatuses.some((c) => c.purpose === "age_transformation" && c.status !== "active");
 
   let downloadAvailable = true;
   let blockedReason: string | null = null;
-  if (input.asset.lifecycleState === "archived") {
+  if (input.revokedAccessForViewer === true) {
+    downloadAvailable = false;
+    blockedReason = "PRIOR_GUARDIAN_ACCESS_REVOKED";
+  } else if (
+    input.upstreamRevokedOrDeletedReason !== undefined &&
+    input.upstreamRevokedOrDeletedReason !== null
+  ) {
+    downloadAvailable = false;
+    blockedReason = input.upstreamRevokedOrDeletedReason;
+  } else if (input.asset.lifecycleState === "archived") {
     downloadAvailable = false;
     blockedReason = "ASSET_ARCHIVED_RESTORE_REQUIRED";
   } else if (input.asset.lifecycleState === "deleted" || input.asset.lifecycleState === "pending_erasure") {
     downloadAvailable = false;
     blockedReason = "ASSET_DELETED";
-  } else if (anyRequiredConsentWithdrawn && input.asset.layer === "derived_work") {
+  } else if (anyRequiredConsentWithdrawn) {
     downloadAvailable = false;
     blockedReason = "PARTICIPANT_CONSENT_WITHDRAWN";
   }
 
-  const hasOtherHouseholdStakeholders =
-    input.asset.scopeKind === "household" &&
-    input.householdMemberActorIds.some((m) => m !== input.asset.ownerActorId);
-
-  const deletionMode = paidPrintOrderHoldActive
-    ? "blocked_by_paid_print_order"
-    : hasOtherHouseholdStakeholders
+  let deletionMode:
+    | "immediate_personal_delete"
+    | "shared_conflict_review_required"
+    | "blocked_by_paid_print_order";
+  if (paidPrintOrderHoldActive) {
+    deletionMode = "blocked_by_paid_print_order";
+  } else {
+    const conflictSim = evaluateB11SharedDeletionConflict({
+      requestingActorId: input.viewingActorId ?? input.asset.ownerActorId,
+      asset: input.asset,
+      activeHouseholdMemberActorIds: input.householdMemberActorIds,
+      coParticipantOwnerActorIds: input.coParticipantOwnerActorIds ?? [],
+    });
+    deletionMode = conflictSim.conflictDetected
       ? "shared_conflict_review_required"
       : "immediate_personal_delete";
+  }
 
   return Object.freeze({
     schemaVersion: "ltm.b11-asset-governance-card.v1",
@@ -991,6 +1019,7 @@ export function buildB11AssetGovernanceCard(input: {
     layer: input.asset.layer,
     lifecycleState: input.asset.lifecycleState,
     purposes: Object.freeze([...input.asset.purposes]),
+    externalRedistributionRestricted: input.asset.externalRedistributionRestricted === true,
     sharedTargets: Object.freeze({
       scopeKind: input.asset.scopeKind,
       householdMemberActorIds: Object.freeze([...input.householdMemberActorIds]),
@@ -1010,7 +1039,12 @@ export function buildB11AssetGovernanceCard(input: {
       blockedReason,
     }),
     deletionEntrypoint: Object.freeze({
-      available: !paidPrintOrderHoldActive && input.asset.lifecycleState !== "deleted",
+      available:
+        !paidPrintOrderHoldActive &&
+        input.asset.lifecycleState !== "deleted" &&
+        input.asset.lifecycleState !== "pending_erasure" &&
+        input.asset.lifecycleState !== "deletion_conflict_frozen" &&
+        input.revokedAccessForViewer !== true,
       deletionMode,
       actionPath: `/v1/library/b11/assets/${encodeURIComponent(input.asset.assetId)}/delete-requests`,
     }),
@@ -1149,6 +1183,7 @@ export function evaluateB11LifecycleTransitionRules(input: {
   readonly newGuardianVerified?: boolean;
   readonly members: readonly B11HouseholdMemberEntry[];
   readonly householdAssets: readonly B11AssetRecordProjectionInput[];
+  readonly householdStatus?: "active" | "admin_succession_pending_freeze" | "closed_empty";
 }): B11LifecycleTransitionDecision {
   const activeMembers = input.members.filter((m) => m.status === "active");
   const targetMember = activeMembers.find((m) => m.actorId === input.targetActorId);
@@ -1169,6 +1204,27 @@ export function evaluateB11LifecycleTransitionRules(input: {
     const transferredAssetIds = input.householdAssets
       .filter((a) => a.participantIds.includes(minorPid) && a.lifecycleState !== "deleted")
       .map((a) => a.assetId);
+    const priorIsMemberOrSteward =
+      targetMember !== undefined ||
+      input.householdAssets.some(
+        (a) =>
+          a.lifecycleState !== "deleted" &&
+          a.participantIds.includes(minorPid) &&
+          (a.ownerActorId === input.targetActorId || a.uploaderActorId === input.targetActorId),
+      ) ||
+      input.householdStatus === "admin_succession_pending_freeze";
+    if (!priorIsMemberOrSteward) {
+      throw new DomainError(
+        "RESOURCE_NOT_FOUND",
+        `Prior guardian '${input.targetActorId}' is not an active member or steward of minor '${minorPid}' in this household`,
+      );
+    }
+    if (transferredAssetIds.length === 0 && input.householdStatus !== "admin_succession_pending_freeze") {
+      throw new DomainError(
+        "RESOURCE_NOT_FOUND",
+        `No active household assets depict minor participant '${minorPid}'`,
+      );
+    }
 
     return Object.freeze({
       ruleId: "B11-RULE-GUARDIANSHIP-TRANSFER-V1",
@@ -1302,7 +1358,7 @@ export function evaluateB11LifecycleTransitionRules(input: {
     );
     if (hasPaidPrint) {
       retainedForPaidPrint.push(asset.assetId);
-    } else if (remainingActiveMembers.length > 0 && (asset.participantIds.length > 1 || asset.albumIds.length > 0)) {
+    } else if (remainingActiveMembers.length > 0 && asset.participantIds.length > 1) {
       restrictedMultiPerson.push(asset.assetId);
     } else {
       scheduledPersonalErasure.push(asset.assetId);

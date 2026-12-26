@@ -130,6 +130,46 @@ test("B11 engine 1: B11-R01 & B11-R03 — unified library strictly separates raw
   assert.equal(card.downloadEntrypoint.available, true);
   assert.equal(card.deletionEntrypoint.available, false);
   assert.equal(card.deletionEntrypoint.deletionMode, "blocked_by_paid_print_order");
+
+  // Raw media also blocks download immediately when participant consent is withdrawn or upstream media is erased
+  const rawWithdrawnCard = buildB11AssetGovernanceCard({
+    asset: rawAsset,
+    householdMemberActorIds: ["user-alice", "user-bob"],
+    consentStatuses: [
+      { participantId: "part-alice", purpose: "age_transformation", status: "active" },
+      { participantId: "part-grandma-1", purpose: "age_transformation", status: "withdrawn" },
+    ],
+    signedDownloadPath: "/v1/library/b11/assets/raw-photo-01/download?sig=raw",
+  });
+  assert.equal(rawWithdrawnCard.downloadEntrypoint.available, false);
+  assert.equal(rawWithdrawnCard.downloadEntrypoint.blockedReason, "PARTICIPANT_CONSENT_WITHDRAWN");
+
+  const upstreamErasedCard = buildB11AssetGovernanceCard({
+    asset: derivedWorkV2,
+    householdMemberActorIds: ["user-alice", "user-bob"],
+    consentStatuses: [{ participantId: "part-grandma-1", purpose: "age_transformation", status: "active" }],
+    signedDownloadPath: "/v1/library/b11/assets/work-derived-v2/download?sig=v2",
+    upstreamRevokedOrDeletedReason: "UPSTREAM_SAFETY_TAKEDOWN",
+  });
+  assert.equal(upstreamErasedCard.downloadEntrypoint.available, false);
+  assert.equal(upstreamErasedCard.downloadEntrypoint.blockedReason, "UPSTREAM_SAFETY_TAKEDOWN");
+
+  // Unshared solo asset in a multi-member household shows immediate_personal_delete (exact parity with /delete-requests)
+  const soloInHouseholdCard = buildB11AssetGovernanceCard({
+    asset: {
+      ...rawAsset,
+      assetId: "alice-solo-unshared",
+      participantIds: ["part-alice"],
+      favoritedByActorIds: ["user-alice"],
+      albumIds: [],
+    },
+    householdMemberActorIds: ["user-alice", "user-bob"],
+    consentStatuses: [{ participantId: "part-alice", purpose: "age_transformation", status: "active" }],
+    signedDownloadPath: "/v1/library/b11/assets/alice-solo-unshared/download?sig=solo",
+    viewingActorId: "user-alice",
+    coParticipantOwnerActorIds: ["user-alice"],
+  });
+  assert.equal(soloInHouseholdCard.deletionEntrypoint.deletionMode, "immediate_personal_delete");
 });
 
 test("B11 engine 2: B11-R02, Constraint 1 & Negative Case 1 — blocks implicit surname/device/uploader auto-merge, blocks wrong-email invitation acceptance & forbids adult proxy consent for marketing/public sharing", () => {
@@ -264,6 +304,26 @@ test("B11 engine 2: B11-R02, Constraint 1 & Negative Case 1 — blocks implicit 
         ],
       }),
     (err) => err?.code === "AUTH_FORBIDDEN" && err?.details?.catalogCode === "ADULT_PROXY_CONSENT_FORBIDDEN",
+  );
+
+  // Private "sharing" consent does NOT satisfy "public_share_publish" even for actingActorId!
+  assert.throws(
+    () =>
+      assertB11NoAdultProxyMarketingOrPublicShare({
+        actingActorId: "user-alice",
+        requestedAction: "public_share_publish",
+        depictedParticipants: [
+          {
+            participantId: "part-alice",
+            ownerActorId: "user-alice",
+            minorStatus: "adult",
+            activeSelfPurposes: ["age_transformation", "sharing"],
+            activeGuardianPurposes: [],
+            verifiedGuardianActorId: null,
+          },
+        ],
+      }),
+    (err) => err?.code === "CONSENT_REQUIRED",
   );
 });
 
@@ -404,7 +464,7 @@ test("B11 engine 4: B11-R05, Constraint 3 & Negative Case 2 — shared deletion 
         ...sharedAsset,
         assetId: "dad-sole-raw-1",
         participantIds: ["part-dad"],
-        albumIds: [],
+        albumIds: ["alb-family-main"], // Even if placed in a household album, closed user's solo portrait is erased!
         favoritedByActorIds: [],
       },
     ],
