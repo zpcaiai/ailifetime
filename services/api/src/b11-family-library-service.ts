@@ -9,7 +9,11 @@ import {
   type LifeTimeMachineRuntimePort,
   type RecordEnvelope,
 } from "@ltm/core";
-import { B17_CERTIFICATES_COLLECTION, type B17WorkCertificateRecord } from "./b17-safety-provenance-service.js";
+import {
+  B17_CERTIFICATES_COLLECTION,
+  B17_RISK_CIRCUITS_COLLECTION,
+  type B17WorkCertificateRecord,
+} from "./b17-safety-provenance-service.js";
 import {
   B10_EXPORTS_COLLECTION,
   B10_SHARES_COLLECTION,
@@ -118,6 +122,7 @@ export interface B11VerifiedEmailRecord {
   readonly tenantId: string;
   readonly maskedEmailHint: string;
   readonly emailPepperMacHex: string;
+  readonly verifiedAgeStatus: "adult" | "minor";
   readonly verifiedByActorId: string;
   readonly updatedAt: string;
 }
@@ -168,8 +173,11 @@ interface StoredB11InvitationRecord extends B11InvitationOwnerView {
 interface StoredB11AssetRecord extends B11AssetRecordProjectionInput {
   readonly tenantId: string;
   readonly upstreamRefId: string;
+  readonly upstreamWorkId: string | null;
   readonly dedupKey: string;
   readonly contentSha256: string;
+  readonly revokedGuardianActorIds: readonly string[];
+  readonly externalRedistributionRestricted: boolean;
   readonly marketingApprovedByAllAdults: boolean;
   readonly publicSharingApprovedByAllAdults: boolean;
   readonly updatedAt: string;
@@ -362,6 +370,7 @@ function projectAssetRecord(stored: StoredB11AssetRecord): B11AssetRecordProject
     favoritedByActorIds: stored.favoritedByActorIds,
     boundOrders: stored.boundOrders,
     activeShareIds: stored.activeShareIds,
+    externalRedistributionRestricted: stored.externalRedistributionRestricted === true,
     activeRetentionUntil: stored.activeRetentionUntil,
     archiveRetentionUntil: stored.archiveRetentionUntil,
     createdAt: stored.createdAt,
@@ -756,12 +765,29 @@ export class B11FamilyLibraryService {
     });
   }
 
-  private async resolveLiveActiveB10SharesForWork(
+  private assertNotRevokedPriorGuardian(stored: StoredB11AssetRecord, actor: ActorContext): void {
+    if (
+      !isServiceAccount(actor) &&
+      Array.isArray(stored.revokedGuardianActorIds) &&
+      stored.revokedGuardianActorIds.includes(actor.actorId)
+    ) {
+      throw new DomainError(
+        "AUTH_FORBIDDEN",
+        "Prior guardian access to this minor participant's asset has been revoked",
+        { details: { catalogCode: "PRIOR_GUARDIAN_ACCESS_REVOKED" } },
+      );
+    }
+  }
+
+  private async loadActiveB10SharesMap(
     sys: ActorContext,
-    workId: string,
     nowMs: number,
-  ): Promise<readonly RecordEnvelope<JsonObject>[]> {
-    const active: RecordEnvelope<JsonObject>[] = [];
+  ): Promise<{
+    readonly byWorkId: ReadonlyMap<string, readonly RecordEnvelope<JsonObject>[]>;
+    readonly byExportId: ReadonlyMap<string, readonly RecordEnvelope<JsonObject>[]>;
+  }> {
+    const byWork = new Map<string, RecordEnvelope<JsonObject>[]>();
+    const byExport = new Map<string, RecordEnvelope<JsonObject>[]>();
     let cursor: string | undefined;
     for (;;) {
       const page = await this.runtime.scanRecordPage<JsonObject>(sys, {
@@ -774,20 +800,241 @@ export class B11FamilyLibraryService {
         const data = rec.data as Record<string, unknown>;
         const policy = (data.policy ?? {}) as Record<string, unknown>;
         const expMs = typeof policy.expiresAt === "string" ? Date.parse(policy.expiresAt) : 0;
-        if (data.workId === workId && data.status === "active" && expMs > nowMs) {
-          active.push(rec);
+        if (data.status === "active" && expMs > nowMs) {
+          if (typeof data.workId === "string") {
+            const list = byWork.get(data.workId) ?? [];
+            list.push(rec);
+            byWork.set(data.workId, list);
+          }
+          if (typeof data.exportId === "string") {
+            const list = byExport.get(data.exportId) ?? [];
+            list.push(rec);
+            byExport.set(data.exportId, list);
+          }
         }
       }
       if (page.nextCursor === undefined) break;
       cursor = page.nextCursor;
     }
-    return active;
+    return { byWorkId: byWork, byExportId: byExport };
+  }
+
+  private resolveActiveSharesForStoredAsset(
+    stored: StoredB11AssetRecord,
+    sharesMap: {
+      readonly byWorkId: ReadonlyMap<string, readonly RecordEnvelope<JsonObject>[]>;
+      readonly byExportId: ReadonlyMap<string, readonly RecordEnvelope<JsonObject>[]>;
+    },
+  ): readonly RecordEnvelope<JsonObject>[] {
+    if (stored.layer !== "derived_work") return [];
+    const seen = new Map<string, RecordEnvelope<JsonObject>>();
+    const effectiveWorkId =
+      stored.upstreamWorkId ??
+      (stored.derivedKind === "export_package" ? null : stored.upstreamRefId);
+    if (effectiveWorkId !== null) {
+      for (const rec of sharesMap.byWorkId.get(effectiveWorkId) ?? []) {
+        seen.set(rec.id, rec);
+      }
+    }
+    if (stored.derivedKind === "export_package") {
+      for (const rec of sharesMap.byExportId.get(stored.upstreamRefId) ?? []) {
+        seen.set(rec.id, rec);
+      }
+    }
+    return [...seen.values()];
+  }
+
+  private async revokeActiveB10SharesForAsset(
+    sys: ActorContext,
+    stored: StoredB11AssetRecord,
+    nowMs: number,
+    nowIso: string,
+    idempotencyTag: string,
+    onlyOwnedByActorId?: string,
+  ): Promise<readonly string[]> {
+    if (stored.layer !== "derived_work") return [];
+    const sharesMap = await this.loadActiveB10SharesMap(sys, nowMs);
+    const matches = this.resolveActiveSharesForStoredAsset(stored, sharesMap);
+    const revokedIds: string[] = [];
+    for (const shEnv of matches) {
+      if (
+        onlyOwnedByActorId !== undefined &&
+        String(shEnv.data.ownerActorId ?? shEnv.ownerActorId ?? "") !== onlyOwnedByActorId
+      ) {
+        continue;
+      }
+      await this.runtime.updateRecord(sys, {
+        collection: B10_SHARES_COLLECTION,
+        id: shEnv.id,
+        expectedVersion: shEnv.version,
+        data: {
+          ...shEnv.data,
+          status: "revoked",
+          revokedAt: nowIso,
+          updatedAt: nowIso,
+        },
+        idempotencyKey: `b11-revshare:${idempotencyTag}:${stored.assetId}:${shEnv.id}:v${shEnv.version}`,
+      });
+      revokedIds.push(shEnv.id);
+    }
+    return revokedIds;
+  }
+
+  private async stripAssetsFromScopeAlbums(
+    sys: ActorContext,
+    libraryScopeId: string,
+    removedAssetIds: readonly string[],
+    nowIso: string,
+    idempotencyTag: string,
+  ): Promise<void> {
+    if (removedAssetIds.length === 0) return;
+    const removeSet = new Set(removedAssetIds);
+    let cursor: string | undefined;
+    for (;;) {
+      const page = await this.runtime.scanRecordPage<JsonObject>(sys, {
+        collection: B11_ALBUMS_COLLECTION,
+        limit: 100,
+        ...(cursor === undefined ? {} : { cursor }),
+      });
+      for (const rec of page.records) {
+        if (rec.deletedAt !== null || rec.data.libraryScopeId !== libraryScopeId) continue;
+        const alb = rec.data as unknown as B11AlbumRecord;
+        if (alb.assetIds.some((id) => removeSet.has(id))) {
+          const nextIds = alb.assetIds.filter((id) => !removeSet.has(id));
+          await this.runtime.updateRecord(sys, {
+            collection: B11_ALBUMS_COLLECTION,
+            id: rec.id,
+            expectedVersion: rec.version,
+            data: {
+              ...alb,
+              assetIds: Object.freeze(nextIds),
+              updatedAt: nowIso,
+            } as unknown as JsonObject,
+            idempotencyKey: `b11-alb-strip:${idempotencyTag}:${rec.id}:v${rec.version}`,
+          });
+        }
+      }
+      if (page.nextCursor === undefined) break;
+      cursor = page.nextCursor;
+    }
+  }
+
+  private async checkLiveUpstreamLiveness(
+    sys: ActorContext,
+    stored: StoredB11AssetRecord,
+  ): Promise<string | null> {
+    const rawId = stored.layer === "raw_media" ? stored.upstreamRefId : stored.sourceRawAssetId;
+    if (rawId !== null) {
+      const delEnv = await tryGetRecord<JsonObject>(
+        this.runtime,
+        sys,
+        MEDIA_DELETION_RECEIPTS_COLLECTION,
+        rawId,
+      );
+      if (delEnv !== undefined) {
+        return "UPSTREAM_MEDIA_ERASED";
+      }
+      const intakeEnv = await tryGetRecord<JsonObject>(
+        this.runtime,
+        sys,
+        MEDIA_INTAKE_COLLECTION,
+        rawId,
+      );
+      if (intakeEnv === undefined || intakeEnv.data.malwareState !== "clean") {
+        return "UPSTREAM_MEDIA_ERASED";
+      }
+    }
+
+    if (stored.layer === "derived_work") {
+      let effectiveWorkId = stored.upstreamWorkId;
+      if (stored.derivedKind === "export_package") {
+        const expEnv = await tryGetRecord<JsonObject>(
+          this.runtime,
+          sys,
+          B10_EXPORTS_COLLECTION,
+          stored.upstreamRefId,
+        );
+        if (expEnv === undefined || (expEnv.data as unknown as B10ExportPackageRecord).status !== "active") {
+          return "UPSTREAM_EXPORT_REVOKED";
+        }
+        effectiveWorkId = (expEnv.data as unknown as B10ExportPackageRecord).workId;
+      } else if (effectiveWorkId === null || effectiveWorkId === undefined) {
+        effectiveWorkId = stored.upstreamRefId;
+      }
+
+      if (effectiveWorkId !== null) {
+        const certEnv = await tryGetRecord<JsonObject>(
+          this.runtime,
+          sys,
+          B17_CERTIFICATES_COLLECTION,
+          effectiveWorkId,
+        );
+        if (certEnv === undefined) {
+          return "UPSTREAM_SAFETY_TAKEDOWN";
+        }
+        const cert = certEnv.data as unknown as B17WorkCertificateRecord;
+        if (cert.lifecycleStatus !== "certified_active") {
+          return "UPSTREAM_SAFETY_TAKEDOWN";
+        }
+        for (const [kind, val] of [
+          ["model", cert.modelVersion],
+          ["template", cert.templateId],
+          ["channel", cert.channel],
+        ] as const) {
+          const circuit = await tryGetRecord<JsonObject>(
+            this.runtime,
+            sys,
+            B17_RISK_CIRCUITS_COLLECTION,
+            `${kind}:${val}`,
+          );
+          if (circuit !== undefined && circuit.data.status !== "closed") {
+            return "UPSTREAM_SAFETY_CIRCUIT_OPEN";
+          }
+        }
+      }
+    }
+    return null;
+  }
+
+  private consentScopeMatchesAsset(
+    c: ConsentRecord,
+    assetTarget: {
+      readonly sourceRawAssetId: string | null;
+      readonly upstreamWorkId: string | null;
+      readonly layer: B11AssetLayer;
+    },
+  ): boolean {
+    const scopeObj = (c.scope ?? {}) as { readonly resource?: unknown; readonly actions?: unknown };
+    const resource = typeof scopeObj.resource === "string" ? scopeObj.resource : "";
+    const actions = Array.isArray(scopeObj.actions)
+      ? scopeObj.actions.filter((a): a is string => typeof a === "string")
+      : [];
+    const rawRes =
+      assetTarget.sourceRawAssetId !== null ? `media.asset:${assetTarget.sourceRawAssetId}` : null;
+    const workRes =
+      assetTarget.upstreamWorkId !== null ? `work:${assetTarget.upstreamWorkId}` : null;
+
+    if (c.purpose === "age_transformation") {
+      if (rawRes === null || resource !== rawRes) return false;
+      return assetTarget.layer === "raw_media"
+        ? actions.includes("ingest") || actions.includes("transform")
+        : actions.includes("transform") || actions.includes("process");
+    }
+    const matchesTargetResource =
+      (rawRes !== null && resource === rawRes) || (workRes !== null && resource === workRes);
+    if (!matchesTargetResource) return false;
+    return actions.some((a) => a === "share" || a === "process" || a === "publish");
   }
 
   private async resolveLiveParticipantConsentSummaries(
     sys: ActorContext,
     participantIds: readonly string[],
     nowMs: number,
+    assetTarget?: {
+      readonly sourceRawAssetId: string | null;
+      readonly upstreamWorkId: string | null;
+      readonly layer: B11AssetLayer;
+    },
   ): Promise<readonly B11ParticipantConsentSummary[]> {
     const summaries: B11ParticipantConsentSummary[] = [];
     for (const pid of participantIds) {
@@ -807,14 +1054,23 @@ export class B11FamilyLibraryService {
         if (c.grantorCapacity === "self" && ownerActorId === "") {
           ownerActorId = c.grantorActorId;
         }
+        if (c.grantorCapacity === "guardian" && ownerActorId === "") {
+          ownerActorId = c.grantorActorId;
+        }
         if (c.status === "active" && notExpired) {
+          const scopeMatches = assetTarget === undefined || this.consentScopeMatchesAsset(c, assetTarget);
           if (c.grantorCapacity === "self") {
             ownerActorId = c.grantorActorId;
-            activeSelfPurposes.add(c.purpose);
+            if (scopeMatches) {
+              activeSelfPurposes.add(c.purpose);
+            }
           } else if (c.grantorCapacity === "guardian") {
-            verifiedGuardianActorId = c.grantorActorId;
-            if (ownerActorId === "") ownerActorId = c.grantorActorId;
-            activeGuardianPurposes.add(c.purpose);
+            if (scopeMatches) {
+              verifiedGuardianActorId = c.grantorActorId;
+              activeGuardianPurposes.add(c.purpose);
+            } else if (verifiedGuardianActorId === null && assetTarget === undefined) {
+              verifiedGuardianActorId = c.grantorActorId;
+            }
           }
         }
       }
@@ -877,10 +1133,18 @@ export class B11FamilyLibraryService {
     const obj = asPlainObject(rawBody, "bindVerifiedEmailBody");
     assertB11ClosedObjectKeys(
       obj,
-      ["subjectActorId", "verifiedEmail", "caseTicketId", "reason"],
+      ["subjectActorId", "verifiedEmail", "verifiedAgeStatus", "caseTicketId", "reason"],
       "bindVerifiedEmailBody",
     );
     const subjectActorId = requireB11Identifier(obj.subjectActorId, "subjectActorId");
+    const verifiedAgeStatus: "adult" | "minor" =
+      obj.verifiedAgeStatus === undefined
+        ? "adult"
+        : obj.verifiedAgeStatus === "adult" || obj.verifiedAgeStatus === "minor"
+          ? obj.verifiedAgeStatus
+          : (() => {
+              throw new DomainError("VALIDATION_FAILED", "verifiedAgeStatus must be 'adult' or 'minor'");
+            })();
     if (!isServiceAccount(actor)) {
       requireB11Identifier(obj.caseTicketId, "caseTicketId");
       requireB11SafeText(obj.reason, "reason", 200);
@@ -894,7 +1158,7 @@ export class B11FamilyLibraryService {
       actor,
       "b11.bindVerifiedAccountEmail",
       idempotencyKey,
-      { subjectActorId, emailPepperMacHex: hashed.emailPepperMacHex },
+      { subjectActorId, emailPepperMacHex: hashed.emailPepperMacHex, verifiedAgeStatus },
       async () => {
         const nowIso = this.clock().toISOString();
         const record: B11VerifiedEmailRecord = Object.freeze({
@@ -902,6 +1166,7 @@ export class B11FamilyLibraryService {
           tenantId: actor.tenantId,
           maskedEmailHint: hashed.maskedEmailHint,
           emailPepperMacHex: hashed.emailPepperMacHex,
+          verifiedAgeStatus,
           verifiedByActorId: actor.actorId,
           updatedAt: nowIso,
         });
@@ -1084,6 +1349,18 @@ export class B11FamilyLibraryService {
       { householdId: obj.householdId ?? null, name, policyVersion },
       async () => {
         const sys = systemActor(actor.tenantId, actor.requestId);
+        const creatorVerifiedEnv = await tryGetRecord<JsonObject>(
+          this.runtime,
+          sys,
+          B11_VERIFIED_EMAILS_COLLECTION,
+          actor.actorId,
+        );
+        if (
+          creatorVerifiedEnv !== undefined &&
+          (creatorVerifiedEnv.data as unknown as B11VerifiedEmailRecord).verifiedAgeStatus === "minor"
+        ) {
+          throw new DomainError("AUTH_FORBIDDEN", "Minor accounts cannot create or administer a household space");
+        }
         const existing = await tryGetRecord<JsonObject>(
           this.runtime,
           sys,
@@ -1384,16 +1661,16 @@ export class B11FamilyLibraryService {
       ["inviteToken", "isAdult"],
       "acceptInvitationBody",
     );
-    const isAdult = obj.isAdult === undefined ? true : Boolean(obj.isAdult);
     if (obj.isAdult !== undefined && typeof obj.isAdult !== "boolean") {
       throw new DomainError("VALIDATION_FAILED", "isAdult must be a boolean");
     }
+    const requestedAdultAssertion = obj.isAdult;
 
     return this.runIdempotentAction(
       actor,
       `b11.acceptHouseholdInvitation:${invitationId}`,
       idempotencyKey,
-      { householdId, invitationId, actorId: actor.actorId, isAdult },
+      { householdId, invitationId, actorId: actor.actorId, requestedAdultAssertion: requestedAdultAssertion ?? null },
       async () => {
         const now = this.clock();
         const nowIso = now.toISOString();
@@ -1429,6 +1706,14 @@ export class B11FamilyLibraryService {
           );
         }
         const verifiedEmailRec = verifiedEmailEnv.data as unknown as B11VerifiedEmailRecord;
+        const serverVerifiedAdult = (verifiedEmailRec.verifiedAgeStatus ?? "adult") === "adult";
+        if (requestedAdultAssertion === true && !serverVerifiedAdult) {
+          throw new DomainError(
+            "AUTH_FORBIDDEN",
+            "Client cannot assert adult status for a server-verified minor account",
+          );
+        }
+        const isAdult = serverVerifiedAdult && (requestedAdultAssertion === undefined ? true : requestedAdultAssertion);
 
         // Constant-time verification of token MAC, revocation/expiry state, and server-verified email MAC!
         if (typeof obj.inviteToken !== "string") {
@@ -1497,22 +1782,39 @@ export class B11FamilyLibraryService {
             throw new DomainError("VERSION_CONFLICT", `Household '${householdId}' is not active`);
           }
           if (!isAdult && storedInv.role === "household_admin") {
-            throw new DomainError("VALIDATION_FAILED", "Minor accounts cannot hold 'household_admin' role");
+            throw new DomainError("AUTH_FORBIDDEN", "Minor accounts cannot hold 'household_admin' role");
           }
 
           const existingActive = hh.members.find((m) => m.actorId === actor.actorId && m.status === "active");
-          const nextMembers: B11HouseholdMemberEntry[] = existingActive
-            ? [...hh.members]
-            : [
-                ...hh.members.filter((m) => m.actorId !== actor.actorId),
-                {
-                  actorId: actor.actorId,
-                  role: storedInv.role,
-                  isAdult,
-                  joinedAtIso: nowIso,
-                  status: "active",
-                },
-              ];
+          if (existingActive !== undefined) {
+            throw new DomainError("VERSION_CONFLICT", "Account is already an active member of this household");
+          }
+
+          const ent = await this.loadEntitlementRecord(sys, hh.libraryScopeId);
+          const effectiveTier: B11StoragePlanTier =
+            ent.expiresAtIso !== null && Date.parse(ent.expiresAtIso) <= now.getTime()
+              ? "free"
+              : ent.planTier;
+          const planSpec = B11_STORAGE_PLAN_TABLE[effectiveTier];
+          const activeMemberCount = hh.members.filter((m) => m.status === "active").length;
+          if (!planSpec.householdCollaborationAllowed || activeMemberCount >= planSpec.maxHouseholdMembers) {
+            throw new DomainError(
+              "PROCESSING_RESTRICTED",
+              `Household storage plan '${effectiveTier}' has reached its maximum member capacity (${planSpec.maxHouseholdMembers})`,
+              { httpStatus: 429, retryable: true, details: { catalogCode: "QUOTA_EXCEEDED" } },
+            );
+          }
+
+          const nextMembers: B11HouseholdMemberEntry[] = [
+            ...hh.members.filter((m) => m.actorId !== actor.actorId),
+            {
+              actorId: actor.actorId,
+              role: storedInv.role,
+              isAdult,
+              joinedAtIso: nowIso,
+              status: "active",
+            },
+          ];
 
           const updatedHh: B11HouseholdRecord = Object.freeze({
             ...hh,
@@ -1714,14 +2016,15 @@ export class B11FamilyLibraryService {
       throw new DomainError("VALIDATION_FAILED", "versionNumber must be an integer 1..10000");
     }
     if (
-      typeof obj.byteLength !== "number" ||
-      !Number.isSafeInteger(obj.byteLength) ||
-      obj.byteLength < 1 ||
-      obj.byteLength > 20 * 1024 * 1024 * 1024
+      obj.byteLength !== undefined &&
+      (typeof obj.byteLength !== "number" ||
+        !Number.isSafeInteger(obj.byteLength) ||
+        obj.byteLength < 1 ||
+        obj.byteLength > 20 * 1024 * 1024 * 1024)
     ) {
       throw new DomainError("VALIDATION_FAILED", "byteLength must be a positive safe integer");
     }
-    const byteLength = obj.byteLength;
+    const requestedByteLength = obj.byteLength as number | undefined;
 
     return this.runIdempotentAction(
       actor,
@@ -1736,7 +2039,7 @@ export class B11FamilyLibraryService {
         title,
         projectId,
         versionNumber,
-        byteLength,
+        byteLength: requestedByteLength ?? null,
       },
       async () => {
         const now = this.clock();
@@ -1758,6 +2061,8 @@ export class B11FamilyLibraryService {
         let participantIds: readonly string[] = [];
         let contentSha256 = "";
         let sourceRawAssetId: string | null = null;
+        let upstreamWorkId: string | null = null;
+        let upstreamVerifiedBytes: number | null = null;
         let containsMinor = false;
 
         if (layer === "raw_media") {
@@ -1789,7 +2094,11 @@ export class B11FamilyLibraryService {
             typeof intakeEnv.data.canonicalSha256 === "string"
               ? intakeEnv.data.canonicalSha256
               : b11Sha256(`raw:${upstreamRefId}`);
+          sourceRawAssetId = upstreamRefId;
           containsMinor = intakeEnv.data.containsMinor === true;
+          if (typeof intakeEnv.data.byteLength === "number" && Number.isSafeInteger(intakeEnv.data.byteLength) && intakeEnv.data.byteLength > 0) {
+            upstreamVerifiedBytes = intakeEnv.data.byteLength;
+          }
         } else if (derivedKind === "export_package") {
           const expEnv = await tryGetRecord<JsonObject>(
             this.runtime,
@@ -1810,7 +2119,12 @@ export class B11FamilyLibraryService {
           participantIds = pkg.participantIds;
           contentSha256 = pkg.bundle.exportArtifactSha256;
           sourceRawAssetId = pkg.sourceAssetId;
+          upstreamWorkId = pkg.workId;
           containsMinor = pkg.containsMinor;
+          const maybePkgBytes = (pkg.bundle as unknown as { readonly byteLength?: unknown }).byteLength;
+          if (typeof maybePkgBytes === "number" && Number.isSafeInteger(maybePkgBytes) && maybePkgBytes > 0) {
+            upstreamVerifiedBytes = maybePkgBytes;
+          }
         } else {
           const certEnv = await tryGetRecord<JsonObject>(
             this.runtime,
@@ -1833,7 +2147,63 @@ export class B11FamilyLibraryService {
           participantIds = cert.participantIds;
           contentSha256 = cert.outputSha256;
           sourceRawAssetId = cert.sourceAssetId;
+          upstreamWorkId = upstreamRefId;
           containsMinor = cert.containsMinor;
+          const maybeCertBytes = (cert as unknown as { readonly byteLength?: unknown }).byteLength;
+          if (typeof maybeCertBytes === "number" && Number.isSafeInteger(maybeCertBytes) && maybeCertBytes > 0) {
+            upstreamVerifiedBytes = maybeCertBytes;
+          }
+        }
+
+        if (upstreamVerifiedBytes !== null) {
+          if (requestedByteLength !== undefined && requestedByteLength !== upstreamVerifiedBytes) {
+            throw new DomainError(
+              "VALIDATION_FAILED",
+              `Supplied byteLength (${requestedByteLength}) does not match upstream verified artifact byteLength (${upstreamVerifiedBytes})`,
+            );
+          }
+        } else if (requestedByteLength === undefined) {
+          throw new DomainError("VALIDATION_FAILED", "byteLength must be a positive safe integer");
+        }
+        const byteLength = upstreamVerifiedBytes ?? requestedByteLength!;
+
+        // Verify live asset-scoped B04 participant consents at registration time
+        if (participantIds.length === 0) {
+          throw new DomainError("CONSENT_REQUIRED", "Asset must bind at least one consented participant");
+        }
+        const regConsentSummaries = await this.resolveLiveParticipantConsentSummaries(
+          sys,
+          participantIds,
+          now.getTime(),
+          { sourceRawAssetId, upstreamWorkId, layer },
+        );
+        for (const pSum of regConsentSummaries) {
+          const hasActiveTransform =
+            pSum.activeSelfPurposes.includes("age_transformation") ||
+            pSum.activeGuardianPurposes.includes("age_transformation");
+          if (!hasActiveTransform) {
+            throw new DomainError(
+              "CONSENT_REQUIRED",
+              `Participant '${pSum.participantId}' does not have active scoped age_transformation consent for this asset`,
+            );
+          }
+          if (
+            scopeInfo.scopeKind === "household" &&
+            pSum.ownerActorId !== actor.actorId &&
+            pSum.verifiedGuardianActorId !== actor.actorId
+          ) {
+            const hasActiveShare =
+              pSum.activeSelfPurposes.includes("sharing") ||
+              pSum.activeSelfPurposes.includes("family_library") ||
+              pSum.activeGuardianPurposes.includes("sharing") ||
+              pSum.activeGuardianPurposes.includes("family_library");
+            if (!hasActiveShare) {
+              throw new DomainError(
+                "CONSENT_REQUIRED",
+                `Participant '${pSum.participantId}' does not have active scoped sharing or family_library consent for household storage`,
+              );
+            }
+          }
         }
 
         const secrets = await this.ensureTenantSecrets(sys, nowIso);
@@ -1846,6 +2216,16 @@ export class B11FamilyLibraryService {
         });
 
         const existingScopeEnvs = await this.loadAssetsInScope(sys, libraryScopeId);
+        const existingSameDedup = existingScopeEnvs
+          .map((e) => e.data as unknown as StoredB11AssetRecord)
+          .find((s) => s.dedupKey === dedupKey && s.lifecycleState !== "deleted");
+        if (existingSameDedup !== undefined && existingSameDedup.byteLength !== byteLength) {
+          throw new DomainError(
+            "VALIDATION_FAILED",
+            `Supplied byteLength (${byteLength}) conflicts with existing deduplicated content byteLength (${existingSameDedup.byteLength})`,
+          );
+        }
+
         const preQuota = await this.computeScopeQuotaSummary(sys, libraryScopeId, existingScopeEnvs, nowIso);
         const deduplicatedHit = existingScopeEnvs.some((env) => {
           const s = env.data as unknown as StoredB11AssetRecord;
@@ -1879,6 +2259,7 @@ export class B11FamilyLibraryService {
           layer,
           derivedKind,
           upstreamRefId,
+          upstreamWorkId,
           title,
           ownerActorId: actor.actorId,
           uploaderActorId: actor.actorId,
@@ -1889,6 +2270,8 @@ export class B11FamilyLibraryService {
           byteLength,
           dedupKey,
           contentSha256,
+          revokedGuardianActorIds: Object.freeze([]),
+          externalRedistributionRestricted: false,
           lifecycleState: "active",
           purposes: Object.freeze(
             scopeInfo.scopeKind === "household"
@@ -1985,12 +2368,16 @@ export class B11FamilyLibraryService {
         await this.resolveScopeMembership(sys, actor, libraryScopeId, "curate");
         const nowIso = this.clock().toISOString();
 
+        const recordKey = `${libraryScopeId}:${albumId}`;
+        const existing = await tryGetRecord<JsonObject>(this.runtime, sys, B11_ALBUMS_COLLECTION, recordKey);
+
         for (const aid of assetIds) {
           const aEnv = await tryGetRecord<JsonObject>(this.runtime, sys, B11_ASSETS_COLLECTION, aid);
           if (aEnv === undefined || aEnv.data.libraryScopeId !== libraryScopeId || aEnv.data.lifecycleState === "deleted") {
             throw new DomainError("RESOURCE_NOT_FOUND", `Asset '${aid}' was not found in library scope '${libraryScopeId}'`);
           }
           const aStored = aEnv.data as unknown as StoredB11AssetRecord;
+          this.assertNotRevokedPriorGuardian(aStored, actor);
           if (!aStored.albumIds.includes(albumId)) {
             const updatedAsset: StoredB11AssetRecord = {
               ...aStored,
@@ -2007,8 +2394,30 @@ export class B11FamilyLibraryService {
           }
         }
 
-        const recordKey = `${libraryScopeId}:${albumId}`;
-        const existing = await tryGetRecord<JsonObject>(this.runtime, sys, B11_ALBUMS_COLLECTION, recordKey);
+        if (existing !== undefined) {
+          const prevAlb = existing.data as unknown as B11AlbumRecord;
+          const removedIds = prevAlb.assetIds.filter((id) => !assetIds.includes(id));
+          for (const remId of removedIds) {
+            const remEnv = await tryGetRecord<JsonObject>(this.runtime, sys, B11_ASSETS_COLLECTION, remId);
+            if (remEnv !== undefined) {
+              const remStored = remEnv.data as unknown as StoredB11AssetRecord;
+              if (remStored.albumIds.includes(albumId)) {
+                await this.runtime.updateRecord(sys, {
+                  collection: B11_ASSETS_COLLECTION,
+                  id: remId,
+                  expectedVersion: remEnv.version,
+                  data: {
+                    ...remStored,
+                    albumIds: Object.freeze(remStored.albumIds.filter((a) => a !== albumId)),
+                    updatedAt: nowIso,
+                  } as unknown as JsonObject,
+                  idempotencyKey: `b11-ast-unalb:${remId}:${albumId}:v${remEnv.version}`,
+                });
+              }
+            }
+          }
+        }
+
         const record: B11AlbumRecord = Object.freeze({
           albumId,
           libraryScopeId,
@@ -2080,7 +2489,8 @@ export class B11FamilyLibraryService {
           }
           const stored = env.data as unknown as StoredB11AssetRecord;
           await this.resolveScopeMembership(sys, actor, stored.libraryScopeId, "read");
-          if (stored.lifecycleState === "deleted") {
+          this.assertNotRevokedPriorGuardian(stored, actor);
+          if (stored.lifecycleState === "deleted" || stored.lifecycleState === "pending_erasure") {
             throw new DomainError("RESOURCE_NOT_FOUND", `Asset '${assetId}' was not found`);
           }
 
@@ -2254,6 +2664,7 @@ export class B11FamilyLibraryService {
         }
         const stored = env.data as unknown as StoredB11AssetRecord;
         await this.resolveScopeMembership(sys, actor, stored.libraryScopeId, "curate");
+        this.assertNotRevokedPriorGuardian(stored, actor);
         if (stored.lifecycleState === "archived") {
           return projectAssetRecord(stored);
         }
@@ -2318,6 +2729,7 @@ export class B11FamilyLibraryService {
         }
         const stored = env.data as unknown as StoredB11AssetRecord;
         await this.resolveScopeMembership(sys, actor, stored.libraryScopeId, "curate");
+        this.assertNotRevokedPriorGuardian(stored, actor);
         if (stored.lifecycleState === "active") {
           return projectAssetRecord(stored);
         }
@@ -2457,20 +2869,27 @@ export class B11FamilyLibraryService {
 
     const assetEnvs = await this.loadAssetsInScope(sys, libraryScopeId);
     const quota = await this.computeScopeQuotaSummary(sys, libraryScopeId, assetEnvs, nowIso);
+    const sharesMap = await this.loadActiveB10SharesMap(sys, now.getTime());
 
+    const visibleAssetIds = new Set<string>();
     const projectedAssets: B11AssetRecordProjectionInput[] = [];
     for (const env of assetEnvs) {
       const s = env.data as unknown as StoredB11AssetRecord;
-      if (s.lifecycleState === "deleted") continue;
-      let liveShareIds = s.activeShareIds;
-      if (s.layer === "derived_work") {
-        const activeShares = await this.resolveLiveActiveB10SharesForWork(sys, s.upstreamRefId, now.getTime());
-        liveShareIds = activeShares.map((sh) => sh.id);
+      if (s.lifecycleState === "deleted" || s.lifecycleState === "pending_erasure") continue;
+      if (
+        !scopeInfo.isCrossScopePrivilegedRead &&
+        !isServiceAccount(actor) &&
+        Array.isArray(s.revokedGuardianActorIds) &&
+        s.revokedGuardianActorIds.includes(actor.actorId)
+      ) {
+        continue;
       }
+      visibleAssetIds.add(s.assetId);
+      const activeShares = this.resolveActiveSharesForStoredAsset(s, sharesMap);
       projectedAssets.push(
         projectAssetRecord({
           ...s,
-          activeShareIds: Object.freeze(liveShareIds),
+          activeShareIds: Object.freeze(activeShares.map((sh) => sh.id)),
         }),
       );
     }
@@ -2505,7 +2924,11 @@ export class B11FamilyLibraryService {
         if (rec.deletedAt !== null) continue;
         if (rec.data.libraryScopeId === libraryScopeId) {
           const alb = rec.data as unknown as B11AlbumRecord;
-          albums.push({ albumId: alb.albumId, title: alb.title, assetIds: alb.assetIds });
+          albums.push({
+            albumId: alb.albumId,
+            title: alb.title,
+            assetIds: alb.assetIds.filter((id) => visibleAssetIds.has(id)),
+          });
         }
       }
       if (page.nextCursor === undefined) break;
@@ -2540,16 +2963,41 @@ export class B11FamilyLibraryService {
     const now = this.clock();
     const nowMs = now.getTime();
     const secrets = await this.ensureTenantSecrets(sys, now.toISOString());
+    const revokedForViewer =
+      !isServiceAccount(actor) &&
+      Array.isArray(stored.revokedGuardianActorIds) &&
+      stored.revokedGuardianActorIds.includes(actor.actorId);
+
+    const assetConsentTarget = {
+      sourceRawAssetId: stored.layer === "raw_media" ? stored.upstreamRefId : stored.sourceRawAssetId,
+      upstreamWorkId:
+        stored.upstreamWorkId ??
+        (stored.layer === "derived_work" && stored.derivedKind !== "export_package" ? stored.upstreamRefId : null),
+      layer: stored.layer,
+    };
 
     const consentStatuses: {
       participantId: string;
       purpose: string;
       status: "active" | "withdrawn" | "missing";
     }[] = [];
+    const revokedSet = new Set(Array.isArray(stored.revokedGuardianActorIds) ? stored.revokedGuardianActorIds : []);
+    const coOwnerActorIds: string[] = [];
     for (const pid of stored.participantIds) {
       const consents = await this.runtime.listConsents(sys, pid);
+      for (const c of consents) {
+        if (
+          (c.grantorCapacity === "self" || c.grantorCapacity === "guardian") &&
+          c.grantorActorId.length > 0 &&
+          !revokedSet.has(c.grantorActorId)
+        ) {
+          coOwnerActorIds.push(c.grantorActorId);
+        }
+      }
       for (const reqPurpose of ["age_transformation", "sharing"]) {
-        const matching = consents.filter((c) => c.purpose === reqPurpose);
+        const matching = consents.filter(
+          (c) => c.purpose === reqPurpose && this.consentScopeMatchesAsset(c, assetConsentTarget),
+        );
         if (matching.length === 0) {
           consentStatuses.push({ participantId: pid, purpose: reqPurpose, status: "missing" });
         } else {
@@ -2567,10 +3015,9 @@ export class B11FamilyLibraryService {
       }
     }
 
-    const activeShares =
-      stored.layer === "derived_work"
-        ? await this.resolveLiveActiveB10SharesForWork(sys, stored.upstreamRefId, nowMs)
-        : [];
+    const upstreamRevokedReason = await this.checkLiveUpstreamLiveness(sys, stored);
+    const sharesMap = await this.loadActiveB10SharesMap(sys, nowMs);
+    const activeShares = this.resolveActiveSharesForStoredAsset(stored, sharesMap);
     const expSec = Math.floor(nowMs / 1_000) + SIGNED_DOWNLOAD_TTL_SECONDS;
     const sig = this.signDownloadToken({
       downloadSigningSecretHex: secrets.downloadSigningSecretHex,
@@ -2580,9 +3027,10 @@ export class B11FamilyLibraryService {
       contentSha256: stored.contentSha256,
       expSec,
     });
-    const signedDownloadPath = scopeInfo.isCrossScopePrivilegedRead
-      ? null
-      : `/v1/library/b11/assets/${encodeURIComponent(assetId)}/download?exp=${expSec}&sig=${sig}`;
+    const signedDownloadPath =
+      scopeInfo.isCrossScopePrivilegedRead || revokedForViewer
+        ? null
+        : `/v1/library/b11/assets/${encodeURIComponent(assetId)}/download?exp=${expSec}&sig=${sig}`;
 
     const builtCard = buildB11AssetGovernanceCard({
       asset: projectAssetRecord({
@@ -2592,6 +3040,10 @@ export class B11FamilyLibraryService {
       householdMemberActorIds: scopeInfo.activeMemberActorIds,
       consentStatuses,
       signedDownloadPath,
+      viewingActorId: actor.actorId,
+      coParticipantOwnerActorIds: [...new Set(coOwnerActorIds)],
+      upstreamRevokedOrDeletedReason: upstreamRevokedReason,
+      revokedAccessForViewer: revokedForViewer,
     });
     if (scopeInfo.isCrossScopePrivilegedRead) {
       return Object.freeze({
@@ -2644,6 +3096,7 @@ export class B11FamilyLibraryService {
         "Privileged cross-scope operators may inspect governance metadata only and cannot download user family media",
       );
     }
+    this.assertNotRevokedPriorGuardian(stored, actor);
 
     const secrets = await this.ensureTenantSecrets(sys, now.toISOString());
     const expectedSig = this.signDownloadToken({
@@ -2660,6 +3113,18 @@ export class B11FamilyLibraryService {
 
     const card = await this.getAssetGovernanceCard(actor, assetId);
     if (!card.downloadEntrypoint.available) {
+      if (
+        card.downloadEntrypoint.blockedReason === "UPSTREAM_MEDIA_ERASED" ||
+        card.downloadEntrypoint.blockedReason === "UPSTREAM_SAFETY_TAKEDOWN" ||
+        card.downloadEntrypoint.blockedReason === "UPSTREAM_EXPORT_REVOKED" ||
+        card.downloadEntrypoint.blockedReason === "UPSTREAM_SAFETY_CIRCUIT_OPEN"
+      ) {
+        throw new DomainError(
+          "EVIDENCE_EXPIRED",
+          `Download unavailable: ${card.downloadEntrypoint.blockedReason}`,
+          { httpStatus: 410 },
+        );
+      }
       throw new DomainError(
         "VERSION_CONFLICT",
         `Download unavailable: ${card.downloadEntrypoint.blockedReason ?? "restricted"}`,
@@ -2724,16 +3189,69 @@ export class B11FamilyLibraryService {
         }
         const stored = env.data as unknown as StoredB11AssetRecord;
         await this.resolveScopeMembership(sys, actor, stored.libraryScopeId, "curate");
+        this.assertNotRevokedPriorGuardian(stored, actor);
+        if (stored.lifecycleState !== "active") {
+          throw new DomainError(
+            "VERSION_CONFLICT",
+            `Cannot authorize purpose on asset in state '${stored.lifecycleState}'`,
+          );
+        }
+        if (stored.externalRedistributionRestricted === true && requestedAction !== "household_private_share") {
+          throw new DomainError(
+            "AUTH_FORBIDDEN",
+            "Asset is restricted from external redistribution following a household lifecycle transition",
+          );
+        }
+        const upstreamDead = await this.checkLiveUpstreamLiveness(sys, stored);
+        if (upstreamDead !== null) {
+          throw new DomainError("EVIDENCE_EXPIRED", `Upstream asset is inactive (${upstreamDead})`, {
+            httpStatus: 410,
+          });
+        }
 
+        const assetConsentTarget = {
+          sourceRawAssetId: stored.layer === "raw_media" ? stored.upstreamRefId : stored.sourceRawAssetId,
+          upstreamWorkId:
+            stored.upstreamWorkId ??
+            (stored.layer === "derived_work" && stored.derivedKind !== "export_package" ? stored.upstreamRefId : null),
+          layer: stored.layer,
+        };
         const summaries = await this.resolveLiveParticipantConsentSummaries(
           sys,
           stored.participantIds,
           this.clock().getTime(),
+          assetConsentTarget,
         );
         assertB11NoAdultProxyMarketingOrPublicShare({
           actingActorId: actor.actorId,
           requestedAction,
           depictedParticipants: summaries,
+        });
+
+        const addedPurpose =
+          requestedAction === "marketing_opt_in"
+            ? "marketing"
+            : requestedAction === "public_share_publish"
+              ? "public_sharing"
+              : "household_sharing";
+        const nextPurposes = stored.purposes.includes(addedPurpose)
+          ? [...stored.purposes]
+          : [...stored.purposes, addedPurpose];
+        const updatedStored: StoredB11AssetRecord = {
+          ...stored,
+          purposes: Object.freeze(nextPurposes),
+          marketingApprovedByAllAdults:
+            requestedAction === "marketing_opt_in" ? true : stored.marketingApprovedByAllAdults,
+          publicSharingApprovedByAllAdults:
+            requestedAction === "public_share_publish" ? true : stored.publicSharingApprovedByAllAdults,
+          updatedAt: this.clock().toISOString(),
+        };
+        await this.runtime.updateRecord(sys, {
+          collection: B11_ASSETS_COLLECTION,
+          id: assetId,
+          expectedVersion: env.version,
+          data: updatedStored as unknown as JsonObject,
+          idempotencyKey: `b11-purp-auth:${assetId}:v${env.version}:${requestedAction}`,
         });
 
         await this.runtime.appendAudit(sys, {
@@ -2791,15 +3309,26 @@ export class B11FamilyLibraryService {
         }
         const stored = env.data as unknown as StoredB11AssetRecord;
         const scopeInfo = await this.resolveScopeMembership(sys, actor, stored.libraryScopeId, "curate");
+        this.assertNotRevokedPriorGuardian(stored, actor);
+        if (stored.lifecycleState === "deleted" || stored.lifecycleState === "pending_erasure") {
+          throw new DomainError("RESOURCE_NOT_FOUND", `Asset '${assetId}' was not found`);
+        }
+        if (stored.lifecycleState === "deletion_conflict_frozen") {
+          throw new DomainError(
+            "VERSION_CONFLICT",
+            `Asset '${assetId}' already has an active deletion conflict pending resolution`,
+          );
+        }
 
+        const revokedSet = new Set(Array.isArray(stored.revokedGuardianActorIds) ? stored.revokedGuardianActorIds : []);
         const summaries = await this.resolveLiveParticipantConsentSummaries(
           sys,
           stored.participantIds,
           now.getTime(),
         );
         const coOwnerActorIds = summaries
-          .map((s) => s.ownerActorId)
-          .filter((id) => id.length > 0);
+          .flatMap((s) => [s.ownerActorId, s.verifiedGuardianActorId ?? ""])
+          .filter((id) => id.length > 0 && !revokedSet.has(id));
 
         const evaluation = evaluateB11SharedDeletionConflict({
           requestingActorId: actor.actorId,
@@ -2808,35 +3337,16 @@ export class B11FamilyLibraryService {
           coParticipantOwnerActorIds: coOwnerActorIds,
         });
 
-        // Immediately suspend/revoke any active B10 external shares on this work for privacy protection!
-        const suspendedShareIds: string[] = [];
-        if (stored.layer === "derived_work") {
-          const activeShares = await this.resolveLiveActiveB10SharesForWork(
-            sys,
-            stored.upstreamRefId,
-            now.getTime(),
-          );
-          for (const shEnv of activeShares) {
-            await this.runtime.updateRecord(sys, {
-              collection: B10_SHARES_COLLECTION,
-              id: shEnv.id,
-              expectedVersion: shEnv.version,
-              data: {
-                ...shEnv.data,
-                status: "revoked",
-                revokedAt: nowIso,
-                updatedAt: nowIso,
-              },
-              idempotencyKey: `b11-del-revshare:${assetId}:${shEnv.id}:v${shEnv.version}`,
-            });
-            suspendedShareIds.push(shEnv.id);
-          }
-        }
+        // Immediately suspend/revoke any active B10 external shares on this work or export package!
+        const suspendedShareIds = [
+          ...(await this.revokeActiveB10SharesForAsset(sys, stored, now.getTime(), nowIso, `del:${assetId}`)),
+        ];
 
         if (!evaluation.conflictDetected) {
           const deletedStored: StoredB11AssetRecord = {
             ...stored,
             lifecycleState: "deleted",
+            albumIds: Object.freeze([]),
             activeShareIds: Object.freeze([]),
             updatedAt: nowIso,
           };
@@ -2847,6 +3357,7 @@ export class B11FamilyLibraryService {
             data: deletedStored as unknown as JsonObject,
             idempotencyKey: `b11-ast-del:${assetId}:v${env.version}`,
           });
+          await this.stripAssetsFromScopeAlbums(sys, stored.libraryScopeId, [assetId], nowIso, `del:${assetId}`);
           await this.runtime.appendAudit(sys, {
             action: "library.b11.asset_deleted",
             resourceType: B11_ASSETS_COLLECTION,
@@ -3085,10 +3596,20 @@ export class B11FamilyLibraryService {
           data: {
             ...assetStored,
             lifecycleState: nextAssetState,
+            ...(nextAssetState === "deleted" ? { albumIds: Object.freeze([]) } : {}),
             updatedAt: nowIso,
           } as unknown as JsonObject,
           idempotencyKey: `b11-cnf-ast:${conflictId}:v${assetEnv.version}`,
         });
+        if (nextAssetState === "deleted") {
+          await this.stripAssetsFromScopeAlbums(
+            sys,
+            conflict.libraryScopeId,
+            [conflict.assetId],
+            nowIso,
+            `cnfdel:${conflictId}`,
+          );
+        }
 
         const resolvedConflict: B11DeletionConflictRecord = Object.freeze({
           ...conflict,
@@ -3251,21 +3772,77 @@ export class B11FamilyLibraryService {
           }
         }
 
-        // Server-verify new guardian authority from live B04 consents when eventKind === "guardianship_change"
-        let serverVerifiedNewGuardian = false;
-        if (eventKind === "guardianship_change" && minorParticipantId !== null && newGuardianActorId !== null) {
-          const consents = await this.runtime.listConsents(sys, minorParticipantId);
-          serverVerifiedNewGuardian = consents.some(
-            (c) =>
-              c.grantorCapacity === "guardian" &&
-              c.grantorActorId === newGuardianActorId &&
-              c.status === "active" &&
-              (c.expiresAt === null || Date.parse(c.expiresAt) > now.getTime()),
-          );
-        }
-
         const assetEnvs = await this.loadAssetsInScope(sys, hh.libraryScopeId);
         const projectedAssets = assetEnvs.map((e) => projectAssetRecord(e.data as unknown as StoredB11AssetRecord));
+
+        // Server-verify new guardian authority & membership rules on guardianship_change
+        let serverVerifiedNewGuardian = false;
+        let protectiveOrphanHouseholdRecovery = false;
+        if (eventKind === "guardianship_change" && minorParticipantId !== null && newGuardianActorId !== null) {
+          const existingNewGuardianMember = activeMembers.find((m) => m.actorId === newGuardianActorId);
+          if (existingNewGuardianMember !== undefined) {
+            if (!existingNewGuardianMember.isAdult) {
+              throw new DomainError("AUTH_FORBIDDEN", "New guardian must be a verified adult household member");
+            }
+          } else if (hh.status === "admin_succession_pending_freeze") {
+            if (!isPrivOperator) {
+              throw new DomainError(
+                "AUTH_FORBIDDEN",
+                "Recovering an admin_succession_pending_freeze household with an external guardian requires privacy_officer, platform_admin, or service_account authority",
+              );
+            }
+            const newGuardEmailEnv = await tryGetRecord<JsonObject>(
+              this.runtime,
+              sys,
+              B11_VERIFIED_EMAILS_COLLECTION,
+              newGuardianActorId,
+            );
+            if (
+              newGuardEmailEnv !== undefined &&
+              (newGuardEmailEnv.data as unknown as B11VerifiedEmailRecord).verifiedAgeStatus === "minor"
+            ) {
+              throw new DomainError("AUTH_FORBIDDEN", "New guardian cannot be a minor account");
+            }
+            protectiveOrphanHouseholdRecovery = true;
+          } else {
+            throw new DomainError(
+              "AUTH_FORBIDDEN",
+              "New guardian must join the household via accepted invitation before guardianship transfer",
+            );
+          }
+
+          const minorAssets = assetEnvs
+            .map((e) => e.data as unknown as StoredB11AssetRecord)
+            .filter((s) => s.lifecycleState !== "deleted" && s.participantIds.includes(minorParticipantId));
+          const consents = await this.runtime.listConsents(sys, minorParticipantId);
+          if (minorAssets.length > 0) {
+            serverVerifiedNewGuardian = minorAssets.some((s) => {
+              const target = {
+                sourceRawAssetId: s.layer === "raw_media" ? s.upstreamRefId : s.sourceRawAssetId,
+                upstreamWorkId:
+                  s.upstreamWorkId ??
+                  (s.layer === "derived_work" && s.derivedKind !== "export_package" ? s.upstreamRefId : null),
+                layer: s.layer,
+              };
+              return consents.some(
+                (c) =>
+                  c.grantorCapacity === "guardian" &&
+                  c.grantorActorId === newGuardianActorId &&
+                  c.status === "active" &&
+                  (c.expiresAt === null || Date.parse(c.expiresAt) > now.getTime()) &&
+                  this.consentScopeMatchesAsset(c, target),
+              );
+            });
+          } else {
+            serverVerifiedNewGuardian = consents.some(
+              (c) =>
+                c.grantorCapacity === "guardian" &&
+                c.grantorActorId === newGuardianActorId &&
+                c.status === "active" &&
+                (c.expiresAt === null || Date.parse(c.expiresAt) > now.getTime()),
+            );
+          }
+        }
 
         const decision = evaluateB11LifecycleTransitionRules({
           eventKind,
@@ -3276,6 +3853,7 @@ export class B11FamilyLibraryService {
           newGuardianVerified: serverVerifiedNewGuardian,
           members: hh.members,
           householdAssets: projectedAssets,
+          householdStatus: hh.status,
         });
 
         // Apply member role/status transitions
@@ -3294,21 +3872,17 @@ export class B11FamilyLibraryService {
             return { ...m, role: "household_admin" as const };
           }
           if (eventKind === "guardianship_change" && m.actorId === targetActorId && m.role === "guardian") {
-            return { ...m, role: "viewer" as const };
+            return { ...m, status: "exited" as const };
           }
           return m;
         });
 
-        if (
-          eventKind === "guardianship_change" &&
-          newGuardianActorId !== null &&
-          !nextMembers.some((m) => m.actorId === newGuardianActorId && m.status === "active")
-        ) {
+        if (protectiveOrphanHouseholdRecovery && newGuardianActorId !== null) {
           nextMembers = [
-            ...nextMembers,
+            ...nextMembers.filter((m) => m.actorId !== newGuardianActorId),
             {
               actorId: newGuardianActorId,
-              role: "guardian",
+              role: "household_admin",
               isAdult: true,
               joinedAtIso: nowIso,
               status: "active",
@@ -3318,7 +3892,7 @@ export class B11FamilyLibraryService {
 
         const updatedHh: B11HouseholdRecord = Object.freeze({
           ...hh,
-          status: decision.householdStatusAfter,
+          status: protectiveOrphanHouseholdRecovery ? "active" : decision.householdStatusAfter,
           members: Object.freeze(nextMembers),
           updatedAt: nowIso,
         });
@@ -3331,7 +3905,8 @@ export class B11FamilyLibraryService {
           idempotencyKey: `b11-hh-lc:${householdId}:v${hhEnv.version}:${eventKind}:${targetActorId}`,
         });
 
-        // Apply asset ownership / repatriation / erasure / guardianship transfers
+        // Apply asset ownership / repatriation / erasure / guardianship transfers & revoke live B10 external shares
+        const albumStripIds: string[] = [];
         for (const aEnv of assetEnvs) {
           const s = aEnv.data as unknown as StoredB11AssetRecord;
           if (s.lifecycleState === "deleted") continue;
@@ -3339,18 +3914,24 @@ export class B11FamilyLibraryService {
           let nextStored: StoredB11AssetRecord = s;
 
           if (decision.repatriatedPersonalAssetIds.includes(s.assetId)) {
+            await this.revokeActiveB10SharesForAsset(sys, s, now.getTime(), nowIso, `lc-repat:${eventKind}`);
+            albumStripIds.push(s.assetId);
             nextStored = {
               ...nextStored,
               libraryScopeId: personalLibraryScopeId(targetActorId),
               scopeKind: "personal",
               albumIds: Object.freeze([]),
+              activeShareIds: Object.freeze([]),
               updatedAt: nowIso,
             };
             changed = true;
           } else if (decision.scheduledPersonalErasureAssetIds.includes(s.assetId)) {
+            await this.revokeActiveB10SharesForAsset(sys, s, now.getTime(), nowIso, `lc-erase:${eventKind}`);
+            albumStripIds.push(s.assetId);
             nextStored = {
               ...nextStored,
               lifecycleState: "pending_erasure",
+              albumIds: Object.freeze([]),
               activeShareIds: Object.freeze([]),
               updatedAt: nowIso,
             };
@@ -3359,20 +3940,41 @@ export class B11FamilyLibraryService {
             decision.guardianshipTransferredAssetIds.includes(s.assetId) &&
             decision.newStewardActorId !== null
           ) {
+            await this.revokeActiveB10SharesForAsset(
+              sys,
+              s,
+              now.getTime(),
+              nowIso,
+              `lc-guard:${eventKind}`,
+              targetActorId,
+            );
+            const prevRevoked = Array.isArray(s.revokedGuardianActorIds) ? s.revokedGuardianActorIds : [];
+            const nextRevoked = prevRevoked.includes(targetActorId)
+              ? prevRevoked
+              : [...prevRevoked, targetActorId];
             nextStored = {
               ...nextStored,
-              ownerActorId: decision.newStewardActorId,
+              ownerActorId: s.ownerActorId === targetActorId ? decision.newStewardActorId : s.ownerActorId,
+              revokedGuardianActorIds: Object.freeze(nextRevoked),
               updatedAt: nowIso,
             };
             changed = true;
-          } else if (
-            decision.restrictedMultiPersonAssetIds.includes(s.assetId) &&
-            decision.electedSuccessorAdminActorId !== null &&
-            s.ownerActorId === targetActorId
-          ) {
+          } else if (decision.restrictedMultiPersonAssetIds.includes(s.assetId)) {
+            await this.revokeActiveB10SharesForAsset(
+              sys,
+              s,
+              now.getTime(),
+              nowIso,
+              `lc-rest:${eventKind}`,
+              targetActorId,
+            );
             nextStored = {
               ...nextStored,
-              ownerActorId: decision.electedSuccessorAdminActorId,
+              externalRedistributionRestricted: true,
+              ownerActorId:
+                decision.electedSuccessorAdminActorId !== null && s.ownerActorId === targetActorId
+                  ? decision.electedSuccessorAdminActorId
+                  : s.ownerActorId,
               updatedAt: nowIso,
             };
             changed = true;
@@ -3387,6 +3989,16 @@ export class B11FamilyLibraryService {
               idempotencyKey: `b11-ast-lc:${s.assetId}:v${aEnv.version}:${eventKind}`,
             });
           }
+        }
+
+        if (albumStripIds.length > 0) {
+          await this.stripAssetsFromScopeAlbums(
+            sys,
+            hh.libraryScopeId,
+            albumStripIds,
+            nowIso,
+            `lc:${eventKind}:${targetActorId}`,
+          );
         }
 
         await this.runtime.appendAudit(sys, {

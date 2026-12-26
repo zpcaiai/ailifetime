@@ -884,6 +884,15 @@ test("B11FamilyLibraryService: layered raw/derived unified library, email-bound 
     );
     assert.equal(guardTransfer.value.decision.newStewardActorId, momEditor.actorId);
 
+    // F-03: Even BEFORE Dad's account closes, prior guardian Dad's access to minor part-child's assets is immediately revoked!
+    const dadPostGuardCard = await b11Service.getAssetGovernanceCard(dadAdmin, "lib-work-v1");
+    assert.equal(dadPostGuardCard.downloadEntrypoint.available, false);
+    assert.equal(dadPostGuardCard.downloadEntrypoint.blockedReason, "PRIOR_GUARDIAN_ACCESS_REVOKED");
+    await expectDomainCode(
+      b11Service.archiveLibraryAsset(dadAdmin, "lib-raw-1", "idem-dad-revoked-guard-arch"),
+      "AUTH_FORBIDDEN",
+    );
+
     // Negative Case 2 ("家庭管理员账户被删除"): Dad's household_admin account is closed/deleted -> Mom automatically succeeds as household_admin & family assets survive intact!
     const adminClosure = await b11Service.executeHouseholdLifecycleEvent(
       dadAdmin,
@@ -907,5 +916,307 @@ test("B11FamilyLibraryService: layered raw/derived unified library, email-bound 
     await expectDomainCode(b11Service.getLayeredLibraryView(dadAdmin, scopeId), "AUTH_FORBIDDEN");
     const momPostClosureView = await b11Service.getLayeredLibraryView(momEditor, scopeId);
     assert.equal(momPostClosureView.derivedWorksLayer.totalCount, 2);
+  });
+
+  await t.test("4. Adversarial F-01..F-05 regression: asset-scoped consent isolation, post-withdrawal raw download block, B05/B17 takedown block, server-verified minor age status, export_package B10 share cutoff, byteLength integrity & album sync", async () => {
+    const scopeId = householdLibraryScopeId("hh-chen-family");
+    const teenConsumer = {
+      ...wrongEmailStranger,
+      actorId: "user-teen-minor",
+      requestId: "req-b11-teen",
+    };
+
+    // F-02: Bind server-verified minor email -> forging isAdult: true on invite acceptance fails 403!
+    await b11Service.bindVerifiedAccountEmail(
+      sys,
+      {
+        subjectActorId: teenConsumer.actorId,
+        verifiedEmail: "teen.chen@example.com",
+        verifiedAgeStatus: "minor",
+      },
+      "idem-vemail-teen-minor",
+    );
+    const teenAdminInv = await b11Service.sendHouseholdInvitation(
+      momEditor,
+      "hh-chen-family",
+      {
+        invitationId: "inv-teen-admin-blocked",
+        inviteeEmail: "teen.chen@example.com",
+        role: "household_admin",
+      },
+      "idem-inv-teen-admin-01",
+    );
+    await expectDomainCode(
+      b11Service.acceptHouseholdInvitation(
+        teenConsumer,
+        "hh-chen-family",
+        "inv-teen-admin-blocked",
+        { inviteToken: teenAdminInv.value.inviteToken, isAdult: true },
+        "idem-acc-teen-forge-adult",
+      ),
+      "AUTH_FORBIDDEN",
+    );
+    await expectDomainCode(
+      b11Service.acceptHouseholdInvitation(
+        teenConsumer,
+        "hh-chen-family",
+        "inv-teen-admin-blocked",
+        { inviteToken: teenAdminInv.value.inviteToken },
+        "idem-acc-teen-admin-role-blocked",
+      ),
+      "AUTH_FORBIDDEN",
+    );
+
+    // F-01: Cross-asset consent isolation — Mom grants marketing on src-mom-solo-B, NOT on src-mom-solo-A!
+    await registerParticipantWithConsent({
+      owner: momEditor,
+      participantId: "part-mom-solo",
+      sourceAssetId: "src-mom-solo-a",
+      grantMarketing: false,
+    });
+    await runtime.grantConsent(
+      { ...momEditor, purpose: "marketing" },
+      {
+        participantId: "part-mom-solo",
+        grantorCapacity: "self",
+        purpose: "marketing",
+        scope: { resource: "media.asset:src-mom-unrelated-b", actions: ["share"] },
+        policyVersion: "consent-v1",
+        evidenceHash: "e".repeat(64),
+        expiresAt: "2026-12-26T13:00:00.000Z",
+        idempotencyKey: "idem-mom-unrelated-b-mkt",
+      },
+    );
+    await seedRawIntakeAndCertifiedWork({
+      owner: momEditor,
+      participantIds: ["part-mom-solo"],
+      containsMinor: false,
+      sourceAssetId: "src-mom-solo-a",
+      projectId: "proj-mom-solo-a",
+      nodeOutputId: "node-mom-solo-a",
+      generationJobId: "job-mom-solo-a",
+      workId: "work-mom-solo-a",
+      contentTag: "mom-solo-a-bytes",
+    });
+
+    const momRawSolo = await b11Service.registerLibraryAsset(
+      momEditor,
+      {
+        assetId: "lib-mom-raw-a",
+        libraryScopeId: scopeId,
+        layer: "raw_media",
+        upstreamRefId: "src-mom-solo-a",
+        title: "妈妈单人原片 A",
+        byteLength: 4 * 1024 * 1024,
+      },
+      "idem-reg-mom-raw-a",
+    );
+    assert.equal(momRawSolo.value.asset.assetId, "lib-mom-raw-a");
+
+    // F-04.2: Registering duplicate dedup content with conflicting byteLength fails 422 VALIDATION_FAILED!
+    await expectDomainCode(
+      b11Service.registerLibraryAsset(
+        momEditor,
+        {
+          assetId: "lib-mom-raw-a-fakebytes",
+          libraryScopeId: scopeId,
+          layer: "raw_media",
+          upstreamRefId: "src-mom-solo-a",
+          title: "伪造字节数原片",
+          byteLength: 1,
+        },
+        "idem-reg-mom-raw-fakebytes",
+      ),
+      "VALIDATION_FAILED",
+    );
+
+    // F-01: Marketing on lib-mom-raw-a fails CONSENT_REQUIRED despite marketing consent on src-mom-unrelated-b;
+    // public_share_publish also fails CONSENT_REQUIRED despite private sharing consent!
+    await expectDomainCode(
+      b11Service.authorizeSharedAssetPurpose(
+        momEditor,
+        "lib-mom-raw-a",
+        { requestedAction: "marketing_opt_in" },
+        "idem-mom-crossasset-mkt-blocked",
+      ),
+      "CONSENT_REQUIRED",
+    );
+    await expectDomainCode(
+      b11Service.authorizeSharedAssetPurpose(
+        momEditor,
+        "lib-mom-raw-a",
+        { requestedAction: "public_share_publish" },
+        "idem-mom-privshare-not-pubshare",
+      ),
+      "CONSENT_REQUIRED",
+    );
+
+    // F-05: Unshared solo asset in household reports immediate_personal_delete
+    const soloCardBeforeWithdraw = await b11Service.getAssetGovernanceCard(momEditor, "lib-mom-raw-a");
+    assert.equal(soloCardBeforeWithdraw.deletionEntrypoint.deletionMode, "immediate_personal_delete");
+
+    // F-04.3: Adding then removing lib-mom-raw-a from an album strips stale albumIds!
+    await b11Service.upsertAlbum(
+      momEditor,
+      {
+        albumId: "alb-temp-sync",
+        libraryScopeId: scopeId,
+        title: "临时同步相册",
+        assetIds: ["lib-mom-raw-a"],
+      },
+      "idem-alb-sync-1",
+    );
+    assert.deepEqual(
+      (await b11Service.getAssetGovernanceCard(momEditor, "lib-mom-raw-a")).sharedTargets.albumIds,
+      ["alb-temp-sync"],
+    );
+    await b11Service.upsertAlbum(
+      momEditor,
+      {
+        albumId: "alb-temp-sync",
+        libraryScopeId: scopeId,
+        title: "临时同步相册",
+        assetIds: [],
+      },
+      "idem-alb-sync-2",
+    );
+    assert.deepEqual(
+      (await b11Service.getAssetGovernanceCard(momEditor, "lib-mom-raw-a")).sharedTargets.albumIds,
+      [],
+    );
+
+    // F-04.1: Export package registered in B11 resolves active B10 share & B17 takedown blocks download!
+    await runtime.updateRecord(
+      { ...sys, purpose: "age_transformation" },
+      {
+        collection: GENERATION_JOBS_COLLECTION,
+        id: "job-mom-solo-a",
+        expectedVersion: 1,
+        data: {
+          job: {
+            id: "job-mom-solo-a",
+            ownerActorId: momEditor.actorId,
+            sourceAssetId: "src-mom-solo-a",
+            state: "ready",
+            nodes: [{ nodeId: "n-65", targetAge: 65, status: "completed", attempts: 1, delivered: true }],
+          },
+          settlementSyncedVersion: 1,
+        },
+        idempotencyKey: "idem-job-mom-ready",
+      },
+    );
+    const momExp = await b10Service.createExportPackage(
+      { ...momEditor, purpose: "sharing" },
+      {
+        exportId: "b10-exp-mom-pkg",
+        workId: "work-mom-solo-a",
+        generationJobId: "job-mom-solo-a",
+        format: "single_image",
+      },
+      "idem-b10-exp-mom-pkg",
+    );
+    await runtime.grantConsent(
+      { ...momEditor, purpose: "sharing" },
+      {
+        participantId: "part-mom-solo",
+        grantorCapacity: "self",
+        purpose: "sharing",
+        scope: { resource: "work:work-mom-solo-a", actions: ["share"] },
+        policyVersion: "consent-v1",
+        evidenceHash: "f".repeat(64),
+        expiresAt: "2026-12-26T13:00:00.000Z",
+        idempotencyKey: "idem-wsc-mom-solo-a",
+      },
+    );
+    const momExpShare = await b10Service.createShareLink(
+      { ...momEditor, purpose: "sharing" },
+      {
+        shareId: "b10-shr-mom-pkg",
+        exportId: momExp.value.exportId,
+        displayTitle: "妈妈个人导出包",
+        visibility: "link",
+        explicitVisibilityConfirmed: true,
+        requestedTtlSeconds: 3600,
+      },
+      "idem-b10-shr-mom-pkg",
+    );
+    await b11Service.registerLibraryAsset(
+      momEditor,
+      {
+        assetId: "lib-mom-exp-pkg",
+        libraryScopeId: scopeId,
+        layer: "derived_work",
+        derivedKind: "export_package",
+        upstreamRefId: momExp.value.exportId,
+        title: "妈妈导出归档包",
+        byteLength: 6 * 1024 * 1024,
+      },
+      "idem-reg-mom-exp-pkg",
+    );
+    const expPkgCard = await b11Service.getAssetGovernanceCard(momEditor, "lib-mom-exp-pkg");
+    assert.deepEqual(expPkgCard.sharedTargets.activeExternalShareIds, ["b10-shr-mom-pkg"]);
+
+    // F-01: Withdrawing B04 age_transformation consent on raw_media immediately disables raw_media download!
+    const momConsents = await runtime.listConsents(sys, "part-mom-solo");
+    const transformConsent = momConsents.find(
+      (c) => c.purpose === "age_transformation" && c.scope?.resource === "media.asset:src-mom-solo-a",
+    );
+    const rawDlUrlBefore = new URL(soloCardBeforeWithdraw.downloadEntrypoint.signedDownloadPath, "http://local.invalid");
+    await runtime.withdrawConsent(
+      { ...momEditor, purpose: "age_transformation" },
+      {
+        consentId: transformConsent.id,
+        expectedVersion: transformConsent.version,
+        reason: "user_withdrew_raw_photo_consent",
+        idempotencyKey: "idem-withdraw-mom-raw-a",
+      },
+    );
+    const rawCardAfterWithdraw = await b11Service.getAssetGovernanceCard(momEditor, "lib-mom-raw-a");
+    assert.equal(rawCardAfterWithdraw.downloadEntrypoint.available, false);
+    assert.equal(rawCardAfterWithdraw.downloadEntrypoint.blockedReason, "PARTICIPANT_CONSENT_WITHDRAWN");
+    await expectDomainCode(
+      b11Service.downloadSignedLibraryAsset(momEditor, "lib-mom-raw-a", {
+        expParam: rawDlUrlBefore.searchParams.get("exp"),
+        sigParam: rawDlUrlBefore.searchParams.get("sig"),
+      }),
+      "VERSION_CONFLICT",
+    );
+
+    // F-01: B05 media deletion receipt immediately returns 410 UPSTREAM_MEDIA_ERASED on download & revokes export_package share on delete!
+    const expDlUrlBefore = new URL(expPkgCard.downloadEntrypoint.signedDownloadPath, "http://local.invalid");
+    await runtime.createRecord(
+      { ...sys, purpose: "product_operation" },
+      {
+        collection: "media.deletion-receipts",
+        id: "src-mom-solo-a",
+        processingPurpose: "product_operation",
+        ownerActorId: momEditor.actorId,
+        participantIds: [],
+        data: { assetId: "src-mom-solo-a", status: "deleted" },
+        idempotencyKey: "idem-b05-erase-mom-solo-a",
+      },
+    );
+    await assert.rejects(
+      b11Service.downloadSignedLibraryAsset(momEditor, "lib-mom-exp-pkg", {
+        expParam: expDlUrlBefore.searchParams.get("exp"),
+        sigParam: expDlUrlBefore.searchParams.get("sig"),
+      }),
+      (err) => err instanceof DomainError && err.httpStatus === 410,
+    );
+
+    // Deleting export_package asset revokes its B10 share!
+    await b11Service.requestAssetDeletion(
+      momEditor,
+      "lib-mom-exp-pkg",
+      { reason: "delete_export_package" },
+      "idem-del-mom-exp-pkg",
+    );
+    await assert.rejects(
+      b10Service.accessPublicShareView({
+        rawTokenOrShortCode: momExpShare.value.shareToken,
+        viewerKey: "viewer-after-exp-pkg-del",
+      }),
+      (err) => err instanceof DomainError && err.httpStatus === 410,
+    );
   });
 });

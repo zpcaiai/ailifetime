@@ -1341,6 +1341,17 @@ test(
     const conflictId = delConflict.json.data.conflict.conflictId;
     assert.ok(delConflict.json.data.conflict.suspendedExternalShareIds.includes("b10-pg-shr-b11"));
 
+    // F-04.3: Duplicate deletion request on already-frozen asset fails closed with 409 VERSION_CONFLICT!
+    const dupConflictBlocked = await callAuth(
+      "POST",
+      "/v1/library/b11/assets/ast-pg-work-v2/delete-requests",
+      {
+        idem: "idem-pg-del-conflict-dup-blocked",
+        body: { reason: "duplicate_conflict_attempt" },
+      },
+    );
+    assert.equal(dupConflictBlocked.status, 409);
+
     const shareCutOff = await callPublic("GET", b10Share.json.data.publicSharePath);
     assert.equal(shareCutOff.status, 410);
 
@@ -1511,6 +1522,72 @@ test(
     );
     assert.equal(verifiedGuardTransfer.status, 200);
     assert.equal(verifiedGuardTransfer.json.data.decision.newStewardActorId, MOM_ID);
+
+    // F-03: Prior guardian Dad is immediately blocked from curating/downloading minor child's assets even before account_closure!
+    const dadRevokedGuardCard = await callAuth(
+      "GET",
+      "/v1/library/b11/assets/ast-pg-work-v1/governance",
+      { token: TOKENS.dadAdmin },
+    );
+    assert.equal(dadRevokedGuardCard.status, 200);
+    assert.equal(dadRevokedGuardCard.json.data.governance.downloadEntrypoint.available, false);
+    assert.equal(
+      dadRevokedGuardCard.json.data.governance.downloadEntrypoint.blockedReason,
+      "PRIOR_GUARDIAN_ACCESS_REVOKED",
+    );
+
+    // F-03: Uninvited outsider cannot be injected into household via guardianship_change (403)!
+    const uninvitedGuardBlocked = await callAuth(
+      "POST",
+      "/v1/library/b11/households/hh-pg-chen/lifecycle-events",
+      {
+        idem: "idem-pg-uninvited-guard-blocked",
+        body: {
+          eventKind: "guardianship_change",
+          targetActorId: MOM_ID,
+          minorParticipantId: "part-pg-child",
+          newGuardianActorId: STRANGER_ID,
+        },
+      },
+    );
+    assert.equal(uninvitedGuardBlocked.status, 403);
+
+    // F-02: Bind Stranger as server-verified minor -> forging isAdult: true on invite acceptance fails 403!
+    const bindMinorStranger = await callAuth("POST", "/v1/library/b11/verified-emails", {
+      token: TOKENS.supportOp,
+      idem: "idem-vemail-stranger-minor",
+      body: {
+        subjectActorId: STRANGER_ID,
+        verifiedEmail: "wrong.stranger@example.com",
+        verifiedAgeStatus: "minor",
+        caseTicketId: "SUP-MINOR-AGE-01",
+        reason: "Verified minor age status on account",
+      },
+    });
+    assert.equal(bindMinorStranger.status, 201);
+    const minorInv = await callAuth(
+      "POST",
+      "/v1/library/b11/households/hh-pg-chen/invitations",
+      {
+        idem: "idem-inv-minor-forge-test",
+        body: {
+          invitationId: "inv-pg-minor-forge",
+          inviteeEmail: "wrong.stranger@example.com",
+          role: "viewer",
+        },
+      },
+    );
+    assert.equal(minorInv.status, 201);
+    const forgedAdultBlocked = await callAuth(
+      "POST",
+      "/v1/library/b11/households/hh-pg-chen/invitations/inv-pg-minor-forge/accept",
+      {
+        token: TOKENS.strangerWrongEmail,
+        idem: "idem-acc-minor-forge-adult",
+        body: { inviteToken: minorInv.json.data.inviteToken, isAdult: true },
+      },
+    );
+    assert.equal(forgedAdultBlocked.status, 403);
 
     // Negative Case 2 ("家庭管理员账户被删除"): Dad's household_admin account closes -> Mom automatically promoted to household_admin!
     const dadClosure = await callAuth(
