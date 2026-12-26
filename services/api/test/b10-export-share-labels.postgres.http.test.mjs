@@ -571,6 +571,15 @@ test(
       token: TOKENS.guestUser,
     });
     assert.equal(guestPolicyRes.status, 403);
+    const guestSharesBlocked = await callAuth("GET", "/v1/sharing/b10/shares", {
+      token: TOKENS.guestUser,
+    });
+    assert.equal(guestSharesBlocked.status, 403);
+    const guestVerifyBlocked = await callAuth("POST", "/v1/sharing/b10/metadata/verify", {
+      token: TOKENS.guestUser,
+      body: { exportId: "exp-probe-1", observedContainerMetadata: null, observedImplicitBands: null },
+    });
+    assert.equal(guestVerifyBlocked.status, 403);
 
     for (const fencedCollection of [
       "sharing.b10-exports",
@@ -701,6 +710,18 @@ test(
     });
     assert.equal(noStepUpBlocked.status, 403);
 
+    const missingTicketBlocked = await callAuth("POST", "/v1/sharing/b10/entitlements", {
+      token: TOKENS.financeOp,
+      purpose: "finance_operations",
+      idem: "idem-pg-ent-missing-ticket",
+      body: {
+        subjectOwnerActorId: ALICE_ID,
+        planTier: "pro",
+        expiresAt: proPlanExpIso,
+      },
+    });
+    assert.equal(missingTicketBlocked.status, 422);
+
     const proUpgrade = await callAuth("POST", "/v1/sharing/b10/entitlements", {
       token: TOKENS.financeOp,
       purpose: "finance_operations",
@@ -709,6 +730,8 @@ test(
         subjectOwnerActorId: ALICE_ID,
         planTier: "pro",
         expiresAt: proPlanExpIso,
+        caseTicketId: "FIN-TKT-PG-001",
+        reason: "Verified annual Pro invoice payment",
       },
     });
     assert.equal(proUpgrade.status, 201, JSON.stringify(proUpgrade.json));
@@ -720,10 +743,24 @@ test(
         subjectOwnerActorId: ALICE_ID,
         planTier: "pro",
         expiresAt: proPlanExpIso,
+        caseTicketId: "FIN-TKT-PG-001",
+        reason: "Verified annual Pro invoice payment",
       },
     });
     assert.equal(proUpgradeReplay.status, 200);
     assert.equal(proUpgradeReplay.json.data.replayed, true);
+
+    // P1-02 regression: consumer cannot spoof statutory serviceProviderId or serviceProviderName
+    const spoofProviderAttempt = await callAuth("POST", "/v1/sharing/b10/exports", {
+      idem: "idem-pg-exp-spoof-provider",
+      body: {
+        workId: "work-pg-alice-1",
+        generationJobId: "job-pg-alice-ready-1",
+        format: "single_image",
+        serviceProviderName: "Forged Official Verification Authority",
+      },
+    });
+    assert.equal(spoofProviderAttempt.status, 403);
 
     // Constraint 1: even on paid Pro tier, removing mandatory AI label fails closed!
     const removeAiLabelAttempt = await callAuth("POST", "/v1/sharing/b10/exports", {
@@ -780,7 +817,26 @@ test(
     const printGet = await callAuth("GET", "/v1/sharing/b10/exports/exp-pg-pro-print");
     assert.equal(printGet.status, 200);
     const originalBands = printGet.json.data.exportPackage.bundle.implicitWatermark.bands;
+    const originalContainerMeta = printGet.json.data.exportPackage.bundle.containerMetadata;
     assert.equal(originalBands.length, 8);
+
+    // P1-02 regression: tampering serviceProviderName in observedContainerMetadata (leaving digest unchanged) fails closed
+    const tamperedProviderNameVerify = await callAuth("POST", "/v1/sharing/b10/metadata/verify", {
+      body: {
+        exportId: "exp-pg-pro-print",
+        observedContainerMetadata: {
+          ...originalContainerMeta,
+          serviceProviderName: "Tampered Provider",
+        },
+        observedImplicitBands: originalBands,
+      },
+    });
+    assert.equal(tamperedProviderNameVerify.status, 200);
+    assert.equal(tamperedProviderNameVerify.json.data.verification.verified, false);
+    assert.equal(
+      tamperedProviderNameVerify.json.data.verification.verificationMode,
+      "tampered_or_unverified",
+    );
 
     // Negative Case 3: container metadata stripped after social-platform transcode, 5/8 bands survive
     const transcodedBands = originalBands.map((b, idx) => (idx < 3 ? null : b));
@@ -843,6 +899,19 @@ test(
       { token: TOKENS.alice },
     );
     assert.equal(ownerPrivateAllowed.status, 200);
+
+    // P0-02 regression: private visibility cannot smuggle external allowed_actors without explicit link visibility & sharing consent
+    const smuggledAllowedActors = await callAuth("POST", "/v1/sharing/b10/shares", {
+      idem: "idem-pg-shr-priv-allowed-blocked",
+      body: {
+        exportId: "exp-pg-pro-single",
+        displayTitle: "违规私密多人分享",
+        visibility: "private",
+        accessMode: "allowed_actors",
+        allowedActorIds: [BOB_ID],
+      },
+    });
+    assert.equal(smuggledAllowedActors.status, 422);
 
     // Link share without explicitVisibilityConfirmed fails closed
     const unconfirmedLink = await callAuth("POST", "/v1/sharing/b10/shares", {
@@ -944,11 +1013,14 @@ test(
       );
     }
 
-    // B10-R05 save & conversion events
+    // B10-R05 save & conversion events (zero internal IDs leaked)
     const saveEvtRes = await callPublic("POST", `${pubShare.json.data.publicSharePath}/events`, {
       body: { eventType: "save", channel: "wechat_moments", dedupeToken: "dedupe-save-01" },
     });
     assert.equal(saveEvtRes.status, 201);
+    assert.equal("shareId" in saveEvtRes.json.data.event, false);
+    assert.equal("workId" in saveEvtRes.json.data.event, false);
+    assert.equal("tenantId" in saveEvtRes.json.data.event, false);
     const convEvtRes = await callPublic("POST", `${pubShare.json.data.publicSharePath}/events`, {
       body: { eventType: "conversion", channel: "cta_create_own", dedupeToken: "dedupe-conv-01" },
     });
@@ -1007,6 +1079,10 @@ test(
     );
     assert.equal(reportSubmit.status, 201, JSON.stringify(reportSubmit.json));
     assert.equal(reportSubmit.json.data.shareStatus, "suspended_reported");
+    assert.equal("shareId" in reportSubmit.json.data.invalidationReceipt, false);
+    assert.equal("exportId" in reportSubmit.json.data.invalidationReceipt, false);
+    assert.equal("workId" in reportSubmit.json.data.invalidationReceipt, false);
+    assert.equal("shortLinkInvalidated" in reportSubmit.json.data.invalidationReceipt, false);
 
     const afterReportView = await callPublic("GET", reportedShare.json.data.publicSharePath);
     assert.equal(afterReportView.status, 410);
@@ -1132,8 +1208,97 @@ test(
     assert.equal(withdrawRes.status, 200, JSON.stringify(withdrawRes.json));
 
     const afterWithdrawView = await callPublic("GET", consentShare.json.data.publicSharePath);
-    assert.equal(afterWithdrawView.status, 409);
+    assert.equal(afterWithdrawView.status, 410);
     assert.equal(afterWithdrawView.json.error.code, "CONSENT_WITHDRAWN");
+    const withdrawErrStr = JSON.stringify(afterWithdrawView.json);
+    assert.equal(withdrawErrStr.includes(aliceSeed.sourceAssetId), false);
+    assert.equal(withdrawErrStr.includes("part-pg-alice-1"), false);
+
+    // P0-01 & P1-01 regression: unpaid Bob self-claiming planTier 'white_label_partner' on B17 still gets 'free' in B10,
+    // and moderator cross-subject share revocation requires caseTicketId + reason
+    const bobSeed = await seedUpstreamCertifiedWork({
+      ownerActorId: BOB_ID,
+      ownerToken: TOKENS.bob,
+      participantId: "part-pg-bob-1",
+      sourceAssetId: "src-pg-bob-1",
+      projectId: "proj-pg-bob-1",
+      nodeOutputId: "node-pg-bob-1",
+      generationJobId: "job-pg-bob-ready-1",
+      workId: "work-pg-bob-1",
+    });
+    const bobSelfClaimedCert = await callAuth("POST", "/v1/safety/b17/certificates", {
+      token: TOKENS.bob,
+      purpose: "age_transformation",
+      idem: "idem-pg-b17-bob-selfclaim",
+      body: {
+        workId: "work-pg-bob-selfclaim",
+        workKind: "timeline_image",
+        upstreamProjectOrRenderId: "proj-pg-bob-1",
+        upstreamRefId: "node-pg-bob-1",
+        outputSha256: bobSeed.certificate.outputSha256,
+        channel: "consumer_web",
+        planTier: "white_label_partner",
+        policyVersion: "ltm.b17-safety-policy.v2",
+        inputModeration: { scores: cleanScores() },
+        outputModeration: { scores: cleanScores() },
+      },
+    });
+    assert.equal(bobSelfClaimedCert.status, 201);
+    const bobUnpaidPrintBlocked = await callAuth("POST", "/v1/sharing/b10/exports", {
+      token: TOKENS.bob,
+      idem: "idem-pg-bob-unpaid-print",
+      body: {
+        workId: "work-pg-bob-selfclaim",
+        generationJobId: "job-pg-bob-ready-1",
+        format: "print",
+      },
+    });
+    assert.equal(bobUnpaidPrintBlocked.status, 403);
+
+    const bobFreeExp = await callAuth("POST", "/v1/sharing/b10/exports", {
+      token: TOKENS.bob,
+      idem: "idem-pg-bob-free-exp",
+      body: {
+        exportId: "exp-pg-bob-free-1",
+        workId: "work-pg-bob-selfclaim",
+        generationJobId: "job-pg-bob-ready-1",
+        format: "single_image",
+      },
+    });
+    assert.equal(bobFreeExp.status, 201);
+    const bobShareForMod = await callAuth("POST", "/v1/sharing/b10/shares", {
+      token: TOKENS.bob,
+      idem: "idem-pg-bob-shr-mod",
+      body: {
+        shareId: "shr-pg-bob-mod-rev",
+        exportId: "exp-pg-bob-free-1",
+        displayTitle: "待版主撤回测试",
+      },
+    });
+    assert.equal(bobShareForMod.status, 201);
+    const modRevokeMissingTicket = await callAuth(
+      "POST",
+      "/v1/sharing/b10/shares/shr-pg-bob-mod-rev/revoke",
+      {
+        token: TOKENS.modStepUp,
+        purpose: "safety_moderation",
+        idem: "idem-pg-mod-rev-noticket",
+        body: { reason: "missing_ticket" },
+      },
+    );
+    assert.equal(modRevokeMissingTicket.status, 422);
+    const modRevokeOk = await callAuth(
+      "POST",
+      "/v1/sharing/b10/shares/shr-pg-bob-mod-rev/revoke",
+      {
+        token: TOKENS.modStepUp,
+        purpose: "safety_moderation",
+        idem: "idem-pg-mod-rev-ok",
+        body: { caseTicketId: "MOD-PG-901", reason: "Verified moderation takedown ticket" },
+      },
+    );
+    assert.equal(modRevokeOk.status, 200);
+    assert.equal(modRevokeOk.json.data.share.status, "revoked");
 
     // =========================================================================
     // 5. Negative Case 1: Brute-force share token guessing rate limit (404 -> 429)

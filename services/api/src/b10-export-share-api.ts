@@ -20,7 +20,10 @@ import {
   B10_SHARE_ACCESS_MODES,
   B10_SHARE_EVENT_TYPES,
   B10_SHARE_VISIBILITIES,
+  B10_STATUTORY_SERVICE_PROVIDER_ID,
+  B10_STATUTORY_SERVICE_PROVIDER_NAME,
   B10_SUPPORTED_POLICY_VERSIONS,
+  assertB10PublicSharePayloadMinimized,
 } from "./b10-export-share-engine.js";
 import {
   ALLOWED_B10_PURPOSES,
@@ -160,6 +163,9 @@ export async function handleB10ExportShareAuthenticatedRequest(
         implicitWatermarkQuorum: B10_IMPLICIT_WATERMARK_QUORUM,
         embeddedProvenanceUrn: B17_EMBEDDED_PROVENANCE_URN,
         syntheticLabelStandard: B17_SYNTHETIC_LABEL_STANDARD,
+        statutoryServiceProviderId: B10_STATUTORY_SERVICE_PROVIDER_ID,
+        statutoryServiceProviderName: B10_STATUTORY_SERVICE_PROVIDER_NAME,
+        statutoryProviderIdentityImmutable: true,
         paidAiLabelRemovalAllowed: false,
       },
     };
@@ -286,6 +292,19 @@ export async function handleB10ExportShareAuthenticatedRequest(
   throw new DomainError("RESOURCE_NOT_FOUND", `B10 export/share route '${method} ${path}' was not found`);
 }
 
+function buildMinimizedPublicResponse(
+  status: number,
+  robotsHeader: string,
+  data: unknown,
+): B10HttpResult {
+  assertB10PublicSharePayloadMinimized(data);
+  return {
+    status,
+    headers: buildPublicAntiCacheHeaders(robotsHeader),
+    data,
+  };
+}
+
 export async function handleB10PublicShareRequest(
   input: B10PublicShareHttpInput,
 ): Promise<B10HttpResult | undefined> {
@@ -314,11 +333,7 @@ export async function handleB10PublicShareRequest(
       channel,
       ...(dedupeToken === undefined ? {} : { dedupeToken }),
     });
-    return {
-      status: 200,
-      headers: buildPublicAntiCacheHeaders(res.robotsHeader),
-      data: { view: res.view },
-    };
+    return buildMinimizedPublicResponse(200, res.robotsHeader, { view: res.view });
   }
 
   // 2. Full-token view: GET /v1/public/shares/b10/:token
@@ -338,11 +353,7 @@ export async function handleB10PublicShareRequest(
       ...(channel === undefined ? {} : { channel }),
       ...(dedupeToken === undefined ? {} : { dedupeToken }),
     });
-    return {
-      status: 200,
-      headers: buildPublicAntiCacheHeaders(res.robotsHeader),
-      data: { view: res.view },
-    };
+    return buildMinimizedPublicResponse(200, res.robotsHeader, { view: res.view });
   }
 
   // 3. Social crawler card: GET /v1/public/shares/b10/:token/card
@@ -356,11 +367,7 @@ export async function handleB10PublicShareRequest(
       tokenKind,
       viewerKey: input.viewerKey,
     });
-    return {
-      status: 200,
-      headers: buildPublicAntiCacheHeaders(res.robotsHeader),
-      data: { card: res.card },
-    };
+    return buildMinimizedPublicResponse(200, res.robotsHeader, { card: res.card });
   }
 
   // 4. Time-limited signed media access: GET /v1/public/shares/b10/:token/media
@@ -392,11 +399,7 @@ export async function handleB10PublicShareRequest(
       viewerActor: input.viewerActor,
       passcode: input.passcode,
     });
-    return {
-      status: 200,
-      headers: buildPublicAntiCacheHeaders(res.robotsHeader),
-      data: { media: res },
-    };
+    return buildMinimizedPublicResponse(200, res.robotsHeader, { media: res });
   }
 
   // 5. Public viewer telemetry events (open / save / conversion): POST /v1/public/shares/b10/:token/events
@@ -414,11 +417,11 @@ export async function handleB10PublicShareRequest(
       passcode: input.passcode,
       rawBody: body,
     });
-    return {
-      status: 201,
-      headers: buildPublicAntiCacheHeaders("noindex, nofollow, noarchive, noimageindex, nosnippet"),
-      data: { event },
-    };
+    return buildMinimizedPublicResponse(
+      201,
+      "noindex, nofollow, noarchive, noimageindex, nosnippet",
+      { event },
+    );
   }
 
   // 6. Public safety/abuse report (immediate protective suspension): POST /v1/public/shares/b10/:token/report
@@ -436,11 +439,11 @@ export async function handleB10PublicShareRequest(
       passcode: input.passcode,
       rawBody: body,
     });
-    return {
-      status: 201,
-      headers: buildPublicAntiCacheHeaders("noindex, nofollow, noarchive, noimageindex, nosnippet"),
-      data: reportResult,
-    };
+    return buildMinimizedPublicResponse(
+      201,
+      "noindex, nofollow, noarchive, noimageindex, nosnippet",
+      reportResult,
+    );
   }
 
   throw new DomainError("RESOURCE_NOT_FOUND", `B10 public share route '${method} ${path}' was not found`);
