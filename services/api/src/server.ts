@@ -1407,7 +1407,7 @@ async function handleRequest(
     if (path.startsWith("/v1/public/shares/b10/") || path.startsWith("/v1/public/s/b10/")) {
       assertServerResolvedContext(request);
       response.setHeader("surrogate-control", "max-age=0");
-      response.setHeader("x-robots-tag", "noindex, nofollow, noarchive, nosnippet, noimageindex");
+      response.setHeader("x-robots-tag", "noindex, nofollow, noarchive, noimageindex, nosnippet");
       const hasAuthHeader = headerValue(request, "authorization") !== undefined;
       const optionalViewerActor = hasAuthHeader
         ? await authenticate(options, request, requestId, "sharing")

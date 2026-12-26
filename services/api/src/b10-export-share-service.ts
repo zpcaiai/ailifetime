@@ -1350,14 +1350,17 @@ export class B10ExportShareService {
           nowIso,
         });
 
-        // Also confirm sharing consent covers the full share lifetime up to policy.expiresAt!
+        // Also confirm sharing consent covers the full half-open share lifetime [now, policy.expiresAt)
         if (requireSharingConsent) {
+          const shareEndCheckIso = new Date(
+            Math.max(now.getTime(), Date.parse(policy.expiresAt) - 1),
+          ).toISOString();
           try {
             await this.runtime.requireConsent(sys, {
               participantIds: upstream.cert.participantIds,
               purpose: "sharing",
               scope: { resource: `work:${pkg.workId}`, action: "share" },
-              at: policy.expiresAt,
+              at: shareEndCheckIso,
             });
           } catch (err) {
             if (err instanceof DomainError && err.code === "CONSENT_REQUIRED") {
@@ -1365,7 +1368,7 @@ export class B10ExportShareService {
                 participantIds: upstream.cert.participantIds,
                 purpose: "sharing",
                 scope: { resource: `media.asset:${pkg.sourceAssetId}`, action: "share" },
-                at: policy.expiresAt,
+                at: shareEndCheckIso,
               });
             } else {
               throw err;

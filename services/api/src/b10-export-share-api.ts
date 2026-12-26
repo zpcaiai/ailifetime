@@ -416,7 +416,7 @@ export async function handleB10PublicShareRequest(
     });
     return {
       status: 201,
-      headers: buildPublicAntiCacheHeaders("noindex, nofollow, noarchive, nosnippet, noimageindex"),
+      headers: buildPublicAntiCacheHeaders("noindex, nofollow, noarchive, noimageindex, nosnippet"),
       data: { event },
     };
   }
@@ -438,7 +438,7 @@ export async function handleB10PublicShareRequest(
     });
     return {
       status: 201,
-      headers: buildPublicAntiCacheHeaders("noindex, nofollow, noarchive, nosnippet, noimageindex"),
+      headers: buildPublicAntiCacheHeaders("noindex, nofollow, noarchive, noimageindex, nosnippet"),
       data: reportResult,
     };
   }
