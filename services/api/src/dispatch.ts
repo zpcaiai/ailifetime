@@ -768,6 +768,12 @@ function callerMutableCollection(value: unknown): string {
       "B18 cost, quota, and safe cache state is server-managed; use /v1/cost/b18",
     );
   }
+  if (collection.startsWith("sharing.b10-")) {
+    throw new DomainError(
+      "AUTH_FORBIDDEN",
+      "B10 export, share, and AI-label state is server-managed; use /v1/sharing/b10",
+    );
+  }
   if (collection.startsWith("media.quality-") || collection.startsWith("media.qsample.")) {
     throw new DomainError("AUTH_FORBIDDEN", "Quality state is server-managed");
   }
@@ -810,6 +816,12 @@ function callerReadableCollection(value: unknown): string {
     throw new DomainError(
       "AUTH_FORBIDDEN",
       "Use the governed B18 cost, quota, and safe cache API (/v1/cost/b18)",
+    );
+  }
+  if (collection.startsWith("sharing.b10-")) {
+    throw new DomainError(
+      "AUTH_FORBIDDEN",
+      "Use the governed B10 export, revocable share, and AI-label API (/v1/sharing/b10)",
     );
   }
   if ((collection.startsWith("media.quality-") && collection !== "media.quality-decisions") || collection.startsWith("media.qsample.")) {

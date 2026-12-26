@@ -74,6 +74,10 @@ import { handleB15QualityGateRequest } from "./b15-quality-gate-api.js";
 import { handleB16VideoPipelineRequest } from "./b16-video-pipeline-api.js";
 import { handleB17SafetyProvenanceRequest } from "./b17-safety-provenance-api.js";
 import { handleB18CostQuotaCacheRequest } from "./b18-cost-quota-cache-api.js";
+import {
+  handleB10ExportShareAuthenticatedRequest,
+  handleB10PublicShareRequest,
+} from "./b10-export-share-api.js";
 import { handleB87DoubleEntryLedgerRequest } from "./b87-double-entry-ledger-api.js";
 import { TimelineDeliveryService } from "./timeline-delivery.js";
 import type { TimelinePhotoQualityService } from "./timeline-photo-quality.js";
@@ -1400,6 +1404,71 @@ async function handleRequest(
       }
     }
 
+    if (path.startsWith("/v1/public/shares/b10/") || path.startsWith("/v1/public/s/b10/")) {
+      assertServerResolvedContext(request);
+      response.setHeader("surrogate-control", "max-age=0");
+      response.setHeader("x-robots-tag", "noindex, nofollow, noarchive, nosnippet, noimageindex");
+      const hasAuthHeader = headerValue(request, "authorization") !== undefined;
+      const optionalViewerActor = hasAuthHeader
+        ? await authenticate(options, request, requestId, "sharing")
+        : null;
+      const viewerKey =
+        optionalViewerActor !== null
+          ? `actor:${optionalViewerActor.tenantId}:${optionalViewerActor.actorId}`
+          : `ip:${request.socket.remoteAddress ?? "loopback"}`;
+      const rawPasscodeHeader = headerValue(request, "x-share-passcode");
+      const passcode = rawPasscodeHeader === undefined ? null : rawPasscodeHeader;
+      const handledPublicB10 = await handleB10PublicShareRequest({
+        method,
+        path,
+        url,
+        viewerKey,
+        viewerActor: optionalViewerActor,
+        passcode,
+        readBody: () => readJsonBody(request, bodyLimit),
+        runtime: options.runtime,
+        ...(options.clock === undefined ? {} : { now: options.clock }),
+      });
+      if (handledPublicB10 !== undefined) {
+        sendJsonWithHeaders(
+          response,
+          handledPublicB10.status,
+          { data: handledPublicB10.data, meta: { requestId } },
+          handledPublicB10.headers,
+        );
+        return;
+      }
+    }
+
+    if (path === "/v1/sharing/b10" || path.startsWith("/v1/sharing/b10/")) {
+      const b10RequiresIdempotency =
+        method === "POST" && path !== "/v1/sharing/b10/metadata/verify";
+      const b10Context = await authenticate(options, request, requestId, "sharing");
+      const b10IdempotencyKey = b10RequiresIdempotency ? requireIdempotencyKey(request) : undefined;
+      const handledB10 = await handleB10ExportShareAuthenticatedRequest({
+        method,
+        path,
+        url,
+        context: b10Context,
+        ...(b10IdempotencyKey === undefined ? {} : { idempotencyKey: b10IdempotencyKey }),
+        readBody: () => readJsonBody(request, bodyLimit),
+        runtime: options.runtime,
+        ...(options.clock === undefined ? {} : { now: options.clock }),
+      });
+      if (handledB10 !== undefined) {
+        sendJsonWithHeaders(
+          response,
+          handledB10.status,
+          { data: handledB10.data, meta: { requestId } },
+          {
+            "cache-control": "private, no-store",
+            ...(handledB10.headers ?? {}),
+          },
+        );
+        return;
+      }
+    }
+
     if (path === "/v1/finance/b87" || path.startsWith("/v1/finance/b87/")) {
       const b87Context = await authenticate(options, request, requestId, "finance_operations");
       const b87IdempotencyKey = method === "POST" ? requireIdempotencyKey(request) : undefined;
@@ -2001,9 +2070,23 @@ function applySecurityHeaders(response: ServerResponse, browserOidc?: BrowserOid
 }
 
 function sendJson(response: ServerResponse, status: number, value: unknown): void {
+  sendJsonWithHeaders(response, status, value);
+}
+
+function sendJsonWithHeaders(
+  response: ServerResponse,
+  status: number,
+  value: unknown,
+  headers?: Readonly<Record<string, string>>,
+): void {
   const body = Buffer.from(JSON.stringify(value), "utf8");
   response.statusCode = status;
   response.setHeader("cache-control", "no-store");
+  if (headers !== undefined) {
+    for (const [headerName, headerVal] of Object.entries(headers)) {
+      response.setHeader(headerName, headerVal);
+    }
+  }
   response.setHeader("content-type", "application/json; charset=utf-8");
   response.setHeader("content-length", body.byteLength);
   response.end(body);
