@@ -198,21 +198,25 @@ test("B10 engine 2: B10-R03, Constraint 3 & Negative Case 3 — visible AI label
   assert.equal(transcodeRecovered.recoveredTraceId, traceId);
   assert.equal(transcodeRecovered.recoveredServiceProviderId, "ltm-official-cn");
 
-  // 3. Forged container metadata fails closed even if implicit bands match
-  const forgedVerify = verifyB10ArtifactProvenanceAndImplicitWatermark({
-    expectedBundle: bundle,
-    expectedB17Manifest: manifest,
-    b17PublicKeyPem: keyMaterial.publicKeyPem,
-    expectedTenantId: "tenant_alpha",
-    tenantWatermarkSecret: "tenant-alpha-wm-secret-v1",
-    observedContainerMetadata: {
-      ...bundle.containerMetadata,
-      serviceProviderId: "forged-provider",
-    },
-    observedImplicitBands: bundle.implicitWatermark.bands,
-  });
-  assert.equal(forgedVerify.verified, false);
-  assert.equal(forgedVerify.verificationMode, "tampered_or_unverified");
+  // 3. Forged container metadata (including serviceProviderName / exportedAt / extra key with unchanged digest) fails closed even if implicit bands match
+  for (const mutatedMeta of [
+    { ...bundle.containerMetadata, serviceProviderId: "forged-provider" },
+    { ...bundle.containerMetadata, serviceProviderName: "Forged Official Authority" },
+    { ...bundle.containerMetadata, exportedAt: "2026-12-31T23:59:59.000Z" },
+    { ...bundle.containerMetadata, injectedExtraField: "smuggled" },
+  ]) {
+    const forgedVerify = verifyB10ArtifactProvenanceAndImplicitWatermark({
+      expectedBundle: bundle,
+      expectedB17Manifest: manifest,
+      b17PublicKeyPem: keyMaterial.publicKeyPem,
+      expectedTenantId: "tenant_alpha",
+      tenantWatermarkSecret: "tenant-alpha-wm-secret-v1",
+      observedContainerMetadata: mutatedMeta,
+      observedImplicitBands: bundle.implicitWatermark.bands,
+    });
+    assert.equal(forgedVerify.verified, false);
+    assert.equal(forgedVerify.verificationMode, "tampered_or_unverified");
+  }
 
   // 4. Stripped metadata + fewer than 5 bands surviving (4/8) fails closed
   const heavilyDestroyedBands = bundle.implicitWatermark.bands.map((b, idx) => (idx < 4 ? null : b));
@@ -290,7 +294,21 @@ test("B10 engine 3: B10-R02, B10-R05 & Negative Case 1 — default-private visib
   assert.equal(adultPublic.indexable, true);
   assert.equal(adultPublic.crawlerCardEnabled, true);
 
-  // Memorial/sensitive adult public share still forces noindex
+  // Private share with allowed_actors is strictly rejected (must use explicit 'link' visibility)
+  assert.throws(
+    () =>
+      evaluateB10ShareVisibilityAndCrawlerPolicy({
+        verifiedPlanTier: "pro",
+        visibility: "private",
+        accessMode: "allowed_actors",
+        allowedActorIds: ["user-bob"],
+        containsMinor: false,
+        nowIso: NOW_ISO,
+      }),
+    (err) => err?.code === "VALIDATION_FAILED",
+  );
+
+  // Memorial/sensitive adult public share forces noindex AND disables social crawler card
   const memorialPublic = evaluateB10ShareVisibilityAndCrawlerPolicy({
     verifiedPlanTier: "pro",
     visibility: "public",
@@ -301,6 +319,7 @@ test("B10 engine 3: B10-R02, B10-R05 & Negative Case 1 — default-private visib
     nowIso: NOW_ISO,
   });
   assert.equal(memorialPublic.indexable, false);
+  assert.equal(memorialPublic.crawlerCardEnabled, false);
   assert.match(memorialPublic.robotsDirective, /noindex/);
 
   // 256-bit token & passcode verification
@@ -424,13 +443,18 @@ test("B10 engine 4: B10-R04 — public share projection firewall blocks raw phot
   });
   assert.match(card.ogTitle, /AI 艺术示意/);
 
-  // Mutation test: injecting any prohibited field triggers firewall error
-  assert.throws(
-    () =>
-      assertB10PublicSharePayloadMinimized({
-        ...safeView,
-        generationJobId: "job_secret_1",
-      }),
-    (err) => err?.code === "INTERNAL_ERROR",
-  );
+  // Mutation test: injecting any prohibited field or raw internal b17trc_ trace ID triggers firewall error
+  for (const badPayload of [
+    { ...safeView, generationJobId: "job_secret_1" },
+    { ...safeView, shareId: "shr_internal_1" },
+    { ...safeView, workId: "work_internal_1" },
+    { ...safeView, exportId: "exp_internal_1" },
+    { ...safeView, shortCode: "b10s.secret.123" },
+    { ...safeView, displayTitle: `leaked ${traceId}` },
+  ]) {
+    assert.throws(
+      () => assertB10PublicSharePayloadMinimized(badPayload),
+      (err) => err?.code === "INTERNAL_ERROR",
+    );
+  }
 });

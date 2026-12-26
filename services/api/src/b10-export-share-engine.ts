@@ -95,6 +95,8 @@ export const B10_IMPLICIT_WATERMARK_BAND_COUNT = 8;
 export const B10_IMPLICIT_WATERMARK_QUORUM = 5;
 export const B10_REVOCATION_SLO_SECONDS = 60;
 export const B10_MAX_SHARE_LIFETIME_MS = 30 * 24 * 60 * 60 * 1_000;
+export const B10_STATUTORY_SERVICE_PROVIDER_ID = "ltm-official-service";
+export const B10_STATUTORY_SERVICE_PROVIDER_NAME = "AI 人生时光机官方服务";
 
 const IDENTIFIER_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/u;
 const IDEMPOTENCY_KEY_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{7,127}$/u;
@@ -127,6 +129,8 @@ const EXACT_BIRTHDATE_TEXT_PATTERN =
   /(?:(?:birth(?:day|date)?|dob|出生(?:日期|年月日)?|生日)\s*[:：=]?\s*\d{4}[-/.年]\d{1,2}[-/.月]\d{1,2})/iu;
 const STANDALONE_YMD_BIRTH_PATTERN = /\b(?:19\d{2}|20[0-2]\d)-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])\b/u;
 
+const INTERNAL_B17_TRACE_ID_PATTERN = /\bb17trc_[a-f0-9]{48}\b/iu;
+
 const PROHIBITED_PUBLIC_SHARE_KEYS = new Set([
   "sourceAssetId",
   "sourceSha256",
@@ -152,12 +156,20 @@ const PROHIBITED_PUBLIC_SHARE_KEYS = new Set([
   "internalTaskId",
   "upstreamRefId",
   "upstreamProjectOrRenderId",
+  "participantId",
   "participantIds",
   "familyMembers",
   "familyMemberProfiles",
   "householdId",
   "consentIds",
   "tenantId",
+  "workId",
+  "shareId",
+  "exportId",
+  "traceId",
+  "shortCode",
+  "shortLinkInvalidated",
+  "cdnCacheTagsPurged",
   "tokenMacHex",
   "tokenLookupId",
   "passcodeHashHex",
@@ -939,9 +951,60 @@ export function verifyB10ArtifactProvenanceAndImplicitWatermark(input: {
   let containerTampered = false;
 
   if (containerMetadataPresent) {
-    const obs = input.observedContainerMetadata!;
+    const rawObs = input.observedContainerMetadata;
     const expectedMeta = input.expectedBundle.containerMetadata;
+    const expectedContainerKeys = [
+      "urn",
+      "syntheticLabelStandard",
+      "aiGenerated",
+      "illustrativeNonPredictive",
+      "exportId",
+      "workId",
+      "format",
+      "containerFormat",
+      "serviceProviderId",
+      "serviceProviderName",
+      "traceId",
+      "upstreamOutputSha256",
+      "exportArtifactSha256",
+      "exportedAt",
+      "b17ManifestSha256",
+      "b17SigningKeyId",
+      "b17SignatureBase64",
+      "containerMetadataSha256",
+    ] as const;
+    const isClosedContainerObj =
+      rawObs !== null &&
+      typeof rawObs === "object" &&
+      !Array.isArray(rawObs) &&
+      Object.keys(rawObs).length === expectedContainerKeys.length &&
+      Object.keys(rawObs).every((k) => (expectedContainerKeys as readonly string[]).includes(k));
+    const obs = (isClosedContainerObj ? rawObs : {}) as Partial<B10ContainerMetadata>;
+    const recomputedObsDigest = isClosedContainerObj
+      ? b10Sha256(
+          b10CanonicalJson({
+            urn: obs.urn,
+            syntheticLabelStandard: obs.syntheticLabelStandard,
+            aiGenerated: obs.aiGenerated,
+            illustrativeNonPredictive: obs.illustrativeNonPredictive,
+            exportId: obs.exportId,
+            workId: obs.workId,
+            format: obs.format,
+            containerFormat: obs.containerFormat,
+            serviceProviderId: obs.serviceProviderId,
+            serviceProviderName: obs.serviceProviderName,
+            traceId: obs.traceId,
+            upstreamOutputSha256: obs.upstreamOutputSha256,
+            exportArtifactSha256: obs.exportArtifactSha256,
+            exportedAt: obs.exportedAt,
+            b17ManifestSha256: obs.b17ManifestSha256,
+            b17SigningKeyId: obs.b17SigningKeyId,
+            b17SignatureBase64: obs.b17SignatureBase64,
+          }),
+        )
+      : "";
     const fieldsMatch =
+      isClosedContainerObj &&
       obs.urn === B17_EMBEDDED_PROVENANCE_URN &&
       obs.syntheticLabelStandard === B17_SYNTHETIC_LABEL_STANDARD &&
       obs.aiGenerated === true &&
@@ -951,15 +1014,18 @@ export function verifyB10ArtifactProvenanceAndImplicitWatermark(input: {
       obs.format === expectedMeta.format &&
       obs.containerFormat === expectedMeta.containerFormat &&
       obs.serviceProviderId === expectedMeta.serviceProviderId &&
+      obs.serviceProviderName === expectedMeta.serviceProviderName &&
       obs.traceId === expectedMeta.traceId &&
       obs.upstreamOutputSha256 === expectedMeta.upstreamOutputSha256 &&
       obs.exportArtifactSha256 === expectedMeta.exportArtifactSha256 &&
+      obs.exportedAt === expectedMeta.exportedAt &&
       obs.b17ManifestSha256 === expectedMeta.b17ManifestSha256 &&
       obs.b17SigningKeyId === expectedMeta.b17SigningKeyId &&
       typeof obs.b17SignatureBase64 === "string" &&
       obs.b17SignatureBase64 === expectedMeta.b17SignatureBase64 &&
       typeof obs.containerMetadataSha256 === "string" &&
-      constantTimeHexEqual(obs.containerMetadataSha256.toLowerCase(), expectedMeta.containerMetadataSha256);
+      constantTimeHexEqual(obs.containerMetadataSha256.toLowerCase(), expectedMeta.containerMetadataSha256) &&
+      constantTimeHexEqual(recomputedObsDigest, expectedMeta.containerMetadataSha256);
 
     if (!fieldsMatch) {
       containerTampered = true;
@@ -1179,13 +1245,6 @@ export function evaluateB10ShareVisibilityAndCrawlerPolicy(rawInput: unknown): B
   }
   const visibility = visibilityRaw as B10ShareVisibility;
 
-  if (visibility !== "private" && obj.explicitVisibilityConfirmed !== true) {
-    throw new DomainError(
-      "VALIDATION_FAILED",
-      "Non-private sharing ('link' or 'public') requires explicitVisibilityConfirmed: true; shares are private by default",
-    );
-  }
-
   if (typeof obj.containsMinor !== "boolean") {
     throw new DomainError("VALIDATION_FAILED", "containsMinor must be a boolean");
   }
@@ -1193,23 +1252,6 @@ export function evaluateB10ShareVisibilityAndCrawlerPolicy(rawInput: unknown): B
   const guardianVerified = obj.guardianVerified === true;
   const sensitiveScene = obj.sensitiveScene === true;
   const memorialAiReconstruction = obj.memorialAiReconstruction === true;
-
-  if (containsMinor) {
-    if (visibility === "public") {
-      throw new DomainError(
-        "GUARDIAN_VERIFICATION_REQUIRED",
-        "Works involving minors cannot be published as 'public' discovery shares",
-        { httpStatus: 403, details: { catalogCode: "MINOR_PUBLIC_SHARE_FORBIDDEN" } },
-      );
-    }
-    if (visibility === "link" && !guardianVerified) {
-      throw new DomainError(
-        "GUARDIAN_VERIFICATION_REQUIRED",
-        "Link sharing of works involving minors requires verified guardian authorization",
-        { httpStatus: 403 },
-      );
-    }
-  }
 
   const defaultAccessMode: B10ShareAccessMode =
     visibility === "private" ? "owner_only" : "anyone_with_link";
@@ -1224,10 +1266,10 @@ export function evaluateB10ShareVisibilityAndCrawlerPolicy(rawInput: unknown): B
     );
   }
   const accessMode = accessModeRaw as B10ShareAccessMode;
-  if (visibility === "private" && accessMode !== "owner_only" && accessMode !== "allowed_actors") {
+  if (visibility === "private" && accessMode !== "owner_only") {
     throw new DomainError(
       "VALIDATION_FAILED",
-      "Private shares only allow accessMode 'owner_only' or 'allowed_actors'",
+      "Private shares strictly require accessMode 'owner_only'; use visibility 'link' with explicitVisibilityConfirmed: true to share with allowed_actors",
     );
   }
   if ((visibility === "link" || visibility === "public") && accessMode === "owner_only") {
@@ -1235,6 +1277,31 @@ export function evaluateB10ShareVisibilityAndCrawlerPolicy(rawInput: unknown): B
       "VALIDATION_FAILED",
       `Share visibility '${visibility}' cannot use accessMode 'owner_only'`,
     );
+  }
+
+  const isExternalShare = visibility !== "private" || accessMode !== "owner_only";
+  if (isExternalShare && obj.explicitVisibilityConfirmed !== true) {
+    throw new DomainError(
+      "VALIDATION_FAILED",
+      "External sharing ('link', 'public', or multi-actor access) requires explicitVisibilityConfirmed: true; shares are private by default",
+    );
+  }
+
+  if (containsMinor) {
+    if (visibility === "public") {
+      throw new DomainError(
+        "GUARDIAN_VERIFICATION_REQUIRED",
+        "Works involving minors cannot be published as 'public' discovery shares",
+        { httpStatus: 403, details: { catalogCode: "MINOR_PUBLIC_SHARE_FORBIDDEN" } },
+      );
+    }
+    if (isExternalShare && !guardianVerified) {
+      throw new DomainError(
+        "GUARDIAN_VERIFICATION_REQUIRED",
+        "External sharing of works involving minors requires verified guardian authorization",
+        { httpStatus: 403 },
+      );
+    }
   }
 
   let allowedActorIds: string[] = [];
@@ -1301,12 +1368,13 @@ export function evaluateB10ShareVisibilityAndCrawlerPolicy(rawInput: unknown): B
     ? "index, follow, max-image-preview:standard"
     : "noindex, nofollow, noarchive, noimageindex, nosnippet";
 
-  // Social card preview disabled for private shares, passcode/actor-restricted shares, or when disabled on minor/sensitive works
+  // Social card preview disabled for private shares, passcode/actor-restricted shares, or minor/sensitive/memorial works
   const crawlerCardEnabled =
     visibility !== "private" &&
     accessMode === "anyone_with_link" &&
     !containsMinor &&
     !sensitiveScene &&
+    !memorialAiReconstruction &&
     obj.enableSocialCardPreview !== false;
 
   return Object.freeze({
@@ -1335,11 +1403,12 @@ export function assertB10PublicSharePayloadMinimized(payload: unknown): void {
       if (
         EMAIL_PII_PATTERN.test(node) ||
         PHONE_PII_PATTERN.test(node) ||
-        EXACT_BIRTHDATE_TEXT_PATTERN.test(node)
+        EXACT_BIRTHDATE_TEXT_PATTERN.test(node) ||
+        INTERNAL_B17_TRACE_ID_PATTERN.test(node)
       ) {
         throw new DomainError(
           "INTERNAL_ERROR",
-          `Public share projection leaked PII in string field '${pathLabel}'`,
+          `Public share projection leaked PII or internal trace ID in string field '${pathLabel}'`,
         );
       }
       return;
