@@ -78,6 +78,7 @@ import {
   handleB10ExportShareAuthenticatedRequest,
   handleB10PublicShareRequest,
 } from "./b10-export-share-api.js";
+import { handleB11FamilyLibraryRequest } from "./b11-family-library-api.js";
 import { handleB87DoubleEntryLedgerRequest } from "./b87-double-entry-ledger-api.js";
 import { TimelineDeliveryService } from "./timeline-delivery.js";
 import type { TimelinePhotoQualityService } from "./timeline-photo-quality.js";
@@ -1463,6 +1464,33 @@ async function handleRequest(
           {
             "cache-control": "private, no-store",
             ...(handledB10.headers ?? {}),
+          },
+        );
+        return;
+      }
+    }
+
+    if (path === "/v1/library/b11" || path.startsWith("/v1/library/b11/")) {
+      const b11Context = await authenticate(options, request, requestId, "family_library");
+      const b11IdempotencyKey = method === "POST" ? requireIdempotencyKey(request) : undefined;
+      const handledB11 = await handleB11FamilyLibraryRequest({
+        method,
+        path,
+        url,
+        context: b11Context,
+        ...(b11IdempotencyKey === undefined ? {} : { idempotencyKey: b11IdempotencyKey }),
+        readBody: () => readJsonBody(request, bodyLimit),
+        runtime: options.runtime,
+        ...(options.clock === undefined ? {} : { now: options.clock }),
+      });
+      if (handledB11 !== undefined) {
+        sendJsonWithHeaders(
+          response,
+          handledB11.status,
+          { data: handledB11.data, meta: { requestId } },
+          {
+            "cache-control": "private, no-store",
+            ...(handledB11.headers ?? {}),
           },
         );
         return;
