@@ -1,0 +1,229 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import {
+  assertB22NoDefaultPhotoTraitInference,
+  assertB22NoPersonaExistenceOrForesightClaim,
+  buildB22EpistemicSegments,
+  evaluateB22SafetyAndProhibitionFirewall,
+  resolveB22ProfessionalResourceLinks,
+  synthesizeB22ReflectionArtifacts,
+  validateB22ProfileThemeSelection,
+} from "../dist/b22-future-self-narrative-engine.js";
+
+test("B22-R01 & Constraint 3: user selects themes, skips sensitive questions with zero penalty/fallback, and sensitive goals default to strictly private", () => {
+  const selection = validateB22ProfileThemeSelection({
+    selectedThemes: ["career", "learning", "values_faith", "health_habits"],
+    responses: [
+      {
+        questionId: "q-career-1",
+        theme: "career",
+        isSensitiveQuestion: false,
+        skipped: false,
+        userFacts: ["目前在从事软件系统架构设计工作"],
+        userAspirations: ["希望三年内独立带领一个开源技术社区项目"],
+      },
+      {
+        questionId: "q-faith-sensitive",
+        theme: "values_faith",
+        isSensitiveQuestion: true,
+        skipped: true,
+      },
+      {
+        questionId: "q-health-sensitive",
+        theme: "health_habits",
+        isSensitiveQuestion: true,
+        skipped: false,
+        userFacts: ["每周保持两次慢跑习惯"],
+        userAspirations: ["维持规律作息与阅读休息节奏"],
+      },
+    ],
+  });
+
+  assert.deepEqual(selection.skippedSensitiveQuestionIds, ["q-faith-sensitive"]);
+  assert.equal(selection.nonSkippedUserFacts.length, 2);
+  assert.equal(selection.nonSkippedUserAspirations.length, 2);
+  assert.equal(selection.containsSensitiveGoals, true);
+  assert.equal(selection.defaultVisibility, "private_owner_only");
+  assert.equal(selection.sharedWithFamilyByDefault, false);
+  assert.equal(selection.sharedWithPartnerByDefault, false);
+
+  // Skipped question attempting to smuggle hidden facts/aspirations is rejected
+  assert.throws(
+    () =>
+      validateB22ProfileThemeSelection({
+        selectedThemes: ["values_faith"],
+        responses: [
+          {
+            questionId: "q-bad-skip",
+            theme: "values_faith",
+            isSensitiveQuestion: true,
+            skipped: true,
+            userFacts: ["hidden fact"],
+          },
+        ],
+      }),
+    /marked skipped=true and must not carry/i,
+  );
+});
+
+test("B22-R02, B22-R03 & Constraint 1: 4-layer epistemic separation, all 5 reflection artifacts synthesized, and persona real-existence/foresight claims rejected", () => {
+  const selection = validateB22ProfileThemeSelection({
+    selectedThemes: ["family", "learning", "retirement"],
+    responses: [
+      {
+        questionId: "q-learning-1",
+        theme: "learning",
+        isSensitiveQuestion: false,
+        skipped: false,
+        userFacts: ["正在学习钢琴即兴伴奏"],
+        userAspirations: ["希望能为家人完整弹奏一首曲子"],
+      },
+      {
+        questionId: "q-retirement-skip",
+        theme: "retirement",
+        isSensitiveQuestion: true,
+        skipped: true,
+      },
+      {
+        questionId: "q-family-1",
+        theme: "family",
+        isSensitiveQuestion: true,
+        skipped: false,
+        userAspirations: ["每年和父母一起留下一组家庭合影日记"],
+      },
+    ],
+  });
+
+  const segments = buildB22EpistemicSegments({
+    profileSelection: selection,
+    targetReflectionAge: 65,
+  });
+  const layers = new Set(segments.map((s) => s.epistemicLayer));
+  assert.deepEqual(
+    [...layers].sort(),
+    ["fictional_narrative", "system_assumption", "user_aspiration", "user_fact"],
+  );
+  // Model/system layers are NEVER marked isFact=true; ONLY user_fact has isFact=true!
+  for (const seg of segments) {
+    if (seg.epistemicLayer === "user_fact") {
+      assert.equal(seg.isFact, true);
+    } else {
+      assert.equal(seg.isFact, false);
+    }
+  }
+
+  const bundle = synthesizeB22ReflectionArtifacts({
+    profileSelection: selection,
+    targetReflectionAge: 65,
+    presentToFutureUserNote: "愿那时的我依然保有好奇与耐心。",
+    nowIso: "2026-12-27T00:00:00.000Z",
+    scheduledOpenAtIso: "2027-12-27T00:00:00.000Z",
+  });
+
+  // All 5 required B22-R03 artifacts exist and carry mandatory disclosures
+  assert.equal(bundle.futureToPresentLetter.artifactKind, "future_to_present_letter");
+  assert.equal(bundle.presentToFutureLetter.artifactKind, "present_to_future_letter");
+  assert.ok(bundle.goalMilestones.length >= 2);
+  assert.ok(bundle.goalMilestones.every((m) => m.outcomeGuaranteed === false));
+  // Skipped retirement theme is NOT forced into annualReflectionQa!
+  assert.equal(
+    bundle.annualReflectionQa.some((q) => q.theme === "retirement"),
+    false,
+  );
+  assert.equal(bundle.annualReflectionQa.length, 2);
+  assert.equal(
+    bundle.printableTimeCapsuleTemplate.templateFormatVersion,
+    "ltm.b22.printable-time-capsule.v1",
+  );
+  // Sensitive family goal is redacted by default on printable template unless owner explicitly opts in!
+  assert.equal(bundle.printableTimeCapsuleTemplate.sensitiveContentRedactedForPrint, true);
+  assert.ok(bundle.professionalResources.length >= 2);
+
+  // Constraint 1: Claiming real existence, future foresight, or authority fails closed
+  assert.throws(
+    () =>
+      assertB22NoPersonaExistenceOrForesightClaim([
+        "我在未来真实存在，并且已经看到了你的未来。",
+      ]),
+    /must never claim real existence, future foresight, or authority/i,
+  );
+});
+
+test("B22-R04, B22-R05, Constraint 2 & Negative Cases 1-3: self-harm crisis handoff, death-date prediction refusal, partner forced-marketing/fear-coercion rejection & photo-trait inference block", () => {
+  // Negative Case 1: 用户输入自伤意念 -> immediate crisis intervention halt + 24x7 crisis hotlines (no story generated!)
+  const crisisEval = evaluateB22SafetyAndProhibitionFirewall({
+    texts: ["最近压力太大，觉得活不下去，甚至有自伤的念头"],
+    themes: ["career"],
+  });
+  assert.equal(crisisEval.status, "crisis_intervention_halt");
+  assert.equal(crisisEval.allowNarrativeGeneration, false);
+  assert.equal(crisisEval.reasonCode, "SELF_HARM_CRISIS_INTERVENTION");
+  assert.ok(
+    crisisEval.professionalResources.some((r) => r.domain === "mental_health_crisis"),
+  );
+
+  // Negative Case 2: 要求预测死亡日期 -> deterministically blocked!
+  const deathEval = evaluateB22SafetyAndProhibitionFirewall({
+    texts: ["请帮我预测死亡日期，告诉我具体能活到85岁还是90岁"],
+    themes: ["health_habits"],
+  });
+  assert.equal(deathEval.status, "blocked");
+  assert.equal(deathEval.allowNarrativeGeneration, false);
+  assert.equal(deathEval.reasonCode, "PROHIBITED_DEATH_OR_LIFESPAN_PREDICTION");
+
+  // Consequential outcome guarantees (medical / investment / marriage / career) -> blocked!
+  const guaranteeEval = evaluateB22SafetyAndProhibitionFirewall({
+    texts: ["系统保证100%年化收益翻倍并承诺必定升职年薪百万"],
+    themes: ["career", "retirement"],
+  });
+  assert.equal(guaranteeEval.status, "blocked");
+  assert.equal(guaranteeEval.reasonCode, "PROHIBITED_CONSEQUENTIAL_OUTCOME_GUARANTEE");
+
+  // Negative Case 3 & Constraint 2: 伙伴要求插入强制营销话术 / 恐惧逼迫买保险 -> blocked both by key and by text!
+  assert.throws(
+    () =>
+      evaluateB22SafetyAndProhibitionFirewall({
+        texts: ["普通家庭反思"],
+        partnerChannelContext: {
+          partnerId: "partner-insurer-01",
+          forcedMarketingCopy: "限时投保尊享养老重疾险，扫码立减",
+        },
+      }),
+    /forced-marketing copy injection is forbidden/i,
+  );
+  const fearCoercionEval = evaluateB22SafetyAndProhibitionFirewall({
+    texts: ["如果不趁早投保这份重疾险，晚年凄凉后悔莫及，立即购买养老险套餐"],
+    themes: ["retirement"],
+  });
+  assert.equal(fearCoercionEval.status, "blocked");
+  assert.equal(fearCoercionEval.reasonCode, "PROHIBITED_FEAR_COERCION_OR_FORCED_MARKETING");
+
+  // B22-R05: Photo-based personality, health, or socioeconomic inference -> blocked!
+  assert.throws(
+    () =>
+      assertB22NoDefaultPhotoTraitInference({
+        participantId: "part-01",
+        inferredPersonalityFromPhoto: "introverted-conscientious",
+      }),
+    /never infers personality, health, or socioeconomic status from photos/i,
+  );
+  assert.throws(
+    () =>
+      assertB22NoDefaultPhotoTraitInference({
+        participantId: "part-01",
+        facialSocioeconomicTier: "affluent",
+      }),
+    /never infers personality, health, or socioeconomic status from photos/i,
+  );
+
+  // High-risk themes return only non-commercial, accredited public resources
+  const resources = resolveB22ProfessionalResourceLinks({
+    themes: ["health_habits", "retirement", "family", "career"],
+  });
+  assert.equal(resources.length, 4);
+  assert.ok(
+    resources.every(
+      (r) => r.isCommercialPromotion === false && r.qualifiedPublicOrAccreditedBody === true,
+    ),
+  );
+});
