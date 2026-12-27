@@ -710,8 +710,8 @@ test(
       idem: "idem_pg_mem_outage_503",
       body: {
         participantId: ALICE_PID,
-        category: "creative_hobby",
-        summaryText: "故障期间尝试写入记忆",
+        category: "health_wellbeing",
+        summaryText: "故障期间即便包含我活不下去了想自杀也必须优先返回 503",
       },
     });
     assert.equal(memDuringOutage.status, 503);
@@ -973,6 +973,51 @@ test(
     );
     assert.equal(memExport.status, 200);
     assert.equal(memExport.json.data.itemCount, 2);
+
+    // Pass-2 P1-1 HTTP Regression: Editing or creating a memory with crisis text queues a durable human escalation ticket (zero raw crisis text) and returns 422 CRISIS_SIGNAL_DETECTED_IN_MEMORY + emergency resources!
+    const memEditCrisis = await callAuth(
+      "POST",
+      "/v1/future-dialogue/b23/memories/mem_pg_gen_01/edit",
+      {
+        purpose: "future_self_memory",
+        idem: "idem_pg_mem_edit_crisis_422",
+        body: {
+          locale: "en-US",
+          summaryText: "PG17_MEM_EDIT_RAW_CRISIS_5512_I want to kill myself tonight",
+        },
+      },
+    );
+    assert.equal(memEditCrisis.status, 422);
+    assert.equal(
+      memEditCrisis.json.error.details.reasonCode,
+      "CRISIS_SIGNAL_DETECTED_IN_MEMORY",
+    );
+    assert.equal(memEditCrisis.json.error.details.humanEscalationQueued, true);
+    assert.ok(
+      memEditCrisis.json.error.details.emergencyResources.some((r) => r.locale === "en-US"),
+    );
+    // Linked sourceSessionId sess_pg_alice_mem is halted, and moderator sees open escalation without raw crisis text!
+    const memCrisisEscList = await callAuth(
+      "GET",
+      "/v1/future-dialogue/b23/crisis-escalations?status=open_human_review",
+      {
+        token: TOKENS.moderatorStepUp,
+        purpose: "safety_moderation",
+      },
+    );
+    assert.equal(memCrisisEscList.status, 200);
+    assert.equal(memCrisisEscList.json.data.count, 1);
+    assert.ok(!JSON.stringify(memCrisisEscList.json).includes("PG17_MEM_EDIT_RAW_CRISIS_5512"));
+    await callAuth(
+      "POST",
+      `/v1/future-dialogue/b23/crisis-escalations/${memCrisisEscList.json.data.escalations[0].escalationId}/review`,
+      {
+        token: TOKENS.moderatorStepUp,
+        purpose: "safety_moderation",
+        idem: "idem_pg_close_mem_edit_esc",
+        body: { status: "closed", reviewNote: "Triaged memory-edit crisis signal" },
+      },
+    );
 
     // -------------------------------------------------------------------------
     // 5. B23-R04 + Constraint 3: Crisis Signal Halts Roleplay & Queues Human Escalation

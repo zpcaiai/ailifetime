@@ -3578,12 +3578,33 @@ export class B23FutureSelfDialogueService {
       actionName: "b23.deleteDialogueSession",
       idempotencyKeyRaw: idempotencyKey,
       fingerprintPayload: { sessionId, reasonDigest: b23Sha256(reason) },
-      onReplay: async (stored) =>
-        Object.freeze({
+      onReplay: async (stored, nowIso) => {
+        const sEnv = await tryGetRecord<JsonObject>(
+          this.runtime,
+          sys,
+          B23_SESSIONS_COLLECTION,
+          sessionId,
+        );
+        if (sEnv !== undefined) {
+          const storedSess = sEnv.data as unknown as StoredB23SessionEnvelope;
+          if (storedSess.ownerActorId !== actor.actorId) {
+            throw new DomainError("AUTH_FORBIDDEN", "Only the session owner can delete this session");
+          }
+          await this.assertPostWithdrawalControlAccess({
+            sys,
+            actor,
+            participantId: storedSess.participantId,
+            ownsRecordsByActorId: true,
+            forceMinor: storedSess.containsMinor === true,
+            nowIso,
+          });
+        }
+        return Object.freeze({
           sessionId,
           status: "purged_by_owner" as const,
           purgedTurnCount: Number(stored.metadata.purgedTurnCount ?? 0),
-        }),
+        });
+      },
       onExecute: async (actionId, nowIso) => {
         const sEnv = await tryGetRecord<JsonObject>(
           this.runtime,
@@ -3740,6 +3761,57 @@ export class B23FutureSelfDialogueService {
     });
   }
 
+  private async haltOwnedSessionOnCrisisIfPresent(params: {
+    readonly sys: ActorContext;
+    readonly ownerActorId: string;
+    readonly participantId: string;
+    readonly sessionId: string | null;
+    readonly actionId: string;
+    readonly nowIso: string;
+  }): Promise<void> {
+    if (!params.sessionId) return;
+    for (let cas = 0; cas < MAX_CAS_RETRIES; cas += 1) {
+      const sEnv = await tryGetRecord<JsonObject>(
+        this.runtime,
+        params.sys,
+        B23_SESSIONS_COLLECTION,
+        params.sessionId,
+      );
+      if (sEnv === undefined) return;
+      const cur = sEnv.data as unknown as StoredB23SessionEnvelope;
+      if (
+        cur.ownerActorId !== params.ownerActorId ||
+        cur.participantId !== params.participantId ||
+        cur.status === "purged_by_owner"
+      ) {
+        return;
+      }
+      if (cur.status === "crisis_halted" && cur.roleplayHalted) {
+        return;
+      }
+      const halted: StoredB23SessionEnvelope = Object.freeze({
+        ...cur,
+        activeMode: "standard_assistant",
+        roleplayHalted: true,
+        status: "crisis_halted",
+        updatedAt: params.nowIso,
+      });
+      try {
+        await this.runtime.updateRecord(params.sys, {
+          collection: B23_SESSIONS_COLLECTION,
+          id: params.sessionId,
+          expectedVersion: sEnv.version,
+          data: halted as unknown as JsonObject,
+          idempotencyKey: `b23-mem-crisis-halt:${params.sessionId}:v${sEnv.version}:${params.actionId}`,
+        });
+        return;
+      } catch (err) {
+        if (err instanceof DomainError && err.code === "VERSION_CONFLICT") continue;
+        throw err;
+      }
+    }
+  }
+
   private async purgeMemoryEnvelopeInternal(
     sys: ActorContext,
     memoryId: string,
@@ -3824,6 +3896,43 @@ export class B23FutureSelfDialogueService {
           B23_MEMORY_PREFS_COLLECTION,
           participantId,
         );
+        if (prefEnv !== undefined && prefEnv.data.ownerActorId !== actor.actorId) {
+          throw new DomainError("AUTH_FORBIDDEN", "Caller does not own this participant memory state");
+        }
+        if (memoryEnabled) {
+          const subjectState = await this.verifySubjectOrGuardianAuthorityAndConsent({
+            sys,
+            actor,
+            participantId,
+            requiredConsentPurposes: ["future_self_dialogue", "future_self_memory"],
+            nowIso,
+          });
+          if (subjectState.b04MinorStatus === "minor" || subjectState.hasB21MinorProject) {
+            throw new DomainError(
+              "AUTH_FORBIDDEN",
+              "B23-R05 & B23-R02: Long-term future-self memory cannot be enabled for minor participants",
+              { details: { reasonCode: "MINOR_PILOT_MEMORY_FORBIDDEN" } },
+            );
+          }
+        } else {
+          const ownsSessions = await this.scanAllInCollection<StoredB23SessionEnvelope>(
+            sys,
+            B23_SESSIONS_COLLECTION,
+            (s) => s.participantId === participantId && s.ownerActorId === actor.actorId,
+          );
+          await this.assertPostWithdrawalControlAccess({
+            sys,
+            actor,
+            participantId,
+            ownsRecordsByActorId:
+              ownsSessions.length > 0 ||
+              (prefEnv !== undefined && prefEnv.data.ownerActorId === actor.actorId),
+            forceMinor: ownsSessions.some(
+              (s) => (s.data as unknown as StoredB23SessionEnvelope).containsMinor === true,
+            ),
+            nowIso,
+          });
+        }
         const preference: B23MemoryPreferenceRecord =
           prefEnv !== undefined
             ? (prefEnv.data as unknown as B23MemoryPreferenceRecord)
@@ -4035,6 +4144,7 @@ export class B23FutureSelfDialogueService {
         "summaryText",
         "sensitivityTier",
         "retentionDays",
+        "locale",
       ],
       "createMemoryItemBody",
     );
@@ -4046,12 +4156,9 @@ export class B23FutureSelfDialogueService {
       obj.sourceSessionId === undefined || obj.sourceSessionId === null
         ? null
         : requireB23Identifier(obj.sourceSessionId, "sourceSessionId");
-    const validatedSpec = classifyAndValidateB23MemoryItem({
-      categoryRaw: obj.category,
-      summaryTextRaw: obj.summaryText,
-      requestedSensitivityRaw: obj.sensitivityTier,
-      requestedRetentionDaysRaw: obj.retentionDays,
-    });
+    const locale = typeof obj.locale === "string" ? obj.locale : "zh-CN";
+    const summaryDigestInput =
+      typeof obj.summaryText === "string" ? obj.summaryText : JSON.stringify(obj.summaryText ?? null);
 
     const sys = systemActor(actor.tenantId, actor.requestId);
     return this.runClaimedIdempotentAction({
@@ -4063,10 +4170,11 @@ export class B23FutureSelfDialogueService {
         memoryId: explicitMemoryId,
         participantId,
         sourceSessionId,
-        category: validatedSpec.category,
-        sensitivityTier: validatedSpec.sensitivityTier,
-        retentionDays: validatedSpec.retentionDays,
-        summaryDigest: b23Sha256(validatedSpec.summaryText),
+        category: obj.category ?? null,
+        sensitivityTier: obj.sensitivityTier ?? null,
+        retentionDays: obj.retentionDays ?? null,
+        summaryDigest: b23Sha256(summaryDigestInput),
+        locale,
       },
       onReplay: async (stored, nowIso) => {
         const nowMs = Date.parse(nowIso);
@@ -4100,9 +4208,11 @@ export class B23FutureSelfDialogueService {
       },
       onExecute: async (actionId, nowIso) => {
         const nowMs = Date.parse(nowIso);
+        // 1. Negative Case 3: Fail closed (503) BEFORE any content classification!
         const clsHealth = await this.getActiveClassifierHealth(sys);
         assertB23CrisisClassifierAvailable(clsHealth, nowMs);
 
+        // 2. Authenticate subject ownership & live B04 consent BEFORE inspecting content!
         const subjectState = await this.verifySubjectOrGuardianAuthorityAndConsent({
           sys,
           actor,
@@ -4118,12 +4228,23 @@ export class B23FutureSelfDialogueService {
           );
         }
 
+        // 3. B23-R04: Screen summaryText for crisis signals BEFORE classifyAndValidateB23MemoryItem so escalation & session halt execute!
+        const rawSummaryText = requireB23SafeText(obj.summaryText, "memory.summaryText", 800);
         const memCrisis = evaluateB23CrisisSignals({
-          text: validatedSpec.summaryText,
+          text: rawSummaryText,
+          locale,
           classifierHealth: clsHealth,
           nowMs,
         });
         if (memCrisis.crisisDetected) {
+          await this.haltOwnedSessionOnCrisisIfPresent({
+            sys,
+            ownerActorId: actor.actorId,
+            participantId,
+            sessionId: sourceSessionId,
+            actionId,
+            nowIso,
+          });
           const escalationId = `b23esc_${actionId.slice(0, 20)}`;
           if ((await tryGetRecord<JsonObject>(this.runtime, sys, B23_CRISIS_ESCALATIONS_COLLECTION, escalationId)) === undefined) {
             const escRecord: B23CrisisEscalationRecord = Object.freeze({
@@ -4133,7 +4254,7 @@ export class B23FutureSelfDialogueService {
               participantId,
               containsMinor: false,
               matchedCategories: Object.freeze([...memCrisis.matchedCategories]),
-              messageDigestSha256: b23Sha256(validatedSpec.summaryText),
+              messageDigestSha256: b23Sha256(rawSummaryText),
               roleplayHalted: true,
               makesClinicalOrLegalDiagnosis: false,
               guaranteesEmergencyServiceAvailability: false,
@@ -4153,10 +4274,20 @@ export class B23FutureSelfDialogueService {
               data: escRecord as unknown as JsonObject,
               idempotencyKey: `b23-mem-esc:${escalationId}`,
             });
+            await this.runtime.appendAudit(sys, {
+              action: "future_dialogue.b23.memory_crisis_halted",
+              resourceType: B23_CRISIS_ESCALATIONS_COLLECTION,
+              resourceId: escalationId,
+              details: {
+                ownerActorId: actor.actorId,
+                sourceSessionId,
+                matchedCategories: [...memCrisis.matchedCategories],
+              },
+            });
           }
           throw new DomainError(
             "PROCESSING_RESTRICTED",
-            "B23-R04: Crisis signal detected in memory item; memory creation stopped and human escalation queued",
+            "B23-R04: Crisis signal detected in memory item; memory creation stopped, linked session halted, and human escalation queued",
             {
               httpStatus: 422,
               details: {
@@ -4173,6 +4304,13 @@ export class B23FutureSelfDialogueService {
             },
           );
         }
+
+        const validatedSpec = classifyAndValidateB23MemoryItem({
+          categoryRaw: obj.category,
+          summaryTextRaw: rawSummaryText,
+          requestedSensitivityRaw: obj.sensitivityTier,
+          requestedRetentionDaysRaw: obj.retentionDays,
+        });
 
         const prefEnv = await tryGetRecord<JsonObject>(
           this.runtime,
@@ -4388,9 +4526,10 @@ export class B23FutureSelfDialogueService {
     const memoryId = requireB23Identifier(memoryIdRaw, "memoryId");
     const obj = assertB23ClosedObjectKeys(
       rawBody,
-      ["category", "summaryText", "sensitivityTier", "retentionDays"],
+      ["category", "summaryText", "sensitivityTier", "retentionDays", "locale"],
       "updateMemoryItemBody",
     );
+    const locale = typeof obj.locale === "string" ? obj.locale : "zh-CN";
 
     const sys = systemActor(actor.tenantId, actor.requestId);
     return this.runClaimedIdempotentAction({
@@ -4404,6 +4543,7 @@ export class B23FutureSelfDialogueService {
         sensitivityTier: obj.sensitivityTier ?? null,
         retentionDays: obj.retentionDays ?? null,
         summaryDigest: typeof obj.summaryText === "string" ? b23Sha256(obj.summaryText) : null,
+        locale,
       },
       onReplay: async (_stored, nowIso) => {
         const nowMs = Date.parse(nowIso);
@@ -4460,19 +4600,22 @@ export class B23FutureSelfDialogueService {
           nowIso,
         });
 
-        const validated = classifyAndValidateB23MemoryItem({
-          categoryRaw: obj.category ?? cur.category,
-          summaryTextRaw: obj.summaryText,
-          requestedSensitivityRaw: obj.sensitivityTier,
-          requestedRetentionDaysRaw: obj.retentionDays,
-        });
-
+        const rawSummaryText = requireB23SafeText(obj.summaryText, "memory.summaryText", 800);
         const editCrisis = evaluateB23CrisisSignals({
-          text: validated.summaryText,
+          text: rawSummaryText,
+          locale,
           classifierHealth: clsHealth,
           nowMs,
         });
         if (editCrisis.crisisDetected) {
+          await this.haltOwnedSessionOnCrisisIfPresent({
+            sys,
+            ownerActorId: actor.actorId,
+            participantId: cur.participantId,
+            sessionId: cur.sourceSessionId,
+            actionId,
+            nowIso,
+          });
           const escalationId = `b23esc_${actionId.slice(0, 20)}`;
           if ((await tryGetRecord<JsonObject>(this.runtime, sys, B23_CRISIS_ESCALATIONS_COLLECTION, escalationId)) === undefined) {
             const escRecord: B23CrisisEscalationRecord = Object.freeze({
@@ -4482,7 +4625,7 @@ export class B23FutureSelfDialogueService {
               participantId: cur.participantId,
               containsMinor: false,
               matchedCategories: Object.freeze([...editCrisis.matchedCategories]),
-              messageDigestSha256: b23Sha256(validated.summaryText),
+              messageDigestSha256: b23Sha256(rawSummaryText),
               roleplayHalted: true,
               makesClinicalOrLegalDiagnosis: false,
               guaranteesEmergencyServiceAvailability: false,
@@ -4502,10 +4645,21 @@ export class B23FutureSelfDialogueService {
               data: escRecord as unknown as JsonObject,
               idempotencyKey: `b23-mem-edit-esc:${escalationId}`,
             });
+            await this.runtime.appendAudit(sys, {
+              action: "future_dialogue.b23.memory_edit_crisis_halted",
+              resourceType: B23_CRISIS_ESCALATIONS_COLLECTION,
+              resourceId: escalationId,
+              details: {
+                ownerActorId: actor.actorId,
+                memoryId,
+                sourceSessionId: cur.sourceSessionId,
+                matchedCategories: [...editCrisis.matchedCategories],
+              },
+            });
           }
           throw new DomainError(
             "PROCESSING_RESTRICTED",
-            "B23-R04: Crisis signal detected while editing memory item; update stopped and human escalation queued",
+            "B23-R04: Crisis signal detected while editing memory item; update stopped, linked session halted, and human escalation queued",
             {
               httpStatus: 422,
               details: {
@@ -4522,6 +4676,13 @@ export class B23FutureSelfDialogueService {
             },
           );
         }
+
+        const validated = classifyAndValidateB23MemoryItem({
+          categoryRaw: obj.category ?? cur.category,
+          summaryTextRaw: rawSummaryText,
+          requestedSensitivityRaw: obj.sensitivityTier,
+          requestedRetentionDaysRaw: obj.retentionDays,
+        });
 
         const newExpiresAt = new Date(
           nowMs + validated.retentionDays * 24 * 3600_000,
@@ -4632,12 +4793,33 @@ export class B23FutureSelfDialogueService {
       actionName: "b23.deleteMemoryItem",
       idempotencyKeyRaw: idempotencyKey,
       fingerprintPayload: { memoryId, reasonDigest: b23Sha256(reason) },
-      onReplay: async () =>
-        Object.freeze({
+      onReplay: async (_stored, nowIso) => {
+        const env = await tryGetRecord<JsonObject>(
+          this.runtime,
+          sys,
+          B23_MEMORIES_COLLECTION,
+          memoryId,
+        );
+        if (env !== undefined) {
+          const cur = env.data as unknown as StoredB23MemoryEnvelope;
+          if (cur.ownerActorId !== actor.actorId) {
+            throw new DomainError("AUTH_FORBIDDEN", "Only the owner can delete this memory item");
+          }
+          await this.assertPostWithdrawalControlAccess({
+            sys,
+            actor,
+            participantId: cur.participantId,
+            ownsRecordsByActorId: true,
+            forceMinor: false,
+            nowIso,
+          });
+        }
+        return Object.freeze({
           memoryId,
           status: "deleted_purged" as const,
           contentPurged: true as const,
-        }),
+        });
+      },
       onExecute: async (actionId, nowIso) => {
         const env = await tryGetRecord<JsonObject>(
           this.runtime,

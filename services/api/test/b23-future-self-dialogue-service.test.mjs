@@ -538,6 +538,84 @@ test("B23-R01..R03 + Negative Cases 1..3 + Zero-Plaintext Envelope Crypto-Erasur
       "idem_disable_global_mem",
     );
     assert.equal(disableRes.value.disabledActiveSessionCount, 1);
+
+    // Pass-2 P1-1 Regression: Re-enable memory, open a new session, verify createMemoryItem with crisis text during outage -> 503 (NOT 422!), and while healthy -> 422 CRISIS_SIGNAL_DETECTED_IN_MEMORY + escalation queued + linked sourceSessionId halted!
+    await service.setGlobalMemoryPreference(
+      alice,
+      { participantId: "part_alice", memoryEnabled: true },
+      "idem_reenable_global_mem_r3",
+    );
+    await service.createDialogueSession(
+      alice,
+      {
+        sessionId: "sess_alice_mem_crisis_r3",
+        participantId: "part_alice",
+        memoryOptIn: true,
+        persona: { targetFutureAge: 65, reflectionFocus: "年度总结" },
+      },
+      "idem_sess_alice_mem_crisis_r3",
+    );
+    await service.upsertCrisisClassifierHealth(
+      svc,
+      { providerId: "ltm-crisis-guard-v1", modelVersion: "2026.12.1", status: "unavailable" },
+      "idem_cls_down_r3_mem",
+    );
+    await assert.rejects(
+      () =>
+        service.createMemoryItem(
+          alice,
+          {
+            participantId: "part_alice",
+            sourceSessionId: "sess_alice_mem_crisis_r3",
+            category: "health_wellbeing",
+            summaryText: "MEM_OUTAGE_CRISIS_我活不下去了想跳楼",
+          },
+          "idem_mem_crisis_outage_503",
+        ),
+      (err) =>
+        err instanceof DomainError &&
+        err.code === "DEPENDENCY_UNAVAILABLE" &&
+        err.httpStatus === 503,
+    );
+    await service.upsertCrisisClassifierHealth(
+      svc,
+      { providerId: "ltm-crisis-guard-v1", modelVersion: "2026.12.1", status: "healthy" },
+      "idem_cls_up_r3_mem",
+    );
+    await assert.rejects(
+      () =>
+        service.createMemoryItem(
+          alice,
+          {
+            participantId: "part_alice",
+            sourceSessionId: "sess_alice_mem_crisis_r3",
+            category: "health_wellbeing",
+            locale: "en-US",
+            summaryText: "MEM_LIVE_CRISIS_9921_I want to end my life tonight",
+          },
+          "idem_mem_crisis_healthy_422",
+        ),
+      (err) =>
+        err instanceof DomainError &&
+        err.code === "PROCESSING_RESTRICTED" &&
+        err.httpStatus === 422 &&
+        err.details?.reasonCode === "CRISIS_SIGNAL_DETECTED_IN_MEMORY" &&
+        err.details?.humanEscalationQueued === true &&
+        typeof err.details?.escalationId === "string" &&
+        Array.isArray(err.details?.emergencyResources) &&
+        err.details.emergencyResources.some((r) => r.locale === "en-US"),
+    );
+    const haltedLinkedSess = await service.getDialogueSession(alice, "sess_alice_mem_crisis_r3");
+    assert.equal(haltedLinkedSess.session.status, "crisis_halted");
+    assert.equal(haltedLinkedSess.session.roleplayHalted, true);
+    const modReviewer = makeActor("actor_mod_r3", {
+      roles: ["moderator"],
+      purpose: "safety_moderation",
+      stepUp: true,
+    });
+    const memCrisisEscs = await service.listCrisisEscalations(modReviewer, "open_human_review");
+    assert.equal(memCrisisEscs.length, 1);
+    assert.ok(!JSON.stringify(memCrisisEscs).includes("MEM_LIVE_CRISIS_9921"));
   });
 });
 
