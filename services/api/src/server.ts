@@ -85,6 +85,7 @@ import {
   handleB21PublicChildShareRequest,
 } from "./b21-child-safeguards-api.js";
 import { handleB22FutureSelfNarrativeRequest } from "./b22-future-self-narrative-api.js";
+import { handleB23FutureSelfDialogueRequest } from "./b23-future-self-dialogue-api.js";
 import { handleB87DoubleEntryLedgerRequest } from "./b87-double-entry-ledger-api.js";
 import { TimelineDeliveryService } from "./timeline-delivery.js";
 import type { TimelinePhotoQualityService } from "./timeline-photo-quality.js";
@@ -1613,6 +1614,33 @@ async function handleRequest(
           {
             "cache-control": "private, no-store",
             ...(handledB22.headers ?? {}),
+          },
+        );
+        return;
+      }
+    }
+
+    if (path === "/v1/future-dialogue/b23" || path.startsWith("/v1/future-dialogue/b23/")) {
+      const b23Context = await authenticate(options, request, requestId, "future_self_dialogue");
+      const b23IdempotencyKey = method === "POST" ? requireIdempotencyKey(request) : undefined;
+      const handledB23 = await handleB23FutureSelfDialogueRequest({
+        method,
+        path,
+        url,
+        context: b23Context,
+        ...(b23IdempotencyKey === undefined ? {} : { idempotencyKey: b23IdempotencyKey }),
+        readBody: () => readJsonBody(request, bodyLimit),
+        runtime: options.runtime,
+        ...(options.clock === undefined ? {} : { now: options.clock }),
+      });
+      if (handledB23 !== undefined) {
+        sendJsonWithHeaders(
+          response,
+          handledB23.status,
+          { data: handledB23.data, meta: { requestId } },
+          {
+            "cache-control": "private, no-store, must-revalidate",
+            ...(handledB23.headers ?? {}),
           },
         );
         return;
