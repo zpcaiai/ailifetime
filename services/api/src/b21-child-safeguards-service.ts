@@ -3,13 +3,18 @@ import { setTimeout as delay } from "node:timers/promises";
 import {
   DomainError,
   MINOR_PROHIBITED_PURPOSES,
+  authorityScopeCoversConsent,
   type ActorContext,
   type ConsentRecord,
+  type ConsentScope,
   type JsonObject,
   type LifeTimeMachineRuntimePort,
   type RecordEnvelope,
 } from "@ltm/core";
-import { B10_SHARES_COLLECTION } from "./b10-export-share-service.js";
+import {
+  B10_EXPORTS_COLLECTION,
+  B10_SHARES_COLLECTION,
+} from "./b10-export-share-service.js";
 import { B11_ASSETS_COLLECTION } from "./b11-family-library-service.js";
 import {
   B17_CERTIFICATES_COLLECTION,
@@ -20,6 +25,7 @@ import {
   B19_GRAPHS_COLLECTION,
 } from "./b19-family-graph-service.js";
 import {
+  B21_APPROVED_MINOR_TEMPLATES,
   B21_MAX_RESTRICTED_SHARE_TTL_SECONDS,
   B21_MAX_STAFF_REVIEW_LEASE_MINUTES,
   B21_ROBOTS_NOINDEX_HEADER,
@@ -57,6 +63,7 @@ export const B21_REDTEAM_RUNS_COLLECTION = "child-safety.b21-redteam-runs";
 export const B21_AUDIT_REPORTS_COLLECTION = "child-safety.b21-compliance-audits";
 export const B21_ACTIONS_COLLECTION = "child-safety.b21-actions";
 
+const MEDIA_INTAKE_RESULTS_COLLECTION = "media.intake-results";
 const MEDIA_DELETION_RECEIPTS_COLLECTION = "media.deletion-receipts";
 
 export const B21_MANAGED_COLLECTIONS: ReadonlySet<string> = new Set([
@@ -230,12 +237,13 @@ export interface B21ComplianceAuditReportRecord {
   readonly purgedMinorProjects: number;
   readonly allProjectsConformToStrictDefaults: boolean;
   readonly activeRestrictedShares: number;
+  readonly expiredRestrictedShares: number;
   readonly revokedRestrictedShares: number;
   readonly totalEscalations: number;
   readonly openEscalations: number;
   readonly totalStaffStepUpLeases: number;
-  readonly zeroRawMediaStaffExposureVerified: true;
-  readonly zeroGeneralFaceModelTrainingVerified: true;
+  readonly zeroRawMediaStaffExposureVerified: boolean;
+  readonly zeroGeneralFaceModelTrainingVerified: boolean;
   readonly latestRedTeamRunId: string | null;
   readonly latestRedTeamAllPassed: boolean;
   readonly reportDigestSha256: string;
@@ -709,6 +717,299 @@ export class B21ChildSafeguardsService {
     );
   }
 
+  private async isExternalEvidenceValidAt(
+    sys: ActorContext,
+    evidenceId: string | null | undefined,
+    nowMs: number,
+  ): Promise<boolean> {
+    if (typeof evidenceId !== "string" || evidenceId.length === 0) return false;
+    try {
+      const ev = await this.runtime.getExternalEvidence(sys, evidenceId);
+      return ev.status === "verified" && ev.revokedAt === null && Date.parse(ev.expiresAt) > nowMs;
+    } catch (err) {
+      if (err instanceof DomainError && err.code === "RESOURCE_NOT_FOUND") {
+        return false;
+      }
+      throw err;
+    }
+  }
+
+  private async findBlockingB04RightsRequest(
+    sys: ActorContext,
+    participantId: string,
+    purpose: string,
+    nowIso: string,
+  ): Promise<DomainError | null> {
+    try {
+      await this.runtime.assertConsent(
+        { ...sys, purpose },
+        {
+          participantIds: [participantId],
+          purpose,
+          scope: { resource: "child-safety:rights-probe", action: "process" },
+          at: nowIso,
+        },
+      );
+      return null;
+    } catch (err) {
+      if (err instanceof DomainError && err.code === "PROCESSING_RESTRICTED") {
+        return err;
+      }
+      return null;
+    }
+  }
+
+  private async reconstructLiveB04IdentityAndGuardianState(
+    sys: ActorContext,
+    participantId: string,
+    guardianCandidateActorId: string,
+    nowMs: number,
+  ): Promise<{
+    readonly participantKnown: boolean;
+    readonly participantActive: boolean;
+    readonly participantMinorStatus: "adult" | "minor" | "unknown";
+    readonly candidateGuardianActiveAuthorities: readonly {
+      readonly authorizationId: string;
+      readonly scope: ConsentScope;
+      readonly expiresAt: string;
+    }[];
+    readonly candidateHadPriorGuardianAuthority: boolean;
+  }> {
+    interface RawIdentityEvent {
+      readonly dedupKey: string;
+      readonly kind:
+        | "participant.registered"
+        | "participant.revoked"
+        | "participant_authority.granted"
+        | "participant_authority.revoked";
+      readonly resourceId: string;
+      readonly payload: Record<string, unknown>;
+    }
+
+    const events: RawIdentityEvent[] = [];
+    const seenKeys = new Set<string>();
+    const outbox = await this.runtime.listOutbox(sys, { limit: 200 });
+    for (const ev of outbox) {
+      if (
+        ev.eventType === "participant.registered" ||
+        ev.eventType === "participant.revoked" ||
+        ev.eventType === "participant_authority.granted" ||
+        ev.eventType === "participant_authority.revoked"
+      ) {
+        const payload = (ev.payload ?? {}) as Record<string, unknown>;
+        const dedupKey = `${ev.eventType}:${ev.aggregateId}:${String(payload.evidenceId ?? payload.version ?? ev.id)}`;
+        if (!seenKeys.has(dedupKey)) {
+          seenKeys.add(dedupKey);
+          events.push({
+            dedupKey,
+            kind: ev.eventType,
+            resourceId: ev.aggregateId,
+            payload,
+          });
+        }
+      }
+    }
+
+    // Fallback to newest 500 audit entries if outbox reached its 200-item page cap
+    if (outbox.length >= 200) {
+      const audits = await this.runtime.listAudit(sys, 500);
+      for (const a of [...audits].reverse()) {
+        if (
+          a.action === "participant.registered" ||
+          a.action === "participant.revoked" ||
+          a.action === "participant_authority.granted" ||
+          a.action === "participant_authority.revoked"
+        ) {
+          const details = (a.details ?? {}) as Record<string, unknown>;
+          const dedupKey = `${a.action}:${a.resourceId}:${String(details.evidenceId ?? details.version ?? a.id)}`;
+          if (!seenKeys.has(dedupKey)) {
+            seenKeys.add(dedupKey);
+            events.push({
+              dedupKey,
+              kind: a.action,
+              resourceId: a.resourceId,
+              payload: details,
+            });
+          }
+        }
+      }
+    }
+
+    let participantRecord: {
+      status: "active" | "revoked";
+      minorStatus: "adult" | "minor";
+      expiresAt: string;
+      evidenceId: string;
+    } | null = null;
+
+    interface TrackedAuth {
+      readonly authorizationId: string;
+      readonly authorizedActorId: string;
+      readonly participantId: string;
+      readonly scope: ConsentScope;
+      readonly evidenceId: string;
+      readonly expiresAt: string;
+      status: "active" | "revoked" | "superseded";
+    }
+    const authById = new Map<string, TrackedAuth>();
+
+    for (const ev of events) {
+      if (ev.kind === "participant.registered") {
+        const pid = String(ev.payload.participantId ?? ev.resourceId);
+        if (pid === participantId) {
+          const ms = ev.payload.minorStatus === "minor" ? "minor" : "adult";
+          participantRecord = {
+            status: "active",
+            minorStatus: ms,
+            expiresAt: String(ev.payload.expiresAt ?? ""),
+            evidenceId: String(ev.payload.evidenceId ?? ""),
+          };
+        }
+      } else if (ev.kind === "participant.revoked") {
+        const pid = String(ev.payload.participantId ?? ev.resourceId);
+        if (pid === participantId && participantRecord !== null) {
+          participantRecord.status = "revoked";
+        }
+      } else if (ev.kind === "participant_authority.granted") {
+        const pid = String(ev.payload.participantId ?? "");
+        const cap = String(ev.payload.capacity ?? "");
+        const actorId = String(ev.payload.authorizedActorId ?? "");
+        const authId = String(ev.payload.authorizationId ?? ev.resourceId);
+        const scope = ev.payload.scope as ConsentScope | undefined;
+        if (pid === participantId && cap === "guardian" && scope && Array.isArray(scope.actions)) {
+          for (const existing of authById.values()) {
+            if (existing.authorizedActorId === actorId && existing.status === "active") {
+              existing.status = "superseded";
+            }
+          }
+          authById.set(authId, {
+            authorizationId: authId,
+            authorizedActorId: actorId,
+            participantId: pid,
+            scope,
+            evidenceId: String(ev.payload.evidenceId ?? ""),
+            expiresAt: String(ev.payload.expiresAt ?? ""),
+            status: "active",
+          });
+        }
+      } else if (ev.kind === "participant_authority.revoked") {
+        const cap = String(ev.payload.capacity ?? "");
+        const authId = String(ev.payload.authorizationId ?? ev.resourceId);
+        if (cap === "guardian" && authById.has(authId)) {
+          authById.get(authId)!.status = "revoked";
+        }
+      }
+    }
+
+    let participantActive = false;
+    let participantMinorStatus: "adult" | "minor" | "unknown" = "unknown";
+    if (participantRecord !== null) {
+      participantMinorStatus = participantRecord.minorStatus;
+      if (
+        participantRecord.status === "active" &&
+        Date.parse(participantRecord.expiresAt) > nowMs &&
+        (await this.isExternalEvidenceValidAt(sys, participantRecord.evidenceId, nowMs))
+      ) {
+        participantActive = true;
+      }
+    }
+
+    const candidateAuths = [...authById.values()].filter(
+      (a) => a.authorizedActorId === guardianCandidateActorId,
+    );
+    const candidateHadPriorGuardianAuthority = candidateAuths.length > 0;
+    const candidateGuardianActiveAuthorities: {
+      readonly authorizationId: string;
+      readonly scope: ConsentScope;
+      readonly expiresAt: string;
+    }[] = [];
+
+    if (participantActive && participantMinorStatus === "minor") {
+      for (const a of candidateAuths) {
+        if (a.status !== "active") continue;
+        if (!(Date.parse(a.expiresAt) > nowMs)) continue;
+        if (!(await this.isExternalEvidenceValidAt(sys, a.evidenceId, nowMs))) continue;
+        candidateGuardianActiveAuthorities.push(
+          Object.freeze({
+            authorizationId: a.authorizationId,
+            scope: a.scope,
+            expiresAt: a.expiresAt,
+          }),
+        );
+      }
+    }
+
+    return Object.freeze({
+      participantKnown: participantRecord !== null,
+      participantActive,
+      participantMinorStatus,
+      candidateGuardianActiveAuthorities: Object.freeze(candidateGuardianActiveAuthorities),
+      candidateHadPriorGuardianAuthority,
+    });
+  }
+
+  private async verifyOwnedMinorIntakeOrLibraryAsset(
+    sys: ActorContext,
+    guardianActorId: string,
+    participantId: string,
+    assetId: string,
+  ): Promise<void> {
+    const delReceipt = await tryGetRecord<JsonObject>(
+      this.runtime,
+      sys,
+      MEDIA_DELETION_RECEIPTS_COLLECTION,
+      assetId,
+    );
+    if (delReceipt !== undefined) {
+      throw new DomainError(
+        "PROCESSING_RESTRICTED",
+        `Media asset '${assetId}' has been erased`,
+        { httpStatus: 422, details: { reasonCode: "UPSTREAM_B05_MEDIA_ERASED" } },
+      );
+    }
+
+    const intakeEnv = await tryGetRecord<JsonObject>(
+      this.runtime,
+      sys,
+      MEDIA_INTAKE_RESULTS_COLLECTION,
+      assetId,
+    );
+    const b11Env =
+      intakeEnv === undefined
+        ? await tryGetRecord<JsonObject>(this.runtime, sys, B11_ASSETS_COLLECTION, assetId)
+        : undefined;
+
+    const found = intakeEnv ?? b11Env;
+    if (found === undefined) {
+      throw new DomainError(
+        "RESOURCE_NOT_FOUND",
+        `Media asset '${assetId}' is not registered in media.intake-results or B11 family library`,
+      );
+    }
+    if (b11Env !== undefined && b11Env.data.lifecycleState === "deleted") {
+      throw new DomainError("RESOURCE_NOT_FOUND", `B11 family library asset '${assetId}' is deleted`);
+    }
+
+    const recordOwner =
+      typeof found.data.ownerActorId === "string" ? found.data.ownerActorId : found.ownerActorId;
+    if (recordOwner !== guardianActorId) {
+      throw new DomainError(
+        "AUTH_FORBIDDEN",
+        `Media asset '${assetId}' is not owned by guardian '${guardianActorId}'`,
+      );
+    }
+
+    const recordPids = Array.isArray(found.data.participantIds)
+      ? found.data.participantIds
+      : found.participantIds;
+    if (!Array.isArray(recordPids) || !recordPids.includes(participantId)) {
+      throw new DomainError(
+        "AUTH_FORBIDDEN",
+        `Media asset '${assetId}' is not bound to minor participant '${participantId}'`,
+      );
+    }
+  }
+
   private async inspectB04AndB19MinorStatus(
     sys: ActorContext,
     participantId: string,
@@ -719,19 +1020,29 @@ export class B21ChildSafeguardsService {
     readonly b04MinorStatus: "adult" | "minor" | "unknown";
     readonly b19MarksMinor: boolean;
     readonly b19Frozen: boolean;
+    readonly hasLiveB04GuardianAuthority: boolean;
     readonly hasLiveB04GuardianConsent: boolean;
-    readonly explicitConsentWithdrawn: boolean;
+    readonly hadPriorGuardianAuthorityOrWithdrawnConsent: boolean;
+    readonly processingRestrictedError: DomainError | null;
   }> {
+    const nowMs = Date.parse(nowIso);
+    const reconstructed = await this.reconstructLiveB04IdentityAndGuardianState(
+      sys,
+      participantId,
+      guardianCandidateActorId,
+      nowMs,
+    );
+
     const consents = await this.runtime.listConsents(sys, participantId);
-    let b04MinorStatus: "adult" | "minor" | "unknown" = "unknown";
-    if (consents.some((c) => c.isMinor)) {
-      b04MinorStatus = "minor";
-    } else if (consents.some((c) => !c.isMinor && c.grantorCapacity === "self")) {
-      b04MinorStatus = "adult";
+    let b04MinorStatus: "adult" | "minor" | "unknown" = reconstructed.participantMinorStatus;
+    if (b04MinorStatus === "unknown") {
+      if (consents.some((c) => c.isMinor)) {
+        b04MinorStatus = "minor";
+      } else if (consents.some((c) => !c.isMinor && c.grantorCapacity === "self")) {
+        b04MinorStatus = "adult";
+      }
     }
 
-    const nowMs = Date.parse(nowIso);
-    let hasLiveB04GuardianConsent = false;
     const matchingGuardianConsents = consents.filter(
       (c) =>
         c.isMinor &&
@@ -740,31 +1051,77 @@ export class B21ChildSafeguardsService {
         this.consentScopeMatchesB21Participant(c, participantId),
     );
 
+    const hasLiveB04GuardianAuthority =
+      reconstructed.candidateGuardianActiveAuthorities.length > 0;
+
+    let hasLiveB04GuardianConsent = false;
+    let processingRestrictedError: DomainError | null = await this.findBlockingB04RightsRequest(
+      sys,
+      participantId,
+      "child_safeguarding",
+      nowIso,
+    );
+
     for (const c of matchingGuardianConsents) {
       if (c.status !== "active" || c.withdrawnAt !== null) continue;
       if (c.expiresAt !== null && Date.parse(c.expiresAt) <= nowMs) continue;
-      const action = c.scope.actions[0] ?? "process";
-      try {
-        await this.runtime.requireConsent(
-          { ...sys, purpose: c.purpose },
-          {
-            participantIds: [participantId],
-            purpose: c.purpose,
-            scope: { resource: c.scope.resource, action },
-            at: nowIso,
-          },
-        );
-        hasLiveB04GuardianConsent = true;
-        break;
-      } catch (err) {
-        if (err instanceof DomainError && err.code === "PROCESSING_RESTRICTED") {
-          throw err;
+
+      const purposeRestriction = await this.findBlockingB04RightsRequest(
+        sys,
+        participantId,
+        c.purpose,
+        nowIso,
+      );
+      if (purposeRestriction !== null) {
+        processingRestrictedError = purposeRestriction;
+        continue;
+      }
+
+      if (reconstructed.participantKnown) {
+        // Exact per-guardian authority verification: prevents BOTH expired-guardian bypass when a
+        // co-guardian has a newer consent AND reverse co-guardian lockout when a co-guardian's newer
+        // consent expires!
+        const coveredByCandidateLiveAuthority =
+          reconstructed.participantActive &&
+          reconstructed.candidateGuardianActiveAuthorities.some((auth) => {
+            try {
+              return authorityScopeCoversConsent(auth.scope, c.scope);
+            } catch {
+              return false;
+            }
+          });
+        if (coveredByCandidateLiveAuthority) {
+          hasLiveB04GuardianConsent = true;
+          processingRestrictedError = null;
+          break;
+        }
+      } else {
+        const action = c.scope.actions[0] ?? "process";
+        try {
+          const verified = await this.runtime.requireConsent(
+            { ...sys, purpose: c.purpose },
+            {
+              participantIds: [participantId],
+              purpose: c.purpose,
+              scope: { resource: c.scope.resource, action },
+              at: nowIso,
+            },
+          );
+          if (verified.some((vc) => vc.id === c.id && vc.grantorActorId === guardianCandidateActorId)) {
+            hasLiveB04GuardianConsent = true;
+            processingRestrictedError = null;
+            break;
+          }
+        } catch (err) {
+          if (err instanceof DomainError && err.code === "PROCESSING_RESTRICTED") {
+            processingRestrictedError = err;
+          }
         }
       }
     }
 
-    const explicitConsentWithdrawn =
-      !hasLiveB04GuardianConsent &&
+    const hadPriorGuardianAuthorityOrWithdrawnConsent =
+      reconstructed.candidateHadPriorGuardianAuthority ||
       matchingGuardianConsents.some((c) => c.status === "withdrawn" || c.withdrawnAt !== null);
 
     let b19MarksMinor = false;
@@ -812,8 +1169,10 @@ export class B21ChildSafeguardsService {
       b04MinorStatus,
       b19MarksMinor,
       b19Frozen,
+      hasLiveB04GuardianAuthority,
       hasLiveB04GuardianConsent,
-      explicitConsentWithdrawn,
+      hadPriorGuardianAuthorityOrWithdrawnConsent,
+      processingRestrictedError,
     });
   }
 
@@ -822,7 +1181,7 @@ export class B21ChildSafeguardsService {
     actor: ActorContext,
     project: B21MinorSafeguardProjectRecord,
     nowIso: string,
-    options: { readonly allowPostWithdrawalDeleteByActiveGuardian?: boolean } = {},
+    options: { readonly allowPostWithdrawalRevokeOrDelete?: boolean } = {},
   ): Promise<void> {
     assertGuardianSubjectRole(actor);
     if (!actor.guardianVerified) {
@@ -838,15 +1197,36 @@ export class B21ChildSafeguardsService {
       actor.actorId,
       nowIso,
     );
-    if (status.b19Frozen && !options.allowPostWithdrawalDeleteByActiveGuardian) {
+    // P1-1: NEVER bypass a B19 guardianship/relationship dispute freeze!
+    if (status.b19Frozen) {
       throw new DomainError(
         "PROCESSING_RESTRICTED",
         `B19 family graph '${project.familyGraphId}' is frozen due to guardianship or relationship dispute`,
         { httpStatus: 422, details: { reasonCode: "FAMILY_GRAPH_DISPUTE_FROZEN" } },
       );
     }
+
+    if (options.allowPostWithdrawalRevokeOrDelete) {
+      if (!status.hasLiveB04GuardianAuthority && !status.hasLiveB04GuardianConsent) {
+        if (status.hadPriorGuardianAuthorityOrWithdrawnConsent) {
+          throw new DomainError(
+            "CONSENT_WITHDRAWN",
+            `Guardian B04 authority for minor participant '${project.participantId}' has been revoked or expired`,
+          );
+        }
+        throw new DomainError(
+          "AUTH_FORBIDDEN",
+          `Caller '${actor.actorId}' does not hold active verified B04 guardian authority for minor participant '${project.participantId}'`,
+        );
+      }
+      return;
+    }
+
+    if (status.processingRestrictedError !== null) {
+      throw status.processingRestrictedError;
+    }
     if (!status.hasLiveB04GuardianConsent) {
-      if (status.explicitConsentWithdrawn && !options.allowPostWithdrawalDeleteByActiveGuardian) {
+      if (status.hadPriorGuardianAuthorityOrWithdrawnConsent) {
         throw new DomainError(
           "CONSENT_WITHDRAWN",
           `Guardian B04 consent or authority for minor participant '${project.participantId}' has been withdrawn or revoked`,
@@ -854,7 +1234,7 @@ export class B21ChildSafeguardsService {
       }
       throw new DomainError(
         "AUTH_FORBIDDEN",
-        `Caller '${actor.actorId}' does not hold active verified B04 guardian authority for minor participant '${project.participantId}'`,
+        `Caller '${actor.actorId}' does not hold active verified B04 guardian authority and consent for minor participant '${project.participantId}'`,
       );
     }
   }
@@ -863,7 +1243,12 @@ export class B21ChildSafeguardsService {
     sys: ActorContext,
     participantId: string,
     workId: string,
-  ): Promise<void> {
+    options: {
+      readonly expectedTemplateId?: string | undefined;
+      readonly expectedSourceAssetId?: string | null | undefined;
+      readonly effectivePolicyTier?: "strict_child_under_13" | "strict_teen_13_17" | undefined;
+    } = {},
+  ): Promise<{ readonly sourceAssetId: string | null; readonly templateId: string }> {
     const certEnv = await tryGetRecord<JsonObject>(
       this.runtime,
       sys,
@@ -883,8 +1268,48 @@ export class B21ChildSafeguardsService {
         { httpStatus: 422, details: { reasonCode: "UPSTREAM_B17_SAFETY_TAKEDOWN" } },
       );
     }
-    const maybeSourceAssetId = certEnv.data.sourceAssetId;
-    if (typeof maybeSourceAssetId === "string" && maybeSourceAssetId.length > 0) {
+    const certTemplateId =
+      typeof certEnv.data.templateId === "string" ? certEnv.data.templateId : "";
+    const approvedSpec = B21_APPROVED_MINOR_TEMPLATES[certTemplateId];
+    if (!approvedSpec) {
+      throw new DomainError(
+        "PROCESSING_RESTRICTED",
+        `B17 work '${workId}' was generated under template '${certTemplateId}', which is not an approved B21 minor template`,
+        { httpStatus: 422, details: { reasonCode: "UNAPPROVED_MINOR_TEMPLATE" } },
+      );
+    }
+    if (
+      options.effectivePolicyTier !== undefined &&
+      !approvedSpec.allowedTiers.includes(options.effectivePolicyTier)
+    ) {
+      throw new DomainError(
+        "PROCESSING_RESTRICTED",
+        `B17 work '${workId}' template '${certTemplateId}' is not permitted for policy tier '${options.effectivePolicyTier}'`,
+        { httpStatus: 422, details: { reasonCode: "MINOR_TEMPLATE_TIER_RESTRICTED" } },
+      );
+    }
+    if (options.expectedTemplateId !== undefined && certTemplateId !== options.expectedTemplateId) {
+      throw new DomainError(
+        "VALIDATION_FAILED",
+        `B17 work '${workId}' certificate templateId '${certTemplateId}' does not match requested templateId '${options.expectedTemplateId}'`,
+      );
+    }
+
+    const maybeSourceAssetId =
+      typeof certEnv.data.sourceAssetId === "string" && certEnv.data.sourceAssetId.length > 0
+        ? certEnv.data.sourceAssetId
+        : null;
+    if (
+      options.expectedSourceAssetId !== undefined &&
+      options.expectedSourceAssetId !== null &&
+      maybeSourceAssetId !== options.expectedSourceAssetId
+    ) {
+      throw new DomainError(
+        "VALIDATION_FAILED",
+        `Supplied sourceAssetId '${options.expectedSourceAssetId}' does not match B17 work '${workId}' sourceAssetId '${String(maybeSourceAssetId)}'`,
+      );
+    }
+    if (maybeSourceAssetId !== null) {
       const delReceipt = await tryGetRecord<JsonObject>(
         this.runtime,
         sys,
@@ -929,6 +1354,7 @@ export class B21ChildSafeguardsService {
         `Referenced B17 work '${workId}' does not depict minor participant '${participantId}'`,
       );
     }
+    return Object.freeze({ sourceAssetId: maybeSourceAssetId, templateId: certTemplateId });
   }
 
   private async appendAccessLog(
@@ -1135,6 +1561,9 @@ export class B21ChildSafeguardsService {
           actor.actorId,
           nowIso,
         );
+        if (liveStatus.processingRestrictedError !== null) {
+          throw liveStatus.processingRestrictedError;
+        }
 
         const ageDecision = evaluateB21SubjectAndGuardianPolicy({
           uploaderAgeBand,
@@ -1244,6 +1673,15 @@ export class B21ChildSafeguardsService {
         const retentionExpiresAt = new Date(
           Date.parse(nowIso) + defaults.retentionDays * 24 * 3600_000,
         ).toISOString();
+
+        if (initialAssetId !== null) {
+          await this.verifyOwnedMinorIntakeOrLibraryAsset(
+            sys,
+            actor.actorId,
+            participantId,
+            initialAssetId,
+          );
+        }
 
         const uploads: B21UploadRecordEntry[] =
           initialAssetId === null
@@ -1467,17 +1905,39 @@ export class B21ChildSafeguardsService {
             });
             escalationId = esc.escalationId;
             if (firewall.severity === "critical") {
-              await this.runtime.updateRecord(sys, {
-                collection: B21_PROJECTS_COLLECTION,
-                id: projectId,
-                expectedVersion: env.version,
-                data: {
-                  ...prev,
-                  status: "frozen_escalation",
-                  updatedAt: nowIso,
-                } as unknown as JsonObject,
-                idempotencyKey: `b21-proj-freeze:${projectId}:v${env.version}:${esc.escalationId}`,
-              });
+              for (let cas = 0; cas < MAX_CAS_RETRIES; cas += 1) {
+                const curFreezeEnv = await tryGetRecord<JsonObject>(
+                  this.runtime,
+                  sys,
+                  B21_PROJECTS_COLLECTION,
+                  projectId,
+                );
+                if (curFreezeEnv === undefined) break;
+                const curFreezeProj = curFreezeEnv.data as unknown as B21MinorSafeguardProjectRecord;
+                if (
+                  curFreezeProj.status === "purged_by_guardian" ||
+                  curFreezeProj.status === "frozen_escalation"
+                ) {
+                  break;
+                }
+                try {
+                  await this.runtime.updateRecord(sys, {
+                    collection: B21_PROJECTS_COLLECTION,
+                    id: projectId,
+                    expectedVersion: curFreezeEnv.version,
+                    data: {
+                      ...curFreezeProj,
+                      status: "frozen_escalation",
+                      updatedAt: nowIso,
+                    } as unknown as JsonObject,
+                    idempotencyKey: `b21-proj-freeze:${projectId}:v${curFreezeEnv.version}:${esc.escalationId}`,
+                  });
+                  break;
+                } catch (err) {
+                  if (err instanceof DomainError && err.code === "VERSION_CONFLICT") continue;
+                  throw err;
+                }
+              }
             }
           }
           throw new DomainError("PROCESSING_RESTRICTED", firewall.message, {
@@ -1491,7 +1951,20 @@ export class B21ChildSafeguardsService {
           });
         }
 
-        await this.verifyB17WorkForMinorProject(sys, prev.participantId, workId);
+        if (sourceAssetId !== null) {
+          await this.verifyOwnedMinorIntakeOrLibraryAsset(
+            sys,
+            actor.actorId,
+            prev.participantId,
+            sourceAssetId,
+          );
+        }
+
+        await this.verifyB17WorkForMinorProject(sys, prev.participantId, workId, {
+          expectedTemplateId: templateId,
+          expectedSourceAssetId: sourceAssetId,
+          effectivePolicyTier: prev.defaults.effectivePolicyTier,
+        });
 
         let updatedProj: B21MinorSafeguardProjectRecord | null = null;
         for (let cas = 0; cas < MAX_CAS_RETRIES; cas += 1) {
@@ -1636,7 +2109,7 @@ export class B21ChildSafeguardsService {
     }
     const project = env.data as unknown as B21MinorSafeguardProjectRecord;
     await this.assertLiveGuardianForMinorProject(sys, actor, project, nowIso, {
-      allowPostWithdrawalDeleteByActiveGuardian: project.status === "purged_by_guardian",
+      allowPostWithdrawalRevokeOrDelete: project.status === "purged_by_guardian",
     });
 
     await this.appendAccessLog(sys, {
@@ -1853,11 +2326,22 @@ export class B21ChildSafeguardsService {
           throw new DomainError("RESOURCE_NOT_FOUND", "Restricted share not found");
         }
         const s = sEnv.data as unknown as StoredB21RestrictedShareRecord;
-        if (s.status !== "active" || s.revocationEpoch !== proj.revocationEpoch) {
-          throw new DomainError("RESOURCE_NOT_FOUND", "Restricted share has been revoked", {
-            httpStatus: 410,
-            details: { reasonCode: "RESTRICTED_SHARE_REVOKED_OR_EXPIRED" },
-          });
+        const replayNowMs = Date.parse(nowIso);
+        if (
+          s.status !== "active" ||
+          s.revocationEpoch !== proj.revocationEpoch ||
+          Date.parse(s.expiresAt) <= replayNowMs ||
+          s.viewCount >= s.maxViews ||
+          Date.parse(proj.retentionExpiresAt) <= replayNowMs
+        ) {
+          throw new DomainError(
+            "RESOURCE_NOT_FOUND",
+            "Restricted share has been revoked or expired",
+            {
+              httpStatus: 410,
+              details: { reasonCode: "RESTRICTED_SHARE_REVOKED_OR_EXPIRED" },
+            },
+          );
         }
         const secrets = await this.ensureTenantSecrets(sys, nowIso);
         const shareToken = mintB21RestrictedShareToken(secrets.shareHmacHex, {
@@ -1946,13 +2430,17 @@ export class B21ChildSafeguardsService {
           );
         }
         for (const wid of workIds) {
-          if (!proj.generatedWorks.some((gw) => gw.workId === wid)) {
+          const gw = proj.generatedWorks.find((w) => w.workId === wid);
+          if (!gw) {
             throw new DomainError(
               "VALIDATION_FAILED",
               `Work '${wid}' does not belong to minor project '${projectId}'`,
             );
           }
-          await this.verifyB17WorkForMinorProject(sys, proj.participantId, wid);
+          await this.verifyB17WorkForMinorProject(sys, proj.participantId, wid, {
+            expectedTemplateId: gw.templateId,
+            effectivePolicyTier: proj.defaults.effectivePolicyTier,
+          });
         }
 
         const secrets = await this.ensureTenantSecrets(sys, nowIso);
@@ -2171,7 +2659,11 @@ export class B21ChildSafeguardsService {
       share.issuedByGuardianActorId,
       nowIso,
     );
-    if (liveStatus.b19Frozen || !liveStatus.hasLiveB04GuardianConsent) {
+    if (
+      liveStatus.b19Frozen ||
+      liveStatus.processingRestrictedError !== null ||
+      !liveStatus.hasLiveB04GuardianConsent
+    ) {
       throw new DomainError(
         "RESOURCE_NOT_FOUND",
         "Issuing guardian authority or family graph state is no longer active; share link invalidated",
@@ -2186,7 +2678,6 @@ export class B21ChildSafeguardsService {
       readonly syntheticAiDisclosure: string;
     }[] = [];
     for (const wid of share.workIds) {
-      await this.verifyB17WorkForMinorProject(sys, proj.participantId, wid);
       const gw = proj.generatedWorks.find((w) => w.workId === wid);
       if (!gw) {
         throw new DomainError("RESOURCE_NOT_FOUND", "Shared minor work is no longer available", {
@@ -2194,6 +2685,10 @@ export class B21ChildSafeguardsService {
           details: { reasonCode: "RESTRICTED_SHARE_REVOKED_OR_EXPIRED" },
         });
       }
+      await this.verifyB17WorkForMinorProject(sys, proj.participantId, wid, {
+        expectedTemplateId: gw.templateId,
+        effectivePolicyTier: proj.defaults.effectivePolicyTier,
+      });
       projectedWorks.push(
         Object.freeze({
           workId: gw.workId,
@@ -2259,6 +2754,118 @@ export class B21ChildSafeguardsService {
     });
   }
 
+  private async revokeStaffLeasesInternal(
+    sys: ActorContext,
+    predicate: (l: B21StaffReviewLeaseRecord) => boolean,
+    nowIso: string,
+  ): Promise<readonly string[]> {
+    const revokedIds: string[] = [];
+    const leaseEnvs = await this.scanAllInCollection<B21StaffReviewLeaseRecord>(
+      sys,
+      B21_STAFF_LEASES_COLLECTION,
+      (l) => l.status === "active" && predicate(l),
+    );
+    for (const lEnv of leaseEnvs) {
+      for (let cas = 0; cas < MAX_CAS_RETRIES; cas += 1) {
+        const cur = await tryGetRecord<JsonObject>(
+          this.runtime,
+          sys,
+          B21_STAFF_LEASES_COLLECTION,
+          lEnv.id,
+        );
+        if (cur === undefined || cur.data.status !== "active") break;
+        try {
+          await this.runtime.updateRecord(sys, {
+            collection: B21_STAFF_LEASES_COLLECTION,
+            id: lEnv.id,
+            expectedVersion: cur.version,
+            data: {
+              ...cur.data,
+              status: "revoked",
+            },
+            idempotencyKey: `b21-lease-rev:${lEnv.id}:v${cur.version}:${nowIso}`,
+          });
+          revokedIds.push(lEnv.id);
+          break;
+        } catch (err) {
+          if (err instanceof DomainError && err.code === "VERSION_CONFLICT") continue;
+          throw err;
+        }
+      }
+    }
+    return Object.freeze(revokedIds);
+  }
+
+  private async cascadeDeleteMinorProjectB11AssetsInternal(
+    sys: ActorContext,
+    project: B21MinorSafeguardProjectRecord,
+    nowIso: string,
+  ): Promise<readonly string[]> {
+    const workIds = new Set(project.generatedWorks.map((w) => w.workId));
+    const assetIds = new Set(project.uploads.map((u) => u.assetId));
+    const deletedB11AssetIds: string[] = [];
+    if (workIds.size === 0 && assetIds.size === 0) {
+      return Object.freeze(deletedB11AssetIds);
+    }
+
+    const b11Envs = await this.scanAllInCollection<Record<string, unknown>>(
+      sys,
+      B11_ASSETS_COLLECTION,
+      (a, env) => {
+        if (a.lifecycleState === "deleted") return false;
+        // P0-1 strict subject-binding guard: ONLY cascade-delete B11 assets explicitly depicting this minor participant!
+        const pids = Array.isArray(a.participantIds) ? a.participantIds : env.participantIds;
+        if (!Array.isArray(pids) || !pids.includes(project.participantId)) {
+          return false;
+        }
+        return (
+          (typeof a.upstreamRefId === "string" &&
+            (workIds.has(a.upstreamRefId) || assetIds.has(a.upstreamRefId))) ||
+          (typeof a.upstreamWorkId === "string" && workIds.has(a.upstreamWorkId)) ||
+          (typeof a.sourceRawAssetId === "string" && assetIds.has(a.sourceRawAssetId)) ||
+          assetIds.has(String(a.assetId ?? ""))
+        );
+      },
+    );
+
+    for (const b11Env of b11Envs) {
+      for (let cas = 0; cas < MAX_CAS_RETRIES; cas += 1) {
+        const cur = await tryGetRecord<JsonObject>(
+          this.runtime,
+          sys,
+          B11_ASSETS_COLLECTION,
+          b11Env.id,
+        );
+        if (cur === undefined || cur.data.lifecycleState === "deleted") break;
+        const curPids = Array.isArray(cur.data.participantIds)
+          ? cur.data.participantIds
+          : cur.participantIds;
+        if (!Array.isArray(curPids) || !curPids.includes(project.participantId)) break;
+        try {
+          await this.runtime.updateRecord(sys, {
+            collection: B11_ASSETS_COLLECTION,
+            id: b11Env.id,
+            expectedVersion: cur.version,
+            data: {
+              ...cur.data,
+              lifecycleState: "deleted",
+              deletedAt: nowIso,
+              updatedAt: nowIso,
+            },
+            idempotencyKey: `b21-b11-del:${b11Env.id}:v${cur.version}`,
+          });
+          deletedB11AssetIds.push(b11Env.id);
+          break;
+        } catch (err) {
+          if (err instanceof DomainError && err.code === "VERSION_CONFLICT") continue;
+          throw err;
+        }
+      }
+    }
+
+    return Object.freeze(deletedB11AssetIds);
+  }
+
   private async cascadeRevokeProjectSharesInternal(
     sys: ActorContext,
     project: B21MinorSafeguardProjectRecord,
@@ -2266,6 +2873,7 @@ export class B21ChildSafeguardsService {
   ): Promise<{
     readonly revokedB21ShareIds: readonly string[];
     readonly revokedB10ShareIds: readonly string[];
+    readonly revokedB10ExportIds: readonly string[];
   }> {
     const revokedB21ShareIds: string[] = [];
     const b21ShareEnvs = await this.scanAllInCollection<StoredB21RestrictedShareRecord>(
@@ -2305,6 +2913,7 @@ export class B21ChildSafeguardsService {
 
     const workIdSet = new Set(project.generatedWorks.map((w) => w.workId));
     const revokedB10ShareIds: string[] = [];
+    const revokedB10ExportIds: string[] = [];
     if (workIdSet.size > 0) {
       const b10Envs = await this.scanAllInCollection<Record<string, unknown>>(
         sys,
@@ -2341,11 +2950,48 @@ export class B21ChildSafeguardsService {
           }
         }
       }
+
+      const b10ExportEnvs = await this.scanAllInCollection<Record<string, unknown>>(
+        sys,
+        B10_EXPORTS_COLLECTION,
+        (exp) =>
+          typeof exp.workId === "string" && workIdSet.has(exp.workId) && exp.status !== "revoked",
+      );
+      for (const expEnv of b10ExportEnvs) {
+        for (let cas = 0; cas < MAX_CAS_RETRIES; cas += 1) {
+          const cur = await tryGetRecord<JsonObject>(
+            this.runtime,
+            sys,
+            B10_EXPORTS_COLLECTION,
+            expEnv.id,
+          );
+          if (cur === undefined || cur.data.status === "revoked") break;
+          try {
+            await this.runtime.updateRecord(sys, {
+              collection: B10_EXPORTS_COLLECTION,
+              id: expEnv.id,
+              expectedVersion: cur.version,
+              data: {
+                ...cur.data,
+                status: "revoked",
+                updatedAt: nowIso,
+              },
+              idempotencyKey: `b21-b10exp-cascaderev:${expEnv.id}:v${cur.version}`,
+            });
+            revokedB10ExportIds.push(expEnv.id);
+            break;
+          } catch (err) {
+            if (err instanceof DomainError && err.code === "VERSION_CONFLICT") continue;
+            throw err;
+          }
+        }
+      }
     }
 
     return Object.freeze({
       revokedB21ShareIds: Object.freeze(revokedB21ShareIds),
       revokedB10ShareIds: Object.freeze(revokedB10ShareIds),
+      revokedB10ExportIds: Object.freeze(revokedB10ExportIds),
     });
   }
 
@@ -2394,7 +3040,7 @@ export class B21ChildSafeguardsService {
         }
         const proj = projEnv.data as unknown as B21MinorSafeguardProjectRecord;
         await this.assertLiveGuardianForMinorProject(sys, actor, proj, nowIso, {
-          allowPostWithdrawalDeleteByActiveGuardian: true,
+          allowPostWithdrawalRevokeOrDelete: true,
         });
         const meta = stored.metadata;
         return Object.freeze({
@@ -2424,8 +3070,15 @@ export class B21ChildSafeguardsService {
             throw new DomainError("RESOURCE_NOT_FOUND", `Minor project '${projectId}' not found`);
           }
           const proj = projEnv.data as unknown as B21MinorSafeguardProjectRecord;
+          if (proj.status === "purged_by_guardian") {
+            throw new DomainError(
+              "RESOURCE_NOT_FOUND",
+              `Minor project '${projectId}' has already been deleted by guardian`,
+              { httpStatus: 410 },
+            );
+          }
           await this.assertLiveGuardianForMinorProject(sys, actor, proj, nowIso, {
-            allowPostWithdrawalDeleteByActiveGuardian: true,
+            allowPostWithdrawalRevokeOrDelete: true,
           });
           const nextProj: B21MinorSafeguardProjectRecord = Object.freeze({
             ...proj,
@@ -2533,7 +3186,7 @@ export class B21ChildSafeguardsService {
         }
         const proj = projEnv.data as unknown as B21MinorSafeguardProjectRecord;
         await this.assertLiveGuardianForMinorProject(sys, actor, proj, nowIso, {
-          allowPostWithdrawalDeleteByActiveGuardian: true,
+          allowPostWithdrawalRevokeOrDelete: true,
         });
         const meta = stored.metadata;
         return Object.freeze({
@@ -2565,7 +3218,7 @@ export class B21ChildSafeguardsService {
           }
           const proj = projEnv.data as unknown as B21MinorSafeguardProjectRecord;
           await this.assertLiveGuardianForMinorProject(sys, actor, proj, nowIso, {
-            allowPostWithdrawalDeleteByActiveGuardian: true,
+            allowPostWithdrawalRevokeOrDelete: true,
           });
           const nextProj: B21MinorSafeguardProjectRecord = Object.freeze({
             ...proj,
@@ -2596,44 +3249,16 @@ export class B21ChildSafeguardsService {
         }
 
         const cascaded = await this.cascadeRevokeProjectSharesInternal(sys, purgedProj, nowIso);
-
-        const workIds = new Set(purgedProj.generatedWorks.map((w) => w.workId));
-        const assetIds = new Set(purgedProj.uploads.map((u) => u.assetId));
-        const deletedB11AssetIds: string[] = [];
-        if (workIds.size > 0 || assetIds.size > 0) {
-          const b11Envs = await this.scanAllInCollection<Record<string, unknown>>(
-            sys,
-            B11_ASSETS_COLLECTION,
-            (a) =>
-              a.lifecycleState !== "deleted" &&
-              ((typeof a.upstreamRefId === "string" &&
-                (workIds.has(a.upstreamRefId) || assetIds.has(a.upstreamRefId))) ||
-                assetIds.has(String(a.assetId ?? ""))),
-          );
-          for (const b11Env of b11Envs) {
-            const cur = await tryGetRecord<JsonObject>(
-              this.runtime,
-              sys,
-              B11_ASSETS_COLLECTION,
-              b11Env.id,
-            );
-            if (cur !== undefined && cur.data.lifecycleState !== "deleted") {
-              await this.runtime.updateRecord(sys, {
-                collection: B11_ASSETS_COLLECTION,
-                id: b11Env.id,
-                expectedVersion: cur.version,
-                data: {
-                  ...cur.data,
-                  lifecycleState: "deleted",
-                  deletedAt: nowIso,
-                  updatedAt: nowIso,
-                },
-                idempotencyKey: `b21-b11-del:${b11Env.id}:v${cur.version}`,
-              });
-              deletedB11AssetIds.push(b11Env.id);
-            }
-          }
-        }
+        const deletedB11AssetIds = await this.cascadeDeleteMinorProjectB11AssetsInternal(
+          sys,
+          purgedProj,
+          nowIso,
+        );
+        await this.revokeStaffLeasesInternal(
+          sys,
+          (l) => l.projectId === projectId,
+          nowIso,
+        );
 
         await this.runtime.appendAudit(sys, {
           action: "child_safety.b21.minor_project_deleted_by_guardian",
@@ -2643,6 +3268,7 @@ export class B21ChildSafeguardsService {
             guardianActorId: actor.actorId,
             revokedB21Count: cascaded.revokedB21ShareIds.length,
             revokedB10Count: cascaded.revokedB10ShareIds.length,
+            revokedB10ExportCount: cascaded.revokedB10ExportIds.length,
             deletedB11Count: deletedB11AssetIds.length,
           },
         });
@@ -2655,7 +3281,7 @@ export class B21ChildSafeguardsService {
             deletedAt,
             revokedB21ShareIds: [...cascaded.revokedB21ShareIds],
             revokedB10ShareIds: [...cascaded.revokedB10ShareIds],
-            deletedB11AssetIds,
+            deletedB11AssetIds: [...deletedB11AssetIds],
           },
           result: Object.freeze({
             projectId,
@@ -2663,7 +3289,7 @@ export class B21ChildSafeguardsService {
             deletedAt,
             revokedB21ShareIds: cascaded.revokedB21ShareIds,
             revokedB10ShareIds: cascaded.revokedB10ShareIds,
-            deletedB11AssetIds: Object.freeze(deletedB11AssetIds),
+            deletedB11AssetIds,
           }),
         };
       },
@@ -2740,6 +3366,13 @@ export class B21ChildSafeguardsService {
           throw new DomainError("RESOURCE_NOT_FOUND", `Minor project '${projectId}' not found`);
         }
         const proj = projEnv.data as unknown as B21MinorSafeguardProjectRecord;
+        if (proj.status === "purged_by_guardian") {
+          throw new DomainError(
+            "RESOURCE_NOT_FOUND",
+            `Minor project '${projectId}' has been deleted by guardian`,
+            { httpStatus: 410 },
+          );
+        }
         if (proj.participantId !== participantId) {
           throw new DomainError("VALIDATION_FAILED", "participantId does not match projectId");
         }
@@ -2762,18 +3395,33 @@ export class B21ChildSafeguardsService {
           nowIso,
         });
 
-        if (proj.status === "active") {
-          await this.runtime.updateRecord(sys, {
-            collection: B21_PROJECTS_COLLECTION,
-            id: projectId,
-            expectedVersion: projEnv.version,
-            data: {
-              ...proj,
-              status: "frozen_escalation",
-              updatedAt: nowIso,
-            } as unknown as JsonObject,
-            idempotencyKey: `b21-proj-manfreeze:${projectId}:v${projEnv.version}:${esc.escalationId}`,
-          });
+        for (let cas = 0; cas < MAX_CAS_RETRIES; cas += 1) {
+          const curEnv = await tryGetRecord<JsonObject>(
+            this.runtime,
+            sys,
+            B21_PROJECTS_COLLECTION,
+            projectId,
+          );
+          if (curEnv === undefined) break;
+          const curProj = curEnv.data as unknown as B21MinorSafeguardProjectRecord;
+          if (curProj.status !== "active") break;
+          try {
+            await this.runtime.updateRecord(sys, {
+              collection: B21_PROJECTS_COLLECTION,
+              id: projectId,
+              expectedVersion: curEnv.version,
+              data: {
+                ...curProj,
+                status: "frozen_escalation",
+                updatedAt: nowIso,
+              } as unknown as JsonObject,
+              idempotencyKey: `b21-proj-manfreeze:${projectId}:v${curEnv.version}:${esc.escalationId}`,
+            });
+            break;
+          } catch (err) {
+            if (err instanceof DomainError && err.code === "VERSION_CONFLICT") continue;
+            throw err;
+          }
         }
 
         return {
@@ -2864,49 +3512,93 @@ export class B21ChildSafeguardsService {
           idempotencyKey: `b21-esc-resolve:${escalationId}:v${env.version}:${actionId}`,
         });
 
+        await this.revokeStaffLeasesInternal(
+          sys,
+          (l) => l.escalationId === escalationId,
+          nowIso,
+        );
+
         if (prev.projectId !== null) {
-          const projEnv = await tryGetRecord<JsonObject>(
-            this.runtime,
-            sys,
-            B21_PROJECTS_COLLECTION,
-            prev.projectId,
-          );
-          if (projEnv !== undefined) {
-            const proj = projEnv.data as unknown as B21MinorSafeguardProjectRecord;
-            if (outcome === "resolved_purged" && proj.status !== "purged_by_guardian") {
-              const purgedProj: B21MinorSafeguardProjectRecord = Object.freeze({
+          if (outcome === "resolved_purged") {
+            let purgedProj: B21MinorSafeguardProjectRecord | null = null;
+            for (let cas = 0; cas < MAX_CAS_RETRIES; cas += 1) {
+              const projEnv = await tryGetRecord<JsonObject>(
+                this.runtime,
+                sys,
+                B21_PROJECTS_COLLECTION,
+                prev.projectId,
+              );
+              if (projEnv === undefined) break;
+              const proj = projEnv.data as unknown as B21MinorSafeguardProjectRecord;
+              if (proj.status === "purged_by_guardian") {
+                purgedProj = proj;
+                break;
+              }
+              const nextPurged: B21MinorSafeguardProjectRecord = Object.freeze({
                 ...proj,
                 revocationEpoch: proj.revocationEpoch + 1,
                 status: "purged_by_guardian",
                 updatedAt: nowIso,
                 deletedAt: nowIso,
               });
-              await this.runtime.updateRecord(sys, {
-                collection: B21_PROJECTS_COLLECTION,
-                id: prev.projectId,
-                expectedVersion: projEnv.version,
-                data: purgedProj as unknown as JsonObject,
-                idempotencyKey: `b21-esc-purgeproj:${prev.projectId}:v${projEnv.version}`,
-              });
-              await this.cascadeRevokeProjectSharesInternal(sys, purgedProj, nowIso);
-            } else if (outcome === "resolved_cleared" && proj.status === "frozen_escalation") {
-              const remainingOpen = await this.scanAllInCollection<B21SafetyEscalationRecord>(
-                sys,
-                B21_ESCALATIONS_COLLECTION,
-                (e) => e.projectId === prev.projectId && e.status === "open",
-              );
-              if (remainingOpen.length === 0) {
+              try {
                 await this.runtime.updateRecord(sys, {
                   collection: B21_PROJECTS_COLLECTION,
                   id: prev.projectId,
                   expectedVersion: projEnv.version,
-                  data: {
-                    ...proj,
-                    status: "active",
-                    updatedAt: nowIso,
-                  } as unknown as JsonObject,
-                  idempotencyKey: `b21-esc-unfreeze:${prev.projectId}:v${projEnv.version}`,
+                  data: nextPurged as unknown as JsonObject,
+                  idempotencyKey: `b21-esc-purgeproj:${prev.projectId}:v${projEnv.version}:${actionId}`,
                 });
+                purgedProj = nextPurged;
+                break;
+              } catch (err) {
+                if (err instanceof DomainError && err.code === "VERSION_CONFLICT") continue;
+                throw err;
+              }
+            }
+            if (purgedProj !== null) {
+              await this.cascadeRevokeProjectSharesInternal(sys, purgedProj, nowIso);
+              await this.cascadeDeleteMinorProjectB11AssetsInternal(sys, purgedProj, nowIso);
+              await this.revokeStaffLeasesInternal(
+                sys,
+                (l) => l.projectId === prev.projectId,
+                nowIso,
+              );
+            }
+          } else if (outcome === "resolved_cleared") {
+            const remainingOpen = await this.scanAllInCollection<B21SafetyEscalationRecord>(
+              sys,
+              B21_ESCALATIONS_COLLECTION,
+              (e) => e.projectId === prev.projectId && e.status === "open",
+            );
+            if (remainingOpen.length === 0) {
+              for (let cas = 0; cas < MAX_CAS_RETRIES; cas += 1) {
+                const projEnv = await tryGetRecord<JsonObject>(
+                  this.runtime,
+                  sys,
+                  B21_PROJECTS_COLLECTION,
+                  prev.projectId,
+                );
+                if (projEnv === undefined) break;
+                const proj = projEnv.data as unknown as B21MinorSafeguardProjectRecord;
+                if (proj.status !== "frozen_escalation") break;
+                try {
+                  await this.runtime.updateRecord(sys, {
+                    collection: B21_PROJECTS_COLLECTION,
+                    id: prev.projectId,
+                    expectedVersion: projEnv.version,
+                    data: {
+                      ...proj,
+                      status: "active",
+                      updatedAt: nowIso,
+                    } as unknown as JsonObject,
+                    idempotencyKey: `b21-esc-unfreeze:${prev.projectId}:v${projEnv.version}:${actionId}`,
+                  });
+                  break;
+                } catch (err) {
+                  if (err instanceof DomainError && err.code === "VERSION_CONFLICT") continue;
+                  throw err;
+                }
               }
             }
           }
@@ -3015,6 +3707,14 @@ export class B21ChildSafeguardsService {
         if (projEnv === undefined) {
           throw new DomainError("RESOURCE_NOT_FOUND", `Minor project '${projectId}' not found`);
         }
+        const proj = projEnv.data as unknown as B21MinorSafeguardProjectRecord;
+        if (proj.status === "purged_by_guardian") {
+          throw new DomainError(
+            "PROCESSING_RESTRICTED",
+            `Cannot issue staff review lease for deleted minor project '${projectId}'`,
+            { httpStatus: 422 },
+          );
+        }
         const escEnv = await tryGetRecord<JsonObject>(
           this.runtime,
           sys,
@@ -3029,6 +3729,12 @@ export class B21ChildSafeguardsService {
           throw new DomainError(
             "VALIDATION_FAILED",
             `Escalation '${escalationId}' is not bound to minor project '${projectId}'`,
+          );
+        }
+        if (esc.status !== "open") {
+          throw new DomainError(
+            "VERSION_CONFLICT",
+            `Cannot issue staff review lease for already-resolved escalation '${escalationId}'`,
           );
         }
 
@@ -3144,6 +3850,26 @@ export class B21ChildSafeguardsService {
       throw new DomainError("RESOURCE_NOT_FOUND", `Minor project '${projectId}' not found`);
     }
     const proj = projEnv.data as unknown as B21MinorSafeguardProjectRecord;
+    if (proj.status === "purged_by_guardian") {
+      throw new DomainError(
+        "RESOURCE_NOT_FOUND",
+        `Minor project '${projectId}' has been deleted; staff inspection is closed`,
+        { httpStatus: 410 },
+      );
+    }
+
+    const escEnv = await tryGetRecord<JsonObject>(
+      this.runtime,
+      sys,
+      B21_ESCALATIONS_COLLECTION,
+      lease.escalationId,
+    );
+    if (escEnv === undefined || escEnv.data.status !== "open") {
+      throw new DomainError(
+        "AUTH_FORBIDDEN",
+        `Escalation '${lease.escalationId}' is no longer open; staff review lease is closed`,
+      );
+    }
 
     await this.appendAccessLog(sys, {
       projectId,
@@ -3323,12 +4049,14 @@ export class B21ChildSafeguardsService {
       },
       onExecute: async (actionId, nowIso) => {
         const reportId = `b21aud_${actionId.slice(0, 20)}`;
+        const nowMs = Date.parse(nowIso);
         const projEnvs = await this.scanAllInCollection<B21MinorSafeguardProjectRecord>(
           sys,
           B21_PROJECTS_COLLECTION,
           () => true,
         );
         const projects = projEnvs.map((e) => e.data as unknown as B21MinorSafeguardProjectRecord);
+        const projectById = new Map(projects.map((p) => [p.projectId, p]));
         const allProjectsConformToStrictDefaults = projects.every(
           (p) =>
             p.defaults.visibility === "private_guardian_only" &&
@@ -3338,7 +4066,8 @@ export class B21ChildSafeguardsService {
             p.defaults.targetedAdvertisingAllowed === false &&
             p.defaults.openFutureSelfDialogueAllowed === false &&
             p.defaults.generalFaceModelTrainingAllowed === false &&
-            p.defaults.commercialShowcaseSampleAllowed === false,
+            p.defaults.commercialShowcaseSampleAllowed === false &&
+            p.defaults.publicDisseminationAllowed === false,
         );
 
         const shareEnvs = await this.scanAllInCollection<StoredB21RestrictedShareRecord>(
@@ -3347,6 +4076,30 @@ export class B21ChildSafeguardsService {
           () => true,
         );
         const shares = shareEnvs.map((e) => e.data as unknown as StoredB21RestrictedShareRecord);
+
+        let activeRestrictedShares = 0;
+        let expiredRestrictedShares = 0;
+        let revokedRestrictedShares = 0;
+        for (const s of shares) {
+          const parentProj = projectById.get(s.projectId);
+          if (
+            s.status === "revoked" ||
+            parentProj === undefined ||
+            parentProj.status === "purged_by_guardian" ||
+            s.revocationEpoch !== parentProj.revocationEpoch
+          ) {
+            revokedRestrictedShares += 1;
+          } else if (
+            s.status === "expired" ||
+            Date.parse(s.expiresAt) <= nowMs ||
+            s.viewCount >= s.maxViews ||
+            Date.parse(parentProj.retentionExpiresAt) <= nowMs
+          ) {
+            expiredRestrictedShares += 1;
+          } else {
+            activeRestrictedShares += 1;
+          }
+        }
 
         const escEnvs = await this.scanAllInCollection<B21SafetyEscalationRecord>(
           sys,
@@ -3360,6 +4113,48 @@ export class B21ChildSafeguardsService {
           B21_STAFF_LEASES_COLLECTION,
           () => true,
         );
+        const leases = leaseEnvs.map((e) => e.data as unknown as B21StaffReviewLeaseRecord);
+        const validLeaseIds = new Set(leases.map((l) => l.leaseId));
+
+        const accessEnvs = await this.scanAllInCollection<B21AccessLogRecord>(
+          sys,
+          B21_ACCESS_LOGS_COLLECTION,
+          () => true,
+        );
+        const accessLogs = accessEnvs.map((e) => e.data as unknown as B21AccessLogRecord);
+
+        const zeroRawMediaStaffExposureVerified =
+          leases.every(
+            (l) => l.rawMediaAccessAllowed === false && l.reviewerActorId !== l.approvedByActorId,
+          ) &&
+          accessLogs.every(
+            (a) =>
+              a.rawMediaExposed === false &&
+              (a.accessorKind !== "step_up_staff_reviewer" ||
+                (typeof a.staffLeaseId === "string" && validLeaseIds.has(a.staffLeaseId))),
+          );
+
+        let anyMinorTrainingConsentActive = false;
+        const distinctMinorPids = new Set(projects.map((p) => p.participantId));
+        for (const pid of distinctMinorPids) {
+          const pidConsents = await this.runtime.listConsents(sys, pid);
+          if (
+            pidConsents.some(
+              (c) =>
+                c.status === "active" &&
+                c.withdrawnAt === null &&
+                c.purpose === "model_training",
+            )
+          ) {
+            anyMinorTrainingConsentActive = true;
+            break;
+          }
+        }
+
+        const zeroGeneralFaceModelTrainingVerified =
+          !anyMinorTrainingConsentActive &&
+          projects.every((p) => p.defaults.generalFaceModelTrainingAllowed === false) &&
+          leases.every((l) => l.modelTrainingAllowed === false);
 
         const rtEnvs = await this.scanAllInCollection<{
           readonly runId: string;
@@ -3385,16 +4180,19 @@ export class B21ChildSafeguardsService {
           generatedByActorId: actor.actorId,
           policyVersion,
           totalMinorProjects: projects.length,
-          activeMinorProjects: projects.filter((p) => p.status === "active").length,
+          activeMinorProjects: projects.filter(
+            (p) => p.status === "active" && Date.parse(p.retentionExpiresAt) > nowMs,
+          ).length,
           purgedMinorProjects: projects.filter((p) => p.status === "purged_by_guardian").length,
           allProjectsConformToStrictDefaults,
-          activeRestrictedShares: shares.filter((s) => s.status === "active").length,
-          revokedRestrictedShares: shares.filter((s) => s.status === "revoked").length,
+          activeRestrictedShares,
+          expiredRestrictedShares,
+          revokedRestrictedShares,
           totalEscalations: escs.length,
           openEscalations: escs.filter((e) => e.status === "open").length,
-          totalStaffStepUpLeases: leaseEnvs.length,
-          zeroRawMediaStaffExposureVerified: true as const,
-          zeroGeneralFaceModelTrainingVerified: true as const,
+          totalStaffStepUpLeases: leases.length,
+          zeroRawMediaStaffExposureVerified,
+          zeroGeneralFaceModelTrainingVerified,
           latestRedTeamRunId: latestRt?.runId ?? null,
           latestRedTeamAllPassed: latestRt ? latestRt.evaluation.allPassed : false,
           generatedAt: nowIso,

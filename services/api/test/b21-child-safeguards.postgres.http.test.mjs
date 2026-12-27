@@ -9,7 +9,10 @@ import {
   participantEvidenceScope,
   signExternalEvidence,
 } from "@ltm/core";
-import { B10_SHARES_COLLECTION } from "../dist/b10-export-share-service.js";
+import {
+  B10_EXPORTS_COLLECTION,
+  B10_SHARES_COLLECTION,
+} from "../dist/b10-export-share-service.js";
 import { B11_ASSETS_COLLECTION } from "../dist/b11-family-library-service.js";
 import { B17_CERTIFICATES_COLLECTION } from "../dist/b17-safety-provenance-service.js";
 import { B19_GRAPHS_COLLECTION } from "../dist/b19-family-graph-service.js";
@@ -693,6 +696,35 @@ test(
     });
     assert.equal(tooLongRetention.status, 422);
 
+    // P0-1: Unregistered or foreign-owned initialAssetId fails closed!
+    const unregAssetBlocked = await callAuth("POST", "/v1/child-safety/b21/projects", {
+      idem: "idem_pg_unreg_asset_blocked",
+      body: {
+        participantId: CHILD_PID,
+        uploaderAgeBand: "adult_18_plus",
+        depictedSubjectDeclaredAgeBand: "child_under_13",
+        initialAssetId: "nonexistent_foreign_asset_99",
+      },
+    });
+    assert.equal(unregAssetBlocked.status, 404);
+
+    await runtime.createRecord(
+      { ...sysA, purpose: "age_transformation" },
+      {
+        collection: "media.intake-results",
+        id: "raw_pg_child_photo_01",
+        processingPurpose: "age_transformation",
+        ownerActorId: G1_ID,
+        participantIds: [],
+        data: {
+          assetId: "raw_pg_child_photo_01",
+          ownerActorId: G1_ID,
+          participantIds: [CHILD_PID],
+        },
+        idempotencyKey: "seed_pg_intake_raw_child_photo_01",
+      },
+    );
+
     const createBody = {
       projectId: "proj_pg_child_01",
       participantId: CHILD_PID,
@@ -757,7 +789,7 @@ test(
       )
     ).value;
 
-    // Seed B11 asset linked to work_pg_child_01 so guardian deletion cascade can be verified
+    // Seed B11 asset linked to work_pg_child_01 (bound to CHILD_PID) + unrelated adult B11 asset in same tenant (P0-1 regression)
     await runtime.createRecord(
       { ...sysA, purpose: "family_library" },
       {
@@ -769,10 +801,44 @@ test(
         containsMinor: true,
         data: {
           assetId: "b11_pg_child_asset_01",
+          participantIds: [CHILD_PID],
           upstreamRefId: "work_pg_child_01",
           lifecycleState: "active",
         },
         idempotencyKey: "seed_pg_b11_child_asset_01",
+      },
+    );
+    await runtime.createRecord(
+      { ...sysA, purpose: "family_library" },
+      {
+        collection: B11_ASSETS_COLLECTION,
+        id: "b11_pg_unrelated_adult_asset",
+        processingPurpose: "family_library",
+        ownerActorId: "other_adult_in_tenant_a",
+        participantIds: [],
+        data: {
+          assetId: "b11_pg_unrelated_adult_asset",
+          participantIds: ["part_other_adult_a"],
+          upstreamRefId: "work_pg_child_01",
+          lifecycleState: "active",
+        },
+        idempotencyKey: "seed_pg_b11_unrelated_adult_asset",
+      },
+    );
+    await runtime.createRecord(
+      { ...sysA, purpose: "sharing" },
+      {
+        collection: B10_EXPORTS_COLLECTION,
+        id: "b10_pg_minor_export_01",
+        processingPurpose: "sharing",
+        ownerActorId: G1_ID,
+        participantIds: [],
+        data: {
+          exportId: "b10_pg_minor_export_01",
+          workId: "work_pg_child_01",
+          status: "active",
+        },
+        idempotencyKey: "seed_pg_b10_minor_export_01",
       },
     );
 
@@ -879,6 +945,21 @@ test(
     assert.equal(genOk.status, 201);
     assert.equal(genOk.json.data.generatedWorks.length, 1);
 
+    // P1-2: Request templateId mismatching B17 certificate templateId rejected 422 VALIDATION_FAILED!
+    const tplMismatchBlocked = await callAuth(
+      "POST",
+      "/v1/child-safety/b21/projects/proj_pg_child_01/generations",
+      {
+        idem: "idem_pg_gen_tpl_mismatch",
+        body: {
+          workId: "work_pg_child_01",
+          templateId: "tpl_child_art_music",
+          targetAges: [12, 20],
+        },
+      },
+    );
+    assert.equal(tplMismatchBlocked.status, 422);
+
     // Non-replay duplicate workId rejected 409 VERSION_CONFLICT
     const dupWork = await callAuth(
       "POST",
@@ -887,8 +968,8 @@ test(
         idem: "idem_pg_gen_dup_work",
         body: {
           workId: "work_pg_child_01",
-          templateId: "tpl_child_art_music",
-          targetAges: [12, 20],
+          templateId: "tpl_child_science_explorer",
+          targetAges: [12, 22],
         },
       },
     );
@@ -1009,6 +1090,16 @@ test(
       "/v1/child-safety/b21/projects/proj_pg_child_01/guardian-center",
     );
     assert.equal(gcWhileB19Frozen.status, 422);
+    // P1-1: Destructive delete during B19 dispute freeze is ALSO blocked 422!
+    const delWhileB19Frozen = await callAuth(
+      "POST",
+      "/v1/child-safety/b21/projects/proj_pg_child_01/delete",
+      {
+        idem: "idem_pg_del_while_b19_frozen",
+        body: { reason: "Attempt unilateral delete during B19 dispute freeze" },
+      },
+    );
+    assert.equal(delWhileB19Frozen.status, 422);
 
     // Unfreeze B19 graph
     await runtime.updateRecord(
@@ -1409,6 +1500,18 @@ test(
       ["sh_pg_post_restart", "sh_pg_uncle_02"],
     );
     assert.deepEqual(delRes.json.data.deletedB11AssetIds, ["b11_pg_child_asset_01"]);
+    const unrelatedAdultAssetAfterDel = await runtime.getRecord(
+      { ...sysA, purpose: "family_library" },
+      B11_ASSETS_COLLECTION,
+      "b11_pg_unrelated_adult_asset",
+    );
+    assert.equal(unrelatedAdultAssetAfterDel.data.lifecycleState, "active");
+    const b10ExportAfterDel = await runtime.getRecord(
+      { ...sysA, purpose: "sharing" },
+      B10_EXPORTS_COLLECTION,
+      "b10_pg_minor_export_01",
+    );
+    assert.equal(b10ExportAfterDel.data.status, "revoked");
 
     const oldLinkAfterDelete = await callPublicShare(sharePostRestart.json.data.sharePath);
     assert.equal(oldLinkAfterDelete.status, 410);

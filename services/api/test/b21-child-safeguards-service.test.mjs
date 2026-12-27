@@ -11,8 +11,13 @@ import {
   participantEvidenceScope,
   signExternalEvidence,
 } from "@ltm/core";
-import { B10_SHARES_COLLECTION } from "../dist/b10-export-share-service.js";
+import {
+  B10_EXPORTS_COLLECTION,
+  B10_SHARES_COLLECTION,
+} from "../dist/b10-export-share-service.js";
+import { B11_ASSETS_COLLECTION } from "../dist/b11-family-library-service.js";
 import { B17_CERTIFICATES_COLLECTION } from "../dist/b17-safety-provenance-service.js";
+import { B19_GRAPHS_COLLECTION } from "../dist/b19-family-graph-service.js";
 import {
   B21_ESCALATIONS_COLLECTION,
   B21ChildSafeguardsService,
@@ -249,6 +254,24 @@ test("B21-R01..R04 + Negative Cases 1..3 + Constraints 1..3: Guardian Center led
             "idem_training_purpose_blocked",
           ),
         (err) => err instanceof DomainError && err.code === "AUTH_FORBIDDEN",
+      );
+
+      // Seed verified media.intake-results record owned by guardian1 for part_child_01
+      await runtime.createRecord(
+        { ...svc, purpose: "age_transformation" },
+        {
+          collection: "media.intake-results",
+          id: "raw_child_photo_01",
+          processingPurpose: "age_transformation",
+          ownerActorId: guardian1.actorId,
+          participantIds: [],
+          data: {
+            assetId: "raw_child_photo_01",
+            ownerActorId: guardian1.actorId,
+            participantIds: ["part_child_01"],
+          },
+          idempotencyKey: "seed_intake_raw_child_photo_01",
+        },
       );
 
       // Valid child safeguard project creation with strict 7-day short retention default
@@ -519,10 +542,27 @@ test("B21-R01..R04 + Negative Cases 1..3 + Constraints 1..3: Guardian Center led
 });
 
 test("B21-R05: employee access restrictions (regular support/partner blocked, step-up + SoD lease required for metadata-only inspection), escalation adjudication, red-team suite & compliance audit report", async () => {
-  await withB21Service(async ({ service, advanceMs, seedMinorAndGuardian }) => {
+  await withB21Service(async ({ runtime, service, advanceMs, seedMinorAndGuardian }) => {
     const svc = makeServiceActor();
     const guardian = makeActor("actor_guardian_r05");
     await seedMinorAndGuardian(svc, "part_teen_01", guardian, "auth_g_teen_01");
+
+    await runtime.createRecord(
+      { ...svc, purpose: "age_transformation" },
+      {
+        collection: "media.intake-results",
+        id: "raw_teen_01",
+        processingPurpose: "age_transformation",
+        ownerActorId: guardian.actorId,
+        participantIds: [],
+        data: {
+          assetId: "raw_teen_01",
+          ownerActorId: guardian.actorId,
+          participantIds: ["part_teen_01"],
+        },
+        idempotencyKey: "seed_intake_raw_teen_01",
+      },
+    );
 
     const proj = await service.createMinorSafeguardProject(
       guardian,
@@ -683,4 +723,473 @@ test("B21-R05: employee access restrictions (regular support/partner blocked, st
     assert.equal(auditRep.value.zeroGeneralFaceModelTrainingVerified, true);
     assert.equal(auditRep.value.latestRedTeamAllPassed, true);
   });
+});
+
+test("B21 Adversarial R2 Regressions (P0-1, P0-2, P1-1..P1-4, P2-1): zero-consent minor false-adult escalation, foreign B11 asset confused-deputy defense, B17 template mismatch block, expired-guardian vs active co-guardian liveness, B19 dispute freeze vs post-withdrawal delete, staff lease closure on escalation resolve, and B10 export + B11 resolved_purged cascade", async () => {
+  await withB21Service(
+    async ({ runtime, service, clock, advanceMs, registerSignedEvidence, seedMinorAndGuardian }) => {
+      const svc = makeServiceActor();
+      const guardianA = makeActor("actor_guardian_a");
+      const guardianB = makeActor("actor_guardian_b");
+      const guardianC = makeActor("actor_guardian_c");
+      const strangerAdult = makeActor("actor_stranger_adult");
+      const modReviewer = makeActor("actor_mod_r2", {
+        roles: ["moderator"],
+        guardianVerified: false,
+        purpose: "safety_moderation",
+        stepUp: true,
+      });
+      const privacyApprover = makeActor("actor_po_r2", {
+        roles: ["privacy_officer"],
+        guardianVerified: false,
+        purpose: "safety_moderation",
+        stepUp: true,
+      });
+
+      // P2-1: Registered B04 minor with ZERO prior consents -> adult falsely declaring adult_18_plus MUST trigger 422 FALSE_ADULT_DECLARATION_DETECTED + escalation!
+      const partExp = new Date(clock().getTime() + 240 * 24 * 3600_000).toISOString();
+      const zeroConsentRegMut = {
+        operation: "participant.register",
+        tenantId: svc.tenantId,
+        participantId: "part_zero_consent_minor",
+        ownerActorId: guardianA.actorId,
+        minorStatus: "minor",
+        expiresAt: partExp,
+        expectedVersion: null,
+      };
+      const zeroConsentRegEv = await registerSignedEvidence(
+        svc,
+        zeroConsentRegMut,
+        "zc_minor",
+        partExp,
+      );
+      await runtime.registerParticipant(
+        { ...svc, purpose: "age_transformation", operationId: `op-reg-${zeroConsentRegEv}` },
+        {
+          ...zeroConsentRegMut,
+          evidenceId: zeroConsentRegEv,
+          idempotencyKey: "reg_part_zero_consent_minor",
+        },
+      );
+
+      await assert.rejects(
+        () =>
+          service.createMinorSafeguardProject(
+            guardianA,
+            {
+              participantId: "part_zero_consent_minor",
+              uploaderAgeBand: "adult_18_plus",
+              depictedSubjectDeclaredAgeBand: "adult_18_plus",
+            },
+            "idem_zc_false_adult",
+          ),
+        (err) =>
+          err instanceof DomainError &&
+          err.code === "PROCESSING_RESTRICTED" &&
+          err.details?.reasonCode === "FALSE_ADULT_DECLARATION_DETECTED",
+      );
+
+      // P0-1: Confused-deputy defense — guardianA cannot bind strangerAdult's B11 asset as initialAssetId or sourceAssetId!
+      await seedMinorAndGuardian(svc, "part_r2_child", guardianA, "auth_ga_r2_short");
+      await runtime.createRecord(
+        { ...svc, purpose: "family_library" },
+        {
+          collection: B11_ASSETS_COLLECTION,
+          id: "b11_stranger_family_asset",
+          processingPurpose: "family_library",
+          ownerActorId: strangerAdult.actorId,
+          participantIds: [],
+          data: {
+            assetId: "b11_stranger_family_asset",
+            ownerActorId: strangerAdult.actorId,
+            participantIds: ["part_stranger_adult"],
+            upstreamRefId: "work_stranger",
+            lifecycleState: "active",
+          },
+          idempotencyKey: "seed_stranger_b11_asset",
+        },
+      );
+
+      await assert.rejects(
+        () =>
+          service.createMinorSafeguardProject(
+            guardianA,
+            {
+              participantId: "part_r2_child",
+              uploaderAgeBand: "adult_18_plus",
+              depictedSubjectDeclaredAgeBand: "child_under_13",
+              initialAssetId: "b11_stranger_family_asset",
+            },
+            "idem_p01_foreign_initial_blocked",
+          ),
+        (err) => err instanceof DomainError && err.code === "AUTH_FORBIDDEN",
+      );
+
+      // Seed valid intake asset + B19 graph for part_r2_child
+      await runtime.createRecord(
+        { ...svc, purpose: "age_transformation" },
+        {
+          collection: "media.intake-results",
+          id: "raw_r2_child_01",
+          processingPurpose: "age_transformation",
+          ownerActorId: guardianA.actorId,
+          participantIds: [],
+          data: {
+            assetId: "raw_r2_child_01",
+            ownerActorId: guardianA.actorId,
+            participantIds: ["part_r2_child"],
+          },
+          idempotencyKey: "seed_intake_r2_child_01",
+        },
+      );
+      const graphEnv = (
+        await runtime.createRecord(
+          { ...svc, purpose: "family_graph" },
+          {
+            collection: B19_GRAPHS_COLLECTION,
+            id: "graph_r2_01",
+            processingPurpose: "family_graph",
+            ownerActorId: guardianA.actorId,
+            participantIds: [],
+            containsMinor: true,
+            data: {
+              graphId: "graph_r2_01",
+              tenantId: svc.tenantId,
+              status: "active",
+              participants: [{ participantId: "part_r2_child", ageStatus: "minor" }],
+            },
+            idempotencyKey: "seed_graph_r2_01",
+          },
+        )
+      ).value;
+
+      await service.createMinorSafeguardProject(
+        guardianA,
+        {
+          projectId: "proj_r2_child",
+          participantId: "part_r2_child",
+          familyGraphId: "graph_r2_01",
+          uploaderAgeBand: "adult_18_plus",
+          depictedSubjectDeclaredAgeBand: "child_under_13",
+          initialAssetId: "raw_r2_child_01",
+        },
+        "idem_create_proj_r2",
+      );
+
+      // P1-2: B17 work certificate generated with adult/unapproved template is rejected even when request passes approved minor templateId!
+      await runtime.createRecord(
+        { ...svc, purpose: "age_transformation" },
+        {
+          collection: B17_CERTIFICATES_COLLECTION,
+          id: "work_r2_unapproved_cert",
+          processingPurpose: "age_transformation",
+          ownerActorId: guardianA.actorId,
+          participantIds: [],
+          data: {
+            workId: "work_r2_unapproved_cert",
+            ownerActorId: guardianA.actorId,
+            participantIds: ["part_r2_child"],
+            sourceAssetId: "raw_r2_child_01",
+            modelVersion: "seedream-v1",
+            templateId: "tpl_adult_glamour_studio",
+            channel: "consumer_web",
+            lifecycleStatus: "certified_active",
+          },
+          idempotencyKey: "seed_b17_unapproved_cert",
+        },
+      );
+
+      await assert.rejects(
+        () =>
+          service.evaluateAndRecordMinorGeneration(
+            guardianA,
+            "proj_r2_child",
+            {
+              workId: "work_r2_unapproved_cert",
+              templateId: "tpl_child_science_explorer",
+              targetAges: [12],
+            },
+            "idem_p12_template_mismatch_blocked",
+          ),
+        (err) => err instanceof DomainError && err.code === "PROCESSING_RESTRICTED",
+      );
+
+      // Seed valid B17 work + B10 export + legitimate child B11 asset
+      await runtime.createRecord(
+        { ...svc, purpose: "age_transformation" },
+        {
+          collection: B17_CERTIFICATES_COLLECTION,
+          id: "work_r2_valid_01",
+          processingPurpose: "age_transformation",
+          ownerActorId: guardianA.actorId,
+          participantIds: [],
+          data: {
+            workId: "work_r2_valid_01",
+            ownerActorId: guardianA.actorId,
+            participantIds: ["part_r2_child"],
+            sourceAssetId: "raw_r2_child_01",
+            modelVersion: "seedream-v1",
+            templateId: "tpl_child_science_explorer",
+            channel: "consumer_web",
+            lifecycleStatus: "certified_active",
+          },
+          idempotencyKey: "seed_b17_valid_r2",
+        },
+      );
+      await service.evaluateAndRecordMinorGeneration(
+        guardianA,
+        "proj_r2_child",
+        {
+          workId: "work_r2_valid_01",
+          sourceAssetId: "raw_r2_child_01",
+          templateId: "tpl_child_science_explorer",
+          targetAges: [12],
+        },
+        "idem_gen_r2_valid",
+      );
+
+      // P0-2 (Both directions!):
+      // Give guardianA a short 1-hour superseding authority (while consent expires in 180d),
+      // give guardianB a 200-day authority + newer consent cB, and give guardianC a 2-hour authority + newest consent cC!
+      const scope = {
+        resource: "child-safety:part_r2_child",
+        actions: ["process", "share", "transform"],
+      };
+      const consentExp = new Date(clock().getTime() + 180 * 24 * 3600_000).toISOString();
+
+      async function grantGuardianWithTtl(
+        gActor,
+        authId,
+        ttlMs,
+        tag,
+        consentPurpose = "child_safeguarding",
+      ) {
+        const exp = new Date(clock().getTime() + ttlMs).toISOString();
+        const mut = {
+          operation: "participant-authority.grant",
+          tenantId: svc.tenantId,
+          authorizationId: authId,
+          authorizedActorId: gActor.actorId,
+          participantId: "part_r2_child",
+          capacity: "guardian",
+          scope,
+          expiresAt: exp,
+        };
+        const ev = await registerSignedEvidence(svc, mut, tag, partExp);
+        await runtime.grantParticipantAuthority(
+          { ...svc, purpose: "age_transformation", operationId: `op-auth-${ev}` },
+          { ...mut, evidenceId: ev, idempotencyKey: `grant_${authId}` },
+        );
+        return (
+          await runtime.grantConsent(
+            { ...gActor, purpose: consentPurpose },
+            {
+              participantId: "part_r2_child",
+              grantorCapacity: "guardian",
+              purpose: consentPurpose,
+              scope,
+              policyVersion: "2026-12",
+              evidenceHash: sha256Of(`c-${authId}`),
+              expiresAt: consentExp,
+              idempotencyKey: `consent_${authId}`,
+            },
+          )
+        ).value;
+      }
+
+      await grantGuardianWithTtl(guardianA, "auth_ga_1h", 3600_000, "ga1h");
+      const shareByA = await service.createRestrictedMinorShare(
+        guardianA,
+        "proj_r2_child",
+        { recipientLabel: "Guardian A Share", ttlSeconds: 86_400 },
+        "idem_share_by_ga",
+      );
+      const cB = await grantGuardianWithTtl(guardianB, "auth_gb_200d", 200 * 24 * 3600_000, "gb200d");
+      await grantGuardianWithTtl(
+        guardianC,
+        "auth_gc_2h",
+        2 * 3600_000,
+        "gc2h",
+        "age_transformation",
+      );
+
+      // Advance 90 minutes: guardianA's 1h authority expired (even though guardianB & guardianC have newer consents!)
+      advanceMs(90 * 60_000);
+      await assert.rejects(
+        () => service.getGuardianCenterOverview(guardianA, "proj_r2_child"),
+        (err) => err instanceof DomainError && err.code === "CONSENT_WITHDRAWN",
+      );
+      await assert.rejects(
+        () => service.redeemRestrictedMinorShareToken(shareByA.value.shareToken),
+        (err) => err instanceof DomainError && err.code === "RESOURCE_NOT_FOUND" && err.httpStatus === 410,
+      );
+
+      // Advance another 60 minutes (total 150m): guardianC's 2h authority (the newest consent grantor!) ALSO expired,
+      // while guardianB's 200d authority + older consent cB remain valid -> guardianB MUST NOT be locked out!
+      advanceMs(60 * 60_000);
+      await assert.rejects(
+        () => service.getGuardianCenterOverview(guardianC, "proj_r2_child"),
+        (err) => err instanceof DomainError && err.code === "CONSENT_WITHDRAWN",
+      );
+      const gbOverview = await service.getGuardianCenterOverview(guardianB, "proj_r2_child");
+      assert.equal(gbOverview.project.projectId, "proj_r2_child");
+
+      // P1-1: During B19 guardianship dispute freeze, destructive delete AND one-click revoke are blocked (422)!
+      const frozenGraph = (
+        await runtime.updateRecord(
+          { ...svc, purpose: "family_graph" },
+          {
+            collection: B19_GRAPHS_COLLECTION,
+            id: "graph_r2_01",
+            expectedVersion: graphEnv.version,
+            data: { ...graphEnv.data, status: "high_risk_frozen" },
+            idempotencyKey: "freeze_graph_r2",
+          },
+        )
+      ).value;
+      await assert.rejects(
+        () =>
+          service.initiateGuardianMinorDeletion(
+            guardianB,
+            "proj_r2_child",
+            { reason: "Disputed delete attempt" },
+            "idem_disputed_del_blocked",
+          ),
+        (err) =>
+          err instanceof DomainError &&
+          err.code === "PROCESSING_RESTRICTED" &&
+          err.details?.reasonCode === "FAMILY_GRAPH_DISPUTE_FROZEN",
+      );
+      await runtime.updateRecord(
+        { ...svc, purpose: "family_graph" },
+        {
+          collection: B19_GRAPHS_COLLECTION,
+          id: "graph_r2_01",
+          expectedVersion: frozenGraph.version,
+          data: { ...graphEnv.data, status: "active" },
+          idempotencyKey: "unfreeze_graph_r2",
+        },
+      );
+
+      // P1-4: Staff lease revoked automatically when escalation is resolved, and resolved_purged cascades B10 exports & child-bound B11 assets (leaving strangerAdult's B11 asset intact!)
+      await runtime.createRecord(
+        { ...svc, purpose: "sharing" },
+        {
+          collection: B10_EXPORTS_COLLECTION,
+          id: "b10_exp_r2_01",
+          processingPurpose: "sharing",
+          ownerActorId: guardianB.actorId,
+          participantIds: [],
+          data: { exportId: "b10_exp_r2_01", workId: "work_r2_valid_01", status: "active" },
+          idempotencyKey: "seed_b10_exp_r2",
+        },
+      );
+      await runtime.createRecord(
+        { ...svc, purpose: "family_library" },
+        {
+          collection: B11_ASSETS_COLLECTION,
+          id: "b11_child_r2_01",
+          processingPurpose: "family_library",
+          ownerActorId: guardianB.actorId,
+          participantIds: [],
+          data: {
+            assetId: "b11_child_r2_01",
+            participantIds: ["part_r2_child"],
+            upstreamWorkId: "work_r2_valid_01",
+            lifecycleState: "active",
+          },
+          idempotencyKey: "seed_b11_child_r2",
+        },
+      );
+
+      const escR2 = await service.createManualChildSafetyEscalation(
+        guardianB,
+        {
+          projectId: "proj_r2_child",
+          participantId: "part_r2_child",
+          severity: "high",
+          reason: "Escalation for staff lease closure & resolved_purged check",
+        },
+        "idem_esc_r2",
+      );
+      const leaseR2 = await service.issueStaffReviewAccessLease(
+        privacyApprover,
+        {
+          leaseId: "lease_r2_01",
+          projectId: "proj_r2_child",
+          escalationId: escR2.value.escalationId,
+          reviewerActorId: modReviewer.actorId,
+          durationMinutes: 15,
+          reason: "Inspect open escalation",
+        },
+        "idem_lease_r2",
+      );
+      assert.equal(leaseR2.value.status, "active");
+
+      // P1-1 Part 2: Guardian B withdraws processing consent cB (while still holding active 200d B04 guardian authority!)
+      // -> normal generation fails CONSENT_WITHDRAWN, while one-click share revocation succeeds!
+      await runtime.withdrawConsent(
+        { ...guardianB, purpose: "child_safeguarding" },
+        {
+          consentId: cB.id,
+          expectedVersion: cB.version,
+          reason: "Guardian withdrew processing consent prior to revocation",
+          idempotencyKey: "withdraw_cb_r2",
+        },
+      );
+      const revPostWithdraw = await service.revokeAllMinorSharesOneClick(
+        guardianB,
+        "proj_r2_child",
+        { reason: "Post-consent-withdrawal share revocation by active guardian" },
+        "idem_rev_post_withdraw",
+      );
+      assert.ok(revPostWithdraw.value.newRevocationEpoch >= 2);
+
+      // Moderator resolves escalation as resolved_purged -> revokes lease_r2_01, revokes B10 export, deletes b11_child_r2_01, and leaves stranger's B11 asset active!
+      await service.resolveChildSafetyEscalation(
+        modReviewer,
+        escR2.value.escalationId,
+        {
+          outcome: "resolved_purged",
+          resolutionReason: "Purge minor project on escalation closure",
+        },
+        "idem_resolve_purged_r2",
+      );
+
+      await assert.rejects(
+        () => service.inspectMinorProjectAsStaff(modReviewer, "proj_r2_child", "lease_r2_01"),
+        (err) => err instanceof DomainError && err.code === "AUTH_FORBIDDEN",
+      );
+      await assert.rejects(
+        () =>
+          service.issueStaffReviewAccessLease(
+            privacyApprover,
+            {
+              projectId: "proj_r2_child",
+              escalationId: escR2.value.escalationId,
+              reviewerActorId: modReviewer.actorId,
+              durationMinutes: 10,
+              reason: "Attempt lease after escalation closed",
+            },
+            "idem_lease_closed_blocked",
+          ),
+        (err) => err instanceof DomainError && err.code === "PROCESSING_RESTRICTED",
+      );
+
+      const b10ExpAfter = await runtime.getRecord(svc, B10_EXPORTS_COLLECTION, "b10_exp_r2_01");
+      assert.equal(b10ExpAfter.data.status, "revoked");
+      const b11ChildAfter = await runtime.getRecord(svc, B11_ASSETS_COLLECTION, "b11_child_r2_01");
+      assert.equal(b11ChildAfter.data.lifecycleState, "deleted");
+      const b11StrangerAfter = await runtime.getRecord(
+        svc,
+        B11_ASSETS_COLLECTION,
+        "b11_stranger_family_asset",
+      );
+      assert.equal(b11StrangerAfter.data.lifecycleState, "active");
+
+      // Active guardianB can still view Guardian Center purge receipt even after withdrawing consent!
+      const purgedGc = await service.getGuardianCenterOverview(guardianB, "proj_r2_child");
+      assert.equal(purgedGc.project.status, "purged_by_guardian");
+    },
+  );
 });
