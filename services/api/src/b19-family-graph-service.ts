@@ -9,16 +9,18 @@ import {
   type LifeTimeMachineRuntimePort,
   type RecordEnvelope,
 } from "@ltm/core";
-import { B10_SHARES_COLLECTION } from "./b10-export-share-service.js";
+import { B10_EXPORTS_COLLECTION, B10_SHARES_COLLECTION } from "./b10-export-share-service.js";
 import { B11_ASSETS_COLLECTION, B11_HOUSEHOLDS_COLLECTION } from "./b11-family-library-service.js";
 import { B17_CERTIFICATES_COLLECTION } from "./b17-safety-provenance-service.js";
 import {
   B19_CO_GUARDIAN_QUORUM_MODES,
   B19_FREEZE_RESOLUTION_OUTCOMES,
+  B19_ROLE_POLICY_TABLE,
   assertB19ClosedObjectKeys,
   assertB19NoBiometricOrSurnameOrProfilingSignals,
   b19CanonicalJson,
   b19Sha256,
+  deriveB19DeterministicInvitationToken,
   evaluateB19FreezeRules,
   evaluateB19InvitationResponseStatus,
   evaluateB19RoleActionPermission,
@@ -68,6 +70,8 @@ export const B19_PROJECTS_COLLECTION = "family.b19-projects";
 export const B19_CONSENT_DECISIONS_COLLECTION = "family.b19-consent-decisions";
 export const B19_FREEZES_COLLECTION = "family.b19-freezes";
 export const B19_ACTIONS_COLLECTION = "family.b19-actions";
+
+const MEDIA_INTAKE_COLLECTION = "media.intake-results";
 
 export const B19_MANAGED_COLLECTIONS: ReadonlySet<string> = new Set([
   B19_TENANT_SECRETS_COLLECTION,
@@ -119,6 +123,14 @@ const ADJUDICATOR_ROLES: ReadonlySet<string> = new Set([
 const MAX_CAS_RETRIES = 6;
 const MAX_GRAPH_PARTICIPANTS = 32;
 
+const STAGE_TO_B04_ACTIONS: Readonly<Record<B19ProjectStage, readonly string[]>> = Object.freeze({
+  generation: Object.freeze(["transform", "process", "ingest"]),
+  public_sharing: Object.freeze(["share", "publish", "process"]),
+  marketing: Object.freeze(["share", "publish", "process"]),
+  print_fulfillment: Object.freeze(["process", "share", "transform"]),
+  partner_delivery: Object.freeze(["share", "publish", "process"]),
+});
+
 interface B19TenantSecrets {
   readonly tenantId: string;
   readonly inviteSecretHex: string;
@@ -156,12 +168,15 @@ export interface B19InvitationView {
   readonly tenantId: string;
   readonly invitedByActorId: string;
   readonly targetParticipantId: string;
+  readonly targetMinorParticipantIds: readonly string[];
   readonly maskedEmailHint: string;
   readonly proposedRole: B19GraphRole | "adult_participant";
   readonly projectIds: readonly string[];
   readonly requestedStages: readonly B19ProjectStage[];
+  readonly roleLeaseExpiresAt: string | null;
   readonly status: "pending" | "claimed" | "revoked" | "expired_no_response";
   readonly claimedByActorId: string | null;
+  readonly revokedReason: string | null;
   readonly issuedAt: string;
   readonly expiresAt: string;
   readonly updatedAt: string;
@@ -191,6 +206,7 @@ export interface B19FamilyProjectRecord {
 export interface B19FreezeRecord extends B19ActiveFreezeHold {
   readonly tenantId: string;
   readonly triggeredByActorId: string;
+  readonly proposedRevokedGuardianActorId: string | null;
   readonly minimizedEvidence: B19MinimizedEvidenceSubmission;
   readonly revokedB10ShareIds: readonly string[];
   readonly revokedGuardianLeaseIds: readonly string[];
@@ -272,7 +288,7 @@ function systemActor(tenantId: string, requestId = `b19-sys-${randomUUID()}`): A
     tenantId,
     roles: ["service_account"],
     guardianVerified: true,
-    permissions: ["*", "consent:read:any"],
+    permissions: ["*", "consent:read", "consent:read:any"],
     purpose: "family_graph",
     requestId,
     identityKind: "service_account",
@@ -309,16 +325,33 @@ function projectInvitationView(stored: StoredB19InvitationRecord, nowIso: string
     tenantId: stored.tenantId,
     invitedByActorId: stored.invitedByActorId,
     targetParticipantId: stored.targetParticipantId,
+    targetMinorParticipantIds: stored.targetMinorParticipantIds ?? Object.freeze([]),
     maskedEmailHint: stored.maskedEmailHint,
     proposedRole: stored.proposedRole,
     projectIds: stored.projectIds,
     requestedStages: stored.requestedStages,
+    roleLeaseExpiresAt: stored.roleLeaseExpiresAt ?? null,
     status: statusEval.effectiveStatus,
     claimedByActorId: stored.claimedByActorId,
+    revokedReason: stored.revokedReason ?? null,
     issuedAt: stored.issuedAt,
     expiresAt: stored.expiresAt,
     updatedAt: stored.updatedAt,
   });
+}
+
+function isOutcomeCompatibleWithTrigger(
+  trigger: B19FreezeTrigger,
+  outcome: B19FreezeResolutionOutcome,
+): boolean {
+  if (trigger === "member_exit") {
+    return outcome === "confirm_member_exit_detach";
+  }
+  if (trigger === "guardianship_change") {
+    return outcome === "reassign_guardianship" || outcome === "dismiss_with_audit";
+  }
+  // relationship_dispute | divorce_separation
+  return outcome === "uphold_claim_and_sever" || outcome === "dismiss_with_audit";
 }
 
 export class B19FamilyGraphService {
@@ -371,6 +404,10 @@ export class B19FamilyGraphService {
     idempotencyKeyValue: unknown,
     requestPayloadForFingerprint: unknown,
     executeFn: () => Promise<T>,
+    persistenceOptions?: {
+      readonly sanitizeForStorage: (val: T) => JsonObject;
+      readonly rehydrateFromStorage: (stored: JsonObject) => Promise<T>;
+    },
   ): Promise<{ readonly value: T; readonly replayed: boolean }> {
     const idempotencyKey = requireB19IdempotencyKey(idempotencyKeyValue);
     const sys = systemActor(actor.tenantId, actor.requestId);
@@ -427,7 +464,11 @@ export class B19FamilyGraphService {
           );
         }
         if (existing.data.status === "completed") {
-          return { value: existing.data.result as unknown as T, replayed: true };
+          const storedRes = existing.data.result as JsonObject;
+          const value = persistenceOptions
+            ? await persistenceOptions.rehydrateFromStorage(storedRes)
+            : (storedRes as unknown as T);
+          return { value, replayed: true };
         }
         if (existing.data.status === "in_progress") {
           const startedMs = Date.parse(String(existing.data.startedAt ?? ""));
@@ -464,6 +505,9 @@ export class B19FamilyGraphService {
       }
 
       const result = await executeFn();
+      const storedPayload = persistenceOptions
+        ? persistenceOptions.sanitizeForStorage(result)
+        : (result as unknown as JsonObject);
       const completedAt = this.clock().toISOString();
       const current = await tryGetRecord<JsonObject>(this.runtime, sys, B19_ACTIONS_COLLECTION, actionId);
       if (current !== undefined) {
@@ -474,7 +518,7 @@ export class B19FamilyGraphService {
           data: {
             ...current.data,
             status: "completed",
-            result: result as unknown as JsonObject,
+            result: storedPayload,
             completedAt,
             updatedAt: completedAt,
           },
@@ -514,9 +558,13 @@ export class B19FamilyGraphService {
     return out;
   }
 
-  private async getVerifiedIdentityOrThrow(
+  /**
+   * F-05: Strict fail-closed verified adult identity requirement (zero fail-open adult assumption).
+   */
+  private async requireVerifiedAdultIdentity(
     sys: ActorContext,
     actorId: string,
+    label = "Actor",
   ): Promise<B19VerifiedIdentityRecord> {
     const env = await tryGetRecord<JsonObject>(
       this.runtime,
@@ -527,33 +575,98 @@ export class B19FamilyGraphService {
     if (env === undefined) {
       throw new DomainError(
         "AUTH_FORBIDDEN",
-        `Actor '${actorId}' does not have a server-verified B19 identity & email record`,
+        `${label} '${actorId}' lacks a server-verified B19 identity & age status record`,
       );
     }
-    return env.data as unknown as B19VerifiedIdentityRecord;
-  }
-
-  private async assertActorIsNotVerifiedMinor(sys: ActorContext, actorId: string): Promise<void> {
-    const env = await tryGetRecord<JsonObject>(
-      this.runtime,
-      sys,
-      B19_VERIFIED_IDENTITIES_COLLECTION,
-      actorId,
-    );
-    if (
-      env !== undefined &&
-      (env.data as unknown as B19VerifiedIdentityRecord).verifiedAgeStatus === "minor"
-    ) {
+    const record = env.data as unknown as B19VerifiedIdentityRecord;
+    if (record.verifiedAgeStatus !== "adult") {
       throw new DomainError(
         "AUTH_FORBIDDEN",
-        "Minor accounts cannot create family graphs, claim adult invitations, or hold administrative/agent roles",
+        `Minor account '${actorId}' cannot create family graphs, claim adult invitations, or hold B19 roles`,
       );
+    }
+    return record;
+  }
+
+  /**
+   * F-01 & F-02: Prevents cross-account participantId spoofing across tenant family graphs and B04 consents.
+   */
+  private async assertParticipantOwnershipAvailable(
+    sys: ActorContext,
+    participantId: string,
+    expectedAdultActorId: string | null,
+    expectedAgeStatus: "adult" | "minor",
+  ): Promise<void> {
+    // 1. Check all existing B19 graphs in this tenant
+    const graphEnvs = await this.scanAllInCollection<B19FamilyGraphRecord>(
+      sys,
+      B19_GRAPHS_COLLECTION,
+      (g) => g.participants.some((p) => p.participantId === participantId),
+    );
+    for (const gEnv of graphEnvs) {
+      const g = gEnv.data as unknown as B19FamilyGraphRecord;
+      for (const p of g.participants) {
+        if (p.participantId !== participantId) continue;
+        if (p.ageStatus !== expectedAgeStatus) {
+          throw new DomainError(
+            "AUTH_FORBIDDEN",
+            `Participant '${participantId}' is already registered with ageStatus '${p.ageStatus}' in tenant`,
+          );
+        }
+        if (
+          expectedAgeStatus === "adult" &&
+          p.actorId !== null &&
+          expectedAdultActorId !== null &&
+          p.actorId !== expectedAdultActorId
+        ) {
+          throw new DomainError(
+            "AUTH_FORBIDDEN",
+            `Adult participant '${participantId}' is already bound to a different actor in this tenant`,
+          );
+        }
+        if (expectedAgeStatus === "adult" && expectedAdultActorId === null && p.actorId !== null) {
+          throw new DomainError(
+            "AUTH_FORBIDDEN",
+            `Adult participant '${participantId}' is already claimed by an active actor in this tenant`,
+          );
+        }
+      }
+    }
+
+    // 2. Cross-check B04 consent records if any exist for participantId
+    const b04Consents = await this.runtime.listConsents(sys, participantId);
+    for (const c of b04Consents) {
+      if (expectedAgeStatus === "adult" && c.isMinor) {
+        throw new DomainError(
+          "AUTH_FORBIDDEN",
+          `Participant '${participantId}' is registered as a minor in B04 and cannot be bound as an adult`,
+        );
+      }
+      if (expectedAgeStatus === "minor" && !c.isMinor) {
+        throw new DomainError(
+          "AUTH_FORBIDDEN",
+          `Participant '${participantId}' is registered as an adult in B04 and cannot be bound as a minor`,
+        );
+      }
+      if (
+        expectedAgeStatus === "adult" &&
+        expectedAdultActorId !== null &&
+        c.grantorCapacity === "self" &&
+        c.grantorActorId !== expectedAdultActorId
+      ) {
+        throw new DomainError(
+          "AUTH_FORBIDDEN",
+          `Participant '${participantId}' belongs to a different B04 adult subject owner`,
+        );
+      }
     }
   }
 
   /**
-   * Verifies live B04 guardian authority via `@ltm/core` `listConsents(sys, minorParticipantId)`.
-   * Never trusts client-supplied guardian claims without an active B04 guardian ConsentRecord.
+   * F-03: Authoritative live B04 guardian verification via `runtime.requireConsent`, enforcing:
+   * - B04 `participants` registry existence, non-revocation, and `participant.expires_at > now`
+   * - B04 `guardian_authorizations` (`participant_authority`) non-revocation and `authority.expires_at > now`
+   * - B04 `RIGHTS_REQUEST_COLLECTION` (`delete` / `restrict_processing`) holds
    */
   private async resolveLiveB04GuardianAuthority(
     sys: ActorContext,
@@ -561,8 +674,8 @@ export class B19FamilyGraphService {
     minorParticipantId: string,
     nowMs: number,
   ): Promise<{ readonly active: boolean; readonly consentId: string | null; readonly expiresAt: string | null }> {
+    const nowIso = new Date(nowMs).toISOString();
     const consents: readonly ConsentRecord[] = await this.runtime.listConsents(sys, minorParticipantId);
-    let best: ConsentRecord | null = null;
     for (const c of consents) {
       if (!c.isMinor) continue;
       if (c.grantorCapacity !== "guardian" || c.grantorActorId !== guardianActorId) continue;
@@ -570,58 +683,133 @@ export class B19FamilyGraphService {
       if (c.expiresAt !== null && (!Number.isFinite(Date.parse(c.expiresAt)) || Date.parse(c.expiresAt) <= nowMs)) {
         continue;
       }
-      best = c;
-      break;
+      const firstAction = c.scope.actions[0];
+      if (!firstAction) continue;
+      try {
+        const verified = await this.runtime.requireConsent(
+          { ...sys, purpose: c.purpose },
+          {
+            participantIds: [minorParticipantId],
+            purpose: c.purpose,
+            scope: { resource: c.scope.resource, action: firstAction },
+            at: nowIso,
+          },
+        );
+        if (!verified.some((vc) => vc.id === c.id && vc.grantorActorId === guardianActorId)) {
+          continue;
+        }
+        // Cap null-expiry legacy test grants conservatively to +30d while re-verifying live on every read/stage check
+        const boundedExp =
+          c.expiresAt ?? new Date(nowMs + 30 * 24 * 3600_000).toISOString();
+        return {
+          active: true,
+          consentId: c.id,
+          expiresAt: boundedExp,
+        };
+      } catch (err) {
+        if (err instanceof DomainError) {
+          continue;
+        }
+        throw err;
+      }
     }
-    if (!best) {
-      return { active: false, consentId: null, expiresAt: null };
-    }
-    const fallbackExp = new Date(nowMs + 365 * 24 * 3600_000).toISOString();
-    return {
-      active: true,
-      consentId: best.id,
-      expiresAt: best.expiresAt ?? fallbackExp,
-    };
+    return { active: false, consentId: null, expiresAt: null };
   }
 
+  /**
+   * F-03: Authoritative live B04 participant consent verification via `runtime.requireConsent`:
+   * - Zero fail-open (`consents.length === 0` returns `false`, never `true`)
+   * - Requires active B04 consent for EVERY (`every`, not `some`) bound `sourceAssetId` and `linkedWorkId`
+   * - Enforces stage-compatible actions, B04 participant/authority expiry, and `RIGHTS_REQUEST_COLLECTION` holds
+   */
   private async checkLiveB04ParticipantConsentActive(
     sys: ActorContext,
     participant: B19ParticipantNode,
+    stage: B19ProjectStage,
     upstreamB04ConsentId: string | null,
     sourceAssetIds: readonly string[],
     linkedWorkIds: readonly string[],
     nowMs: number,
   ): Promise<boolean> {
+    const nowIso = new Date(nowMs).toISOString();
+    const allowedActions = STAGE_TO_B04_ACTIONS[stage];
     const consents = await this.runtime.listConsents(sys, participant.participantId);
-    if (upstreamB04ConsentId !== null) {
-      return consents.some(
-        (c) =>
-          c.id === upstreamB04ConsentId &&
-          c.status === "active" &&
-          (c.expiresAt === null || Date.parse(c.expiresAt) > nowMs),
-      );
-    }
-    // If project binds upstream media assets or works, require at least one active B04 consent matching them;
-    // if project has no upstream media/work yet and no explicit B04 consentId, check if participant had any B04 consents
-    // and ensure none of their relevant consents were withdrawn without replacement.
-    if (sourceAssetIds.length > 0 || linkedWorkIds.length > 0) {
-      const targetResources = new Set<string>([
-        ...sourceAssetIds.map((id) => `media.asset:${id}`),
-        ...linkedWorkIds.map((id) => `work:${id}`),
-      ]);
-      return consents.some(
-        (c) =>
-          c.status === "active" &&
-          (c.expiresAt === null || Date.parse(c.expiresAt) > nowMs) &&
-          targetResources.has(c.scope.resource),
-      );
-    }
     if (consents.length === 0) {
+      return false;
+    }
+
+    const isConsentLiveViaRequire = async (c: ConsentRecord): Promise<boolean> => {
+      if (c.status !== "active") return false;
+      if (!ALLOWED_B19_PURPOSES.has(c.purpose)) return false;
+      if (c.expiresAt !== null && (!Number.isFinite(Date.parse(c.expiresAt)) || Date.parse(c.expiresAt) <= nowMs)) {
+        return false;
+      }
+      if (participant.ageStatus === "adult") {
+        if (c.isMinor || c.grantorCapacity !== "self" || c.grantorActorId !== participant.actorId) {
+          return false;
+        }
+      } else {
+        if (!c.isMinor || c.grantorCapacity !== "guardian") {
+          return false;
+        }
+      }
+      const matchedAction = c.scope.actions.find((a) => allowedActions.includes(a));
+      if (!matchedAction) return false;
+      try {
+        const verified = await this.runtime.requireConsent(
+          { ...sys, purpose: c.purpose },
+          {
+            participantIds: [participant.participantId],
+            purpose: c.purpose,
+            scope: { resource: c.scope.resource, action: matchedAction },
+            at: nowIso,
+          },
+        );
+        return verified.some((vc) => vc.id === c.id);
+      } catch (err) {
+        if (err instanceof DomainError) {
+          return false;
+        }
+        throw err;
+      }
+    };
+
+    if (upstreamB04ConsentId !== null) {
+      const explicit = consents.find((c) => c.id === upstreamB04ConsentId);
+      if (!explicit || !(await isConsentLiveViaRequire(explicit))) {
+        return false;
+      }
+    }
+
+    const requiredResources = [
+      ...sourceAssetIds.map((id) => `media.asset:${id}`),
+      ...linkedWorkIds.map((id) => `work:${id}`),
+    ];
+
+    if (requiredResources.length > 0) {
+      for (const reqRes of requiredResources) {
+        const matchingForRes = consents.filter((c) => c.scope.resource === reqRes);
+        let resSatisfied = false;
+        for (const cand of matchingForRes) {
+          if (await isConsentLiveViaRequire(cand)) {
+            resSatisfied = true;
+            break;
+          }
+        }
+        if (!resSatisfied) {
+          return false;
+        }
+      }
       return true;
     }
-    return consents.some(
-      (c) => c.status === "active" && (c.expiresAt === null || Date.parse(c.expiresAt) > nowMs),
-    );
+
+    // Even when no sourceAssetId or linkedWorkId is attached yet, require at least one live B04 consent passing requireConsent!
+    for (const cand of consents) {
+      if (await isConsentLiveViaRequire(cand)) {
+        return true;
+      }
+    }
+    return false;
   }
 
   private async loadGraphLeases(
@@ -648,8 +836,35 @@ export class B19FamilyGraphService {
     return envs.map((e) => e.data as unknown as B19FreezeRecord);
   }
 
+  private getMaxActiveAdminLeaseExpiryMs(
+    leases: readonly B19RoleLeaseRecord[],
+    actorId: string,
+    nowMs: number,
+  ): number {
+    let maxExpMs = 0;
+    for (const l of leases) {
+      if (
+        l.actorId === actorId &&
+        l.role === "household_admin" &&
+        l.status === "active" &&
+        l.revokedAt === null
+      ) {
+        const expMs = Date.parse(l.expiresAt);
+        if (expMs > nowMs && expMs > maxExpMs) {
+          maxExpMs = expMs;
+        }
+      }
+    }
+    return maxExpMs;
+  }
+
+  /**
+   * F-02: Revokes active AND suspended_reported B10 shares legitimately bound to verified graph projects,
+   * using optimistic CAS retry so concurrent view-count updates never skip revocation.
+   */
   private async revokeB10SharesForProjects(
     sys: ActorContext,
+    graph: B19FamilyGraphRecord,
     projects: readonly B19FamilyProjectRecord[],
     nowMs: number,
     nowIso: string,
@@ -665,7 +880,12 @@ export class B19FamilyGraphService {
       return [];
     }
 
-    const revokedIds: string[] = [];
+    const allowedOwnerActors = new Set<string>([graph.createdByActorId]);
+    for (const p of graph.participants) {
+      if (p.actorId !== null) allowedOwnerActors.add(p.actorId);
+    }
+
+    const candidateShareIds: string[] = [];
     let cursor: string | undefined;
     for (;;) {
       const page = await this.runtime.scanRecordPage<JsonObject>(sys, {
@@ -676,33 +896,59 @@ export class B19FamilyGraphService {
       for (const rec of page.records) {
         if (rec.deletedAt !== null) continue;
         const data = rec.data as Record<string, unknown>;
+        if (data.status !== "active" && data.status !== "suspended_reported") continue;
         const policy = (data.policy ?? {}) as Record<string, unknown>;
-        const expMs = typeof policy.expiresAt === "string" ? Date.parse(policy.expiresAt) : 0;
-        if (data.status !== "active" || expMs <= nowMs) continue;
+        if (typeof policy.expiresAt === "string" && Number.isFinite(Date.parse(policy.expiresAt))) {
+          if (Date.parse(policy.expiresAt) <= nowMs) continue;
+        }
+        const shareOwner =
+          typeof data.ownerActorId === "string"
+            ? data.ownerActorId
+            : rec.ownerActorId;
+        if (shareOwner !== null && !allowedOwnerActors.has(shareOwner)) continue;
         const matchesWork = typeof data.workId === "string" && targetWorkIds.has(data.workId);
         const matchesExport = typeof data.exportId === "string" && targetExportIds.has(data.exportId);
         if (!matchesWork && !matchesExport) continue;
-
-        await this.runtime.updateRecord(sys, {
-          collection: B10_SHARES_COLLECTION,
-          id: rec.id,
-          expectedVersion: rec.version,
-          data: {
-            ...rec.data,
-            status: "revoked",
-            revokedAt: nowIso,
-            updatedAt: nowIso,
-          },
-          idempotencyKey: `b19-revshare:${tag}:${rec.id}:v${rec.version}`,
-        });
-        revokedIds.push(rec.id);
+        candidateShareIds.push(rec.id);
       }
       if (page.nextCursor === undefined) break;
       cursor = page.nextCursor;
     }
+
+    const revokedIds: string[] = [];
+    for (const shareId of candidateShareIds) {
+      for (let cas = 0; cas < MAX_CAS_RETRIES; cas += 1) {
+        const cur = await tryGetRecord<JsonObject>(this.runtime, sys, B10_SHARES_COLLECTION, shareId);
+        if (cur === undefined) break;
+        if (cur.data.status !== "active" && cur.data.status !== "suspended_reported") break;
+        try {
+          await this.runtime.updateRecord(sys, {
+            collection: B10_SHARES_COLLECTION,
+            id: shareId,
+            expectedVersion: cur.version,
+            data: {
+              ...cur.data,
+              status: "revoked",
+              revokedAt: nowIso,
+              updatedAt: nowIso,
+            },
+            idempotencyKey: `b19-revshare:${tag}:${shareId}:v${cur.version}`,
+          });
+          revokedIds.push(shareId);
+          break;
+        } catch (err) {
+          if (err instanceof DomainError && err.code === "VERSION_CONFLICT") continue;
+          throw err;
+        }
+      }
+    }
     return revokedIds;
   }
 
+  /**
+   * F-05: Full-graph reads (`projectIdScope === undefined`) are forbidden for callers holding ONLY
+   * project-scoped `photographer_agent` / `temporary_collaborator` leases.
+   */
   private async assertGraphReadAccess(
     sys: ActorContext,
     actor: ActorContext,
@@ -719,37 +965,48 @@ export class B19FamilyGraphService {
     const memberParticipant = graph.participants.find(
       (p) => p.actorId === actor.actorId && p.status === "active",
     );
-    const activeRoleLeases = leases.filter(
+    const activeCallerLeases = leases.filter(
       (l) =>
         l.actorId === actor.actorId &&
         l.status === "active" &&
         l.revokedAt === null &&
-        Date.parse(l.expiresAt) > nowMs &&
-        (projectIdScope === undefined ||
-          projectIdScope === null ||
-          l.projectScopeIds.length === 0 ||
-          l.projectScopeIds.includes(projectIdScope)),
+        Date.parse(l.expiresAt) > nowMs,
     );
 
-    if (memberParticipant !== undefined || activeRoleLeases.length > 0 || isServiceAccount(actor)) {
-      // If caller ONLY holds project-scoped leases (photographer_agent / temporary_collaborator) and is NOT
-      // an active graph participant or household_admin/guardian, require projectIdScope on project reads or redact
-      if (
-        memberParticipant === undefined &&
-        !isServiceAccount(actor) &&
-        projectIdScope !== undefined &&
-        projectIdScope !== null &&
-        !activeRoleLeases.some(
-          (l) => l.projectScopeIds.length === 0 || l.projectScopeIds.includes(projectIdScope),
-        )
-      ) {
+    const hasGraphWideLease = activeCallerLeases.some(
+      (l) =>
+        (l.role === "household_admin" || l.role === "guardian" || l.role === "co_guardian") &&
+        l.projectScopeIds.length === 0,
+    );
+
+    if (projectIdScope === undefined || projectIdScope === null) {
+      if (memberParticipant !== undefined || hasGraphWideLease || isServiceAccount(actor)) {
+        return {
+          leases,
+          isActiveMemberParticipant: memberParticipant !== undefined,
+          isPrivilegedCrossGraphRead: false,
+        };
+      }
+      if (activeCallerLeases.length > 0 && !hasAnyRole(actor, PRIVILEGED_OPERATOR_ROLES)) {
+        throw new DomainError(
+          "AUTH_FORBIDDEN",
+          "Project-scoped photographer_agent or temporary_collaborator leases cannot read the full family graph; use project-scoped endpoints",
+        );
+      }
+    } else {
+      const matchingProjectLease = activeCallerLeases.some(
+        (l) => l.projectScopeIds.length === 0 || l.projectScopeIds.includes(projectIdScope),
+      );
+      if (memberParticipant !== undefined || matchingProjectLease || isServiceAccount(actor)) {
+        return {
+          leases,
+          isActiveMemberParticipant: memberParticipant !== undefined,
+          isPrivilegedCrossGraphRead: false,
+        };
+      }
+      if (activeCallerLeases.length > 0 && !hasAnyRole(actor, PRIVILEGED_OPERATOR_ROLES)) {
         throw new DomainError("AUTH_FORBIDDEN", "Scoped collaborator lease does not cover this project");
       }
-      return {
-        leases,
-        isActiveMemberParticipant: memberParticipant !== undefined,
-        isPrivilegedCrossGraphRead: false,
-      };
     }
 
     if (hasAnyRole(actor, PRIVILEGED_OPERATOR_ROLES)) {
@@ -770,7 +1027,10 @@ export class B19FamilyGraphService {
       };
     }
 
-    throw new DomainError("AUTH_FORBIDDEN", "Caller is not an active member or active role-lease holder of this family graph");
+    throw new DomainError(
+      "AUTH_FORBIDDEN",
+      "Caller is not an active member or authorized role-lease holder of this family graph",
+    );
   }
 
   // =========================================================================
@@ -810,6 +1070,12 @@ export class B19FamilyGraphService {
     }
     const verifiedAgeStatus: "adult" | "minor" = obj.verifiedAgeStatus;
     if (!isServiceAccount(actor)) {
+      if (subjectActorId === actor.actorId) {
+        throw new DomainError(
+          "AUTH_FORBIDDEN",
+          "Separation of duties violation: human operator cannot self-verify their own B19 identity",
+        );
+      }
       requireB19Identifier(obj.caseTicketId, "caseTicketId");
       requireB19SafeText(obj.reason, "reason", 200);
     }
@@ -822,7 +1088,13 @@ export class B19FamilyGraphService {
       actor,
       "b19.bindVerifiedIdentity",
       idempotencyKey,
-      { subjectActorId, emailPepperMacHex: hashed.emailPepperMacHex, verifiedAgeStatus },
+      {
+        subjectActorId,
+        emailPepperMacHex: hashed.emailPepperMacHex,
+        verifiedAgeStatus,
+        caseTicketId: obj.caseTicketId ?? null,
+        reason: obj.reason ?? null,
+      },
       async () => {
         const nowIso = this.clock().toISOString();
         const record: B19VerifiedIdentityRecord = Object.freeze({
@@ -883,7 +1155,10 @@ export class B19FamilyGraphService {
     actor: ActorContext,
     rawBody: unknown,
     idempotencyKey: unknown,
-  ): Promise<{ readonly value: { readonly graph: B19FamilyGraphRecord; readonly adminLease: B19RoleLeaseRecord }; readonly replayed: boolean }> {
+  ): Promise<{
+    readonly value: { readonly graph: B19FamilyGraphRecord; readonly adminLease: B19RoleLeaseRecord };
+    readonly replayed: boolean;
+  }> {
     assertAuthenticatedB19Actor(actor);
     if (!hasAnyRole(actor, SUBJECT_ROLES)) {
       throw new DomainError("AUTH_FORBIDDEN", "Only consumer/subject roles may create a family graph");
@@ -911,10 +1186,18 @@ export class B19FamilyGraphService {
       actor,
       "b19.createFamilyGraph",
       idempotencyKey,
-      { graphId: obj.graphId ?? null, title, creatorParticipantId, linkedHouseholdId, policyVersion },
+      {
+        graphId: obj.graphId ?? null,
+        title,
+        creatorParticipantId,
+        creatorDisplayLabel,
+        linkedHouseholdId,
+        policyVersion,
+      },
       async () => {
         const sys = systemActor(actor.tenantId, actor.requestId);
-        await this.assertActorIsNotVerifiedMinor(sys, actor.actorId);
+        await this.requireVerifiedAdultIdentity(sys, actor.actorId, "Graph creator");
+        await this.assertParticipantOwnershipAvailable(sys, creatorParticipantId, actor.actorId, "adult");
 
         if (linkedHouseholdId !== null) {
           const hhEnv = await tryGetRecord<JsonObject>(
@@ -1094,7 +1377,8 @@ export class B19FamilyGraphService {
       { graphId, participantId, displayLabel, coGuardianQuorumMode, guardianRole, requestedExp },
       async () => {
         const sys = systemActor(actor.tenantId, actor.requestId);
-        await this.assertActorIsNotVerifiedMinor(sys, actor.actorId);
+        await this.requireVerifiedAdultIdentity(sys, actor.actorId, "Guardian");
+        await this.assertParticipantOwnershipAvailable(sys, participantId, null, "minor");
         const now = this.clock();
         const nowIso = now.toISOString();
 
@@ -1105,11 +1389,13 @@ export class B19FamilyGraphService {
             `No active B04 verified guardian consent/authority exists for actor '${actor.actorId}' over minor '${participantId}'`,
           );
         }
-
-        const effectiveExp =
-          requestedExp !== null && Date.parse(requestedExp) <= Date.parse(liveB04.expiresAt)
-            ? requestedExp
-            : liveB04.expiresAt;
+        if (requestedExp !== null && Date.parse(requestedExp) > Date.parse(liveB04.expiresAt)) {
+          throw new DomainError(
+            "VALIDATION_FAILED",
+            "guardianLeaseExpiresAt cannot exceed live B04 guardian authority expiry",
+          );
+        }
+        const effectiveExp = requestedExp ?? liveB04.expiresAt;
 
         for (let cas = 0; cas < MAX_CAS_RETRIES; cas += 1) {
           const gEnv = await tryGetRecord<JsonObject>(this.runtime, sys, B19_GRAPHS_COLLECTION, graphId);
@@ -1225,7 +1511,6 @@ export class B19FamilyGraphService {
     assertAuthenticatedB19Actor(actor);
     const graphId = requireB19Identifier(graphIdRaw, "graphId");
     const obj = asPlainObject(rawBody, "declareRelationshipBody");
-    // Enforce anti-biometric/anti-surname/anti-profiling firewall BEFORE key filtering
     assertB19NoBiometricOrSurnameOrProfilingSignals(obj, "declareRelationshipBody");
     assertB19ClosedObjectKeys(
       obj,
@@ -1372,11 +1657,6 @@ export class B19FamilyGraphService {
     );
   }
 
-  /**
-   * Counterparty adult confirmation, rejection, or malicious forgery challenge (`关系被恶意伪造`).
-   * Reporting `report_forged` immediately marks the edge `contested_frozen` AND opens a B19-R05
-   * high-risk freeze over all affected projects + cascades B10 share revocation!
-   */
   async respondToRelationshipEdge(
     actor: ActorContext,
     graphIdRaw: unknown,
@@ -1394,16 +1674,8 @@ export class B19FamilyGraphService {
     const graphId = requireB19Identifier(graphIdRaw, "graphId");
     const edgeId = requireB19Identifier(edgeIdRaw, "edgeId");
     const obj = asPlainObject(rawBody, "respondRelationshipBody");
-    assertB19ClosedObjectKeys(
-      obj,
-      ["response", "minimizedEvidence"],
-      "respondRelationshipBody",
-    );
-    if (
-      obj.response !== "confirm" &&
-      obj.response !== "reject" &&
-      obj.response !== "report_forged"
-    ) {
+    assertB19ClosedObjectKeys(obj, ["response", "minimizedEvidence"], "respondRelationshipBody");
+    if (obj.response !== "confirm" && obj.response !== "reject" && obj.response !== "report_forged") {
       throw new DomainError("VALIDATION_FAILED", "response must be 'confirm', 'reject', or 'report_forged'");
     }
     const response: "confirm" | "reject" | "report_forged" = obj.response;
@@ -1446,6 +1718,12 @@ export class B19FamilyGraphService {
             throw new DomainError("VERSION_CONFLICT", `Edge '${edgeId}' is not awaiting confirmation`);
           }
 
+          const priorForFreeze: "pending_counterparty_confirmation" | "active_confirmed" | null =
+            response === "report_forged" &&
+            (edge.status === "pending_counterparty_confirmation" || edge.status === "active_confirmed")
+              ? edge.status
+              : null;
+
           const nextStatus: B19RelationshipStatus =
             response === "confirm"
               ? "active_confirmed"
@@ -1456,6 +1734,7 @@ export class B19FamilyGraphService {
           const updatedEdge: ValidatedB19DeclaredRelationshipEdge = Object.freeze({
             ...edge,
             status: nextStatus,
+            priorStatusBeforeFreeze: priorForFreeze,
           });
 
           const updatedGraph: B19FamilyGraphRecord = Object.freeze({
@@ -1487,7 +1766,7 @@ export class B19FamilyGraphService {
               trigger: "relationship_dispute",
               affectedParticipantIds: [edge.fromParticipantId, edge.toParticipantId],
               minimizedEvidence,
-              revokedGuardianActorId: null,
+              proposedRevokedGuardianActorId: null,
               nowMs: now.getTime(),
               nowIso,
             });
@@ -1540,11 +1819,13 @@ export class B19FamilyGraphService {
         "invitationId",
         "targetParticipantId",
         "targetDisplayLabel",
+        "targetMinorParticipantIds",
         "inviteeEmail",
         "proposedRole",
         "projectIds",
         "requestedStages",
         "expiresInHours",
+        "roleLeaseExpiresAt",
       ],
       "sendB19InvitationBody",
     );
@@ -1559,13 +1840,30 @@ export class B19FamilyGraphService {
       obj.proposedRole === "adult_participant"
         ? "adult_participant"
         : parseB19GraphRole(obj.proposedRole);
+    const targetMinorParticipantIds = Array.isArray(obj.targetMinorParticipantIds)
+      ? [
+          ...new Set(
+            obj.targetMinorParticipantIds.map((id, i) =>
+              requireB19Identifier(id, `targetMinorParticipantIds[${i}]`),
+            ),
+          ),
+        ]
+      : [];
     const projectIds = Array.isArray(obj.projectIds)
-      ? obj.projectIds.map((id, i) => requireB19Identifier(id, `projectIds[${i}]`))
+      ? [...new Set(obj.projectIds.map((id, i) => requireB19Identifier(id, `projectIds[${i}]`)))]
       : [];
     const requestedStages = Array.isArray(obj.requestedStages)
-      ? obj.requestedStages.map((s) => parseB19ProjectStage(s))
+      ? [...new Set(obj.requestedStages.map((s) => parseB19ProjectStage(s)))]
       : (["generation"] as B19ProjectStage[]);
     const expiresInHours = typeof obj.expiresInHours === "number" ? obj.expiresInHours : 72;
+    const roleLeaseExpiresAt =
+      obj.roleLeaseExpiresAt === undefined || obj.roleLeaseExpiresAt === null
+        ? null
+        : requireB19IsoTimestamp(obj.roleLeaseExpiresAt, "roleLeaseExpiresAt");
+
+    const sysForSecrets = systemActor(actor.tenantId, actor.requestId);
+    const secretsPreflight = await this.ensureTenantSecrets(sysForSecrets, this.clock().toISOString());
+    const emailPreflight = normalizeAndHashB19Email(obj.inviteeEmail, secretsPreflight.emailPepperHex);
 
     return this.runIdempotentAction(
       actor,
@@ -1575,16 +1873,31 @@ export class B19FamilyGraphService {
         graphId,
         invitationId: obj.invitationId ?? null,
         targetParticipantId,
+        targetDisplayLabel,
+        targetMinorParticipantIds,
+        emailPepperMacHex: emailPreflight.emailPepperMacHex,
         proposedRole,
         projectIds,
         requestedStages,
         expiresInHours,
+        roleLeaseExpiresAt,
       },
       async () => {
         const sys = systemActor(actor.tenantId, actor.requestId);
         const now = this.clock();
         const nowIso = now.toISOString();
         const secrets = await this.ensureTenantSecrets(sys, nowIso);
+
+        // F-01: Check invitationId uniqueness BEFORE any graph mutation!
+        const dupInv = await tryGetRecord<JsonObject>(
+          this.runtime,
+          sys,
+          B19_INVITATIONS_COLLECTION,
+          invitationId,
+        );
+        if (dupInv !== undefined) {
+          throw new DomainError("VERSION_CONFLICT", `Invitation '${invitationId}' already exists`);
+        }
 
         for (let cas = 0; cas < MAX_CAS_RETRIES; cas += 1) {
           const gEnv = await tryGetRecord<JsonObject>(this.runtime, sys, B19_GRAPHS_COLLECTION, graphId);
@@ -1601,14 +1914,10 @@ export class B19FamilyGraphService {
           }
 
           const leases = await this.loadGraphLeases(sys, graphId);
-          const requiredAction: B19RoleAction =
-            proposedRole === "adult_participant"
-              ? "invitation:send"
-              : "invitation:send";
           const canSendAsAdmin = evaluateB19RoleActionPermission({
             leases,
             actorId: actor.actorId,
-            action: requiredAction,
+            action: "invitation:send",
             nowIso,
           });
           const canSendAsPhotographer =
@@ -1630,6 +1939,12 @@ export class B19FamilyGraphService {
               "Caller lacks an active household_admin or scoped photographer_agent lease to send invitations",
             );
           }
+          if (proposedRole !== "adult_participant" && !canSendAsAdmin.allowed) {
+            throw new DomainError(
+              "AUTH_FORBIDDEN",
+              "Only an active household_admin may send role-lease invitations",
+            );
+          }
 
           const minted = mintB19ParticipantInvitationToken({
             tenantId: actor.tenantId,
@@ -1646,24 +1961,125 @@ export class B19FamilyGraphService {
             emailPepperHex: secrets.emailPepperHex,
           });
 
-          // If targetParticipantId is not yet in graph and proposedRole is adult_participant, register placeholder invited_unregistered node
+          let computedRoleLeaseExpiresAt: string | null = null;
           let updatedParticipants = graph.participants;
-          const existingP = graph.participants.find((p) => p.participantId === targetParticipantId);
-          if (existingP === undefined) {
-            if (graph.participants.length >= MAX_GRAPH_PARTICIPANTS) {
-              throw new DomainError("PROCESSING_RESTRICTED", "Family graph has reached maximum participant capacity");
+
+          if (proposedRole === "adult_participant") {
+            if (targetMinorParticipantIds.length > 0) {
+              throw new DomainError(
+                "VALIDATION_FAILED",
+                "targetMinorParticipantIds is not allowed for adult_participant invitations",
+              );
             }
-            const invitedNode: B19ParticipantNode = Object.freeze({
-              participantId: targetParticipantId,
-              actorId: null,
-              ageStatus: "adult",
-              displayLabel: targetDisplayLabel,
-              coGuardianQuorumMode: "all_guardians_required",
-              status: "invited_unregistered",
-            });
-            updatedParticipants = Object.freeze([...graph.participants, invitedNode]);
-          } else if (existingP.status === "exited") {
-            throw new DomainError("PROCESSING_RESTRICTED", "Cannot re-invite exited participant while exit record stands");
+            await this.assertParticipantOwnershipAvailable(sys, targetParticipantId, null, "adult");
+
+            const existingP = graph.participants.find((p) => p.participantId === targetParticipantId);
+            if (existingP !== undefined) {
+              if (
+                existingP.ageStatus !== "adult" ||
+                existingP.status !== "invited_unregistered" ||
+                existingP.actorId !== null
+              ) {
+                throw new DomainError(
+                  "AUTH_FORBIDDEN",
+                  `Cannot send adult_participant invitation for already-active or minor participant '${targetParticipantId}' (adult identity rebinding forbidden)`,
+                );
+              }
+            } else {
+              if (graph.participants.length >= MAX_GRAPH_PARTICIPANTS) {
+                throw new DomainError("PROCESSING_RESTRICTED", "Family graph has reached maximum participant capacity");
+              }
+              const invitedNode: B19ParticipantNode = Object.freeze({
+                participantId: targetParticipantId,
+                actorId: null,
+                ageStatus: "adult",
+                displayLabel: targetDisplayLabel,
+                coGuardianQuorumMode: "all_guardians_required",
+                status: "invited_unregistered",
+              });
+              updatedParticipants = Object.freeze([...graph.participants, invitedNode]);
+            }
+
+            // Reject if another claimed or active pending invitation to a different email exists for targetParticipantId
+            const existingInvs = await this.scanAllInCollection<StoredB19InvitationRecord>(
+              sys,
+              B19_INVITATIONS_COLLECTION,
+              (d) =>
+                d.graphId === graphId &&
+                d.proposedRole === "adult_participant" &&
+                d.targetParticipantId === targetParticipantId,
+            );
+            for (const ie of existingInvs) {
+              const prev = ie.data as unknown as StoredB19InvitationRecord;
+              const eff = evaluateB19InvitationResponseStatus({
+                currentStatus: prev.status,
+                expiresAt: prev.expiresAt,
+                nowIso,
+              }).effectiveStatus;
+              if (eff === "claimed") {
+                throw new DomainError("VERSION_CONFLICT", `Participant '${targetParticipantId}' has already claimed an invitation`);
+              }
+              if (eff === "pending" && prev.emailPepperMacHex !== minted.emailPepperMacHex) {
+                throw new DomainError(
+                  "AUTH_FORBIDDEN",
+                  `Participant '${targetParticipantId}' already has a pending invitation bound to another email; revoke it first`,
+                );
+              }
+            }
+          } else {
+            // F-01 & F-05: Role invitation NEVER inserts/modifies graph.participants! Validate role policy & attenuate TTL
+            const rolePolicy = B19_ROLE_POLICY_TABLE[proposedRole];
+            if (rolePolicy.requiresProjectScope && projectIds.length === 0) {
+              throw new DomainError("VALIDATION_FAILED", `Role invitation for '${proposedRole}' requires projectIds`);
+            }
+            for (const pid of projectIds) {
+              const pEnv = await tryGetRecord<JsonObject>(this.runtime, sys, B19_PROJECTS_COLLECTION, pid);
+              if (pEnv === undefined || pEnv.data.graphId !== graphId) {
+                throw new DomainError("RESOURCE_NOT_FOUND", `Project '${pid}' not found in family graph`);
+              }
+            }
+            if (rolePolicy.requiresTargetMinorParticipants) {
+              if (targetMinorParticipantIds.length === 0) {
+                throw new DomainError(
+                  "VALIDATION_FAILED",
+                  `Role invitation for '${proposedRole}' requires targetMinorParticipantIds`,
+                );
+              }
+              for (const mid of targetMinorParticipantIds) {
+                const mp = graph.participants.find((n) => n.participantId === mid);
+                if (!mp || mp.ageStatus !== "minor" || mp.status !== "active") {
+                  throw new DomainError(
+                    "VALIDATION_FAILED",
+                    `Target '${mid}' must be an active minor participant in graph`,
+                  );
+                }
+              }
+            } else if (targetMinorParticipantIds.length > 0) {
+              throw new DomainError(
+                "VALIDATION_FAILED",
+                `Role '${proposedRole}' cannot target minor guardianship participants`,
+              );
+            }
+
+            const grantorMaxExpMs = this.getMaxActiveAdminLeaseExpiryMs(leases, actor.actorId, now.getTime());
+            const desiredLeaseExpIso = roleLeaseExpiresAt ?? minted.expiresAt;
+            const desiredExpMs = Date.parse(desiredLeaseExpIso);
+            if (desiredExpMs <= now.getTime()) {
+              throw new DomainError("VALIDATION_FAILED", "roleLeaseExpiresAt must be in the future");
+            }
+            if (desiredExpMs - now.getTime() > rolePolicy.maxLeaseDurationHours * 3600_000) {
+              throw new DomainError(
+                "VALIDATION_FAILED",
+                `roleLeaseExpiresAt exceeds maxLeaseDurationHours (${rolePolicy.maxLeaseDurationHours}h) for '${proposedRole}'`,
+              );
+            }
+            if (grantorMaxExpMs > 0 && desiredExpMs > grantorMaxExpMs) {
+              throw new DomainError(
+                "AUTH_FORBIDDEN",
+                "Delegated role lease expiry cannot exceed the granting household_admin's own lease expiry",
+              );
+            }
+            computedRoleLeaseExpiresAt = desiredLeaseExpIso;
           }
 
           if (updatedParticipants !== graph.participants) {
@@ -1691,14 +2107,17 @@ export class B19FamilyGraphService {
             tenantId: actor.tenantId,
             invitedByActorId: actor.actorId,
             targetParticipantId: minted.targetParticipantId,
+            targetMinorParticipantIds: Object.freeze(targetMinorParticipantIds),
             maskedEmailHint: minted.maskedEmailHint,
             emailPepperMacHex: minted.emailPepperMacHex,
             proposedRole: minted.proposedRole,
             projectIds: minted.projectIds,
             requestedStages: minted.requestedStages,
+            roleLeaseExpiresAt: computedRoleLeaseExpiresAt,
             tokenDigestSha256: minted.tokenDigestSha256,
             status: "pending",
             claimedByActorId: null,
+            revokedReason: null,
             issuedAt: minted.issuedAt,
             expiresAt: minted.expiresAt,
             updatedAt: nowIso,
@@ -1738,6 +2157,43 @@ export class B19FamilyGraphService {
           retryable: true,
         });
       },
+      {
+        // F-06: NEVER persist plaintext inviteToken in B19_ACTIONS_COLLECTION!
+        sanitizeForStorage: (val) => ({
+          invitationId: val.invitation.invitationId,
+          graphId: val.invitation.graphId,
+        }),
+        rehydrateFromStorage: async (storedObj) => {
+          const sys = systemActor(actor.tenantId, actor.requestId);
+          const nowIso = this.clock().toISOString();
+          const secrets = await this.ensureTenantSecrets(sys, nowIso);
+          const invId = String(storedObj.invitationId ?? "");
+          const invEnv = await tryGetRecord<JsonObject>(
+            this.runtime,
+            sys,
+            B19_INVITATIONS_COLLECTION,
+            invId,
+          );
+          if (invEnv === undefined) {
+            throw new DomainError("RESOURCE_NOT_FOUND", `Invitation '${invId}' not found on replay`);
+          }
+          const storedInv = invEnv.data as unknown as StoredB19InvitationRecord;
+          const derived = deriveB19DeterministicInvitationToken({
+            tenantId: actor.tenantId,
+            graphId: storedInv.graphId,
+            invitationId: storedInv.invitationId,
+            targetParticipantId: storedInv.targetParticipantId,
+            emailPepperMacHex: storedInv.emailPepperMacHex,
+            proposedRole: storedInv.proposedRole,
+            expiresAt: storedInv.expiresAt,
+            inviteSecretHex: secrets.inviteSecretHex,
+          });
+          return Object.freeze({
+            invitation: projectInvitationView(storedInv, nowIso),
+            inviteToken: derived.inviteToken,
+          });
+        },
+      },
     );
   }
 
@@ -1745,17 +2201,27 @@ export class B19FamilyGraphService {
     actor: ActorContext,
     graphIdRaw: unknown,
     invitationIdRaw: unknown,
+    rawBody: unknown,
     idempotencyKey: unknown,
   ): Promise<{ readonly value: B19InvitationView; readonly replayed: boolean }> {
     assertAuthenticatedB19Actor(actor);
     const graphId = requireB19Identifier(graphIdRaw, "graphId");
     const invitationId = requireB19Identifier(invitationIdRaw, "invitationId");
 
+    let reason: string | null = null;
+    if (rawBody !== undefined && rawBody !== null) {
+      assertB19NoBiometricOrSurnameOrProfilingSignals(rawBody, "revokeInvitationBody");
+      const obj = assertB19ClosedObjectKeys(rawBody, ["reason"], "revokeInvitationBody");
+      if (obj.reason !== undefined && obj.reason !== null) {
+        reason = requireB19SafeText(obj.reason, "reason", 160);
+      }
+    }
+
     return this.runIdempotentAction(
       actor,
       "b19.revokeInvitation",
       idempotencyKey,
-      { graphId, invitationId },
+      { graphId, invitationId, reason },
       async () => {
         const sys = systemActor(actor.tenantId, actor.requestId);
         const nowIso = this.clock().toISOString();
@@ -1786,6 +2252,7 @@ export class B19FamilyGraphService {
         const updated: StoredB19InvitationRecord = Object.freeze({
           ...stored,
           status: "revoked",
+          revokedReason: reason ?? "REVOKED_BY_ADMIN",
           updatedAt: nowIso,
         });
         await this.runtime.updateRecord(sys, {
@@ -1799,7 +2266,7 @@ export class B19FamilyGraphService {
           action: "family.b19.invitation_revoked",
           resourceType: B19_INVITATIONS_COLLECTION,
           resourceId: invitationId,
-          details: { actorId: actor.actorId, graphId },
+          details: { actorId: actor.actorId, graphId, reason },
         });
         return projectInvitationView(updated, nowIso);
       },
@@ -1816,6 +2283,7 @@ export class B19FamilyGraphService {
     readonly value: {
       readonly invitation: B19InvitationView;
       readonly graph: B19FamilyGraphRecord;
+      readonly grantedRoleLease: B19RoleLeaseRecord | null;
     };
     readonly replayed: boolean;
   }> {
@@ -1836,37 +2304,42 @@ export class B19FamilyGraphService {
         const now = this.clock();
         const nowIso = now.toISOString();
         const secrets = await this.ensureTenantSecrets(sys, nowIso);
-        const verifiedIdentity = await this.getVerifiedIdentityOrThrow(sys, actor.actorId);
+        const verifiedIdentity = await this.requireVerifiedAdultIdentity(sys, actor.actorId, "Invitation responder");
 
-        const invEnv = await tryGetRecord<JsonObject>(
-          this.runtime,
-          sys,
-          B19_INVITATIONS_COLLECTION,
-          invitationId,
-        );
-        if (invEnv === undefined || invEnv.data.graphId !== graphId) {
-          throw new DomainError("RESOURCE_NOT_FOUND", `Invitation '${invitationId}' not found`);
-        }
-        const stored = invEnv.data as unknown as StoredB19InvitationRecord;
+        // F-01: Step 1 — Pre-validate target state and CAS-claim B19_INVITATIONS_COLLECTION FIRST
+        // so a concurrently revoked invitation can NEVER activate a graph member or role lease!
+        let claimedInv: StoredB19InvitationRecord | null = null;
+        let preparedRoleLease: B19RoleLeaseRecord | null = null;
 
-        verifyB19ParticipantInvitationToken({
-          tenantId: actor.tenantId,
-          graphId,
-          invitationId,
-          targetParticipantId: stored.targetParticipantId,
-          expectedEmailPepperMacHex: stored.emailPepperMacHex,
-          responderEmailPepperMacHex: verifiedIdentity.emailPepperMacHex,
-          responderVerifiedAgeStatus: verifiedIdentity.verifiedAgeStatus,
-          proposedRole: stored.proposedRole,
-          expiresAt: stored.expiresAt,
-          expectedTokenDigestSha256: stored.tokenDigestSha256,
-          presentedToken,
-          invitationStatus: stored.status,
-          nowIso,
-          inviteSecretHex: secrets.inviteSecretHex,
-        });
+        for (let invCas = 0; invCas < MAX_CAS_RETRIES; invCas += 1) {
+          const invEnv = await tryGetRecord<JsonObject>(
+            this.runtime,
+            sys,
+            B19_INVITATIONS_COLLECTION,
+            invitationId,
+          );
+          if (invEnv === undefined || invEnv.data.graphId !== graphId) {
+            throw new DomainError("RESOURCE_NOT_FOUND", `Invitation '${invitationId}' not found`);
+          }
+          const stored = invEnv.data as unknown as StoredB19InvitationRecord;
 
-        for (let cas = 0; cas < MAX_CAS_RETRIES; cas += 1) {
+          verifyB19ParticipantInvitationToken({
+            tenantId: actor.tenantId,
+            graphId,
+            invitationId,
+            targetParticipantId: stored.targetParticipantId,
+            expectedEmailPepperMacHex: stored.emailPepperMacHex,
+            responderEmailPepperMacHex: verifiedIdentity.emailPepperMacHex,
+            responderVerifiedAgeStatus: verifiedIdentity.verifiedAgeStatus,
+            proposedRole: stored.proposedRole,
+            expiresAt: stored.expiresAt,
+            expectedTokenDigestSha256: stored.tokenDigestSha256,
+            presentedToken,
+            invitationStatus: stored.status,
+            nowIso,
+            inviteSecretHex: secrets.inviteSecretHex,
+          });
+
           const gEnv = await tryGetRecord<JsonObject>(this.runtime, sys, B19_GRAPHS_COLLECTION, graphId);
           if (gEnv === undefined) {
             throw new DomainError("RESOURCE_NOT_FOUND", `Family graph '${graphId}' not found`);
@@ -1880,78 +2353,221 @@ export class B19FamilyGraphService {
             );
           }
 
-          const conflictOtherNode = graph.participants.find(
-            (p) => p.actorId === actor.actorId && p.participantId !== stored.targetParticipantId,
-          );
-          if (conflictOtherNode !== undefined) {
-            throw new DomainError(
-              "VERSION_CONFLICT",
-              `Actor '${actor.actorId}' is already bound to participant '${conflictOtherNode.participantId}' in this graph`,
+          if (stored.proposedRole === "adult_participant") {
+            const targetNode = graph.participants.find(
+              (p) => p.participantId === stored.targetParticipantId,
             );
-          }
-
-          const nextParticipants = graph.participants.map((p) =>
-            p.participantId === stored.targetParticipantId
-              ? Object.freeze({
-                  ...p,
-                  actorId: actor.actorId,
-                  status: "active" as const,
-                })
-              : p,
-          );
-          const updatedGraph: B19FamilyGraphRecord = Object.freeze({
-            ...graph,
-            participants: Object.freeze(nextParticipants),
-            updatedAt: nowIso,
-          });
-
-          try {
-            await this.runtime.updateRecord(sys, {
-              collection: B19_GRAPHS_COLLECTION,
-              id: graphId,
-              expectedVersion: gEnv.version,
-              data: updatedGraph as unknown as JsonObject,
-              idempotencyKey: `b19-fg-claim:${graphId}:v${gEnv.version}:${invitationId}`,
+            if (
+              !targetNode ||
+              targetNode.ageStatus !== "adult" ||
+              targetNode.status !== "invited_unregistered" ||
+              targetNode.actorId !== null
+            ) {
+              throw new DomainError(
+                "AUTH_FORBIDDEN",
+                `Target participant '${stored.targetParticipantId}' is not an unclaimed invited adult node`,
+              );
+            }
+            const conflictOtherNode = graph.participants.find(
+              (p) => p.actorId === actor.actorId && p.participantId !== stored.targetParticipantId,
+            );
+            if (conflictOtherNode !== undefined) {
+              throw new DomainError(
+                "VERSION_CONFLICT",
+                `Actor '${actor.actorId}' is already bound to participant '${conflictOtherNode.participantId}' in this graph`,
+              );
+            }
+            await this.assertParticipantOwnershipAvailable(
+              sys,
+              stored.targetParticipantId,
+              actor.actorId,
+              "adult",
+            );
+          } else {
+            const role = stored.proposedRole;
+            const targetNodes = (stored.targetMinorParticipantIds ?? []).map((mid) => {
+              const mp = graph.participants.find((n) => n.participantId === mid);
+              if (!mp || mp.ageStatus !== "minor" || mp.status !== "active") {
+                throw new DomainError("RESOURCE_NOT_FOUND", `Minor participant '${mid}' is not active in graph`);
+              }
+              return mp;
             });
-          } catch (err) {
-            if (err instanceof DomainError && err.code === "VERSION_CONFLICT") continue;
-            throw err;
+
+            let verifiedAuthId: string | null = null;
+            let verifiedAuthExp: string | null = null;
+            if (role === "guardian" || role === "co_guardian") {
+              if (!actor.guardianVerified) {
+                throw new DomainError(
+                  "GUARDIAN_VERIFICATION_REQUIRED",
+                  `Claiming role '${role}' requires guardianVerified actor context`,
+                );
+              }
+              let earliestMs = Number.POSITIVE_INFINITY;
+              let firstCid: string | null = null;
+              for (const minorP of targetNodes) {
+                const liveAuth = await this.resolveLiveB04GuardianAuthority(
+                  sys,
+                  actor.actorId,
+                  minorP.participantId,
+                  now.getTime(),
+                );
+                if (!liveAuth.active || !liveAuth.consentId || !liveAuth.expiresAt) {
+                  throw new DomainError(
+                    "GUARDIAN_VERIFICATION_REQUIRED",
+                    `Responder '${actor.actorId}' lacks live B04 guardian authority over '${minorP.participantId}'`,
+                  );
+                }
+                if (firstCid === null) firstCid = liveAuth.consentId;
+                earliestMs = Math.min(earliestMs, Date.parse(liveAuth.expiresAt));
+              }
+              verifiedAuthId = firstCid;
+              verifiedAuthExp = new Date(earliestMs).toISOString();
+            }
+
+            const desiredExpIso = stored.roleLeaseExpiresAt ?? stored.expiresAt;
+            const boundedExpIso =
+              verifiedAuthExp !== null && Date.parse(desiredExpIso) > Date.parse(verifiedAuthExp)
+                ? verifiedAuthExp
+                : desiredExpIso;
+
+            preparedRoleLease = validateB19RoleLeaseAssignment({
+              leaseId: `b19lease_inv_${invitationId}`,
+              graphId,
+              actorId: actor.actorId,
+              actorVerifiedAgeStatus: "adult",
+              role,
+              targetParticipants: targetNodes,
+              projectScopeIds: stored.projectIds,
+              verifiedGuardianAuthorityId: verifiedAuthId,
+              verifiedGuardianAuthorityExpiresAt: verifiedAuthExp,
+              grantedByActorId: stored.invitedByActorId,
+              nowIso,
+              expiresAt: boundedExpIso,
+            });
           }
 
-          const updatedInv: StoredB19InvitationRecord = Object.freeze({
+          const nextInv: StoredB19InvitationRecord = Object.freeze({
             ...stored,
             status: "claimed",
             claimedByActorId: actor.actorId,
             updatedAt: nowIso,
           });
-          await this.runtime.updateRecord(sys, {
-            collection: B19_INVITATIONS_COLLECTION,
-            id: invitationId,
-            expectedVersion: invEnv.version,
-            data: updatedInv as unknown as JsonObject,
-            idempotencyKey: `b19-inv-claim:${invitationId}:v${invEnv.version}`,
-          });
+          try {
+            await this.runtime.updateRecord(sys, {
+              collection: B19_INVITATIONS_COLLECTION,
+              id: invitationId,
+              expectedVersion: invEnv.version,
+              data: nextInv as unknown as JsonObject,
+              idempotencyKey: `b19-inv-claim:${invitationId}:v${invEnv.version}`,
+            });
+            claimedInv = nextInv;
+            break;
+          } catch (err) {
+            if (err instanceof DomainError && err.code === "VERSION_CONFLICT") continue;
+            throw err;
+          }
+        }
 
-          await this.runtime.appendAudit(sys, {
-            action: "family.b19.invitation_claimed",
-            resourceType: B19_INVITATIONS_COLLECTION,
-            resourceId: invitationId,
-            details: {
-              actorId: actor.actorId,
-              graphId,
-              targetParticipantId: stored.targetParticipantId,
-              proposedRole: stored.proposedRole,
-            },
-          });
-
-          return Object.freeze({
-            invitation: projectInvitationView(updatedInv, nowIso),
-            graph: updatedGraph,
+        if (!claimedInv) {
+          throw new DomainError("VERSION_CONFLICT", "CAS contention claiming invitation; retry", {
+            retryable: true,
           });
         }
 
-        throw new DomainError("VERSION_CONFLICT", "CAS contention claiming invitation; retry", {
-          retryable: true,
+        // Step 2 — Apply graph activation (for adult_participant) OR create bounded role lease (for B19GraphRole)
+        let finalGraph: B19FamilyGraphRecord | null = null;
+        if (claimedInv.proposedRole === "adult_participant") {
+          for (let cas = 0; cas < MAX_CAS_RETRIES; cas += 1) {
+            const gEnv = await tryGetRecord<JsonObject>(this.runtime, sys, B19_GRAPHS_COLLECTION, graphId);
+            if (gEnv === undefined) {
+              throw new DomainError("RESOURCE_NOT_FOUND", `Family graph '${graphId}' not found`);
+            }
+            const graph = gEnv.data as unknown as B19FamilyGraphRecord;
+            const targetNode = graph.participants.find(
+              (p) => p.participantId === claimedInv!.targetParticipantId,
+            );
+            if (
+              !targetNode ||
+              targetNode.ageStatus !== "adult" ||
+              targetNode.status !== "invited_unregistered" ||
+              targetNode.actorId !== null
+            ) {
+              throw new DomainError(
+                "AUTH_FORBIDDEN",
+                `Target participant '${claimedInv.targetParticipantId}' is no longer claimable`,
+              );
+            }
+            const nextParticipants = graph.participants.map((p) =>
+              p.participantId === claimedInv!.targetParticipantId
+                ? Object.freeze({
+                    ...p,
+                    actorId: actor.actorId,
+                    status: "active" as const,
+                  })
+                : p,
+            );
+            const updatedGraph: B19FamilyGraphRecord = Object.freeze({
+              ...graph,
+              participants: Object.freeze(nextParticipants),
+              updatedAt: nowIso,
+            });
+            try {
+              await this.runtime.updateRecord(sys, {
+                collection: B19_GRAPHS_COLLECTION,
+                id: graphId,
+                expectedVersion: gEnv.version,
+                data: updatedGraph as unknown as JsonObject,
+                idempotencyKey: `b19-fg-claim:${graphId}:v${gEnv.version}:${invitationId}`,
+              });
+              finalGraph = updatedGraph;
+              break;
+            } catch (err) {
+              if (err instanceof DomainError && err.code === "VERSION_CONFLICT") continue;
+              throw err;
+            }
+          }
+          if (!finalGraph) {
+            throw new DomainError("VERSION_CONFLICT", "CAS contention updating graph after invitation claim; retry", {
+              retryable: true,
+            });
+          }
+        } else {
+          if (!preparedRoleLease) {
+            throw new DomainError("INTERNAL_ERROR", "Missing prepared role lease for role invitation");
+          }
+          await this.runtime.createRecord(sys, {
+            collection: B19_ROLE_LEASES_COLLECTION,
+            id: preparedRoleLease.leaseId,
+            processingPurpose: "family_graph",
+            ownerActorId: actor.actorId,
+            participantIds: [],
+            data: preparedRoleLease as unknown as JsonObject,
+            idempotencyKey: `b19-lease-invclaim:${preparedRoleLease.leaseId}`,
+          });
+          const gEnv = await tryGetRecord<JsonObject>(this.runtime, sys, B19_GRAPHS_COLLECTION, graphId);
+          if (gEnv === undefined) {
+            throw new DomainError("RESOURCE_NOT_FOUND", `Family graph '${graphId}' not found`);
+          }
+          finalGraph = gEnv.data as unknown as B19FamilyGraphRecord;
+        }
+
+        await this.runtime.appendAudit(sys, {
+          action: "family.b19.invitation_claimed",
+          resourceType: B19_INVITATIONS_COLLECTION,
+          resourceId: invitationId,
+          details: {
+            actorId: actor.actorId,
+            graphId,
+            targetParticipantId: claimedInv.targetParticipantId,
+            proposedRole: claimedInv.proposedRole,
+            grantedLeaseId: preparedRoleLease?.leaseId ?? null,
+          },
+        });
+
+        return Object.freeze({
+          invitation: projectInvitationView(claimedInv, nowIso),
+          graph: finalGraph,
+          grantedRoleLease: preparedRoleLease,
         });
       },
     );
@@ -1982,13 +2598,13 @@ export class B19FamilyGraphService {
     const subjectActorId = requireB19Identifier(obj.subjectActorId, "subjectActorId");
     const role = parseB19GraphRole(obj.role);
     const targetParticipantIds = Array.isArray(obj.targetParticipantIds)
-      ? obj.targetParticipantIds.map((id, i) => requireB19Identifier(id, `targetParticipantIds[${i}]`))
+      ? [...new Set(obj.targetParticipantIds.map((id, i) => requireB19Identifier(id, `targetParticipantIds[${i}]`)))]
       : [];
     const projectScopeIds = Array.isArray(obj.projectScopeIds)
-      ? obj.projectScopeIds.map((id, i) => requireB19Identifier(id, `projectScopeIds[${i}]`))
+      ? [...new Set(obj.projectScopeIds.map((id, i) => requireB19Identifier(id, `projectScopeIds[${i}]`)))]
       : [];
     const requestedActions = Array.isArray(obj.requestedActions)
-      ? (obj.requestedActions as B19RoleAction[])
+      ? ([...new Set(obj.requestedActions)] as B19RoleAction[])
       : undefined;
     const expiresAt = requireB19IsoTimestamp(obj.expiresAt, "expiresAt");
 
@@ -1996,7 +2612,16 @@ export class B19FamilyGraphService {
       actor,
       "b19.assignRoleLease",
       idempotencyKey,
-      { graphId, leaseId: obj.leaseId ?? null, subjectActorId, role, targetParticipantIds, projectScopeIds, expiresAt },
+      {
+        graphId,
+        leaseId: obj.leaseId ?? null,
+        subjectActorId,
+        role,
+        targetParticipantIds,
+        projectScopeIds,
+        requestedActions: requestedActions ?? null,
+        expiresAt,
+      },
       async () => {
         const sys = systemActor(actor.tenantId, actor.requestId);
         const now = this.clock();
@@ -2029,20 +2654,17 @@ export class B19FamilyGraphService {
           );
         }
 
-        // Verify subject actor is not a minor
-        const subjectVidEnv = await tryGetRecord<JsonObject>(
-          this.runtime,
-          sys,
-          B19_VERIFIED_IDENTITIES_COLLECTION,
-          subjectActorId,
-        );
-        const subjectAgeStatus: "adult" | "minor" =
-          subjectVidEnv !== undefined
-            ? (subjectVidEnv.data as unknown as B19VerifiedIdentityRecord).verifiedAgeStatus
-            : "adult";
-        if (subjectAgeStatus !== "adult") {
-          throw new DomainError("AUTH_FORBIDDEN", "Cannot assign B19 graph role lease to a minor account");
+        // F-05: Attenuate delegated lease expiry so it can never outlive the grantor's active household_admin lease!
+        const grantorMaxExpMs = this.getMaxActiveAdminLeaseExpiryMs(leases, actor.actorId, now.getTime());
+        if (grantorMaxExpMs <= 0 || Date.parse(expiresAt) > grantorMaxExpMs) {
+          throw new DomainError(
+            "AUTH_FORBIDDEN",
+            "Delegated role lease expiresAt cannot exceed the granting household_admin's active lease expiry",
+          );
         }
+
+        // F-05: Fail-closed server-verified adult identity required on subjectActorId!
+        const subjectVid = await this.requireVerifiedAdultIdentity(sys, subjectActorId, "Role lease subject");
 
         const targetNodes = targetParticipantIds.map((pid) => {
           const p = graph.participants.find((n) => n.participantId === pid);
@@ -2088,7 +2710,7 @@ export class B19FamilyGraphService {
           leaseId,
           graphId,
           actorId: subjectActorId,
-          actorVerifiedAgeStatus: subjectAgeStatus,
+          actorVerifiedAgeStatus: subjectVid.verifiedAgeStatus,
           role,
           targetParticipants: targetNodes,
           projectScopeIds,
@@ -2181,7 +2803,6 @@ export class B19FamilyGraphService {
         if (!isSelfRelinquish && !adminPerm.allowed) {
           throw new DomainError("AUTH_FORBIDDEN", "Only the lease holder or an active household_admin may revoke a role lease");
         }
-        // Prevent household_admin from unilaterally stripping another verified co_guardian's lease without B19-R05 dispute/guardianship_change workflow!
         if (!isSelfRelinquish && (stored.role === "guardian" || stored.role === "co_guardian")) {
           throw new DomainError(
             "AUTH_FORBIDDEN",
@@ -2216,6 +2837,112 @@ export class B19FamilyGraphService {
   // =========================================================================
   // 5. Family Projects, Per-Person Stage Consent & 5-Stage Matrix (B19-R02, B19-R03)
   // =========================================================================
+
+  /**
+   * F-02: Verifies that every `sourceAssetId`, `linkedWorkId`, and `linkedExportId` attached
+   * to a B19 project actually exists and belongs to an active adult member of the graph
+   * (or the graph's `linkedHouseholdId`), preventing cross-account B10 share sabotage.
+   */
+  private async validateProjectBoundReferences(
+    sys: ActorContext,
+    graph: B19FamilyGraphRecord,
+    projectParticipantIds: readonly string[],
+    sourceAssetIds: readonly string[],
+    linkedWorkIds: readonly string[],
+    linkedExportIds: readonly string[],
+  ): Promise<void> {
+    const allowedActorIds = new Set<string>([graph.createdByActorId]);
+    for (const p of graph.participants) {
+      if (p.status === "active" && p.actorId !== null) {
+        allowedActorIds.add(p.actorId);
+      }
+    }
+    const projParticipantsSet = new Set<string>(projectParticipantIds);
+    const linkedHouseholdScope =
+      graph.linkedHouseholdId !== null ? `household:${graph.linkedHouseholdId}` : null;
+
+    const assertParticipantsCovered = (rawPids: unknown, refLabel: string): void => {
+      if (!Array.isArray(rawPids)) return;
+      for (const pid of rawPids) {
+        if (typeof pid === "string" && !projParticipantsSet.has(pid)) {
+          throw new DomainError(
+            "VALIDATION_FAILED",
+            `${refLabel} depicts participant '${pid}' who is missing from project.participantIds`,
+          );
+        }
+      }
+    };
+
+    for (const assetId of sourceAssetIds) {
+      const intakeEnv = await tryGetRecord<JsonObject>(this.runtime, sys, MEDIA_INTAKE_COLLECTION, assetId);
+      const b11Env =
+        intakeEnv === undefined
+          ? await tryGetRecord<JsonObject>(this.runtime, sys, B11_ASSETS_COLLECTION, assetId)
+          : undefined;
+      const env = intakeEnv ?? b11Env;
+      if (env === undefined) {
+        throw new DomainError(
+          "RESOURCE_NOT_FOUND",
+          `Referenced sourceAssetId '${assetId}' does not exist in media intake or B11 library`,
+        );
+      }
+      const ownerId =
+        typeof env.data.ownerActorId === "string"
+          ? env.data.ownerActorId
+          : env.ownerActorId;
+      const inLinkedHousehold =
+        linkedHouseholdScope !== null && env.data.libraryScopeId === linkedHouseholdScope;
+      if (!inLinkedHousehold && (ownerId === null || !allowedActorIds.has(ownerId))) {
+        throw new DomainError(
+          "AUTH_FORBIDDEN",
+          `Caller and family graph members do not own sourceAssetId '${assetId}'`,
+        );
+      }
+      assertParticipantsCovered(env.data.participantIds ?? env.participantIds, `sourceAssetId '${assetId}'`);
+    }
+
+    for (const workId of linkedWorkIds) {
+      const certEnv = await tryGetRecord<JsonObject>(this.runtime, sys, B17_CERTIFICATES_COLLECTION, workId);
+      if (certEnv === undefined) {
+        throw new DomainError(
+          "RESOURCE_NOT_FOUND",
+          `Referenced linkedWorkId '${workId}' does not have a verified B17 certificate`,
+        );
+      }
+      const ownerId =
+        typeof certEnv.data.ownerActorId === "string"
+          ? certEnv.data.ownerActorId
+          : certEnv.ownerActorId;
+      if (ownerId === null || !allowedActorIds.has(ownerId)) {
+        throw new DomainError(
+          "AUTH_FORBIDDEN",
+          `Family graph members do not own linkedWorkId '${workId}'`,
+        );
+      }
+      assertParticipantsCovered(certEnv.data.participantIds ?? certEnv.participantIds, `linkedWorkId '${workId}'`);
+    }
+
+    for (const exportId of linkedExportIds) {
+      const expEnv = await tryGetRecord<JsonObject>(this.runtime, sys, B10_EXPORTS_COLLECTION, exportId);
+      if (expEnv === undefined) {
+        throw new DomainError(
+          "RESOURCE_NOT_FOUND",
+          `Referenced linkedExportId '${exportId}' does not exist in B10 exports`,
+        );
+      }
+      const ownerId =
+        typeof expEnv.data.ownerActorId === "string"
+          ? expEnv.data.ownerActorId
+          : expEnv.ownerActorId;
+      if (ownerId === null || !allowedActorIds.has(ownerId)) {
+        throw new DomainError(
+          "AUTH_FORBIDDEN",
+          `Family graph members do not own linkedExportId '${exportId}'`,
+        );
+      }
+      assertParticipantsCovered(expEnv.data.participantIds ?? expEnv.participantIds, `linkedExportId '${exportId}'`);
+    }
+  }
 
   async createFamilyProject(
     actor: ActorContext,
@@ -2292,6 +3019,15 @@ export class B19FamilyGraphService {
           }
         }
 
+        await this.validateProjectBoundReferences(
+          sys,
+          graph,
+          participantIds,
+          sourceAssetIds,
+          linkedWorkIds,
+          linkedExportIds,
+        );
+
         const existing = await tryGetRecord<JsonObject>(this.runtime, sys, B19_PROJECTS_COLLECTION, projectId);
         if (existing !== undefined) {
           throw new DomainError("VERSION_CONFLICT", `Project '${projectId}' already exists`);
@@ -2359,10 +3095,24 @@ export class B19FamilyGraphService {
     const obj = asPlainObject(rawBody, "recordParticipantStageConsentBody");
     assertB19ClosedObjectKeys(
       obj,
-      ["participantId", "decision", "allowedStages", "upstreamB04ConsentId", "expiresAt"],
+      [
+        "participantId",
+        "decision",
+        "allowedStages",
+        "upstreamB04ConsentId",
+        "expiresAt",
+        "isRollbackOrCancelOperation",
+      ],
       "recordParticipantStageConsentBody",
     );
     const participantId = requireB19Identifier(obj.participantId, "participantId");
+    if (
+      obj.isRollbackOrCancelOperation !== undefined &&
+      typeof obj.isRollbackOrCancelOperation !== "boolean"
+    ) {
+      throw new DomainError("VALIDATION_FAILED", "isRollbackOrCancelOperation must be a boolean when provided");
+    }
+    const isRollbackOrCancelOperation = obj.isRollbackOrCancelOperation === true;
 
     return this.runIdempotentAction(
       actor,
@@ -2375,6 +3125,7 @@ export class B19FamilyGraphService {
         allowedStages: obj.allowedStages ?? null,
         upstreamB04ConsentId: obj.upstreamB04ConsentId ?? null,
         expiresAt: obj.expiresAt ?? null,
+        isRollbackOrCancelOperation,
       },
       async () => {
         const sys = systemActor(actor.tenantId, actor.requestId);
@@ -2398,6 +3149,9 @@ export class B19FamilyGraphService {
         const participant = graph.participants.find((n) => n.participantId === participantId);
         if (!participant) {
           throw new DomainError("RESOURCE_NOT_FOUND", `Participant '${participantId}' not found in graph`);
+        }
+        if (participant.status === "exited") {
+          throw new DomainError("PROCESSING_RESTRICTED", "Exited participant cannot grant new project stage consents");
         }
 
         const leases = await this.loadGraphLeases(sys, graph.graphId);
@@ -2433,7 +3187,7 @@ export class B19FamilyGraphService {
           if (!liveB04.active) {
             throw new DomainError(
               "GUARDIAN_VERIFICATION_REQUIRED",
-              "Underlying B04 guardian authority is inactive or withdrawn",
+              "Underlying B04 guardian authority is inactive, expired, restricted, or withdrawn",
             );
           }
           grantorRole = activeGuardianLease.role === "co_guardian" ? "co_guardian" : "guardian";
@@ -2442,18 +3196,22 @@ export class B19FamilyGraphService {
         if (obj.upstreamB04ConsentId !== undefined && obj.upstreamB04ConsentId !== null) {
           const cid = requireB19Identifier(obj.upstreamB04ConsentId, "upstreamB04ConsentId");
           const b04Consents = await this.runtime.listConsents(sys, participantId);
-          const matched = b04Consents.find(
-            (c) =>
-              c.id === cid &&
-              c.status === "active" &&
-              (c.expiresAt === null || Date.parse(c.expiresAt) > now.getTime()),
-          );
-          if (!matched) {
+          const matched = b04Consents.find((c) => c.id === cid && c.status === "active");
+          if (!matched || !matched.scope.actions[0]) {
             throw new DomainError(
               "CONSENT_REQUIRED",
               `Referenced upstreamB04ConsentId '${cid}' is not active for participant '${participantId}'`,
             );
           }
+          await this.runtime.requireConsent(
+            { ...sys, purpose: matched.purpose },
+            {
+              participantIds: [participantId],
+              purpose: matched.purpose,
+              scope: { resource: matched.scope.resource, action: matched.scope.actions[0] },
+              at: nowIso,
+            },
+          );
         }
 
         const decisionKey = `${projectId}:${participantId}:${actor.actorId}`;
@@ -2483,6 +3241,7 @@ export class B19FamilyGraphService {
             expiresAt:
               obj.expiresAt === undefined || obj.expiresAt === null ? null : String(obj.expiresAt),
             previousRecord: prevRecord,
+            isRollbackOrCancelOperation,
             nowIso,
           });
 
@@ -2519,6 +3278,7 @@ export class B19FamilyGraphService {
           if (shouldRevokeShares) {
             revokedB10ShareIds = await this.revokeB10SharesForProjects(
               sys,
+              graph,
               [project],
               now.getTime(),
               nowIso,
@@ -2597,7 +3357,6 @@ export class B19FamilyGraphService {
         throw new DomainError("RESOURCE_NOT_FOUND", `Project participant '${pid}' missing from graph`);
       }
 
-      // Check latest invitation status if participant was invited
       const pInvs = invEnvs
         .map((e) => e.data as unknown as StoredB19InvitationRecord)
         .filter((inv) => inv.targetParticipantId === pid && inv.proposedRole === "adult_participant");
@@ -2623,14 +3382,18 @@ export class B19FamilyGraphService {
                 (d) => d.participantId === pid && d.grantorRole === "self_adult" && d.grantorActorId === pNode.actorId,
               ) ?? null)
             : null;
-        const upstreamB04Active = await this.checkLiveB04ParticipantConsentActive(
-          sys,
-          pNode,
-          selfDec?.upstreamB04ConsentId ?? null,
-          project.sourceAssetIds,
-          project.linkedWorkIds,
-          now.getTime(),
-        );
+        const upstreamB04Active =
+          pNode.status === "active" && pNode.actorId !== null
+            ? await this.checkLiveB04ParticipantConsentActive(
+                sys,
+                pNode,
+                stage,
+                selfDec?.upstreamB04ConsentId ?? null,
+                project.sourceAssetIds,
+                project.linkedWorkIds,
+                now.getTime(),
+              )
+            : false;
         participantInputs.push({
           participant: pNode,
           invitationEffectiveStatus: invEffectiveStatus,
@@ -2659,6 +3422,7 @@ export class B19FamilyGraphService {
         const upstreamB04Active = await this.checkLiveB04ParticipantConsentActive(
           sys,
           pNode,
+          stage,
           null,
           project.sourceAssetIds,
           project.linkedWorkIds,
@@ -2677,14 +3441,14 @@ export class B19FamilyGraphService {
     }
 
     const depictedSet = new Set(project.participantIds);
-    const relevantEdges = graph.edges
-      .filter(
-        (e) =>
-          depictedSet.has(e.fromParticipantId) &&
-          depictedSet.has(e.toParticipantId) &&
-          e.status !== "active_confirmed",
-      )
-      .map((e) => ({ edgeId: e.edgeId, status: e.status }));
+    const projectRelationshipEdges = graph.edges
+      .filter((e) => depictedSet.has(e.fromParticipantId) || depictedSet.has(e.toParticipantId))
+      .map((e) => ({
+        edgeId: e.edgeId,
+        fromParticipantId: e.fromParticipantId,
+        toParticipantId: e.toParticipantId,
+        status: e.status,
+      }));
 
     return evaluateB19StageAuthorizationMatrix({
       projectId,
@@ -2694,11 +3458,15 @@ export class B19FamilyGraphService {
       requestingActorRoleLeases: access.leases,
       participants: participantInputs,
       activeFreezes,
-      unconfirmedOrContestedEdgesForProject: relevantEdges,
+      projectRelationshipEdges,
       nowIso,
     });
   }
 
+  /**
+   * F-02 & F-07: Lists related works for `participantId` strictly scoped to projects in `graphId`,
+   * caller-owned or `linkedHouseholdId` B11 assets, and caller-owned or graph-project-bound B17 certificates.
+   */
   async listParticipantRelatedWorks(
     actor: ActorContext,
     graphIdRaw: unknown,
@@ -2744,11 +3512,23 @@ export class B19FamilyGraphService {
     }
 
     const activeFreezes = await this.loadActiveFreezes(sys, graphId);
-    const projEnvs = await this.scanAllInCollection<B19FamilyProjectRecord>(
+    const allGraphProjEnvs = await this.scanAllInCollection<B19FamilyProjectRecord>(
       sys,
       B19_PROJECTS_COLLECTION,
-      (d) => d.graphId === graphId && d.participantIds.includes(participantId),
+      (d) => d.graphId === graphId,
     );
+    const graphProjectIds = new Set<string>();
+    const graphVerifiedWorkIds = new Set<string>();
+    const participantProjects: B19FamilyProjectRecord[] = [];
+    for (const pe of allGraphProjEnvs) {
+      const pr = pe.data as unknown as B19FamilyProjectRecord;
+      graphProjectIds.add(pr.projectId);
+      for (const wid of pr.linkedWorkIds) graphVerifiedWorkIds.add(wid);
+      if (pr.participantIds.includes(participantId)) {
+        participantProjects.push(pr);
+      }
+    }
+
     const decEnvs = await this.scanAllInCollection<B19ParticipantProjectConsentRecord>(
       sys,
       B19_CONSENT_DECISIONS_COLLECTION,
@@ -2772,9 +3552,9 @@ export class B19FamilyGraphService {
       frozen: boolean;
     }[] = [];
 
-    for (const pEnv of projEnvs) {
-      const proj = pEnv.data as unknown as B19FamilyProjectRecord;
+    for (const proj of participantProjects) {
       const isFrozen =
+        targetNode.status === "exited" ||
         proj.status === "high_risk_frozen" ||
         activeFreezes.some(
           (f) =>
@@ -2793,7 +3573,10 @@ export class B19FamilyGraphService {
       });
     }
 
-    // Also include B11 library assets & B17 certificates depicting this participantId within the tenant
+    const linkedHouseholdScope =
+      graph.linkedHouseholdId !== null ? `household:${graph.linkedHouseholdId}` : null;
+    const ownerActorForFilter = targetNode.ageStatus === "adult" ? targetNode.actorId : actor.actorId;
+
     const b11Assets = await this.scanAllInCollection<Record<string, unknown>>(
       sys,
       B11_ASSETS_COLLECTION,
@@ -2805,6 +3588,13 @@ export class B19FamilyGraphService {
     for (const aEnv of b11Assets) {
       const a = aEnv.data as Record<string, unknown>;
       const projId = typeof a.projectId === "string" ? a.projectId : null;
+      const aOwner = typeof a.ownerActorId === "string" ? a.ownerActorId : aEnv.ownerActorId;
+      const authorizedByScope =
+        (ownerActorForFilter !== null && aOwner === ownerActorForFilter) ||
+        (linkedHouseholdScope !== null && a.libraryScopeId === linkedHouseholdScope) ||
+        (projId !== null && graphProjectIds.has(projId));
+      if (!authorizedByScope) continue;
+
       items.push({
         workRefId: String(a.assetId ?? aEnv.id),
         sourceKind: "b11_library_asset",
@@ -2812,7 +3602,7 @@ export class B19FamilyGraphService {
         title: String(a.title ?? "Library Asset"),
         depictedParticipantIds: (a.participantIds as string[]) ?? [participantId],
         viewerDecision: projId !== null ? (decByProj.get(projId) ?? null) : null,
-        frozen: a.lifecycleState === "deletion_conflict_frozen",
+        frozen: targetNode.status === "exited" || a.lifecycleState === "deletion_conflict_frozen",
       });
     }
 
@@ -2823,14 +3613,21 @@ export class B19FamilyGraphService {
     );
     for (const cEnv of b17Certs) {
       const c = cEnv.data as Record<string, unknown>;
+      const workId = String(c.workId ?? cEnv.id);
+      const cOwner = typeof c.ownerActorId === "string" ? c.ownerActorId : cEnv.ownerActorId;
+      const authorizedByScope =
+        (ownerActorForFilter !== null && cOwner === ownerActorForFilter) ||
+        graphVerifiedWorkIds.has(workId);
+      if (!authorizedByScope) continue;
+
       items.push({
-        workRefId: String(c.workId ?? cEnv.id),
+        workRefId: workId,
         sourceKind: "b17_certificate",
         projectId: null,
-        title: `Certified Work ${String(c.workId ?? cEnv.id)}`,
+        title: `Certified Work ${workId}`,
         depictedParticipantIds: (c.participantIds as string[]) ?? [participantId],
         viewerDecision: null,
-        frozen: c.lifecycleStatus !== "certified_active",
+        frozen: targetNode.status === "exited" || c.lifecycleStatus !== "certified_active",
       });
     }
 
@@ -2853,7 +3650,7 @@ export class B19FamilyGraphService {
       readonly trigger: B19FreezeTrigger;
       readonly affectedParticipantIds: readonly string[];
       readonly minimizedEvidence: B19MinimizedEvidenceSubmission;
-      readonly revokedGuardianActorId: string | null;
+      readonly proposedRevokedGuardianActorId: string | null;
       readonly nowMs: number;
       readonly nowIso: string;
     },
@@ -2896,43 +3693,23 @@ export class B19FamilyGraphService {
       }
     }
 
-    const revokedGuardianLeaseIds: string[] = [];
-    if (plan.revokesPriorGuardianLeases && params.revokedGuardianActorId !== null) {
-      const leaseEnvs = await this.scanAllInCollection<B19RoleLeaseRecord>(
-        sys,
-        B19_ROLE_LEASES_COLLECTION,
-        (d) =>
-          d.graphId === params.graph.graphId &&
-          d.actorId === params.revokedGuardianActorId &&
-          (d.role === "guardian" || d.role === "co_guardian") &&
-          d.status === "active" &&
-          d.targetParticipantIds.some((pid) => params.affectedParticipantIds.includes(pid)),
-      );
-      for (const lEnv of leaseEnvs) {
-        const stored = lEnv.data as unknown as B19RoleLeaseRecord;
-        await this.runtime.updateRecord(sys, {
-          collection: B19_ROLE_LEASES_COLLECTION,
-          id: stored.leaseId,
-          expectedVersion: lEnv.version,
-          data: {
-            ...stored,
-            status: "revoked",
-            revokedAt: params.nowIso,
-            revokedReason: `FROZEN_BY_${params.trigger.toUpperCase()}`,
-          } as unknown as JsonObject,
-          idempotencyKey: `b19-lease-frzrev:${freezeId}:${stored.leaseId}:v${lEnv.version}`,
-        });
-        revokedGuardianLeaseIds.push(stored.leaseId);
-      }
-    }
-
+    // F-04: NEVER revoke guardian/co_guardian leases before step-up adjudication!
+    // Only on voluntary member_exit do we revoke the exiting member's own leases AND auto-withdraw their active consent decisions (F-07).
     if (params.trigger === "member_exit") {
+      const exitingPids = new Set(params.affectedParticipantIds);
+      const exitingActorIds = new Set<string>();
+      for (const p of params.graph.participants) {
+        if (exitingPids.has(p.participantId) && p.actorId !== null) {
+          exitingActorIds.add(p.actorId);
+        }
+      }
+
       const leaseEnvs = await this.scanAllInCollection<B19RoleLeaseRecord>(
         sys,
         B19_ROLE_LEASES_COLLECTION,
         (d) =>
           d.graphId === params.graph.graphId &&
-          d.actorId === params.triggeredByActorId &&
+          exitingActorIds.has(d.actorId) &&
           d.status === "active",
       );
       for (const lEnv of leaseEnvs) {
@@ -2950,10 +3727,39 @@ export class B19FamilyGraphService {
           idempotencyKey: `b19-lease-exitrev:${freezeId}:${stored.leaseId}:v${lEnv.version}`,
         });
       }
+
+      // F-07: Transition all non-withdrawn consent decisions of the exiting participant to withdraw
+      const decEnvs = await this.scanAllInCollection<B19ParticipantProjectConsentRecord>(
+        sys,
+        B19_CONSENT_DECISIONS_COLLECTION,
+        (d) =>
+          d.graphId === params.graph.graphId &&
+          exitingPids.has(d.participantId) &&
+          d.decision !== "withdraw",
+      );
+      for (const dEnv of decEnvs) {
+        const prev = dEnv.data as unknown as B19ParticipantProjectConsentRecord;
+        const withdrawn: B19ParticipantProjectConsentRecord = Object.freeze({
+          ...prev,
+          decision: "withdraw",
+          allowedStages: Object.freeze([]),
+          decidedAt: params.nowIso,
+          withdrawnAt: params.nowIso,
+          version: prev.version + 1,
+        });
+        await this.runtime.updateRecord(sys, {
+          collection: B19_CONSENT_DECISIONS_COLLECTION,
+          id: dEnv.id,
+          expectedVersion: dEnv.version,
+          data: withdrawn as unknown as JsonObject,
+          idempotencyKey: `b19-dec-exitwd:${freezeId}:${dEnv.id}:v${dEnv.version}`,
+        });
+      }
     }
 
     const revokedB10ShareIds = await this.revokeB10SharesForProjects(
       sys,
+      params.graph,
       affectedProjects,
       params.nowMs,
       params.nowIso,
@@ -2967,13 +3773,14 @@ export class B19FamilyGraphService {
       trigger: params.trigger,
       status: "active_frozen",
       triggeredByActorId: params.triggeredByActorId,
+      proposedRevokedGuardianActorId: params.proposedRevokedGuardianActorId,
       affectedParticipantIds: Object.freeze([...params.affectedParticipantIds]),
       affectedProjectIds: Object.freeze(affectedProjectIds),
       frozenStages: plan.frozenStages,
       blocksRoleEscalation: true,
       minimizedEvidence: params.minimizedEvidence,
       revokedB10ShareIds: Object.freeze(revokedB10ShareIds),
-      revokedGuardianLeaseIds: Object.freeze(revokedGuardianLeaseIds),
+      revokedGuardianLeaseIds: Object.freeze([]),
       resolution: null,
       createdAt: params.nowIso,
       updatedAt: params.nowIso,
@@ -3013,7 +3820,7 @@ export class B19FamilyGraphService {
     const affectedParticipantIds = [
       ...new Set(obj.affectedParticipantIds.map((id, i) => requireB19Identifier(id, `affectedParticipantIds[${i}]`))),
     ];
-    const revokedGuardianActorId =
+    const proposedRevokedGuardianActorId =
       obj.revokedGuardianActorId === undefined || obj.revokedGuardianActorId === null
         ? null
         : requireB19Identifier(obj.revokedGuardianActorId, "revokedGuardianActorId");
@@ -3023,7 +3830,7 @@ export class B19FamilyGraphService {
       actor,
       "b19.triggerDisputeOrLifecycleFreeze",
       idempotencyKey,
-      { graphId, trigger, affectedParticipantIds, revokedGuardianActorId, minimizedEvidence },
+      { graphId, trigger, affectedParticipantIds, proposedRevokedGuardianActorId, minimizedEvidence },
       async () => {
         const sys = systemActor(actor.tenantId, actor.requestId);
         const now = this.clock();
@@ -3040,7 +3847,7 @@ export class B19FamilyGraphService {
           const callerParticipant = graph.participants.find(
             (p) => p.actorId === actor.actorId && p.status === "active",
           );
-          const callerHasGuardianOrAdminLease = leases.some(
+          const activeAdminOrGuardianLeases = leases.filter(
             (l) =>
               l.actorId === actor.actorId &&
               (l.role === "household_admin" || l.role === "guardian" || l.role === "co_guardian") &&
@@ -3049,9 +3856,11 @@ export class B19FamilyGraphService {
               Date.parse(l.expiresAt) > now.getTime(),
           );
           const isPrivilegedOp = hasAnyRole(actor, ADJUDICATOR_ROLES);
-          if (isPrivilegedOp && !callerParticipant && !callerHasGuardianOrAdminLease) {
+          const isOperatorInvocation =
+            isPrivilegedOp && !callerParticipant && activeAdminOrGuardianLeases.length === 0;
+          if (isOperatorInvocation) {
             assertFreshHumanStepUp(actor, now, "Operator-triggered B19 family graph freeze");
-          } else if (!callerParticipant && !callerHasGuardianOrAdminLease && !isServiceAccount(actor)) {
+          } else if (!callerParticipant && activeAdminOrGuardianLeases.length === 0 && !isServiceAccount(actor)) {
             throw new DomainError(
               "AUTH_FORBIDDEN",
               "Only an active graph participant, guardian/admin lease holder, or step-up privacy/support operator may trigger a B19 freeze",
@@ -3064,12 +3873,47 @@ export class B19FamilyGraphService {
             }
           }
 
-          if (trigger === "member_exit") {
-            if (!callerParticipant || !affectedParticipantIds.includes(callerParticipant.participantId) || affectedParticipantIds.length !== 1) {
-              if (!isPrivilegedOp && !isServiceAccount(actor)) {
+          // F-04: Enforce trigger-specific caller standing for non-operator calls!
+          if (!isOperatorInvocation && !isServiceAccount(actor)) {
+            if (trigger === "member_exit") {
+              if (
+                !callerParticipant ||
+                affectedParticipantIds.length !== 1 ||
+                affectedParticipantIds[0] !== callerParticipant.participantId
+              ) {
                 throw new DomainError(
                   "AUTH_FORBIDDEN",
-                  "Voluntary member_exit can only target the exiting adult participant themselves (household_admin cannot forcibly exit another adult as voluntary exit)",
+                  "Voluntary member_exit can only target the exiting adult participant themselves",
+                );
+              }
+            } else if (trigger === "guardianship_change") {
+              const minorTargets = affectedParticipantIds.filter((pid) => {
+                const n = graph.participants.find((p) => p.participantId === pid);
+                return n?.ageStatus === "minor";
+              });
+              if (minorTargets.length === 0) {
+                throw new DomainError(
+                  "VALIDATION_FAILED",
+                  "guardianship_change freeze must reference at least one minor participant in affectedParticipantIds",
+                );
+              }
+              const hasStandingOverMinor = activeAdminOrGuardianLeases.some(
+                (l) =>
+                  l.role === "household_admin" ||
+                  minorTargets.every((mid) => l.targetParticipantIds.includes(mid)),
+              );
+              if (!hasStandingOverMinor) {
+                throw new DomainError(
+                  "AUTH_FORBIDDEN",
+                  "Triggering guardianship_change requires an active guardian/co_guardian or household_admin lease covering the minor",
+                );
+              }
+            } else {
+              // relationship_dispute | divorce_separation: caller must be one of the affected participants!
+              if (!callerParticipant || !affectedParticipantIds.includes(callerParticipant.participantId)) {
+                throw new DomainError(
+                  "AUTH_FORBIDDEN",
+                  `Caller must be an affected party to trigger '${trigger}' (unrelated members cannot freeze other adults' relationships)`,
                 );
               }
             }
@@ -3084,16 +3928,31 @@ export class B19FamilyGraphService {
                 )
               : graph.participants;
 
+          // F-04: Preserve priorStatusBeforeFreeze ONLY for active_confirmed / pending_counterparty_confirmation edges!
+          // Never overwrite rejected_by_counterparty or severed edges!
           const nextEdges = graph.edges.map((e) => {
             const touchesAffected =
               affectedParticipantIds.includes(e.fromParticipantId) ||
               affectedParticipantIds.includes(e.toParticipantId);
             if (!touchesAffected) return e;
-            if (trigger === "relationship_dispute" || trigger === "divorce_separation") {
-              return Object.freeze({ ...e, status: "contested_frozen" as const });
-            }
             if (trigger === "member_exit") {
-              return Object.freeze({ ...e, status: "severed" as const });
+              return Object.freeze({
+                ...e,
+                status: "severed" as const,
+                priorStatusBeforeFreeze: null,
+              });
+            }
+            if (trigger === "relationship_dispute" || trigger === "divorce_separation") {
+              if (
+                e.status === "active_confirmed" ||
+                e.status === "pending_counterparty_confirmation"
+              ) {
+                return Object.freeze({
+                  ...e,
+                  status: "contested_frozen" as const,
+                  priorStatusBeforeFreeze: e.status,
+                });
+              }
             }
             return e;
           });
@@ -3126,7 +3985,8 @@ export class B19FamilyGraphService {
             trigger,
             affectedParticipantIds,
             minimizedEvidence,
-            revokedGuardianActorId,
+            proposedRevokedGuardianActorId:
+              trigger === "guardianship_change" ? proposedRevokedGuardianActorId : null,
             nowMs: now.getTime(),
             nowIso,
           });
@@ -3178,7 +4038,7 @@ export class B19FamilyGraphService {
     const obj = asPlainObject(rawBody, "resolveB19FreezeBody");
     assertB19ClosedObjectKeys(
       obj,
-      ["outcome", "newGuardianActorId", "minorParticipantId", "resolutionEvidence"],
+      ["outcome", "newGuardianActorId", "revokedGuardianActorId", "minorParticipantId", "resolutionEvidence"],
       "resolveB19FreezeBody",
     );
     if (
@@ -3192,6 +4052,10 @@ export class B19FamilyGraphService {
       obj.newGuardianActorId === undefined || obj.newGuardianActorId === null
         ? null
         : requireB19Identifier(obj.newGuardianActorId, "newGuardianActorId");
+    const explicitRevokedGuardianActorId =
+      obj.revokedGuardianActorId === undefined || obj.revokedGuardianActorId === null
+        ? null
+        : requireB19Identifier(obj.revokedGuardianActorId, "revokedGuardianActorId");
     const minorParticipantId =
       obj.minorParticipantId === undefined || obj.minorParticipantId === null
         ? null
@@ -3202,7 +4066,15 @@ export class B19FamilyGraphService {
       actor,
       "b19.resolveDisputeFreeze",
       idempotencyKey,
-      { graphId, freezeId, outcome, newGuardianActorId, minorParticipantId, resolutionEvidence },
+      {
+        graphId,
+        freezeId,
+        outcome,
+        newGuardianActorId,
+        explicitRevokedGuardianActorId,
+        minorParticipantId,
+        resolutionEvidence,
+      },
       async () => {
         const sys = systemActor(actor.tenantId, actor.requestId);
         const nowMs = this.clock().getTime();
@@ -3216,24 +4088,35 @@ export class B19FamilyGraphService {
         if (freeze.status !== "active_frozen") {
           throw new DomainError("VERSION_CONFLICT", `Freeze '${freezeId}' is already resolved`);
         }
-
-        const gEnv = await tryGetRecord<JsonObject>(this.runtime, sys, B19_GRAPHS_COLLECTION, graphId);
-        if (gEnv === undefined) {
-          throw new DomainError("RESOURCE_NOT_FOUND", `Family graph '${graphId}' not found`);
-        }
-        const graph = gEnv.data as unknown as B19FamilyGraphRecord;
-
-        // Separation-of-duties: adjudicator cannot be a participant or party in the disputed graph
-        if (
-          freeze.triggeredByActorId === actor.actorId ||
-          graph.participants.some((p) => p.actorId === actor.actorId)
-        ) {
+        if (!isOutcomeCompatibleWithTrigger(freeze.trigger, outcome)) {
           throw new DomainError(
-            "AUTH_FORBIDDEN",
-            "Separation of duties violation: an actor involved in the family graph cannot adjudicate its dispute freeze",
+            "VALIDATION_FAILED",
+            `Resolution outcome '${outcome}' is incompatible with freeze trigger '${freeze.trigger}'`,
           );
         }
 
+        const leases = await this.loadGraphLeases(sys, graphId);
+        const gEnvInitial = await tryGetRecord<JsonObject>(this.runtime, sys, B19_GRAPHS_COLLECTION, graphId);
+        if (gEnvInitial === undefined) {
+          throw new DomainError("RESOURCE_NOT_FOUND", `Family graph '${graphId}' not found`);
+        }
+        const graphInitial = gEnvInitial.data as unknown as B19FamilyGraphRecord;
+
+        // F-04: Complete Separation-of-Duties check across triggerer, graph creator, participants, role leases, and newGuardianActorId!
+        if (
+          freeze.triggeredByActorId === actor.actorId ||
+          graphInitial.createdByActorId === actor.actorId ||
+          newGuardianActorId === actor.actorId ||
+          graphInitial.participants.some((p) => p.actorId === actor.actorId) ||
+          leases.some((l) => l.actorId === actor.actorId)
+        ) {
+          throw new DomainError(
+            "AUTH_FORBIDDEN",
+            "Separation of duties violation: an actor involved in the family graph or appointed as guardian cannot adjudicate its dispute freeze",
+          );
+        }
+
+        const revokedGuardianLeaseIds: string[] = [];
         if (outcome === "reassign_guardianship") {
           if (!newGuardianActorId || !minorParticipantId) {
             throw new DomainError(
@@ -3241,7 +4124,12 @@ export class B19FamilyGraphService {
               "reassign_guardianship requires both newGuardianActorId and minorParticipantId",
             );
           }
-          const minorNode = graph.participants.find(
+          const newGuardianVid = await this.requireVerifiedAdultIdentity(
+            sys,
+            newGuardianActorId,
+            "New guardian",
+          );
+          const minorNode = graphInitial.participants.find(
             (p) => p.participantId === minorParticipantId && p.ageStatus === "minor",
           );
           if (!minorNode) {
@@ -3259,11 +4147,44 @@ export class B19FamilyGraphService {
               `New guardian '${newGuardianActorId}' lacks active verified B04 guardian authority over '${minorParticipantId}'`,
             );
           }
+
+          // Only NOW upon verified step-up adjudication do we revoke the prior guardian's lease!
+          const targetRevokedGuardian =
+            explicitRevokedGuardianActorId ?? freeze.proposedRevokedGuardianActorId;
+          if (targetRevokedGuardian !== null) {
+            const priorLeaseEnvs = await this.scanAllInCollection<B19RoleLeaseRecord>(
+              sys,
+              B19_ROLE_LEASES_COLLECTION,
+              (d) =>
+                d.graphId === graphId &&
+                d.actorId === targetRevokedGuardian &&
+                (d.role === "guardian" || d.role === "co_guardian") &&
+                d.status === "active" &&
+                d.targetParticipantIds.includes(minorParticipantId),
+            );
+            for (const plEnv of priorLeaseEnvs) {
+              const storedL = plEnv.data as unknown as B19RoleLeaseRecord;
+              await this.runtime.updateRecord(sys, {
+                collection: B19_ROLE_LEASES_COLLECTION,
+                id: storedL.leaseId,
+                expectedVersion: plEnv.version,
+                data: {
+                  ...storedL,
+                  status: "revoked",
+                  revokedAt: nowIso,
+                  revokedReason: `ADJUDICATED_GUARDIANSHIP_REASSIGNMENT:${freezeId}`,
+                } as unknown as JsonObject,
+                idempotencyKey: `b19-lease-adjrev:${freezeId}:${storedL.leaseId}:v${plEnv.version}`,
+              });
+              revokedGuardianLeaseIds.push(storedL.leaseId);
+            }
+          }
+
           const newLease = validateB19RoleLeaseAssignment({
             leaseId: `b19lease_reassigned_${freezeId}_${newGuardianActorId}`,
             graphId,
             actorId: newGuardianActorId,
-            actorVerifiedAgeStatus: "adult",
+            actorVerifiedAgeStatus: newGuardianVid.verifiedAgeStatus,
             role: "guardian",
             targetParticipants: [minorNode],
             projectScopeIds: [],
@@ -3287,6 +4208,7 @@ export class B19FamilyGraphService {
         const updatedFreeze: B19FreezeRecord = Object.freeze({
           ...freeze,
           status: "resolved",
+          revokedGuardianLeaseIds: Object.freeze(revokedGuardianLeaseIds),
           resolution: Object.freeze({
             outcome,
             resolvedByActorId: actor.actorId,
@@ -3304,53 +4226,134 @@ export class B19FamilyGraphService {
           idempotencyKey: `b19-frz-resolve:${freezeId}:v${fEnv.version}`,
         });
 
-        // Update graph edges & unfreeze graph if no other active freezes remain
         const remainingFreezes = (await this.loadActiveFreezes(sys, graphId)).filter(
           (f) => f.freezeId !== freezeId,
         );
-        const nextEdges = graph.edges.map((e) => {
-          const touchesAffected =
-            freeze.affectedParticipantIds.includes(e.fromParticipantId) &&
-            freeze.affectedParticipantIds.includes(e.toParticipantId);
-          if (!touchesAffected || e.status !== "contested_frozen") return e;
-          if (outcome === "uphold_claim_and_sever" || outcome === "confirm_member_exit_detach") {
-            return Object.freeze({ ...e, status: "severed" as const });
-          }
-          if (outcome === "dismiss_with_audit") {
-            return Object.freeze({ ...e, status: "active_confirmed" as const });
-          }
-          return e;
-        });
 
-        await this.runtime.updateRecord(sys, {
-          collection: B19_GRAPHS_COLLECTION,
-          id: graphId,
-          expectedVersion: gEnv.version,
-          data: {
+        let updatedGraphFinal: B19FamilyGraphRecord | null = null;
+        for (let cas = 0; cas < MAX_CAS_RETRIES; cas += 1) {
+          const gEnv = await tryGetRecord<JsonObject>(this.runtime, sys, B19_GRAPHS_COLLECTION, graphId);
+          if (gEnv === undefined) {
+            throw new DomainError("RESOURCE_NOT_FOUND", `Family graph '${graphId}' not found`);
+          }
+          const graph = gEnv.data as unknown as B19FamilyGraphRecord;
+
+          // F-04: Symmetric `||` edge matching + exact restoration of priorStatusBeforeFreeze on dismiss_with_audit!
+          const nextEdges = graph.edges.map((e) => {
+            const touchesAffected =
+              freeze.affectedParticipantIds.includes(e.fromParticipantId) ||
+              freeze.affectedParticipantIds.includes(e.toParticipantId);
+            if (!touchesAffected || e.status !== "contested_frozen") return e;
+            if (outcome === "uphold_claim_and_sever" || outcome === "confirm_member_exit_detach") {
+              return Object.freeze({
+                ...e,
+                status: "severed" as const,
+                priorStatusBeforeFreeze: null,
+              });
+            }
+            if (outcome === "dismiss_with_audit") {
+              const restoredStatus: B19RelationshipStatus =
+                e.priorStatusBeforeFreeze === "active_confirmed"
+                  ? "active_confirmed"
+                  : "pending_counterparty_confirmation";
+              return Object.freeze({
+                ...e,
+                status: restoredStatus,
+                priorStatusBeforeFreeze: null,
+              });
+            }
+            return e;
+          });
+
+          const nextGraph: B19FamilyGraphRecord = Object.freeze({
             ...graph,
             status: remainingFreezes.length === 0 ? "active" : "high_risk_frozen",
             edges: Object.freeze(nextEdges),
             updatedAt: nowIso,
-          } as unknown as JsonObject,
-          idempotencyKey: `b19-fg-unfrz:${graphId}:v${gEnv.version}:${freezeId}`,
-        });
+          });
 
-        if (remainingFreezes.length === 0 && outcome === "dismiss_with_audit") {
-          for (const pid of freeze.affectedProjectIds) {
-            const pEnv = await tryGetRecord<JsonObject>(this.runtime, sys, B19_PROJECTS_COLLECTION, pid);
-            if (pEnv !== undefined) {
-              await this.runtime.updateRecord(sys, {
-                collection: B19_PROJECTS_COLLECTION,
-                id: pid,
-                expectedVersion: pEnv.version,
-                data: {
-                  ...pEnv.data,
-                  status: "active",
-                  updatedAt: nowIso,
-                },
-                idempotencyKey: `b19-proj-unfrz:${freezeId}:${pid}:v${pEnv.version}`,
-              });
+          try {
+            await this.runtime.updateRecord(sys, {
+              collection: B19_GRAPHS_COLLECTION,
+              id: graphId,
+              expectedVersion: gEnv.version,
+              data: nextGraph as unknown as JsonObject,
+              idempotencyKey: `b19-fg-unfrz:${graphId}:v${gEnv.version}:${freezeId}`,
+            });
+            updatedGraphFinal = nextGraph;
+            break;
+          } catch (err) {
+            if (err instanceof DomainError && err.code === "VERSION_CONFLICT") continue;
+            throw err;
+          }
+        }
+
+        if (!updatedGraphFinal) {
+          throw new DomainError("VERSION_CONFLICT", "CAS contention updating graph after freeze resolution; retry", {
+            retryable: true,
+          });
+        }
+
+        // F-04: Recompute project status across ALL affectedProjectIds so unaffected/reassigned projects unfreeze cleanly!
+        for (const pid of freeze.affectedProjectIds) {
+          const pEnv = await tryGetRecord<JsonObject>(this.runtime, sys, B19_PROJECTS_COLLECTION, pid);
+          if (pEnv === undefined) continue;
+          const proj = pEnv.data as unknown as B19FamilyProjectRecord;
+          const stillBlockedByFreeze = remainingFreezes.some(
+            (rf) =>
+              rf.affectedProjectIds.length === 0 ||
+              rf.affectedProjectIds.includes(pid) ||
+              rf.affectedParticipantIds.some((ap) => proj.participantIds.includes(ap)),
+          );
+          const hasExitedDepictee = proj.participantIds.some((depId) => {
+            const node = updatedGraphFinal!.participants.find((n) => n.participantId === depId);
+            return node?.status === "exited";
+          });
+          const depSet = new Set(proj.participantIds);
+          const hasContestedOrSeveredPairWithoutConfirmed = (() => {
+            for (const edge of updatedGraphFinal!.edges) {
+              if (
+                (depSet.has(edge.fromParticipantId) || depSet.has(edge.toParticipantId)) &&
+                edge.status === "contested_frozen"
+              ) {
+                return true;
+              }
+              if (
+                depSet.has(edge.fromParticipantId) &&
+                depSet.has(edge.toParticipantId) &&
+                edge.status === "severed"
+              ) {
+                const pairHasConfirmed = updatedGraphFinal!.edges.some(
+                  (o) =>
+                    ((o.fromParticipantId === edge.fromParticipantId &&
+                      o.toParticipantId === edge.toParticipantId) ||
+                      (o.fromParticipantId === edge.toParticipantId &&
+                        o.toParticipantId === edge.fromParticipantId)) &&
+                    o.status === "active_confirmed",
+                );
+                if (!pairHasConfirmed) return true;
+              }
             }
+            return false;
+          })();
+
+          const nextProjStatus: "active" | "high_risk_frozen" =
+            stillBlockedByFreeze || hasExitedDepictee || hasContestedOrSeveredPairWithoutConfirmed
+              ? "high_risk_frozen"
+              : "active";
+
+          if (proj.status !== nextProjStatus) {
+            await this.runtime.updateRecord(sys, {
+              collection: B19_PROJECTS_COLLECTION,
+              id: pid,
+              expectedVersion: pEnv.version,
+              data: {
+                ...proj,
+                status: nextProjStatus,
+                updatedAt: nowIso,
+              } as unknown as JsonObject,
+              idempotencyKey: `b19-proj-recomp:${freezeId}:${pid}:v${pEnv.version}`,
+            });
           }
         }
 
@@ -3362,6 +4365,7 @@ export class B19FamilyGraphService {
             actorId: actor.actorId,
             graphId,
             outcome,
+            revokedGuardianLeaseIds,
             caseTicketId: resolutionEvidence.caseTicketId,
           },
         });

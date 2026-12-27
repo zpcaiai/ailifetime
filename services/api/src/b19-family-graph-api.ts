@@ -247,8 +247,8 @@ export async function handleB19FamilyGraphRequest(
   if (method === "POST" && invRevokeMatch !== null) {
     assertAllowedQueryParams(url, [], "POST /v1/family/b19/graphs/:graphId/invitations/:invitationId/revoke");
     const idem = requireIdempotencyHeader(input.idempotencyKey);
-    await input.readBody();
-    const res = await service.revokeInvitation(context, invRevokeMatch[1], invRevokeMatch[2], idem);
+    const body = await input.readBody();
+    const res = await service.revokeInvitation(context, invRevokeMatch[1], invRevokeMatch[2], body, idem);
     return Object.freeze({
       status: 200,
       data: res.value,

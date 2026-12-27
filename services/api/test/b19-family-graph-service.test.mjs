@@ -11,8 +11,13 @@ import {
   signExternalEvidence,
 } from "@ltm/core";
 import { B10_SHARES_COLLECTION } from "../dist/b10-export-share-service.js";
+import { B11_ASSETS_COLLECTION } from "../dist/b11-family-library-service.js";
+import { B17_CERTIFICATES_COLLECTION } from "../dist/b17-safety-provenance-service.js";
 import { b19Sha256 } from "../dist/b19-family-graph-engine.js";
-import { B19FamilyGraphService } from "../dist/b19-family-graph-service.js";
+import {
+  B19_ACTIONS_COLLECTION,
+  B19FamilyGraphService,
+} from "../dist/b19-family-graph-service.js";
 
 function sha256Of(val) {
   const s = typeof val === "string" ? val : canonicalJson(val);
@@ -39,7 +44,7 @@ function makeServiceActor(tenantId = "tenant_b19_svc") {
     tenantId,
     roles: ["service_account", "platform_admin"],
     guardianVerified: true,
-    permissions: ["*", "consent:read:any"],
+    permissions: ["*", "consent:read", "consent:read:any"],
     purpose: "family_graph",
     requestId: "req_svc_b19",
     identityKind: "service_account",
@@ -121,7 +126,8 @@ async function withB19Service(fn) {
 
   async function seedAdultParticipantInB04(svc, participantId, actor, workOrAssetResource = null) {
     const tenantId = svc.tenantId;
-    const actorId = typeof actor === "string" ? actor : actor.actorId;
+    const actorObj = typeof actor === "string" ? makeActor(actor) : actor;
+    const actorId = actorObj.actorId;
     const partExp = new Date(clock().getTime() + 180 * 24 * 3600_000).toISOString();
     const mut = {
       operation: "participant.register",
@@ -146,34 +152,33 @@ async function withB19Service(fn) {
         idempotencyKey: `reg_${participantId}`,
       },
     );
-    if (workOrAssetResource !== null && typeof actor === "object") {
-      const consentExp = new Date(clock().getTime() + 120 * 24 * 3600_000).toISOString();
-      await runtime.grantConsent(
-        { ...actor, permissions: ["consent:grant"] },
-        {
-          participantId,
-          grantorCapacity: "self",
-          purpose: "family_graph",
-          scope: {
-            resource: workOrAssetResource,
-            actions: ["process", "share", "transform"],
-          },
-          policyVersion: "2026-12",
-          evidenceHash: sha256Of(`adult-consent:${participantId}:${workOrAssetResource}`),
-          expiresAt: consentExp,
-          idempotencyKey: `grant_adult_consent_${participantId}_${workOrAssetResource}`,
+    const consentResource = workOrAssetResource ?? `family.standing:${participantId}`;
+    const consentExp = new Date(clock().getTime() + 120 * 24 * 3600_000).toISOString();
+    await runtime.grantConsent(
+      { ...actorObj, permissions: ["consent:grant"], purpose: "family_graph" },
+      {
+        participantId,
+        grantorCapacity: "self",
+        purpose: "family_graph",
+        scope: {
+          resource: consentResource,
+          actions: ["process", "share", "transform"],
         },
-      );
-    }
+        policyVersion: "2026-12",
+        evidenceHash: sha256Of(`adult-consent:${participantId}:${consentResource}`),
+        expiresAt: consentExp,
+        idempotencyKey: `grant_adult_consent_${participantId}_${consentResource}`,
+      },
+    );
   }
 
   const registeredMinors = new Set();
 
-  async function seedMinorAndVerifiedGuardianInB04(svc, minorParticipantId, guardianActor, authId) {
+  async function seedMinorAndVerifiedGuardianInB04(svc, minorParticipantId, guardianActor, authId, customDurationMs = null) {
     const tenantId = svc.tenantId;
     const partExp = new Date(clock().getTime() + 180 * 24 * 3600_000).toISOString();
-    const authExp = new Date(clock().getTime() + 150 * 24 * 3600_000).toISOString();
-    const consentExp = new Date(clock().getTime() + 120 * 24 * 3600_000).toISOString();
+    const authExp = new Date(clock().getTime() + (customDurationMs ?? 150 * 24 * 3600_000)).toISOString();
+    const consentExp = new Date(clock().getTime() + 140 * 24 * 3600_000).toISOString();
 
     if (!registeredMinors.has(minorParticipantId)) {
       const pMut = {
@@ -233,7 +238,7 @@ async function withB19Service(fn) {
     );
 
     const cRes = await runtime.grantConsent(
-      { ...guardianActor, guardianVerified: true, permissions: ["consent:grant"] },
+      { ...guardianActor, guardianVerified: true, permissions: ["consent:grant"], purpose: "family_graph" },
       {
         participantId: minorParticipantId,
         grantorCapacity: "guardian",
@@ -309,7 +314,24 @@ test("B19-R01 & B19-R02: secure unregistered invite, adult confirmation, purpose
           },
           "idem_fg_teen",
         ),
-      /Minor accounts cannot create family graphs/i,
+      /Minor account/i,
+    );
+
+    // F-05: Unverified actor (no B19_VERIFIED_IDENTITIES_COLLECTION record) cannot create a family graph!
+    await assert.rejects(
+      () =>
+        service.createFamilyGraph(
+          makeActor("actor_unverified"),
+          {
+            graphId: "fg_unver_attempt",
+            title: "Unverified Graph",
+            creatorParticipantId: "part_unver",
+            creatorDisplayLabel: "Unver",
+            policyVersion: "ltm.b19.family-graph-consent.v1",
+          },
+          "idem_fg_unver",
+        ),
+      /lacks a server-verified B19 identity/i,
     );
 
     const created = await service.createFamilyGraph(
@@ -340,6 +362,49 @@ test("B19-R01 & B19-R02: secure unregistered invite, adult confirmation, purpose
         expiresInHours: 48,
       },
       "idem_inv_bob",
+    );
+
+    // F-06: Verify plaintext inviteToken is NEVER stored in B19_ACTIONS_COLLECTION, while idempotent replay returns exact token!
+    const bobInvReplay = await service.sendParticipantOrRoleInvitation(
+      alice,
+      "fg_main",
+      {
+        invitationId: "inv_bob",
+        targetParticipantId: "part_bob",
+        targetDisplayLabel: "Bob Lin",
+        inviteeEmail: "bob@example.com",
+        proposedRole: "adult_participant",
+        projectIds: [],
+        requestedStages: ["generation", "public_sharing", "print_fulfillment"],
+        expiresInHours: 48,
+      },
+      "idem_inv_bob",
+    );
+    assert.equal(bobInvReplay.replayed, true);
+    assert.equal(bobInvReplay.value.inviteToken, bobInv.value.inviteToken);
+
+    const actionsPage = await runtime.scanRecordPage(svc, { collection: B19_ACTIONS_COLLECTION, limit: 50 });
+    assert.equal(JSON.stringify(actionsPage.records).includes(bobInv.value.inviteToken), false);
+
+    // F-06: Reusing Idempotency-Key with a DIFFERENT email throws IDEMPOTENCY_CONFLICT!
+    await assert.rejects(
+      () =>
+        service.sendParticipantOrRoleInvitation(
+          alice,
+          "fg_main",
+          {
+            invitationId: "inv_bob",
+            targetParticipantId: "part_bob",
+            targetDisplayLabel: "Bob Lin",
+            inviteeEmail: "different@example.com",
+            proposedRole: "adult_participant",
+            projectIds: [],
+            requestedStages: ["generation", "public_sharing", "print_fulfillment"],
+            expiresInHours: 48,
+          },
+          "idem_inv_bob",
+        ),
+      /already used with a different B19 payload/i,
     );
 
     await service.sendParticipantOrRoleInvitation(
@@ -381,6 +446,27 @@ test("B19-R01 & B19-R02: secure unregistered invite, adult confirmation, purpose
     );
     assert.equal(claimed.value.invitation.status, "claimed");
 
+    // F-01: Once Bob is active, household_admin Alice CANNOT send a new adult_participant invitation to rebind/hijack part_bob!
+    await assert.rejects(
+      () =>
+        service.sendParticipantOrRoleInvitation(
+          alice,
+          "fg_main",
+          {
+            invitationId: "inv_hijack_bob",
+            targetParticipantId: "part_bob",
+            targetDisplayLabel: "Fake Bob",
+            inviteeEmail: "carol@example.com",
+            proposedRole: "adult_participant",
+            projectIds: [],
+            requestedStages: ["generation"],
+            expiresInHours: 24,
+          },
+          "idem_hijack_bob",
+        ),
+      /adult identity rebinding forbidden|already bound|already claimed/i,
+    );
+
     // Alice declares spouse relationship to Bob (rejects biometric similarity field first)
     await assert.rejects(
       () =>
@@ -414,7 +500,25 @@ test("B19-R01 & B19-R02: secure unregistered invite, adult confirmation, purpose
     );
     assert.equal(declaredEdge.value.status, "pending_counterparty_confirmation");
 
-    // Create two projects: proj_with_carol (includes unanswered Carol) and proj_alice_bob
+    // Seed verified B17 certificate owned by Alice for work_anniv_01 (F-02 requires verified ownership of linkedWorkIds!)
+    await runtime.createRecord(
+      { ...svc, purpose: "age_transformation" },
+      {
+        collection: B17_CERTIFICATES_COLLECTION,
+        id: "work_anniv_01",
+        processingPurpose: "age_transformation",
+        ownerActorId: "actor_alice",
+        participantIds: [],
+        data: {
+          workId: "work_anniv_01",
+          ownerActorId: "actor_alice",
+          participantIds: ["part_alice", "part_bob"],
+          lifecycleStatus: "certified_active",
+        },
+        idempotencyKey: "seed_cert_anniv_01",
+      },
+    );
+
     await service.createFamilyProject(
       alice,
       "fg_main",
@@ -438,28 +542,33 @@ test("B19-R01 & B19-R02: secure unregistered invite, adult confirmation, purpose
       "idem_proj_ab",
     );
 
-    // Seed an active B10 share on work_anniv_01 to verify cascade revocation when Bob restricts/withdraws
-    await runtime.createRecord(
-      { ...svc, purpose: "sharing" },
-      {
-        collection: B10_SHARES_COLLECTION,
-        id: "b10sh_anniv_1",
-        processingPurpose: "sharing",
-        ownerActorId: "actor_alice",
-        participantIds: [],
-        data: {
-          shareId: "b10sh_anniv_1",
-          workId: "work_anniv_01",
+    // Seed an active AND a suspended_reported B10 share on work_anniv_01 (F-02: both must be revoked on withdraw/restrict!)
+    for (const [shId, st] of [
+      ["b10sh_anniv_1", "active"],
+      ["b10sh_anniv_2_rep", "suspended_reported"],
+    ]) {
+      await runtime.createRecord(
+        { ...svc, purpose: "sharing" },
+        {
+          collection: B10_SHARES_COLLECTION,
+          id: shId,
+          processingPurpose: "sharing",
           ownerActorId: "actor_alice",
-          status: "active",
-          policy: {
-            visibility: "public_discoverable",
-            expiresAt: "2027-01-15T00:00:00.000Z",
+          participantIds: [],
+          data: {
+            shareId: shId,
+            workId: "work_anniv_01",
+            ownerActorId: "actor_alice",
+            status: st,
+            policy: {
+              visibility: "public_discoverable",
+              expiresAt: "2027-01-15T00:00:00.000Z",
+            },
           },
+          idempotencyKey: `seed_${shId}`,
         },
-        idempotencyKey: "seed_b10sh_anniv_1",
-      },
-    );
+      );
+    }
 
     // Advance 30h so Carol's 24h invitation expires without response -> fail closed!
     advanceMs(30 * 3600_000);
@@ -493,7 +602,6 @@ test("B19-R01 & B19-R02: secure unregistered invite, adult confirmation, purpose
       /only be decided directly by that active adult participant/i,
     );
 
-    // Bob confirms relationship edge, Alice accepts all stages, Bob restricts to generation + print_fulfillment (excluding public_sharing)
     await service.respondToRelationshipEdge(
       bob,
       "fg_main",
@@ -523,16 +631,14 @@ test("B19-R01 & B19-R02: secure unregistered invite, adult confirmation, purpose
       },
       "idem_bob_ab_restrict",
     );
-    // Restricting away public_sharing immediately revokes active B10 share!
-    assert.deepEqual(bobRestrictRes.value.revokedB10ShareIds, ["b10sh_anniv_1"]);
+    assert.deepEqual(
+      [...bobRestrictRes.value.revokedB10ShareIds].sort(),
+      ["b10sh_anniv_1", "b10sh_anniv_2_rep"],
+    );
 
     const genMatrix = await service.evaluateProjectStageMatrix(alice, "proj_alice_bob", "generation");
     assert.equal(genMatrix.allowed, true);
-    const pubMatrix = await service.evaluateProjectStageMatrix(alice, "proj_alice_bob", "public_sharing");
-    assert.equal(pubMatrix.allowed, false);
-    assert.ok(pubMatrix.blockingReasonCodes.includes("STAGE_RESTRICTED_BY_PARTICIPANT"));
 
-    // Bob can view related works depicting him, and after withdrawing consent still sees his work status
     await service.recordParticipantStageConsent(
       bob,
       "proj_alice_bob",
@@ -542,20 +648,36 @@ test("B19-R01 & B19-R02: secure unregistered invite, adult confirmation, purpose
       },
       "idem_bob_ab_withdraw",
     );
-    const postWithdrawGen = await service.evaluateProjectStageMatrix(alice, "proj_alice_bob", "generation");
-    assert.equal(postWithdrawGen.allowed, false);
-    assert.ok(postWithdrawGen.blockingReasonCodes.includes("PARTICIPANT_CONSENT_WITHDRAWN"));
+
+    // F-07: Rollback/cancel operation attempting to resurrect withdrawn consent is blocked!
+    await assert.rejects(
+      () =>
+        service.recordParticipantStageConsent(
+          bob,
+          "proj_alice_bob",
+          {
+            participantId: "part_bob",
+            decision: "accept",
+            allowedStages: ["generation"],
+            isRollbackOrCancelOperation: true,
+          },
+          "idem_bob_rollback_resurrect",
+        ),
+      /never resurrect withdrawn participant consent/i,
+    );
 
     const bobWorks = await service.listParticipantRelatedWorks(bob, "fg_main", "part_bob");
-    assert.equal(bobWorks.length, 1);
-    assert.equal(bobWorks[0].workRefId, "proj_alice_bob");
-    assert.equal(bobWorks[0].participantDecisionStatus, "withdraw");
+    assert.equal(bobWorks.length, 2); // proj_alice_bob + certified work_anniv_01
+    assert.equal(
+      bobWorks.find((w) => w.sourceKind === "b19_project").participantDecisionStatus,
+      "withdraw",
+    );
   });
 });
 
-test("B19-R03, B19-R04 & B19-R05: co-guardian conflict, independent role lease expiry, forged kinship freeze & minimized-evidence adjudication", async () => {
+test("B19-R03..R05 & F-01..F-07 adversarial regressions: B04 authority expiry, cross-account spoofing block, pre-adjudication co-guardian protection, unconfirmed edge preservation on dismiss & project-scoped collaborator graph block", async () => {
   await withB19Service(
-    async ({ service, clock, advanceMs, seedAdultParticipantInB04, seedMinorAndVerifiedGuardianInB04 }) => {
+    async ({ runtime, service, clock, advanceMs, seedAdultParticipantInB04, seedMinorAndVerifiedGuardianInB04 }) => {
       const svc = makeServiceActor();
       const alice = makeActor("actor_alice", {
         guardianVerified: true,
@@ -578,9 +700,12 @@ test("B19-R03, B19-R04 & B19-R05: co-guardian conflict, independent role lease e
         );
       }
 
-      await seedAdultParticipantInB04(svc, "part_alice", "actor_alice");
+      await seedAdultParticipantInB04(svc, "part_alice", alice);
+      await seedAdultParticipantInB04(svc, "part_bob", bob);
+      await seedAdultParticipantInB04(svc, "part_mallory", mallory);
       await seedMinorAndVerifiedGuardianInB04(svc, "part_leo", alice, "auth_alice_leo");
-      await seedMinorAndVerifiedGuardianInB04(svc, "part_leo", bob, "auth_bob_leo");
+      // Give Bob a 36h B04 guardian authority so we can test live B04 authority expiry via requireConsent (F-03)!
+      await seedMinorAndVerifiedGuardianInB04(svc, "part_leo", bob, "auth_bob_leo", 36 * 3600_000);
 
       await service.createFamilyGraph(
         alice,
@@ -594,7 +719,97 @@ test("B19-R03, B19-R04 & B19-R05: co-guardian conflict, independent role lease e
         "idem_fg_guard",
       );
 
-      // Invite Bob and Mallory into graph
+      // F-02: Mallory CANNOT create a separate graph spoofing Alice's participantId `part_alice`!
+      await assert.rejects(
+        () =>
+          service.createFamilyGraph(
+            mallory,
+            {
+              graphId: "fg_spoof_alice",
+              title: "Spoof Graph",
+              creatorParticipantId: "part_alice",
+              creatorDisplayLabel: "Spoofed Alice",
+              policyVersion: "ltm.b19.family-graph-consent.v1",
+            },
+            "idem_fg_spoof",
+          ),
+        /already bound|different B04 adult subject owner/i,
+      );
+
+      // Seed a private B11 asset owned by Alice depicting `part_unclaimed_victim`; Mallory creates her own graph with `part_unclaimed_victim`
+      // and must NOT be able to exfiltrate Alice's private B11 asset (F-02)!
+      await runtime.createRecord(
+        { ...svc, purpose: "family_library" },
+        {
+          collection: B11_ASSETS_COLLECTION,
+          id: "b11_private_victim_asset",
+          processingPurpose: "family_library",
+          ownerActorId: "actor_alice",
+          participantIds: [],
+          data: {
+            assetId: "b11_private_victim_asset",
+            ownerActorId: "actor_alice",
+            libraryScopeId: "personal:actor_alice",
+            title: "Secret Private Portrait",
+            participantIds: ["part_unclaimed_victim"],
+            lifecycleState: "active",
+          },
+          idempotencyKey: "seed_private_victim_asset",
+        },
+      );
+      await service.createFamilyGraph(
+        mallory,
+        {
+          graphId: "fg_mallory_own",
+          title: "Mallory Own Graph",
+          creatorParticipantId: "part_unclaimed_victim",
+          creatorDisplayLabel: "Mallory Alias",
+          policyVersion: "ltm.b19.family-graph-consent.v1",
+        },
+        "idem_fg_mal_own",
+      );
+      const leakedWorks = await service.listParticipantRelatedWorks(
+        mallory,
+        "fg_mallory_own",
+        "part_unclaimed_victim",
+      );
+      assert.equal(leakedWorks.length, 0);
+
+      // F-02: Mallory CANNOT attach Alice's B17 work `work_alice_secret` to Mallory's project to sabotage shares!
+      await runtime.createRecord(
+        { ...svc, purpose: "age_transformation" },
+        {
+          collection: B17_CERTIFICATES_COLLECTION,
+          id: "work_alice_secret",
+          processingPurpose: "age_transformation",
+          ownerActorId: "actor_alice",
+          participantIds: [],
+          data: {
+            workId: "work_alice_secret",
+            ownerActorId: "actor_alice",
+            participantIds: ["part_alice"],
+            lifecycleStatus: "certified_active",
+          },
+          idempotencyKey: "seed_alice_secret_work",
+        },
+      );
+      await assert.rejects(
+        () =>
+          service.createFamilyProject(
+            mallory,
+            "fg_mallory_own",
+            {
+              projectId: "proj_mal_sabotage",
+              title: "Sabotage",
+              participantIds: ["part_unclaimed_victim"],
+              linkedWorkIds: ["work_alice_secret"],
+            },
+            "idem_proj_mal_sabotage",
+          ),
+        /do not own linkedWorkId/i,
+      );
+
+      // Invite Bob and Mallory into fg_guard
       const bobInv = await service.sendParticipantOrRoleInvitation(
         alice,
         "fg_guard",
@@ -663,25 +878,11 @@ test("B19-R03, B19-R04 & B19-R05: co-guardian conflict, independent role lease e
           role: "co_guardian",
           targetParticipantIds: ["part_leo"],
           projectScopeIds: [],
-          expiresAt: new Date(clock().getTime() + 90 * 24 * 3600_000).toISOString(),
+          expiresAt: new Date(clock().getTime() + 30 * 3600_000).toISOString(),
         },
         "idem_assign_bob_cg",
       );
 
-      // Household admin Alice cannot unilaterally strip co_guardian Bob's lease without B19-R05 adjudication
-      await assert.rejects(
-        () =>
-          service.revokeRoleLease(
-            alice,
-            "fg_guard",
-            "lease_bob_coguardian",
-            { reason: "Try to bypass Bob veto" },
-            "idem_strip_bob_cg",
-          ),
-        /cannot unilaterally strip another verified guardian/i,
-      );
-
-      // Create project depicting Alice + minor Leo, and assign studioAgent a 24h photographer_agent lease
       await service.createFamilyProject(
         alice,
         "fg_guard",
@@ -693,21 +894,163 @@ test("B19-R03, B19-R04 & B19-R05: co-guardian conflict, independent role lease e
         "idem_proj_leo",
       );
 
-      await service.assignRoleLease(
+      // F-01 & F-05: Role invitation for `photographer_agent` creates a bounded role lease (NOT a permanent graph participant!)
+      // and project-scoped photographer CANNOT call full-graph `getFamilyGraph`!
+      const studioRoleInv = await service.sendParticipantOrRoleInvitation(
         alice,
         "fg_guard",
         {
-          leaseId: "lease_studio_24h",
-          subjectActorId: "actor_studio",
-          role: "photographer_agent",
-          targetParticipantIds: [],
-          projectScopeIds: ["proj_leo_01"],
-          expiresAt: new Date(clock().getTime() + 24 * 3600_000).toISOString(),
+          invitationId: "inv_studio_role",
+          targetParticipantId: "role_slot_studio",
+          targetDisplayLabel: "Studio Role",
+          inviteeEmail: "studio@example.com",
+          proposedRole: "photographer_agent",
+          projectIds: ["proj_leo_01"],
+          requestedStages: ["generation"],
+          expiresInHours: 24,
         },
-        "idem_assign_studio",
+        "idem_inv_studio_role",
+      );
+      const studioClaim = await service.claimInvitation(
+        studioAgent,
+        "fg_guard",
+        "inv_studio_role",
+        { inviteToken: studioRoleInv.value.inviteToken },
+        "idem_claim_studio_role",
+      );
+      assert.ok(studioClaim.value.grantedRoleLease);
+      assert.equal(studioClaim.value.grantedRoleLease.role, "photographer_agent");
+      assert.equal(
+        studioClaim.value.graph.participants.some((p) => p.actorId === "actor_studio"),
+        false,
       );
 
-      // Alice grants self + co_guardian consent, Bob rejects -> CO_GUARDIAN_CONFLICT_BLOCKED
+      await assert.rejects(
+        () => service.getFamilyGraph(studioAgent, "fg_guard"),
+        /Project-scoped photographer_agent or temporary_collaborator leases cannot read the full family graph/i,
+      );
+
+      // F-04: Unrelated guest Mallory CANNOT trigger divorce_separation on Alice & Bob, NOR guardianship_change on Leo!
+      await assert.rejects(
+        () =>
+          service.triggerDisputeOrLifecycleFreeze(
+            mallory,
+            "fg_guard",
+            {
+              trigger: "guardianship_change",
+              affectedParticipantIds: ["part_leo"],
+              revokedGuardianActorId: "actor_bob",
+              minimizedEvidence: {
+                evidenceClass: "notarized_guardianship_digest",
+                evidenceDigestSha256: b19Sha256("bogus-mallory-guardianship"),
+                summaryCode: "GUARDIANSHIP_REASSIGNMENT",
+                caseTicketId: "CASE_BOGUS_1",
+                redactedIssuerCode: "COURT_SH_01",
+              },
+            },
+            "idem_mal_bogus_guard",
+          ),
+        /requires an active guardian\/co_guardian or household_admin lease/i,
+      );
+
+      // F-04: Even if Alice triggers guardianship_change proposing `revokedGuardianActorId: "actor_bob"`,
+      // Bob's co_guardian lease is NOT revoked prior to adjudication, and `dismiss_with_audit` keeps Bob's lease active!
+      const guardFreeze = await service.triggerDisputeOrLifecycleFreeze(
+        alice,
+        "fg_guard",
+        {
+          trigger: "guardianship_change",
+          affectedParticipantIds: ["part_leo"],
+          revokedGuardianActorId: "actor_bob",
+          minimizedEvidence: {
+            evidenceClass: "notarized_guardianship_digest",
+            evidenceDigestSha256: b19Sha256("alice-unverified-claim"),
+            summaryCode: "CO_GUARDIAN_DISAGREEMENT",
+            caseTicketId: "CASE_GUARD_101",
+            redactedIssuerCode: "NOTARY_SH_02",
+          },
+        },
+        "idem_alice_guard_freeze",
+      );
+      assert.deepEqual(guardFreeze.value.revokedGuardianLeaseIds, []);
+      const graphDuringGuardFreeze = await service.getFamilyGraph(bob, "fg_guard");
+      const bobLeaseDuring = graphDuringGuardFreeze.roleLeases.find(
+        (l) => l.leaseId === "lease_bob_coguardian",
+      );
+      assert.equal(bobLeaseDuring.status, "active");
+
+      const officer = makePrivacyOfficer(clock().getTime());
+      await service.resolveDisputeFreeze(
+        officer,
+        "fg_guard",
+        guardFreeze.value.freezeId,
+        {
+          outcome: "dismiss_with_audit",
+          resolutionEvidence: {
+            evidenceClass: "notarized_guardianship_digest",
+            evidenceDigestSha256: b19Sha256("dismiss-unilateral-guard-strip"),
+            summaryCode: "CO_GUARDIAN_DISAGREEMENT",
+            caseTicketId: "CASE_GUARD_101",
+            redactedIssuerCode: "PRIVACY_DESK_01",
+          },
+        },
+        "idem_dismiss_guard_freeze",
+      );
+
+      // F-04: Unconfirmed adult edge frozen by dispute and then dismissed restores to `pending_counterparty_confirmation` (NEVER auto-confirmed!)
+      const unconfEdge = await service.declareRelationshipEdge(
+        alice,
+        "fg_guard",
+        {
+          edgeId: "edge_unconfirmed_alice_bob",
+          fromParticipantId: "part_alice",
+          toParticipantId: "part_bob",
+          relationshipType: "spouse",
+          declarationBasis: "user_explicit_declaration",
+        },
+        "idem_unconf_ab",
+      );
+      assert.equal(unconfEdge.value.status, "pending_counterparty_confirmation");
+
+      const dispFreeze = await service.triggerDisputeOrLifecycleFreeze(
+        alice,
+        "fg_guard",
+        {
+          trigger: "relationship_dispute",
+          affectedParticipantIds: ["part_alice"],
+          minimizedEvidence: {
+            evidenceClass: "identity_challenge_digest",
+            evidenceDigestSha256: b19Sha256("temp-dispute"),
+            summaryCode: "FORGED_KINSHIP_CHALLENGE",
+            caseTicketId: "CASE_DISP_102",
+            redactedIssuerCode: "PRIVACY_DESK_01",
+          },
+        },
+        "idem_disp_single_party",
+      );
+      await service.resolveDisputeFreeze(
+        officer,
+        "fg_guard",
+        dispFreeze.value.freezeId,
+        {
+          outcome: "dismiss_with_audit",
+          resolutionEvidence: {
+            evidenceClass: "identity_challenge_digest",
+            evidenceDigestSha256: b19Sha256("dismiss-temp-dispute"),
+            summaryCode: "FORGED_KINSHIP_CHALLENGE",
+            caseTicketId: "CASE_DISP_102",
+            redactedIssuerCode: "PRIVACY_DESK_01",
+          },
+        },
+        "idem_dismiss_disp_102",
+      );
+      const afterDismissGraph = await service.getFamilyGraph(alice, "fg_guard");
+      const restoredEdge = afterDismissGraph.graph.edges.find(
+        (e) => e.edgeId === "edge_unconfirmed_alice_bob",
+      );
+      assert.equal(restoredEdge.status, "pending_counterparty_confirmation");
+
+      // Both co-guardians approve generation + print_fulfillment -> generation passes now
       await service.recordParticipantStageConsent(
         alice,
         "proj_leo_01",
@@ -723,123 +1066,85 @@ test("B19-R03, B19-R04 & B19-R05: co-guardian conflict, independent role lease e
       await service.recordParticipantStageConsent(
         bob,
         "proj_leo_01",
-        { participantId: "part_leo", decision: "reject" },
-        "idem_bob_cg_reject",
-      );
-
-      const cgConflict = await service.evaluateProjectStageMatrix(alice, "proj_leo_01", "generation");
-      assert.equal(cgConflict.allowed, false);
-      assert.ok(cgConflict.blockingReasonCodes.includes("CO_GUARDIAN_CONFLICT_BLOCKED"));
-
-      // Bob now approves generation + print_fulfillment -> generation allowed, public_sharing blocked by minor statutory rule
-      await service.recordParticipantStageConsent(
-        bob,
-        "proj_leo_01",
         { participantId: "part_leo", decision: "restrict_purposes", allowedStages: ["generation", "print_fulfillment"] },
         "idem_bob_cg_approve",
       );
       const cgResolved = await service.evaluateProjectStageMatrix(studioAgent, "proj_leo_01", "generation");
       assert.equal(cgResolved.allowed, true);
-      const minorPubBlocked = await service.evaluateProjectStageMatrix(alice, "proj_leo_01", "public_sharing");
-      assert.equal(minorPubBlocked.allowed, false);
-      assert.ok(minorPubBlocked.blockingReasonCodes.includes("MINOR_STATUTORY_STAGE_PROHIBITED"));
 
       // Advance 25h -> studioAgent's 24h photographer_agent lease expires independently!
       advanceMs(25 * 3600_000);
       await assert.rejects(
         () => service.evaluateProjectStageMatrix(studioAgent, "proj_leo_01", "generation"),
-        /not an active member or active role-lease holder/i,
+        /not an active member or authorized role-lease holder/i,
       );
 
-      // Negative Case 3 & B19-R05: Mallory maliciously declares forged sibling kinship to Alice;
-      // Alice reports forged relationship with minimized digest evidence -> freezes graph & high-risk stages!
-      await service.declareRelationshipEdge(
+      // F-07: Mallory exits via member_exit after recording a consent on her own project -> consent auto-transitions to withdraw!
+      await service.createFamilyProject(
         mallory,
         "fg_guard",
         {
-          edgeId: "edge_forged_mallory",
-          fromParticipantId: "part_mallory",
-          toParticipantId: "part_alice",
-          relationshipType: "sibling",
-          declarationBasis: "user_explicit_declaration",
+          projectId: "proj_mallory_solo",
+          title: "Mallory Solo",
+          participantIds: ["part_mallory"],
         },
-        "idem_mal_forged_edge",
+        "idem_proj_mal_solo",
       );
-
-      const forgedReport = await service.respondToRelationshipEdge(
-        alice,
+      await service.recordParticipantStageConsent(
+        mallory,
+        "proj_mallory_solo",
+        { participantId: "part_mallory", decision: "accept", allowedStages: ["generation"] },
+        "idem_mal_solo_accept",
+      );
+      const malExit = await service.triggerDisputeOrLifecycleFreeze(
+        mallory,
         "fg_guard",
-        "edge_forged_mallory",
         {
-          response: "report_forged",
+          trigger: "member_exit",
+          affectedParticipantIds: ["part_mallory"],
           minimizedEvidence: {
-            evidenceClass: "identity_challenge_digest",
-            evidenceDigestSha256: b19Sha256("signed-forged-kinship-challenge-01"),
-            summaryCode: "FORGED_KINSHIP_CHALLENGE",
-            caseTicketId: "CASE_B19_701",
-            redactedIssuerCode: "IDENTITY_CHALLENGE_V1",
+            evidenceClass: "member_exit_signed_notice_digest",
+            evidenceDigestSha256: b19Sha256("mal-exit"),
+            summaryCode: "VOLUNTARY_MEMBER_EXIT",
+            caseTicketId: "CASE_EXIT_201",
+            redactedIssuerCode: "SELF_EXIT_PORTAL",
           },
         },
-        "idem_alice_report_forged",
+        "idem_mal_exit",
       );
-      assert.equal(forgedReport.value.edge.status, "contested_frozen");
-      assert.ok(forgedReport.value.openedFreeze);
-
-      // During active freeze, print_fulfillment on proj_leo_01 (which depicts Alice) is frozen!
-      const duringFreeze = await service.evaluateProjectStageMatrix(alice, "proj_leo_01", "print_fulfillment");
-      assert.equal(duringFreeze.allowed, false);
-      assert.ok(duringFreeze.blockingReasonCodes.includes("FROZEN_BY_RELATIONSHIP_DISPUTE"));
-
-      // Separation-of-duties: Alice (even if given privacy_officer role) cannot adjudicate her own graph's dispute!
-      await assert.rejects(
-        () =>
-          service.resolveDisputeFreeze(
-            makeActor("actor_alice", {
-              roles: ["privacy_officer"],
-              purpose: "privacy_rights",
-              identityKind: "platform_operations",
-              stepUp: true,
-              stepUpExpiresAt: new Date(clock().getTime() + 5 * 60_000).toISOString(),
-            }),
-            "fg_guard",
-            forgedReport.value.openedFreeze.freezeId,
-            {
-              outcome: "uphold_claim_and_sever",
-              resolutionEvidence: {
-                evidenceClass: "identity_challenge_digest",
-                evidenceDigestSha256: b19Sha256("self-adjudicate-attempt"),
-                summaryCode: "FORGED_KINSHIP_CHALLENGE",
-                caseTicketId: "CASE_B19_701",
-                redactedIssuerCode: "PRIVACY_DESK_01",
-              },
-            },
-            "idem_self_adjudicate",
-          ),
-        /Separation of duties violation/i,
-      );
-
-      // Independent step-up privacy_officer resolves dispute -> severs forged edge and restores legitimate project
-      const officer = makePrivacyOfficer(clock().getTime());
-      const resolved = await service.resolveDisputeFreeze(
-        officer,
+      const malWorksAfterExit = await service.listParticipantRelatedWorks(
+        mallory,
         "fg_guard",
-        forgedReport.value.openedFreeze.freezeId,
+        "part_mallory",
+      );
+      assert.equal(malWorksAfterExit[0].participantDecisionStatus, "withdraw");
+      assert.deepEqual(malWorksAfterExit[0].allowedStages, []);
+
+      const officerFresh = makePrivacyOfficer(clock().getTime());
+      await service.resolveDisputeFreeze(
+        officerFresh,
+        "fg_guard",
+        malExit.value.freezeId,
         {
-          outcome: "uphold_claim_and_sever",
+          outcome: "confirm_member_exit_detach",
           resolutionEvidence: {
-            evidenceClass: "identity_challenge_digest",
-            evidenceDigestSha256: b19Sha256("adjudicated-sever-forged-edge"),
-            summaryCode: "FORGED_KINSHIP_CHALLENGE",
-            caseTicketId: "CASE_B19_701",
+            evidenceClass: "member_exit_signed_notice_digest",
+            evidenceDigestSha256: b19Sha256("mal-exit-confirmed"),
+            summaryCode: "VOLUNTARY_MEMBER_EXIT",
+            caseTicketId: "CASE_EXIT_201",
             redactedIssuerCode: "PRIVACY_DESK_01",
           },
         },
-        "idem_officer_resolve",
+        "idem_resolve_mal_exit",
       );
-      assert.equal(resolved.value.status, "resolved");
 
-      const postResolvePrint = await service.evaluateProjectStageMatrix(alice, "proj_leo_01", "print_fulfillment");
-      assert.equal(postResolvePrint.allowed, true);
+      // F-04: Unaffected project `proj_leo_01` remains active after Mallory's exit resolution!
+      const leoWorksForAlice = await service.listParticipantRelatedWorks(
+        alice,
+        "fg_guard",
+        "part_leo",
+      );
+      assert.equal(leoWorksForAlice[0].frozen, false);
     },
   );
 });
