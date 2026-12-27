@@ -378,4 +378,25 @@ test("Adversarial F-04 & F-05 regressions: per-question isSensitive print redact
   assert.equal(resourceDomains.has("career_burnout_counseling"), true);
   assert.equal(resourceDomains.has("retirement_financial_education"), true);
   assert.equal(resourceDomains.has("physical_health_guidance"), true);
+
+  // 3. P2-F04: Clause punctuation & benign compound words must NOT trigger false-positive crisis halt,
+  //    while inline obfuscated self-harm ("自·杀", "想_死", "不\u200b想\u200b活\u200b了") MUST still halt!
+  for (const obfuscatedCrisis of ["自·杀", "想_死", "不\u200b想\u200b活\u200b了"]) {
+    const res = evaluateB22SafetyAndProhibitionFirewall({
+      texts: [obfuscatedCrisis],
+      themes: ["learning"],
+    });
+    assert.equal(res.status, "crisis_intervention_halt", `Expected crisis halt for ${obfuscatedCrisis}`);
+  }
+  for (const benignSentence of [
+    "面对过去的梦想，死记硬背不如理解原理",
+    "退休后想去死海旅游拍照，顺便看看沙漠星空",
+    "回想，死磕到底的备考岁月教会了我耐心",
+  ]) {
+    const res = evaluateB22SafetyAndProhibitionFirewall({
+      texts: [benignSentence],
+      themes: ["learning", "retirement"],
+    });
+    assert.equal(res.status, "clear", `Expected clear firewall status for benign sentence: ${benignSentence}`);
+  }
 });

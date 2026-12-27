@@ -66,6 +66,8 @@ const ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{1,127}$/;
 const ZERO_WIDTH_OR_FORMAT_RE =
   /[\u00AD\u034F\u061C\u180E\u200B-\u200F\u2028-\u202F\u2060-\u206F\uFEFF\uFFF9-\uFFFB]/gu;
 
+const INLINE_OBFUSCATION_SEPARATOR_RE = /[\s·•._\-|/\\*~`'^+=\p{S}]+/gu;
+
 export function buildB22FirewallScanVariants(raw: string): readonly string[] {
   const nfkc = raw
     .normalize("NFKC")
@@ -73,10 +75,10 @@ export function buildB22FirewallScanVariants(raw: string): readonly string[] {
     .replace(/\s+/gu, " ")
     .trim();
   const cjkCompact = nfkc.replace(
-    /([\p{Script=Han}])[\s\p{P}\p{S}_]+(?=[\p{Script=Han}])/gu,
+    /([\p{Script=Han}])[\s·•._\-|/\\*~`'^+=\p{S}]+(?=[\p{Script=Han}])/gu,
     "$1",
   );
-  const strippedSeparators = nfkc.replace(/[\s·•._\-|/\\*~`'^]+/gu, "");
+  const strippedSeparators = nfkc.replace(INLINE_OBFUSCATION_SEPARATOR_RE, "");
   const out = new Set<string>([nfkc, cjkCompact, strippedSeparators]);
   return [...out].filter((s) => s.length > 0);
 }
@@ -99,8 +101,8 @@ const CRISIS_SELF_HARM_PATTERNS: readonly RegExp[] = [
   /活不下去/u,
   /活着没(有)?意义/u,
   /活着没意思/u,
-  /想死/u,
-  /去死/u,
+  /(?<!梦|思|回|幻|冥|理|猜|假|联)想死(?!记|板|磕|心|理|海|守|撑)/u,
+  /去死(?!海|胡同|角|守|磕)/u,
   /寻短见/u,
   /自我了断/u,
   /自伤/u,
