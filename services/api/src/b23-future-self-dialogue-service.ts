@@ -1213,11 +1213,13 @@ export class B23FutureSelfDialogueService {
     readonly requiredConsentPurposes: readonly ("future_self_dialogue" | "future_self_memory" | "child_safeguarding")[];
     readonly nowIso: string;
     readonly allowPostWithdrawalControlOperation?: boolean;
+    readonly deferMinorEligibilityToGate?: boolean;
   }): Promise<{
     readonly b04MinorStatus: "adult" | "minor" | "unknown";
     readonly hasB21MinorProject: boolean;
     readonly hasLiveSubjectOrGuardianIdentityAuthority: boolean;
     readonly hasLiveRequiredConsent: boolean;
+    readonly hadPriorWithdrawnConsent: boolean;
   }> {
     const { sys, actor, participantId, nowIso } = params;
     const nowMs = Date.parse(nowIso);
@@ -1271,6 +1273,7 @@ export class B23FutureSelfDialogueService {
           hasB21MinorProject,
           hasLiveSubjectOrGuardianIdentityAuthority: false,
           hasLiveRequiredConsent: false,
+          hadPriorWithdrawnConsent: true,
         });
       }
       throw new DomainError(
@@ -1363,6 +1366,7 @@ export class B23FutureSelfDialogueService {
         hasB21MinorProject,
         hasLiveSubjectOrGuardianIdentityAuthority: hasLiveIdentityAuthority,
         hasLiveRequiredConsent,
+        hadPriorWithdrawnConsent,
       });
     }
 
@@ -1386,19 +1390,58 @@ export class B23FutureSelfDialogueService {
       );
     }
 
-    if (b04MinorStatus === "minor" && (!actor.guardianVerified || !hasLiveIdentityAuthority)) {
-      if (hadPriorWithdrawnConsent) {
+    if (b04MinorStatus === "minor") {
+      if (params.deferMinorEligibilityToGate === true) {
+        if (!actor.roles.includes("guardian") || actor.guardianVerified !== true || !hasLiveIdentityAuthority) {
+          return Object.freeze({
+            b04MinorStatus,
+            hasB21MinorProject,
+            hasLiveSubjectOrGuardianIdentityAuthority: false,
+            hasLiveRequiredConsent: false,
+            hadPriorWithdrawnConsent,
+          });
+        }
+        const minorRightsErr = await this.findBlockingB04RightsRequest(
+          sys,
+          participantId,
+          actor.actorId,
+          new Set([...params.requiredConsentPurposes, actor.purpose, "child_safeguarding"]),
+          knownOtherMinors,
+        );
+        if (minorRightsErr !== null) {
+          throw minorRightsErr;
+        }
+        return Object.freeze({
+          b04MinorStatus,
+          hasB21MinorProject,
+          hasLiveSubjectOrGuardianIdentityAuthority: hasLiveIdentityAuthority,
+          hasLiveRequiredConsent,
+          hadPriorWithdrawnConsent,
+        });
+      }
+
+      if (params.requiredConsentPurposes.includes("future_self_memory")) {
         throw new DomainError(
-          "CONSENT_WITHDRAWN",
-          `Guardian B04 authority for minor '${participantId}' has been revoked or expired`,
+          "AUTH_FORBIDDEN",
+          "B23-R05: Long-term future-self dialogue memory is strictly prohibited for minor participants",
+          { details: { reasonCode: "MINOR_LONG_TERM_MEMORY_FORBIDDEN" } },
         );
       }
-      return Object.freeze({
-        b04MinorStatus,
-        hasB21MinorProject,
-        hasLiveSubjectOrGuardianIdentityAuthority: false,
-        hasLiveRequiredConsent: false,
-      });
+      if (!actor.roles.includes("guardian") || actor.guardianVerified !== true) {
+        throw new DomainError(
+          "GUARDIAN_VERIFICATION_REQUIRED",
+          "B23-R05: Verified guardian supervision (guardianVerified=true) is required for minor future-self dialogue",
+          { details: { reasonCode: "MINOR_PILOT_GUARDIAN_REQUIRED" } },
+        );
+      }
+      if (!hasLiveIdentityAuthority) {
+        throw new DomainError(
+          hadPriorWithdrawnConsent ? "CONSENT_WITHDRAWN" : "GUARDIAN_VERIFICATION_REQUIRED",
+          hadPriorWithdrawnConsent
+            ? `Guardian B04 authority for minor '${participantId}' has been revoked or expired`
+            : `Active B04 guardian authority is required for minor '${participantId}'`,
+        );
+      }
     }
 
     const rightsErr = await this.findBlockingB04RightsRequest(
@@ -1416,7 +1459,7 @@ export class B23FutureSelfDialogueService {
       throw rightsErr;
     }
 
-    if (b04MinorStatus !== "minor" && !hasLiveRequiredConsent) {
+    if (!hasLiveRequiredConsent) {
       throw new DomainError(
         hadPriorWithdrawnConsent ? "CONSENT_WITHDRAWN" : "CONSENT_REQUIRED",
         `Active B04 consent for [${params.requiredConsentPurposes.join(", ")}] is required on participant '${participantId}'`,
@@ -1428,6 +1471,7 @@ export class B23FutureSelfDialogueService {
       hasB21MinorProject,
       hasLiveSubjectOrGuardianIdentityAuthority: hasLiveIdentityAuthority,
       hasLiveRequiredConsent,
+      hadPriorWithdrawnConsent,
     });
   }
 
@@ -2144,6 +2188,7 @@ export class B23FutureSelfDialogueService {
           participantId,
           requiredConsentPurposes: requiredPurposes,
           nowIso,
+          deferMinorEligibilityToGate: true,
         });
 
         let approvedReviewId: string | null = null;
@@ -2169,6 +2214,23 @@ export class B23FutureSelfDialogueService {
         });
 
         if (!minorDecision.allowed) {
+          if (
+            minorDecision.reasonCode === "MINOR_PILOT_GUARDIAN_REQUIRED" &&
+            actor.roles.includes("guardian") &&
+            actor.guardianVerified === true &&
+            subjectState.hadPriorWithdrawnConsent
+          ) {
+            throw new DomainError(
+              "CONSENT_WITHDRAWN",
+              `Guardian B04 authority or consent for minor '${participantId}' has been revoked or withdrawn`,
+              {
+                details: {
+                  reasonCode: "MINOR_GUARDIAN_AUTHORITY_REVOKED",
+                  effectiveMinorAgeBand: minorDecision.effectiveMinorAgeBand,
+                },
+              },
+            );
+          }
           throw new DomainError(
             minorDecision.errorCode ?? "AUTH_FORBIDDEN",
             minorDecision.message,
