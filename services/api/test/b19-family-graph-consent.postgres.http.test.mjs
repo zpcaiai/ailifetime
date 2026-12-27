@@ -12,6 +12,10 @@ import {
 import { B10_SHARES_COLLECTION } from "../dist/b10-export-share-service.js";
 import { B11_ASSETS_COLLECTION } from "../dist/b11-family-library-service.js";
 import { B17_CERTIFICATES_COLLECTION } from "../dist/b17-safety-provenance-service.js";
+import {
+  B19_ACTIONS_COLLECTION,
+  B19_CONSENT_DECISIONS_COLLECTION,
+} from "../dist/b19-family-graph-service.js";
 import { StaticTokenAuthenticator, createApiServer } from "../dist/index.js";
 
 const connectionString = process.env.LTM_TEST_POSTGRES_URL;
@@ -150,7 +154,7 @@ test(
           actorId: MALLORY_ID,
           tenantId: tenantA,
           roles: ["consumer"],
-          permissions: ["record:create", "record:read"],
+          permissions: ["record:create", "record:read", "consent:grant", "consent:withdraw"],
           allowedPurposes: ["family_graph"],
           stepUp: true,
         },
@@ -541,6 +545,13 @@ test(
       ownerActorId: AUNT_ID,
       scopes: [{ resource: "work:work-pg-reunion-v1", actions: ["process", "share", "transform"] }],
     });
+    // Register Mallory in B04 WITHOUT any B04 consent records so we also verify F-03 zero-consent fail-closed!
+    await seedParticipantAndConsentInB04({
+      tenantId: tenantA,
+      participantId: "part-pg-mallory",
+      ownerActorId: MALLORY_ID,
+      scopes: [],
+    });
     await seedParticipantAndConsentInB04({
       tenantId: tenantA,
       participantId: "part-pg-child",
@@ -590,6 +601,34 @@ test(
       },
     });
     assert.equal(selfBindBlocked.status, 403);
+
+    // F-04: Human support operator cannot self-bind their own verified identity (separation of duties)
+    const supportSelfBindBlocked = await callAuth("POST", "/v1/family/b19/verified-identities", {
+      token: TOKENS.supportOp,
+      idem: "idem-support-self-bind-blocked",
+      body: {
+        subjectActorId: "b19-pg-support-1",
+        verifiedEmail: "support.self@example.com",
+        verifiedAgeStatus: "adult",
+        caseTicketId: "TICKET_SELF_BIND",
+        reason: "Attempted operator self-verification",
+      },
+    });
+    assert.equal(supportSelfBindBlocked.status, 403);
+
+    // F-05: Unverified actor (before KYC identity binding) fails closed when attempting to create a family graph
+    const unverifiedGraphBlocked = await callAuth("POST", "/v1/family/b19/graphs", {
+      token: TOKENS.dadAdmin,
+      idem: "idem-unverified-fg-blocked",
+      body: {
+        graphId: "fg-unverified-blocked",
+        title: "Unverified Graph",
+        creatorParticipantId: "part-pg-dad",
+        creatorDisplayLabel: "Dad Chen",
+        policyVersion: "ltm.b19.family-graph-consent.v1",
+      },
+    });
+    assert.equal(unverifiedGraphBlocked.status, 403);
 
     for (const [actorId, email, ageStatus] of [
       [DAD_ID, "dad.pg@example.com", "adult"],
@@ -737,6 +776,20 @@ test(
     );
     assert.equal(stealAttempt.status, 403);
 
+    // F-02: Mallory cannot create a graph spoofing Dad's B04-owned participantId ("part-pg-dad")
+    const spoofedCreatorBlocked = await callAuth("POST", "/v1/family/b19/graphs", {
+      token: TOKENS.forgerMallory,
+      idem: "idem-mallory-spoof-dad-part",
+      body: {
+        graphId: "fg-mallory-spoof",
+        title: "Spoofed Graph",
+        creatorParticipantId: "part-pg-dad",
+        creatorDisplayLabel: "Fake Dad",
+        policyVersion: "ltm.b19.family-graph-consent.v1",
+      },
+    });
+    assert.equal(spoofedCreatorBlocked.status, 403);
+
     // Mom, Aunt, and Mallory claim their respective invitations
     for (const [invId, tok, actorTok] of [
       ["inv-pg-mom", momInv.json.data.inviteToken, TOKENS.momCoGuardian],
@@ -754,6 +807,69 @@ test(
       );
       assert.equal(claimRes.status, 200);
     }
+
+    // F-01: Household admin cannot rebind an already-claimed adult participant ("part-pg-aunt") to another email/actor
+    const rebindAdultBlocked = await callAuth("POST", "/v1/family/b19/graphs/fg-pg-chen/invitations", {
+      idem: "idem-rebind-aunt-blocked",
+      body: {
+        invitationId: "inv-pg-rebind-aunt",
+        targetParticipantId: "part-pg-aunt",
+        targetDisplayLabel: "Hijacked Aunt",
+        inviteeEmail: "mallory.pg@example.com",
+        proposedRole: "adult_participant",
+        projectIds: [],
+        requestedStages: ["generation"],
+        expiresInHours: 24,
+      },
+    });
+    assert.equal(rebindAdultBlocked.status, 403);
+
+    // F-01 & F-06: Revoke-before-claim validation (malformed revoke body -> 422, valid revoke -> 200, subsequent claim -> 403)
+    const revocableInv = await callAuth("POST", "/v1/family/b19/graphs/fg-pg-chen/invitations", {
+      idem: "idem-inv-revocable",
+      body: {
+        invitationId: "inv-pg-revocable",
+        targetParticipantId: "part-pg-temp-invitee",
+        targetDisplayLabel: "Temp Invitee",
+        inviteeEmail: "collab.pg@example.com",
+        proposedRole: "adult_participant",
+        projectIds: [],
+        requestedStages: ["generation"],
+        expiresInHours: 24,
+      },
+    });
+    assert.equal(revocableInv.status, 201);
+
+    const malformedRevoke = await callAuth(
+      "POST",
+      "/v1/family/b19/graphs/fg-pg-chen/invitations/inv-pg-revocable/revoke",
+      {
+        idem: "idem-revoke-malformed",
+        body: { reason: 99999 },
+      },
+    );
+    assert.equal(malformedRevoke.status, 422);
+
+    const cleanRevoke = await callAuth(
+      "POST",
+      "/v1/family/b19/graphs/fg-pg-chen/invitations/inv-pg-revocable/revoke",
+      {
+        idem: "idem-revoke-clean",
+        body: { reason: "Invitation cancelled before acceptance" },
+      },
+    );
+    assert.equal(cleanRevoke.status, 200);
+
+    const claimAfterRevoke = await callAuth(
+      "POST",
+      "/v1/family/b19/graphs/fg-pg-chen/invitations/inv-pg-revocable/claim",
+      {
+        token: TOKENS.tempCollab,
+        idem: "idem-claim-after-revoke",
+        body: { inviteToken: revocableInv.json.data.inviteToken },
+      },
+    );
+    assert.equal(claimAfterRevoke.status, 403);
 
     // B19-R01: Biometric similarity / surname matching / insurance pricing in relationship declaration fails closed (422)
     for (const badPayload of [
@@ -829,32 +945,58 @@ test(
     });
     assert.equal(momCgLease.status, 201);
 
-    // Create two projects:
-    // - proj-uncle-silent (depicts Dad + Silent Uncle)
-    // - proj-family-reunion (depicts Dad + Mom + Aunt + Minor Child, bound to work-pg-reunion-v1)
-    const projUncle = await callAuth("POST", "/v1/family/b19/graphs/fg-pg-chen/projects", {
-      idem: "idem-proj-uncle",
-      body: {
-        projectId: "proj-uncle-silent",
-        title: "Uncle Reunion Draft",
-        participantIds: ["part-pg-dad", "part-pg-uncle"],
-      },
-    });
-    assert.equal(projUncle.status, 201);
-
-    const projReunion = await callAuth("POST", "/v1/family/b19/graphs/fg-pg-chen/projects", {
-      idem: "idem-proj-reunion",
-      body: {
-        projectId: "proj-family-reunion",
-        title: "Chen Four-Person Reunion",
-        participantIds: ["part-pg-dad", "part-pg-mom", "part-pg-aunt", "part-pg-child"],
-        linkedWorkIds: ["work-pg-reunion-v1"],
-      },
-    });
-    assert.equal(projReunion.status, 201);
-
-    // Seed B10 active share + B11 library asset + B17 certificate for related-works & share-revocation verification
+    // Seed B17 works (authorized + outsider), B11 library asset, and B10 shares (active + suspended_reported) BEFORE project creation
     const sysA = makeSystemActor(tenantA);
+    await runtime.createRecord(
+      { ...sysA, purpose: "age_transformation" },
+      {
+        collection: B17_CERTIFICATES_COLLECTION,
+        id: "work-pg-reunion-v1",
+        processingPurpose: "age_transformation",
+        ownerActorId: DAD_ID,
+        participantIds: [],
+        data: {
+          workId: "work-pg-reunion-v1",
+          participantIds: ["part-pg-dad", "part-pg-mom", "part-pg-aunt", "part-pg-child"],
+          lifecycleStatus: "certified_active",
+        },
+        idempotencyKey: "seed-pg-b17cert-1",
+      },
+    );
+    await runtime.createRecord(
+      { ...sysA, purpose: "age_transformation" },
+      {
+        collection: B17_CERTIFICATES_COLLECTION,
+        id: "work-pg-outsider-victim",
+        processingPurpose: "age_transformation",
+        ownerActorId: "b19-pg-outsider-victim",
+        participantIds: [],
+        data: {
+          workId: "work-pg-outsider-victim",
+          participantIds: ["part-pg-outsider-victim"],
+          lifecycleStatus: "certified_active",
+        },
+        idempotencyKey: "seed-pg-b17cert-outsider",
+      },
+    );
+    await runtime.createRecord(
+      { ...sysA, purpose: "family_library" },
+      {
+        collection: B11_ASSETS_COLLECTION,
+        id: "b11asset-pg-reunion-1",
+        processingPurpose: "family_library",
+        ownerActorId: DAD_ID,
+        participantIds: [],
+        data: {
+          assetId: "b11asset-pg-reunion-1",
+          projectId: "proj-family-reunion",
+          title: "Reunion Framed Print Preview",
+          participantIds: ["part-pg-dad", "part-pg-mom", "part-pg-aunt", "part-pg-child"],
+          lifecycleState: "active",
+        },
+        idempotencyKey: "seed-pg-b11asset-1",
+      },
+    );
     await runtime.createRecord(
       { ...sysA, purpose: "sharing" },
       {
@@ -877,39 +1019,168 @@ test(
       },
     );
     await runtime.createRecord(
-      { ...sysA, purpose: "family_library" },
+      { ...sysA, purpose: "sharing" },
       {
-        collection: B11_ASSETS_COLLECTION,
-        id: "b11asset-pg-reunion-1",
-        processingPurpose: "family_library",
+        collection: B10_SHARES_COLLECTION,
+        id: "b10sh-pg-reunion-suspended",
+        processingPurpose: "sharing",
         ownerActorId: DAD_ID,
         participantIds: [],
         data: {
-          assetId: "b11asset-pg-reunion-1",
-          projectId: "proj-family-reunion",
-          title: "Reunion Framed Print Preview",
-          participantIds: ["part-pg-dad", "part-pg-mom", "part-pg-aunt", "part-pg-child"],
-          lifecycleState: "active",
-        },
-        idempotencyKey: "seed-pg-b11asset-1",
-      },
-    );
-    await runtime.createRecord(
-      { ...sysA, purpose: "age_transformation" },
-      {
-        collection: B17_CERTIFICATES_COLLECTION,
-        id: "work-pg-reunion-v1",
-        processingPurpose: "age_transformation",
-        ownerActorId: DAD_ID,
-        participantIds: [],
-        data: {
+          shareId: "b10sh-pg-reunion-suspended",
           workId: "work-pg-reunion-v1",
-          participantIds: ["part-pg-dad", "part-pg-mom", "part-pg-aunt", "part-pg-child"],
-          lifecycleStatus: "certified_active",
+          ownerActorId: DAD_ID,
+          status: "suspended_reported",
+          policy: {
+            visibility: "unlisted_link",
+            expiresAt: new Date(clock().getTime() + 30 * 24 * 3600_000).toISOString(),
+          },
         },
-        idempotencyKey: "seed-pg-b17cert-1",
+        idempotencyKey: "seed-pg-b10sh-suspended",
       },
     );
+
+    // F-02: Project creation linking a foreign/outsider work ("work-pg-outsider-victim") is rejected (403)
+    const foreignWorkProjBlocked = await callAuth("POST", "/v1/family/b19/graphs/fg-pg-chen/projects", {
+      idem: "idem-proj-foreign-work-blocked",
+      body: {
+        projectId: "proj-foreign-work-sabotage",
+        title: "Attempted Cross-Account Share Sabotage",
+        participantIds: ["part-pg-dad"],
+        linkedWorkIds: ["work-pg-outsider-victim"],
+      },
+    });
+    assert.equal(foreignWorkProjBlocked.status, 403);
+
+    // Create projects:
+    // - proj-uncle-silent (depicts Dad + Silent Uncle)
+    // - proj-family-reunion (depicts Dad + Mom + Aunt + Minor Child, bound to work-pg-reunion-v1)
+    // - proj-mallory-noconsent (depicts Dad + Mallory, testing F-03 zero-B04-consent fail-closed & F-07 exit auto-withdraw)
+    const projUncle = await callAuth("POST", "/v1/family/b19/graphs/fg-pg-chen/projects", {
+      idem: "idem-proj-uncle",
+      body: {
+        projectId: "proj-uncle-silent",
+        title: "Uncle Reunion Draft",
+        participantIds: ["part-pg-dad", "part-pg-uncle"],
+      },
+    });
+    assert.equal(projUncle.status, 201);
+
+    const projReunion = await callAuth("POST", "/v1/family/b19/graphs/fg-pg-chen/projects", {
+      idem: "idem-proj-reunion",
+      body: {
+        projectId: "proj-family-reunion",
+        title: "Chen Four-Person Reunion",
+        participantIds: ["part-pg-dad", "part-pg-mom", "part-pg-aunt", "part-pg-child"],
+        linkedWorkIds: ["work-pg-reunion-v1"],
+      },
+    });
+    assert.equal(projReunion.status, 201);
+
+    const projMallory = await callAuth("POST", "/v1/family/b19/graphs/fg-pg-chen/projects", {
+      idem: "idem-proj-mallory-noconsent",
+      body: {
+        projectId: "proj-mallory-noconsent",
+        title: "Mallory Zero-B04-Consent Check",
+        participantIds: ["part-pg-dad", "part-pg-mallory"],
+      },
+    });
+    assert.equal(projMallory.status, 201);
+
+    // F-03: Even when Dad and Mallory both record B19 project consent "accept", Mallory has 0 B04 consent records -> fail closed!
+    await callAuth("POST", "/v1/family/b19/projects/proj-mallory-noconsent/consents", {
+      idem: "idem-dad-accept-malloryproj",
+      body: {
+        participantId: "part-pg-dad",
+        decision: "accept",
+        allowedStages: ["generation"],
+      },
+    });
+    const malloryProjConsent = await callAuth(
+      "POST",
+      "/v1/family/b19/projects/proj-mallory-noconsent/consents",
+      {
+        token: TOKENS.forgerMallory,
+        idem: "idem-mallory-accept-malloryproj",
+        body: {
+          participantId: "part-pg-mallory",
+          decision: "accept",
+          allowedStages: ["generation"],
+        },
+      },
+    );
+    assert.equal(malloryProjConsent.status, 201);
+    const zeroB04Matrix = await callAuth(
+      "GET",
+      "/v1/family/b19/projects/proj-mallory-noconsent/stage-matrix?stage=generation",
+    );
+    assert.equal(zeroB04Matrix.status, 200);
+    assert.equal(zeroB04Matrix.json.data.allowed, false);
+    assert.ok(
+      zeroB04Matrix.json.data.blockingReasonCodes.includes("UPSTREAM_B04_CONSENT_INACTIVE"),
+    );
+
+    // F-01: Role invitation ("temporary_collaborator") mints a scoped TTL role lease WITHOUT inserting a permanent graph.participants node
+    const roleInv = await callAuth("POST", "/v1/family/b19/graphs/fg-pg-chen/invitations", {
+      idem: "idem-role-inv-collab",
+      body: {
+        invitationId: "inv-pg-role-collab",
+        targetParticipantId: "role-seat-collab-only",
+        targetDisplayLabel: "Scoped Collaborator Role Invite",
+        inviteeEmail: "collab.pg@example.com",
+        proposedRole: "temporary_collaborator",
+        projectIds: ["proj-family-reunion"],
+        requestedStages: ["generation"],
+        expiresInHours: 6,
+      },
+    });
+    assert.equal(roleInv.status, 201);
+    const roleClaim = await callAuth(
+      "POST",
+      "/v1/family/b19/graphs/fg-pg-chen/invitations/inv-pg-role-collab/claim",
+      {
+        token: TOKENS.tempCollab,
+        idem: "idem-claim-role-collab",
+        body: { inviteToken: roleInv.json.data.inviteToken },
+      },
+    );
+    assert.equal(roleClaim.status, 200);
+    assert.equal(roleClaim.json.data.grantedRoleLease.role, "temporary_collaborator");
+    assert.equal(
+      roleClaim.json.data.graph.participants.some((p) => p.participantId === "role-seat-collab-only"),
+      false,
+    );
+
+    // F-05: Secondary time-bounded household_admin cannot mint a lease outliving their own admin lease TTL
+    const momShortAdmin = await callAuth("POST", "/v1/family/b19/graphs/fg-pg-chen/role-leases", {
+      idem: "idem-mom-short-admin",
+      body: {
+        leaseId: "lease-mom-short-admin-4h",
+        subjectActorId: MOM_ID,
+        role: "household_admin",
+        targetParticipantIds: [],
+        projectScopeIds: [],
+        expiresAt: new Date(clock().getTime() + 4 * 3600_000).toISOString(),
+      },
+    });
+    assert.equal(momShortAdmin.status, 201);
+    const momEscalatedLeaseBlocked = await callAuth(
+      "POST",
+      "/v1/family/b19/graphs/fg-pg-chen/role-leases",
+      {
+        token: TOKENS.momCoGuardian,
+        idem: "idem-mom-escalated-lease-blocked",
+        body: {
+          leaseId: "lease-mom-illegal-72h",
+          subjectActorId: COLLAB_ID,
+          role: "temporary_collaborator",
+          targetParticipantIds: ["part-pg-mom"],
+          projectScopeIds: ["proj-family-reunion"],
+          expiresAt: new Date(clock().getTime() + 72 * 3600_000).toISOString(),
+        },
+      },
+    );
+    assert.equal(momEscalatedLeaseBlocked.status, 403);
 
     // Assign studio photographer (24h TTL) and temporary collaborator (48h TTL) scoped ONLY to proj-family-reunion
     const studioLease = await callAuth("POST", "/v1/family/b19/graphs/fg-pg-chen/role-leases", {
@@ -945,6 +1216,12 @@ test(
       { token: TOKENS.studioPhotographer },
     );
     assert.equal(studioOutOfScope.status, 403);
+
+    // F-05: Project-scoped studio photographer cannot dump the full family graph via GET /v1/family/b19/graphs/:graphId (403)
+    const studioFullGraphBlocked = await callAuth("GET", "/v1/family/b19/graphs/fg-pg-chen", {
+      token: TOKENS.studioPhotographer,
+    });
+    assert.equal(studioFullGraphBlocked.status, 403);
 
     // Negative Case 1 ("成员长期不响应邀请"): Advance 16h -> Silent Uncle's 12h invitation expires unanswered
     advanceHours(16);
@@ -1027,8 +1304,11 @@ test(
       },
     );
     assert.equal(auntRestrict.status, 201);
-    // Restricting away public_sharing immediately revoked b10sh-pg-reunion-1!
-    assert.deepEqual(auntRestrict.json.data.revokedB10ShareIds, ["b10sh-pg-reunion-1"]);
+    // F-02: Restricting away public_sharing immediately revoked BOTH active and suspended_reported B10 shares!
+    assert.deepEqual(
+      [...auntRestrict.json.data.revokedB10ShareIds].sort(),
+      ["b10sh-pg-reunion-1", "b10sh-pg-reunion-suspended"],
+    );
 
     // Negative Case 2 ("两名监护人意见冲突"): Dad approves minor generation + print_fulfillment, Mom objects/rejects
     await callAuth("POST", "/v1/family/b19/projects/proj-family-reunion/consents", {
@@ -1149,25 +1429,31 @@ test(
     });
     assert.equal(malloryForge.status, 201);
 
-    // Raw national ID in minimizedEvidence is rejected (422)
-    const rawPiiEvidenceBlocked = await callAuth(
-      "POST",
-      "/v1/family/b19/graphs/fg-pg-chen/relationships/edge-mallory-forged/respond",
-      {
-        idem: "idem-dad-report-rawpii",
-        body: {
-          response: "report_forged",
-          minimizedEvidence: {
-            evidenceClass: "identity_challenge_digest",
-            evidenceDigestSha256: sha256Of("raw-id-attempt"),
-            summaryCode: "FORGED_KINSHIP_CHALLENGE",
-            caseTicketId: "CASE_PG_901",
-            redactedIssuerCode: "CNID_31010119880101553X",
+    // Raw national ID, substring email, or URL in minimizedEvidence is rejected (422)
+    for (const [idx, badIssuer] of [
+      "CNID_31010119880101553X",
+      "contact leak user@example.com",
+      "evidence url https://leak.example/affidavit",
+    ].entries()) {
+      const rawPiiEvidenceBlocked = await callAuth(
+        "POST",
+        "/v1/family/b19/graphs/fg-pg-chen/relationships/edge-mallory-forged/respond",
+        {
+          idem: `idem-dad-report-rawpii-${idx}`,
+          body: {
+            response: "report_forged",
+            minimizedEvidence: {
+              evidenceClass: "identity_challenge_digest",
+              evidenceDigestSha256: sha256Of(`raw-id-attempt-${idx}`),
+              summaryCode: "FORGED_KINSHIP_CHALLENGE",
+              caseTicketId: "CASE_PG_901",
+              redactedIssuerCode: badIssuer,
+            },
           },
         },
-      },
-    );
-    assert.equal(rawPiiEvidenceBlocked.status, 422);
+      );
+      assert.equal(rawPiiEvidenceBlocked.status, 422);
+    }
 
     // Dad reports forged relationship with minimized SHA-256 digest evidence -> immediately freezes high-risk stages!
     const forgedChallenge = await callAuth(
@@ -1247,7 +1533,146 @@ test(
     assert.equal(resolvedFreeze.status, 200);
     assert.equal(resolvedFreeze.json.data.status, "resolved");
 
-    // Mallory voluntarily exits graph via member_exit freeze workflow -> severs & freezes Mallory
+    // F-04: Guardianship dispute preserves co-guardian leases pre-adjudication and unconfirmed edge restores priorStatusBeforeFreeze on dismiss_with_audit
+    const cgFreeze = await callAuth("POST", "/v1/family/b19/graphs/fg-pg-chen/freezes", {
+      token: TOKENS.momCoGuardian,
+      idem: "idem-mom-cg-dispute-check",
+      body: {
+        trigger: "guardianship_change",
+        affectedParticipantIds: ["part-pg-child"],
+        minimizedEvidence: {
+          evidenceClass: "notarized_guardianship_digest",
+          evidenceDigestSha256: sha256Of("custody-review-pending"),
+          summaryCode: "GUARDIANSHIP_REASSIGNMENT",
+          caseTicketId: "CASE_PG_903",
+          redactedIssuerCode: "FAMILY_COURT_FILING_DIGEST",
+        },
+      },
+    });
+    assert.equal(cgFreeze.status, 201);
+
+    const graphDuringCgHold = await callAuth("GET", "/v1/family/b19/graphs/fg-pg-chen");
+    const activeCgLeasesDuringHold = graphDuringCgHold.json.data.roleLeases.filter(
+      (l) => l.role === "co_guardian" && l.status === "active",
+    );
+    // Neither Dad's nor Mom's co-guardian lease was stripped before step-up adjudication!
+    assert.equal(activeCgLeasesDuringHold.length, 2);
+
+    const cgDismissed = await callAuth(
+      "POST",
+      `/v1/family/b19/graphs/fg-pg-chen/freezes/${cgFreeze.json.data.freezeId}/resolve`,
+      {
+        token: TOKENS.privacyOfficer,
+        purpose: "privacy_rights",
+        idem: "idem-resolve-cg-dismiss",
+        body: {
+          outcome: "dismiss_with_audit",
+          resolutionEvidence: {
+            evidenceClass: "notarized_guardianship_digest",
+            evidenceDigestSha256: sha256Of("custody-review-dismissed"),
+            summaryCode: "GUARDIANSHIP_REASSIGNMENT",
+            caseTicketId: "CASE_PG_903",
+            redactedIssuerCode: "PRIVACY_BOARD_CN",
+          },
+        },
+      },
+    );
+    assert.equal(cgDismissed.status, 200);
+
+    // Unconfirmed edge challenged by dispute must return to pending_counterparty_confirmation (NOT active_confirmed) on dismiss_with_audit!
+    const unconfEdge = await callAuth("POST", "/v1/family/b19/graphs/fg-pg-chen/relationships", {
+      idem: "idem-unconf-dad-aunt-sibling",
+      body: {
+        edgeId: "edge-dad-aunt-unconfirmed",
+        fromParticipantId: "part-pg-dad",
+        toParticipantId: "part-pg-aunt",
+        relationshipType: "sibling",
+        declarationBasis: "user_explicit_declaration",
+      },
+    });
+    assert.equal(unconfEdge.status, 201);
+    assert.equal(unconfEdge.json.data.status, "pending_counterparty_confirmation");
+
+    const unconfDispute = await callAuth("POST", "/v1/family/b19/graphs/fg-pg-chen/freezes", {
+      token: TOKENS.auntInvitee,
+      idem: "idem-aunt-dispute-unconf",
+      body: {
+        trigger: "relationship_dispute",
+        affectedParticipantIds: ["part-pg-dad", "part-pg-aunt"],
+        minimizedEvidence: {
+          evidenceClass: "identity_challenge_digest",
+          evidenceDigestSha256: sha256Of("unconf-edge-hold"),
+          summaryCode: "FORGED_KINSHIP_CHALLENGE",
+          caseTicketId: "CASE_PG_904",
+          redactedIssuerCode: "PORTAL_HOLD_DIGEST",
+        },
+      },
+    });
+    assert.equal(unconfDispute.status, 201);
+
+    await callAuth(
+      "POST",
+      `/v1/family/b19/graphs/fg-pg-chen/freezes/${unconfDispute.json.data.freezeId}/resolve`,
+      {
+        token: TOKENS.privacyOfficer,
+        purpose: "privacy_rights",
+        idem: "idem-dismiss-unconf-dispute",
+        body: {
+          outcome: "dismiss_with_audit",
+          resolutionEvidence: {
+            evidenceClass: "identity_challenge_digest",
+            evidenceDigestSha256: sha256Of("unconf-edge-dismissed"),
+            summaryCode: "FORGED_KINSHIP_CHALLENGE",
+            caseTicketId: "CASE_PG_904",
+            redactedIssuerCode: "PRIVACY_BOARD_CN",
+          },
+        },
+      },
+    );
+    const graphAfterUnconfDismiss = await callAuth("GET", "/v1/family/b19/graphs/fg-pg-chen");
+    const restoredUnconfEdge = graphAfterUnconfDismiss.json.data.graph.edges.find(
+      (e) => e.edgeId === "edge-dad-aunt-unconfirmed",
+    );
+    assert.equal(restoredUnconfEdge.status, "pending_counterparty_confirmation");
+
+    // Now Aunt explicitly confirms the sibling edge so high-risk print_fulfillment on proj-family-reunion is authorized
+    const auntConfirmSibling = await callAuth(
+      "POST",
+      "/v1/family/b19/graphs/fg-pg-chen/relationships/edge-dad-aunt-unconfirmed/respond",
+      {
+        token: TOKENS.auntInvitee,
+        idem: "idem-aunt-confirm-sibling-after-dismiss",
+        body: { response: "confirm" },
+      },
+    );
+    assert.equal(auntConfirmSibling.status, 200);
+    assert.equal(auntConfirmSibling.json.data.edge.status, "active_confirmed");
+
+    // F-07: Benign secondary rejected edge between Dad & Mom does NOT DoS their already active_confirmed spouse relationship!
+    const redundantEdge = await callAuth("POST", "/v1/family/b19/graphs/fg-pg-chen/relationships", {
+      idem: "idem-redundant-dad-mom-other",
+      body: {
+        edgeId: "edge-dad-mom-redundant-other",
+        fromParticipantId: "part-pg-dad",
+        toParticipantId: "part-pg-mom",
+        relationshipType: "friend_collaborator",
+        declarationBasis: "user_explicit_declaration",
+      },
+    });
+    assert.equal(redundantEdge.status, 201);
+    const momRejectRedundant = await callAuth(
+      "POST",
+      "/v1/family/b19/graphs/fg-pg-chen/relationships/edge-dad-mom-redundant-other/respond",
+      {
+        token: TOKENS.momCoGuardian,
+        idem: "idem-mom-reject-redundant",
+        body: { response: "reject" },
+      },
+    );
+    assert.equal(momRejectRedundant.status, 200);
+    assert.equal(momRejectRedundant.json.data.edge.status, "rejected_by_counterparty");
+
+    // Mallory voluntarily exits graph via member_exit freeze workflow -> severs, freezes & auto-withdraws Mallory's project consents
     const malloryExit = await callAuth("POST", "/v1/family/b19/graphs/fg-pg-chen/freezes", {
       token: TOKENS.forgerMallory,
       idem: "idem-mallory-voluntary-exit",
@@ -1285,7 +1710,21 @@ test(
       },
     );
 
-    // Chen family's own project (which never depicted Mallory) is active and print_fulfillment passes again!
+    // F-07: Mallory's prior "accept" consent on proj-mallory-noconsent was automatically flipped to "withdraw"
+    const consentRecs = await runtime.listRecords(
+      { ...sysA, purpose: "family_graph" },
+      { collection: B19_CONSENT_DECISIONS_COLLECTION, limit: 200 },
+    );
+    const malloryConsentRec = consentRecs.find(
+      (r) =>
+        r.data.projectId === "proj-mallory-noconsent" &&
+        r.data.participantId === "part-pg-mallory",
+    );
+    assert.ok(malloryConsentRec);
+    assert.equal(malloryConsentRec.data.decision, "withdraw");
+    assert.deepEqual(malloryConsentRec.data.allowedStages, []);
+
+    // Chen family's own project (which never depicted Mallory, and where Dad & Mom still have active_confirmed spouse edge) passes print_fulfillment!
     const printRestored = await callAuth(
       "GET",
       "/v1/family/b19/projects/proj-family-reunion/stage-matrix?stage=print_fulfillment",
@@ -1317,9 +1756,17 @@ test(
     assert.equal(auditVerification.valid, true);
     const audits = await runtime.listAudit(makeSystemActor(tenantA), 200);
     const serializedAudits = JSON.stringify(audits);
-    // Raw emails and raw invite tokens must NEVER appear in audit logs
+    // Raw emails and raw invite tokens must NEVER appear in audit logs or idempotent action records (F-06)
     assert.equal(serializedAudits.includes("aunt.pg@example.com"), false);
     assert.equal(serializedAudits.includes("mom.pg@example.com"), false);
     assert.equal(serializedAudits.includes(auntInv.json.data.inviteToken), false);
+
+    const actionRecords = await runtime.listRecords(
+      { ...makeSystemActor(tenantA), purpose: "family_graph" },
+      { collection: B19_ACTIONS_COLLECTION, limit: 200 },
+    );
+    const serializedActions = JSON.stringify(actionRecords);
+    assert.equal(serializedActions.includes("b19inv_"), false);
+    assert.equal(serializedActions.includes(auntInv.json.data.inviteToken), false);
   },
 );
