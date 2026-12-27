@@ -465,14 +465,15 @@ export class B22FutureSelfNarrativeService {
     sys: ActorContext,
     collection: string,
     recordId: string,
-    keyId: string,
+    keyPrefix: string,
     plaintextObj: unknown,
     nowIso: string,
   ): Promise<B22EncryptedEnvelope> {
     const kek = await this.ensureTenantKek(sys, nowIso);
     const dek = randomBytes(32);
+    const keyId = `b22k_${b22Sha256(keyPrefix).slice(0, 24)}_${randomBytes(12).toString("hex")}`;
 
-    // Wrap DEK under tenant KEK and store in B22_KEYRING_COLLECTION
+    // Wrap DEK under tenant KEK and create an immutable per-encryption keyring entry in B22_KEYRING_COLLECTION
     const wrapIv = randomBytes(12);
     const wrapCipher = createCipheriv("aes-256-gcm", kek, wrapIv);
     wrapCipher.setAAD(Buffer.from(`ltm.b22.dek.v1|${sys.tenantId}|${keyId}`, "utf8"));
@@ -488,39 +489,15 @@ export class B22FutureSelfNarrativeService {
       updatedAt: nowIso,
     });
 
-    for (let cas = 0; cas < MAX_CAS_RETRIES; cas += 1) {
-      const existingKey = await tryGetRecord<JsonObject>(
-        this.runtime,
-        sys,
-        B22_KEYRING_COLLECTION,
-        keyId,
-      );
-      try {
-        if (existingKey === undefined) {
-          await this.runtime.createRecord(sys, {
-            collection: B22_KEYRING_COLLECTION,
-            id: keyId,
-            processingPurpose: "future_self_narrative",
-            ownerActorId: sys.actorId,
-            participantIds: [],
-            data: keyringData as unknown as JsonObject,
-            idempotencyKey: `b22-key-create:${keyId}:${randomUUID()}`,
-          });
-        } else {
-          await this.runtime.updateRecord(sys, {
-            collection: B22_KEYRING_COLLECTION,
-            id: keyId,
-            expectedVersion: existingKey.version,
-            data: keyringData as unknown as JsonObject,
-            idempotencyKey: `b22-key-rot:${keyId}:v${existingKey.version}:${randomUUID()}`,
-          });
-        }
-        break;
-      } catch (err) {
-        if (err instanceof DomainError && err.code === "VERSION_CONFLICT") continue;
-        throw err;
-      }
-    }
+    await this.runtime.createRecord(sys, {
+      collection: B22_KEYRING_COLLECTION,
+      id: keyId,
+      processingPurpose: "future_self_narrative",
+      ownerActorId: sys.actorId,
+      participantIds: [],
+      data: keyringData as unknown as JsonObject,
+      idempotencyKey: `b22-key-create:${keyId}`,
+    });
 
     // Encrypt payload under per-record DEK
     const iv = randomBytes(12);
@@ -757,32 +734,64 @@ export class B22FutureSelfNarrativeService {
   private consentMatchesB22PurposeAndScope(
     c: ConsentRecord,
     requiredPurpose: "future_self_narrative" | "future_self_memory" | "family_library",
+    participantId: string,
+    scopeContext: {
+      readonly linkedWorkId?: string | null;
+      readonly householdId?: string | null;
+      readonly libraryScopeId?: string | null;
+    } = {},
   ): boolean {
     const resource = typeof c.scope?.resource === "string" ? c.scope.resource : "";
+    const matchesParticipantFutureSelf =
+      resource === `future-self:${participantId}` ||
+      resource === "future-self:*" ||
+      resource === "*";
     if (requiredPurpose === "future_self_narrative") {
       if (c.purpose === "future_self_narrative") {
-        return resource.startsWith("future-self:") || resource === "*";
+        return matchesParticipantFutureSelf;
       }
       if (c.purpose === "annual_archive") {
-        return resource.startsWith("future-self:");
+        return resource === `future-self:${participantId}` || resource === "future-self:*";
       }
       return false;
     }
     if (requiredPurpose === "future_self_memory") {
-      return (
-        c.purpose === "future_self_memory" &&
-        (resource.startsWith("future-self:") || resource === "*")
-      );
+      return c.purpose === "future_self_memory" && matchesParticipantFutureSelf;
     }
     // family_library
-    return (
-      c.purpose === "family_library" &&
-      (resource.startsWith("family:") ||
-        resource.startsWith("library:") ||
-        resource.startsWith("future-self:") ||
-        resource.startsWith("work:") ||
-        resource === "*")
-    );
+    if (c.purpose !== "family_library") {
+      return false;
+    }
+    if (
+      matchesParticipantFutureSelf ||
+      resource === `family:${participantId}` ||
+      resource === `library:${participantId}`
+    ) {
+      return true;
+    }
+    if (
+      typeof scopeContext.linkedWorkId === "string" &&
+      scopeContext.linkedWorkId.length > 0 &&
+      resource === `work:${scopeContext.linkedWorkId}`
+    ) {
+      return true;
+    }
+    if (
+      typeof scopeContext.householdId === "string" &&
+      scopeContext.householdId.length > 0 &&
+      (resource === `family:${scopeContext.householdId}` ||
+        resource === `library:household:${scopeContext.householdId}`)
+    ) {
+      return true;
+    }
+    if (
+      typeof scopeContext.libraryScopeId === "string" &&
+      scopeContext.libraryScopeId.length > 0 &&
+      resource === `library:${scopeContext.libraryScopeId}`
+    ) {
+      return true;
+    }
+    return false;
   }
 
   private async actorStillHoldsActiveMinorGuardianConsent(
@@ -826,15 +835,15 @@ export class B22FutureSelfNarrativeService {
     recordContainsMinor: boolean,
     nowIso: string,
   ): Promise<void> {
-    if (recordOwnerActorId !== actor.actorId) {
-      throw new DomainError(
-        "AUTH_FORBIDDEN",
-        "Only the record owner can delete or purge B22 future-self data",
-      );
-    }
     const consents: readonly ConsentRecord[] = await this.runtime.listConsents(sys, participantId);
     const isMinor = recordContainsMinor || consents.some((c) => c.isMinor);
     if (!isMinor) {
+      if (recordOwnerActorId !== actor.actorId) {
+        throw new DomainError(
+          "AUTH_FORBIDDEN",
+          "Only the record owner can delete or purge B22 future-self data",
+        );
+      }
       // Adult owner ALWAYS retains the right to delete their own data even after withdrawing B04 consent!
       return;
     }
@@ -844,16 +853,6 @@ export class B22FutureSelfNarrativeService {
         "Verified guardian status is required to mutate or delete minor B22 records",
       );
     }
-    const nowMs = Date.parse(nowIso);
-    const otherActiveGuardian = consents.some(
-      (c) =>
-        c.isMinor &&
-        c.grantorCapacity === "guardian" &&
-        c.grantorActorId !== actor.actorId &&
-        c.status === "active" &&
-        c.withdrawnAt === null &&
-        (c.expiresAt === null || Date.parse(c.expiresAt) > nowMs),
-    );
     const selfStillValidGuardian = await this.actorStillHoldsActiveMinorGuardianConsent(
       sys,
       consents,
@@ -862,49 +861,24 @@ export class B22FutureSelfNarrativeService {
       nowIso,
     );
     if (!selfStillValidGuardian) {
-      if (otherActiveGuardian) {
-        throw new DomainError(
-          "AUTH_FORBIDDEN",
-          "Prior guardian authority was revoked and superseded; ex-guardian cannot access or mutate minor B22 records",
-        );
-      }
-      // Probe B04 runtime to verify guardian participant-authority itself was not revoked
-      const anySelfGuardianConsent = consents.find(
-        (c) => c.isMinor && c.grantorCapacity === "guardian" && c.grantorActorId === actor.actorId,
+      throw new DomainError(
+        "AUTH_FORBIDDEN",
+        "Active verified B04 guardian authority is required to mutate or delete minor B22 records",
       );
-      if (!anySelfGuardianConsent) {
+    }
+    if (recordOwnerActorId !== actor.actorId) {
+      const priorOwnerStillValidGuardian = await this.actorStillHoldsActiveMinorGuardianConsent(
+        sys,
+        consents,
+        participantId,
+        recordOwnerActorId,
+        nowIso,
+      );
+      if (priorOwnerStillValidGuardian) {
         throw new DomainError(
           "AUTH_FORBIDDEN",
-          "Caller lacks verified B04 guardian authority for minor participant",
+          "Minor B22 record is actively managed by its creating B04 guardian",
         );
-      }
-      try {
-        await this.runtime.requireConsent(
-          { ...sys, purpose: anySelfGuardianConsent.purpose },
-          {
-            participantIds: [participantId],
-            purpose: anySelfGuardianConsent.purpose,
-            scope: {
-              resource: anySelfGuardianConsent.scope.resource,
-              action: anySelfGuardianConsent.scope.actions[0] ?? "process",
-            },
-            at: nowIso,
-          },
-        );
-      } catch (err) {
-        if (
-          err instanceof DomainError &&
-          (err.code === "CONSENT_WITHDRAWN" || err.code === "CONSENT_REQUIRED")
-        ) {
-          // If guardian consent was withdrawn (rather than guardian authority revoked to another guardian),
-          // check if guardian authority itself was revoked; runtime throws GUARDIAN_VERIFICATION_REQUIRED / AUTH_FORBIDDEN on revoked authority,
-          // and CONSENT_WITHDRAWN when only consent was withdrawn. Still block if guardian has zero active guardian authority!
-          throw new DomainError(
-            "AUTH_FORBIDDEN",
-            "Active verified B04 guardian authority is required to mutate minor B22 records",
-          );
-        }
-        throw err;
       }
     }
   }
@@ -921,6 +895,11 @@ export class B22FutureSelfNarrativeService {
         | "family_library"
       )[];
       readonly checkCrossProfileConflict?: boolean;
+      readonly scopeContext?: {
+        readonly linkedWorkId?: string | null;
+        readonly householdId?: string | null;
+        readonly libraryScopeId?: string | null;
+      };
     } = {},
   ): Promise<{ readonly consentId: string; readonly isMinor: boolean }> {
     const requiredPurposes = options.requiredPurposes ?? ["future_self_narrative"];
@@ -987,7 +966,7 @@ export class B22FutureSelfNarrativeService {
 
     for (const reqPurpose of requiredPurposes) {
       const matchingPurposeConsents = consents.filter((c) =>
-        this.consentMatchesB22PurposeAndScope(c, reqPurpose),
+        this.consentMatchesB22PurposeAndScope(c, reqPurpose, participantId, options.scopeContext),
       );
 
       const activeCandidates = matchingPurposeConsents.filter((c) => {
@@ -1228,6 +1207,7 @@ export class B22FutureSelfNarrativeService {
 
     let claimedVersion = 1;
     let claimNonce = "";
+    let claimed = false;
 
     for (let attempt = 0; attempt < 8; attempt += 1) {
       claimNonce = randomUUID();
@@ -1270,6 +1250,7 @@ export class B22FutureSelfNarrativeService {
             continue;
           }
           claimedVersion = created.value.version;
+          claimed = true;
           break;
         } catch (err) {
           if (
@@ -1323,6 +1304,7 @@ export class B22FutureSelfNarrativeService {
             continue;
           }
           claimedVersion = updated.value.version;
+          claimed = true;
           break;
         } catch (err) {
           if (
@@ -1335,6 +1317,14 @@ export class B22FutureSelfNarrativeService {
           throw err;
         }
       }
+    }
+
+    if (!claimed) {
+      throw new DomainError(
+        "VERSION_CONFLICT",
+        `Concurrent B22 idempotent action '${params.actionName}' is still in progress; retry after the active request completes`,
+        { retryable: true },
+      );
     }
 
     const execNowIso = this.clock().toISOString();
@@ -1540,22 +1530,17 @@ export class B22FutureSelfNarrativeService {
           actor,
           participantId,
           nowIso,
-          { requiredPurposes: ["future_self_narrative"], checkCrossProfileConflict: true },
+          {
+            requiredPurposes: ["future_self_narrative"],
+            checkCrossProfileConflict: true,
+            scopeContext: { linkedWorkId },
+          },
         );
         const linkedWorkProvenance = await this.resolveVerifiedB17WorkProvenance(
           sys,
           actor,
           participantId,
           linkedWorkId,
-        );
-
-        const encryptedSelection = await this.encryptPayloadForRecord(
-          sys,
-          B22_PROFILES_COLLECTION,
-          profileId,
-          `prof:${profileId}`,
-          selection,
-          nowIso,
         );
 
         let savedEnvelope: StoredB22ProfileEnvelope | null = null;
@@ -1580,6 +1565,14 @@ export class B22FutureSelfNarrativeService {
                 `Profile '${profileId}' belongs to a different owner or participant`,
               );
             }
+            const encryptedSelection = await this.encryptPayloadForRecord(
+              sys,
+              B22_PROFILES_COLLECTION,
+              profileId,
+              `prof:${profileId}`,
+              selection,
+              nowIso,
+            );
             const nextEnv: StoredB22ProfileEnvelope = Object.freeze({
               ...prev,
               containsMinor: b04Status.isMinor,
@@ -1597,13 +1590,29 @@ export class B22FutureSelfNarrativeService {
                 data: nextEnv as unknown as JsonObject,
                 idempotencyKey: `b22-prof-upd:${profileId}:v${existingEnv.version}:${actionId}`,
               });
+              if (
+                typeof prev.encryptedSelection?.keyId === "string" &&
+                prev.encryptedSelection.keyId.length > 0 &&
+                prev.encryptedSelection.keyId !== encryptedSelection.keyId
+              ) {
+                await this.destroyRecordKey(sys, prev.encryptedSelection.keyId, nowIso);
+              }
               savedEnvelope = nextEnv;
               break;
             } catch (err) {
+              await this.destroyRecordKey(sys, encryptedSelection.keyId, nowIso);
               if (err instanceof DomainError && err.code === "VERSION_CONFLICT") continue;
               throw err;
             }
           } else {
+            const encryptedSelection = await this.encryptPayloadForRecord(
+              sys,
+              B22_PROFILES_COLLECTION,
+              profileId,
+              `prof:${profileId}`,
+              selection,
+              nowIso,
+            );
             const createdEnv: StoredB22ProfileEnvelope = Object.freeze({
               profileId,
               tenantId: actor.tenantId,
@@ -1635,6 +1644,7 @@ export class B22FutureSelfNarrativeService {
               savedEnvelope = createdEnv;
               break;
             } catch (err) {
+              await this.destroyRecordKey(sys, encryptedSelection.keyId, nowIso);
               if (err instanceof DomainError && err.code === "VERSION_CONFLICT") continue;
               throw err;
             }
@@ -1855,7 +1865,8 @@ export class B22FutureSelfNarrativeService {
           nowIso,
         );
 
-        await this.purgeProfileInternal(sys, profileId, actor.actorId, nowIso);
+        const recordOwnerId = pStored.ownerActorId;
+        await this.purgeProfileInternal(sys, profileId, recordOwnerId, nowIso);
 
         const purgedNarrativeIds: string[] = [];
         const deletedArchivedB11AssetIds: string[] = [];
@@ -1863,13 +1874,13 @@ export class B22FutureSelfNarrativeService {
           const narEnvs = await this.scanAllInCollection<StoredB22NarrativeEnvelope>(
             sys,
             B22_NARRATIVES_COLLECTION,
-            (n) => n.profileId === profileId && n.ownerActorId === actor.actorId,
+            (n) => n.profileId === profileId && n.ownerActorId === recordOwnerId,
           );
           for (const nEnv of narEnvs) {
             const nRes = await this.purgeNarrativeInternal(
               sys,
               nEnv.id,
-              actor.actorId,
+              recordOwnerId,
               cascadeDeleteArchivedLibraryCopies,
               nowIso,
             );
@@ -1885,11 +1896,11 @@ export class B22FutureSelfNarrativeService {
             B22_MEMORIES_COLLECTION,
             (m) =>
               m.participantId === pStored.participantId &&
-              m.ownerActorId === actor.actorId &&
+              m.ownerActorId === recordOwnerId &&
               m.status !== "deleted_purged",
           );
           for (const mEnv of memEnvs) {
-            const mDone = await this.purgeMemoryInternal(sys, mEnv.id, actor.actorId, nowIso);
+            const mDone = await this.purgeMemoryInternal(sys, mEnv.id, recordOwnerId, nowIso);
             if (mDone !== null) purgedMemoryIds.push(mEnv.id);
           }
         }
@@ -1943,8 +1954,12 @@ export class B22FutureSelfNarrativeService {
       if (pEnv === undefined) break;
       const prev = pEnv.data as unknown as StoredB22ProfileEnvelope;
       if (prev.ownerActorId !== ownerActorId) break;
-      const keyId = prev.encryptedSelection?.keyId ?? `prof:${profileId}`;
-      await this.destroyRecordKey(sys, keyId, nowIso);
+      if (
+        typeof prev.encryptedSelection?.keyId === "string" &&
+        prev.encryptedSelection.keyId.length > 0
+      ) {
+        await this.destroyRecordKey(sys, prev.encryptedSelection.keyId, nowIso);
+      }
       if (prev.status === "purged_by_owner" && prev.encryptedSelection === null) {
         purged = true;
         break;
@@ -2031,8 +2046,12 @@ export class B22FutureSelfNarrativeService {
         }
       }
 
-      const keyId = nar.encryptedPayload?.keyId ?? `nar:${narrativeId}`;
-      await this.destroyRecordKey(sys, keyId, nowIso);
+      if (
+        typeof nar.encryptedPayload?.keyId === "string" &&
+        nar.encryptedPayload.keyId.length > 0
+      ) {
+        await this.destroyRecordKey(sys, nar.encryptedPayload.keyId, nowIso);
+      }
 
       if (nar.status !== "purged_by_owner" || nar.encryptedPayload !== null) {
         const scrubbedNar: StoredB22NarrativeEnvelope = Object.freeze({
@@ -2107,8 +2126,12 @@ export class B22FutureSelfNarrativeService {
           "Only the memory owner can delete their B22 narrative memory entry",
         );
       }
-      const keyId = prev.encryptedPayload?.keyId ?? `mem:${memoryId}`;
-      await this.destroyRecordKey(sys, keyId, nowIso);
+      if (
+        typeof prev.encryptedPayload?.keyId === "string" &&
+        prev.encryptedPayload.keyId.length > 0
+      ) {
+        await this.destroyRecordKey(sys, prev.encryptedPayload.keyId, nowIso);
+      }
       if (prev.status === "deleted_purged" && prev.encryptedPayload === null) {
         return prev;
       }
@@ -2542,42 +2565,50 @@ export class B22FutureSelfNarrativeService {
           savedMemory = await this.materializeMemoryRecord(sys, storedMemory, nowIso);
         }
 
-        await this.runtime.createRecord(sys, {
-          collection: B22_NARRATIVES_COLLECTION,
-          id: narrativeId,
-          processingPurpose: "future_self_narrative",
-          ownerActorId: actor.actorId,
-          participantIds: [],
-          containsMinor: b04Status.isMinor,
-          data: storedNarrative as unknown as JsonObject,
-          idempotencyKey: `b22-nar-create:${narrativeId}`,
-        });
+        try {
+          await this.runtime.createRecord(sys, {
+            collection: B22_NARRATIVES_COLLECTION,
+            id: narrativeId,
+            processingPurpose: "future_self_narrative",
+            ownerActorId: actor.actorId,
+            participantIds: [],
+            containsMinor: b04Status.isMinor,
+            data: storedNarrative as unknown as JsonObject,
+            idempotencyKey: `b22-nar-create:${narrativeId}`,
+          });
 
-        await this.runtime.createRecord(sys, {
-          collection: B22_TIME_CAPSULES_COLLECTION,
-          id: capsuleId,
-          processingPurpose: "future_self_narrative",
-          ownerActorId: actor.actorId,
-          participantIds: [],
-          containsMinor: b04Status.isMinor,
-          data: timeCapsule as unknown as JsonObject,
-          idempotencyKey: `b22-cap-create:${capsuleId}`,
-        });
+          await this.runtime.createRecord(sys, {
+            collection: B22_TIME_CAPSULES_COLLECTION,
+            id: capsuleId,
+            processingPurpose: "future_self_narrative",
+            ownerActorId: actor.actorId,
+            participantIds: [],
+            containsMinor: b04Status.isMinor,
+            data: timeCapsule as unknown as JsonObject,
+            idempotencyKey: `b22-cap-create:${capsuleId}`,
+          });
 
-        if (storedMemory !== null) {
-          await this.runtime.createRecord(
-            { ...sys, purpose: "future_self_memory" },
-            {
-              collection: B22_MEMORIES_COLLECTION,
-              id: storedMemory.memoryId,
-              processingPurpose: "future_self_memory",
-              ownerActorId: actor.actorId,
-              participantIds: [],
-              containsMinor: b04Status.isMinor,
-              data: storedMemory as unknown as JsonObject,
-              idempotencyKey: `b22-mem-create:${storedMemory.memoryId}`,
-            },
-          );
+          if (storedMemory !== null) {
+            await this.runtime.createRecord(
+              { ...sys, purpose: "future_self_memory" },
+              {
+                collection: B22_MEMORIES_COLLECTION,
+                id: storedMemory.memoryId,
+                processingPurpose: "future_self_memory",
+                ownerActorId: actor.actorId,
+                participantIds: [],
+                containsMinor: b04Status.isMinor,
+                data: storedMemory as unknown as JsonObject,
+                idempotencyKey: `b22-mem-create:${storedMemory.memoryId}`,
+              },
+            );
+          }
+        } catch (err) {
+          await this.destroyRecordKey(sys, encryptedNarrativePayload.keyId, nowIso);
+          if (storedMemory?.encryptedPayload?.keyId) {
+            await this.destroyRecordKey(sys, storedMemory.encryptedPayload.keyId, nowIso);
+          }
+          throw err;
         }
 
         await this.runtime.appendAudit(sys, {
@@ -2810,10 +2841,11 @@ export class B22FutureSelfNarrativeService {
           nowIso,
         );
 
+        const recordOwnerId = nStored.ownerActorId;
         const purgedNar = await this.purgeNarrativeInternal(
           sys,
           narrativeId,
-          actor.actorId,
+          recordOwnerId,
           cascadeDeleteArchivedLibraryCopy,
           nowIso,
         );
@@ -2825,11 +2857,11 @@ export class B22FutureSelfNarrativeService {
             B22_MEMORIES_COLLECTION,
             (m) =>
               m.sourceNarrativeId === narrativeId &&
-              m.ownerActorId === actor.actorId &&
+              m.ownerActorId === recordOwnerId &&
               m.status !== "deleted_purged",
           );
           for (const mEnv of memEnvs) {
-            const done = await this.purgeMemoryInternal(sys, mEnv.id, actor.actorId, nowIso);
+            const done = await this.purgeMemoryInternal(sys, mEnv.id, recordOwnerId, nowIso);
             if (done !== null) purgedLinkedMemoryIds.push(mEnv.id);
           }
         }
@@ -2839,7 +2871,7 @@ export class B22FutureSelfNarrativeService {
           didPurgeProfile = await this.purgeProfileInternal(
             sys,
             purgedNar.profileId,
-            actor.actorId,
+            recordOwnerId,
             nowIso,
           );
         }
@@ -3294,19 +3326,24 @@ export class B22FutureSelfNarrativeService {
           deletedAt: null,
         });
 
-        await this.runtime.createRecord(
-          { ...sys, purpose: "future_self_memory" },
-          {
-            collection: B22_MEMORIES_COLLECTION,
-            id: memoryId,
-            processingPurpose: "future_self_memory",
-            ownerActorId: actor.actorId,
-            participantIds: [],
-            containsMinor: b04Status.isMinor,
-            data: storedMem as unknown as JsonObject,
-            idempotencyKey: `b22-mem-save:${memoryId}`,
-          },
-        );
+        try {
+          await this.runtime.createRecord(
+            { ...sys, purpose: "future_self_memory" },
+            {
+              collection: B22_MEMORIES_COLLECTION,
+              id: memoryId,
+              processingPurpose: "future_self_memory",
+              ownerActorId: actor.actorId,
+              participantIds: [],
+              containsMinor: b04Status.isMinor,
+              data: storedMem as unknown as JsonObject,
+              idempotencyKey: `b22-mem-save:${memoryId}`,
+            },
+          );
+        } catch (err) {
+          await this.destroyRecordKey(sys, encryptedPayload.keyId, nowIso);
+          throw err;
+        }
 
         await this.runtime.appendAudit(sys, {
           action: "future_self.b22.memory_saved",
@@ -3456,7 +3493,8 @@ export class B22FutureSelfNarrativeService {
           nowIso,
         );
 
-        const scrubbedStored = await this.purgeMemoryInternal(sys, memoryId, actor.actorId, nowIso);
+        const recordOwnerId = prev.ownerActorId;
+        const scrubbedStored = await this.purgeMemoryInternal(sys, memoryId, recordOwnerId, nowIso);
         if (!scrubbedStored) {
           throw new DomainError("RESOURCE_NOT_FOUND", `Narrative memory '${memoryId}' not found`);
         }
@@ -3470,7 +3508,7 @@ export class B22FutureSelfNarrativeService {
             const nRes = await this.purgeNarrativeInternal(
               sys,
               scrubbedStored.sourceNarrativeId,
-              actor.actorId,
+              recordOwnerId,
               cascadeDeleteArchivedLibraryCopy,
               nowIso,
             );
@@ -3484,7 +3522,7 @@ export class B22FutureSelfNarrativeService {
               B22_NARRATIVES_COLLECTION,
               scrubbedStored.sourceNarrativeId,
             );
-            if (narEnv !== undefined && narEnv.data.ownerActorId === actor.actorId) {
+            if (narEnv !== undefined && narEnv.data.ownerActorId === recordOwnerId) {
               const nar = narEnv.data as unknown as StoredB22NarrativeEnvelope;
               linkedProfileId = nar.profileId;
               if (cascadeDeleteArchivedLibraryCopy) {
@@ -3522,7 +3560,7 @@ export class B22FutureSelfNarrativeService {
             didPurgeProfile = await this.purgeProfileInternal(
               sys,
               linkedProfileId,
-              actor.actorId,
+              recordOwnerId,
               nowIso,
             );
           } else {
@@ -3531,11 +3569,11 @@ export class B22FutureSelfNarrativeService {
               B22_PROFILES_COLLECTION,
               (p) =>
                 p.participantId === scrubbedStored.participantId &&
-                p.ownerActorId === actor.actorId &&
+                p.ownerActorId === recordOwnerId &&
                 p.status !== "purged_by_owner",
             );
             for (const pEnv of profEnvs) {
-              if (await this.purgeProfileInternal(sys, pEnv.id, actor.actorId, nowIso)) {
+              if (await this.purgeProfileInternal(sys, pEnv.id, recordOwnerId, nowIso)) {
                 didPurgeProfile = true;
               }
             }
@@ -3726,6 +3764,8 @@ export class B22FutureSelfNarrativeService {
         explicitSensitiveFamilyShareConsent,
       },
       onReplay: async (stored, nowIso) => {
+        const replayScopeId =
+          targetScope === "personal" ? `personal:${actor.actorId}` : `household:${householdId}`;
         const { narrative } = await this.getNarrativeBundle(actor, narrativeId);
         await this.verifyLiveB04ParticipantOwnershipAndConsent(
           sys,
@@ -3735,6 +3775,11 @@ export class B22FutureSelfNarrativeService {
           {
             requiredPurposes: ["future_self_narrative", "family_library"],
             checkCrossProfileConflict: false,
+            scopeContext: {
+              linkedWorkId: narrative.linkedWorkProvenance?.workId ?? null,
+              householdId,
+              libraryScopeId: replayScopeId,
+            },
           },
         );
         const archivedAssetId = String(stored.refId ?? "");
@@ -3758,6 +3803,8 @@ export class B22FutureSelfNarrativeService {
       },
       onExecute: async (actionId, nowIso) => {
         const assetId = explicitAssetId ?? `b11_b22_${narrativeId}_${targetScope}`;
+        const libraryScopeId =
+          targetScope === "personal" ? `personal:${actor.actorId}` : `household:${householdId}`;
         const { narrative } = await this.getNarrativeBundle(actor, narrativeId);
         const b04Status = await this.verifyLiveB04ParticipantOwnershipAndConsent(
           sys,
@@ -3767,6 +3814,11 @@ export class B22FutureSelfNarrativeService {
           {
             requiredPurposes: ["future_self_narrative", "family_library"],
             checkCrossProfileConflict: false,
+            scopeContext: {
+              linkedWorkId: narrative.linkedWorkProvenance?.workId ?? null,
+              householdId,
+              libraryScopeId,
+            },
           },
         );
 
@@ -3786,8 +3838,6 @@ export class B22FutureSelfNarrativeService {
           }
         }
 
-        const libraryScopeId =
-          targetScope === "personal" ? `personal:${actor.actorId}` : `household:${householdId}`;
         const printable = await this.getPrintableTimeCapsuleTemplate(actor, narrativeId, {
           includeSensitiveGoals:
             targetScope === "personal" || explicitSensitiveFamilyShareConsent,

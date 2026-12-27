@@ -29,6 +29,9 @@ const TOKENS = {
   tenantBUser: "b22-pg-tenant-b-consumer-0000004",
   readOnlyAuditor: "b22-pg-readonly-auditor-00000005",
   serviceSeed: "b22-pg-service-seeder-0000000006",
+  guardian1: "b22-pg-verified-guardian-1-00007",
+  guardian1Unverified: "b22-pg-unverified-guardian-00008",
+  guardian2: "b22-pg-verified-guardian-2-00009",
 };
 
 function sha256Of(value) {
@@ -166,6 +169,36 @@ test(
           roles: ["consumer"],
           permissions: ["record:create", "record:read"],
           allowedPurposes: ["future_self_narrative"],
+          stepUp: true,
+        },
+        {
+          token: TOKENS.guardian1,
+          actorId: "b22-pg-guardian-1",
+          tenantId: tenantA,
+          roles: ["consumer", "guardian"],
+          guardianVerified: true,
+          permissions: ["record:create", "record:read", "consent:grant", "consent:withdraw"],
+          allowedPurposes: ["future_self_narrative", "future_self_memory", "family_library"],
+          stepUp: true,
+        },
+        {
+          token: TOKENS.guardian1Unverified,
+          actorId: "b22-pg-guardian-1",
+          tenantId: tenantA,
+          roles: ["consumer", "guardian"],
+          guardianVerified: false,
+          permissions: ["record:create", "record:read", "consent:grant", "consent:withdraw"],
+          allowedPurposes: ["future_self_narrative", "future_self_memory", "family_library"],
+          stepUp: true,
+        },
+        {
+          token: TOKENS.guardian2,
+          actorId: "b22-pg-guardian-2",
+          tenantId: tenantA,
+          roles: ["consumer", "guardian"],
+          guardianVerified: true,
+          permissions: ["record:create", "record:read", "consent:grant", "consent:withdraw"],
+          allowedPurposes: ["future_self_narrative", "future_self_memory", "family_library"],
           stepUp: true,
         },
       ]);
@@ -677,6 +710,36 @@ test(
       token: TOKENS.spouseViewer,
     });
     assert.equal(spouseProfBlocked.status, 403);
+
+    // P2-F01 over PG17 + HTTP: Spouse attempts to collide on Lin's profileId ("prof-pg-lin") using spouse's own valid B04 participantId ("part-pg-spouse")!
+    // Must fail 403 WITHOUT clobbering Lin's keyring DEK so Lin's GET /profiles/prof-pg-lin still decrypts sensitiveCareerSecret intact!
+    const crossAccountClobberAttempt = await callAuth("POST", "/v1/future-self/b22/profiles", {
+      token: TOKENS.spouseViewer,
+      idem: "idem-spouse-clobber-lin-profid",
+      body: {
+        profileId: "prof-pg-lin",
+        participantId: "part-pg-spouse",
+        selectedThemes: ["learning"],
+        responses: [
+          {
+            questionId: "q-clobber",
+            theme: "learning",
+            isSensitiveQuestion: false,
+            skipped: false,
+            userFacts: ["SPOUSE_CLOBBER_ATTEMPT_TEXT"],
+          },
+        ],
+      },
+    });
+    assert.equal(crossAccountClobberAttempt.status, 403);
+
+    const linProfStillIntact = await callAuth("GET", "/v1/future-self/b22/profiles/prof-pg-lin");
+    assert.equal(linProfStillIntact.status, 200);
+    assert.equal(
+      JSON.stringify(linProfStillIntact.json.data).includes(sensitiveCareerSecret),
+      true,
+      "Lin's encrypted profile selection must remain 100% decryptable after foreign profileId collision",
+    );
 
     // =========================================================================
     // 3. Negative Cases 1–3, Constraints 1–2 & F-05 Deobfuscation Over Live HTTP
@@ -1300,5 +1363,375 @@ test(
         assert.equal(serialized.includes(secret), false, `Collection ${col} leaked ${secret}`);
       }
     }
+
+    // =========================================================================
+    // 8. P2-F03 PG17 + Live HTTP Minor Guardian Lifecycle: Verification, Sensitive Household Block, Revocation & Guardian Succession
+    // =========================================================================
+    const registerSignedEvidencePg = async (mut, tag, expIso) => {
+      const evId = `ev-pg-${tag}-${randomUUID().slice(0, 8)}`;
+      const ev = signExternalEvidence(
+        {
+          version: "ltm.external-evidence.v1",
+          evidenceId: evId,
+          tenantId: tenantA,
+          issuer: trustedEvidenceKey.issuer,
+          provider: trustedEvidenceKey.provider,
+          environment: "sandbox",
+          scope: participantEvidenceScope(mut),
+          artifactSha256: sha256Of(mut),
+          issuedAt: clock().toISOString(),
+          expiresAt: expIso,
+          nonce: `nonce-${evId}`,
+          replayPolicy: "single_use",
+          algorithm: "Ed25519",
+          keyId: trustedEvidenceKey.keyId,
+        },
+        privatePem,
+      );
+      await runtime.registerExternalEvidence(
+        { ...sysAfter, operationId: `op-${evId}` },
+        { evidence: ev, idempotencyKey: `idem-${evId}` },
+      );
+      return evId;
+    };
+
+    const minorExp = new Date(clock().getTime() + 240 * 24 * 3600_000).toISOString();
+    const minorAuthExp = new Date(clock().getTime() + 200 * 24 * 3600_000).toISOString();
+    const minorConsentExp = new Date(clock().getTime() + 180 * 24 * 3600_000).toISOString();
+    const minorScopePg = {
+      resource: "future-self:part-pg-minor-01",
+      actions: ["archive", "process", "share", "store", "transform"],
+    };
+
+    const minorRegMutPg = {
+      operation: "participant.register",
+      tenantId: tenantA,
+      participantId: "part-pg-minor-01",
+      ownerActorId: "b22-pg-guardian-1",
+      minorStatus: "minor",
+      expiresAt: minorExp,
+      expectedVersion: null,
+    };
+    const minorRegEvPg = await registerSignedEvidencePg(minorRegMutPg, "minor-reg", minorExp);
+    await runtime.registerParticipant(
+      { ...sysAfter, operationId: `op-reg-${minorRegEvPg}` },
+      {
+        participantId: "part-pg-minor-01",
+        ownerActorId: "b22-pg-guardian-1",
+        minorStatus: "minor",
+        expiresAt: minorExp,
+        expectedVersion: null,
+        evidenceId: minorRegEvPg,
+        idempotencyKey: "idem-pg-reg-minor-01",
+      },
+    );
+
+    const g1AuthMutPg = {
+      operation: "participant-authority.grant",
+      tenantId: tenantA,
+      authorizationId: "auth-pg-g1-minor-01",
+      authorizedActorId: "b22-pg-guardian-1",
+      participantId: "part-pg-minor-01",
+      capacity: "guardian",
+      scope: minorScopePg,
+      expiresAt: minorAuthExp,
+    };
+    const g1AuthEvPg = await registerSignedEvidencePg(g1AuthMutPg, "g1-auth", minorExp);
+    const g1AuthPg = (
+      await runtime.grantParticipantAuthority(
+        { ...sysAfter, operationId: `op-auth-${g1AuthEvPg}` },
+        {
+          authorizationId: "auth-pg-g1-minor-01",
+          authorizedActorId: "b22-pg-guardian-1",
+          participantId: "part-pg-minor-01",
+          capacity: "guardian",
+          scope: minorScopePg,
+          expiresAt: minorAuthExp,
+          evidenceId: g1AuthEvPg,
+          idempotencyKey: "idem-pg-g1-auth-minor-01",
+        },
+      )
+    ).value;
+
+    for (const [purpose, actions] of [
+      ["future_self_narrative", ["process", "transform"]],
+      ["future_self_memory", ["process", "store"]],
+      ["family_library", ["archive", "process", "share"]],
+    ]) {
+      await runtime.grantConsent(
+        {
+          actorId: "b22-pg-guardian-1",
+          tenantId: tenantA,
+          identityKind: "consumer",
+          roles: ["consumer", "guardian"],
+          guardianVerified: true,
+          permissions: ["consent:grant"],
+          purpose,
+          requestId: `req-pg-g1-minor-${purpose}`,
+        },
+        {
+          participantId: "part-pg-minor-01",
+          grantorCapacity: "guardian",
+          purpose,
+          scope: { resource: "future-self:part-pg-minor-01", actions },
+          policyVersion: "2026-12",
+          evidenceHash: sha256Of(`pg-g1-minor-${purpose}`),
+          expiresAt: minorConsentExp,
+          idempotencyKey: `idem-pg-g1-minor-${purpose}`,
+        },
+      );
+    }
+
+    // Unverified guardian token fails closed (403 GUARDIAN_VERIFICATION_REQUIRED)
+    const unverifiedG1Res = await callAuth("POST", "/v1/future-self/b22/profiles", {
+      token: TOKENS.guardian1Unverified,
+      idem: "idem-pg-minor-unverified-blocked",
+      body: {
+        profileId: "prof-pg-minor-g1",
+        participantId: "part-pg-minor-01",
+        selectedThemes: ["learning"],
+        responses: [
+          {
+            questionId: "qm1",
+            theme: "learning",
+            isSensitiveQuestion: false,
+            skipped: false,
+            userFacts: ["科学兴趣小组"],
+          },
+        ],
+      },
+    });
+    assert.equal(unverifiedG1Res.status, 409);
+    assert.equal(unverifiedG1Res.json.error.code, "GUARDIAN_VERIFICATION_REQUIRED");
+
+    // Verified Guardian 1 creates minor profile + narrative + memory over HTTP
+    const minorProfHttp = await callAuth("POST", "/v1/future-self/b22/profiles", {
+      token: TOKENS.guardian1,
+      idem: "idem-pg-minor-prof-g1",
+      body: {
+        profileId: "prof-pg-minor-g1",
+        participantId: "part-pg-minor-01",
+        selectedThemes: ["learning", "values_faith"],
+        responses: [
+          {
+            questionId: "qm1",
+            theme: "learning",
+            isSensitiveQuestion: false,
+            skipped: false,
+            userFacts: ["每周参加机器人编程社团"],
+          },
+          {
+            questionId: "qm2-sens",
+            theme: "values_faith",
+            isSensitiveQuestion: true,
+            skipped: false,
+            userAspirations: ["青少年私密价值反思_PG_MINOR_SENSITIVE"],
+          },
+        ],
+      },
+    });
+    assert.equal(minorProfHttp.status, 201);
+    assert.equal(minorProfHttp.json.data.profile.containsMinor, true);
+
+    const minorNarHttp = await callAuth("POST", "/v1/future-self/b22/narratives", {
+      token: TOKENS.guardian1,
+      idem: "idem-pg-minor-nar-g1",
+      body: {
+        narrativeId: "nar-pg-minor-g1",
+        profileId: "prof-pg-minor-g1",
+        targetReflectionAge: 24,
+        persistToMemory: true,
+        memoryId: "mem-pg-minor-g1",
+      },
+    });
+    assert.equal(minorNarHttp.status, 201);
+    assert.equal(minorNarHttp.json.data.narrativeRecord.containsMinor, true);
+    assert.equal(minorNarHttp.json.data.savedMemory.containsMinor, true);
+
+    // Minor sensitive household archive is blocked with 403 even with explicitSensitiveFamilyShareConsent=true!
+    await callAuth("POST", "/v1/library/b11/households", {
+      token: TOKENS.guardian1,
+      purpose: "family_library",
+      idem: "idem-pg-g1-hh",
+      body: { householdId: "hh-pg-minor-g1", name: "青少年家庭空间" },
+    });
+    await callAuth("POST", "/v1/library/b11/storage-entitlements", {
+      token: TOKENS.serviceSeed,
+      purpose: "family_library",
+      idem: "idem-pg-g1-hh-ent",
+      body: {
+        libraryScopeId: "household:hh-pg-minor-g1",
+        planTier: "family_plus",
+        expiresAt: minorExp,
+      },
+    });
+    const minorHhBlockedHttp = await callAuth(
+      "POST",
+      "/v1/future-self/b22/narratives/nar-pg-minor-g1/archive-b11",
+      {
+        token: TOKENS.guardian1,
+        idem: "idem-pg-minor-hh-blocked",
+        body: {
+          targetScope: "household",
+          householdId: "hh-pg-minor-g1",
+          explicitSensitiveFamilyShareConsent: true,
+        },
+      },
+    );
+    assert.equal(minorHhBlockedHttp.status, 403);
+
+    // Revoke Guardian 1's participant-authority in PostgreSQL 17!
+    const revokeG1MutPg = {
+      operation: "participant-authority.revoke",
+      tenantId: tenantA,
+      authorizationId: "auth-pg-g1-minor-01",
+      capacity: "guardian",
+      expectedVersion: g1AuthPg.version,
+      reason: "Guardian 1 authority revoked; succeeded by Guardian 2",
+    };
+    const revokeG1EvPg = await registerSignedEvidencePg(revokeG1MutPg, "revoke-g1", minorExp);
+    await runtime.revokeParticipantAuthority(
+      { ...sysAfter, operationId: `op-rev-${revokeG1EvPg}` },
+      {
+        authorizationId: "auth-pg-g1-minor-01",
+        capacity: "guardian",
+        expectedVersion: g1AuthPg.version,
+        reason: revokeG1MutPg.reason,
+        evidenceId: revokeG1EvPg,
+        idempotencyKey: "idem-pg-revoke-g1-minor-01",
+      },
+    );
+
+    // Ex-Guardian 1 is immediately blocked across HTTP GET, printable-template, memories, and delete endpoints!
+    assert.equal(
+      (
+        await callAuth("GET", "/v1/future-self/b22/profiles/prof-pg-minor-g1", {
+          token: TOKENS.guardian1,
+        })
+      ).status,
+      409,
+    );
+    assert.equal(
+      (
+        await callAuth(
+          "GET",
+          "/v1/future-self/b22/narratives/nar-pg-minor-g1/printable-template",
+          { token: TOKENS.guardian1 },
+        )
+      ).status,
+      409,
+    );
+    assert.equal(
+      (
+        await callAuth(
+          "GET",
+          "/v1/future-self/b22/memories?participantId=part-pg-minor-01",
+          { token: TOKENS.guardian1, purpose: "future_self_memory" },
+        )
+      ).status,
+      409,
+    );
+    assert.equal(
+      (
+        await callAuth("POST", "/v1/future-self/b22/profiles/prof-pg-minor-g1/delete", {
+          token: TOKENS.guardian1,
+          idem: "idem-pg-ex-g1-del-blocked",
+          body: { reason: "ex-guardian unauthorized delete" },
+        })
+      ).status,
+      403,
+    );
+
+    // Grant B04 guardian authority & consents to Guardian 2 -> Guardian 2 creates new minor profile (201) AND purges G1's legacy minor profile (200)!
+    const g2AuthMutPg = {
+      operation: "participant-authority.grant",
+      tenantId: tenantA,
+      authorizationId: "auth-pg-g2-minor-01",
+      authorizedActorId: "b22-pg-guardian-2",
+      participantId: "part-pg-minor-01",
+      capacity: "guardian",
+      scope: minorScopePg,
+      expiresAt: minorAuthExp,
+    };
+    const g2AuthEvPg = await registerSignedEvidencePg(g2AuthMutPg, "g2-auth", minorExp);
+    await runtime.grantParticipantAuthority(
+      { ...sysAfter, operationId: `op-auth-${g2AuthEvPg}` },
+      {
+        authorizationId: "auth-pg-g2-minor-01",
+        authorizedActorId: "b22-pg-guardian-2",
+        participantId: "part-pg-minor-01",
+        capacity: "guardian",
+        scope: minorScopePg,
+        expiresAt: minorAuthExp,
+        evidenceId: g2AuthEvPg,
+        idempotencyKey: "idem-pg-g2-auth-minor-01",
+      },
+    );
+    for (const [purpose, actions] of [
+      ["future_self_narrative", ["process", "transform"]],
+      ["future_self_memory", ["process", "store"]],
+    ]) {
+      await runtime.grantConsent(
+        {
+          actorId: "b22-pg-guardian-2",
+          tenantId: tenantA,
+          identityKind: "consumer",
+          roles: ["consumer", "guardian"],
+          guardianVerified: true,
+          permissions: ["consent:grant"],
+          purpose,
+          requestId: `req-pg-g2-minor-${purpose}`,
+        },
+        {
+          participantId: "part-pg-minor-01",
+          grantorCapacity: "guardian",
+          purpose,
+          scope: { resource: "future-self:part-pg-minor-01", actions },
+          policyVersion: "2026-12",
+          evidenceHash: sha256Of(`pg-g2-minor-${purpose}`),
+          expiresAt: minorConsentExp,
+          idempotencyKey: `idem-pg-g2-minor-${purpose}`,
+        },
+      );
+    }
+
+    const g2NewProfHttp = await callAuth("POST", "/v1/future-self/b22/profiles", {
+      token: TOKENS.guardian2,
+      idem: "idem-pg-g2-new-minor-prof",
+      body: {
+        profileId: "prof-pg-minor-g2",
+        participantId: "part-pg-minor-01",
+        selectedThemes: ["learning"],
+        responses: [
+          {
+            questionId: "qg2-1",
+            theme: "learning",
+            isSensitiveQuestion: false,
+            skipped: false,
+            userFacts: ["新监护人授权下的高中物理竞赛规划"],
+          },
+        ],
+      },
+    });
+    assert.equal(g2NewProfHttp.status, 201);
+    assert.equal(g2NewProfHttp.json.data.profile.containsMinor, true);
+
+    const g2PurgeOldHttp = await callAuth(
+      "POST",
+      "/v1/future-self/b22/profiles/prof-pg-minor-g1/delete",
+      {
+        token: TOKENS.guardian2,
+        idem: "idem-pg-g2-purge-g1-legacy",
+        body: {
+          cascadePurgeNarratives: true,
+          cascadePurgeMemories: true,
+          reason: "Successor guardian purged revoked ex-guardian minor records",
+        },
+      },
+    );
+    assert.equal(g2PurgeOldHttp.status, 200);
+    assert.equal(g2PurgeOldHttp.json.data.status, "purged_by_owner");
+    assert.deepEqual(g2PurgeOldHttp.json.data.purgedNarrativeIds, ["nar-pg-minor-g1"]);
+    assert.deepEqual(g2PurgeOldHttp.json.data.purgedMemoryIds, ["mem-pg-minor-g1"]);
   },
 );

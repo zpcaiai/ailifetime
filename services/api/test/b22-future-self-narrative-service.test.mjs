@@ -28,6 +28,11 @@ import {
   B22_PROFILES_COLLECTION,
   B22FutureSelfNarrativeService,
 } from "../dist/b22-future-self-narrative-service.js";
+import {
+  b22Sha256,
+  parseB22PolicyVersion,
+  validateB22ProfileThemeSelection,
+} from "../dist/b22-future-self-narrative-engine.js";
 
 function sha256Of(val) {
   const s = typeof val === "string" ? val : canonicalJson(val);
@@ -861,4 +866,652 @@ test("B22 Negative Cases 1-3 in durable service: self-harm ideation halts withou
       /forced-marketing copy injection is forbidden/i,
     );
   });
+});
+
+test("Pass-2 P2-F01, P2-F02 & P2-F03 regressions: cross-account profileId collision preserves victim DEK, in-progress idempotency lock fails closed with VERSION_CONFLICT until lease expiry, exact participant scope matching, and minorStatus=minor guardian revocation & succession", async () => {
+  await withB22Service(
+    async ({
+      runtime,
+      service,
+      b11Service,
+      clock,
+      advanceMs,
+      seedAdultParticipantInB04,
+      trustedEvidenceKey,
+      privatePem,
+    }) => {
+      const svc = makeServiceActor();
+      const victim = makeActor("actor_victim_owner");
+      const attacker = makeActor("actor_foreign_attacker");
+
+      await seedAdultParticipantInB04(svc, "part_victim", victim);
+      await seedAdultParticipantInB04(svc, "part_attacker", attacker);
+
+      // =====================================================================
+      // P2-F01: Victim creates & updates profile; foreign attacker colliding on victim's profileId MUST NOT clobber victim's DEK!
+      // =====================================================================
+      const createdVictim = await service.upsertFutureSelfProfile(
+        victim,
+        {
+          profileId: "prof_victim_shared_id",
+          participantId: "part_victim",
+          selectedThemes: ["learning"],
+          responses: [
+            {
+              questionId: "q_v1",
+              theme: "learning",
+              isSensitiveQuestion: false,
+              skipped: false,
+              userFacts: ["VICTIM_FACT_V1_1001"],
+            },
+          ],
+        },
+        "idem_victim_v1",
+      );
+      assert.equal(createdVictim.value.outcome, "profile_saved");
+
+      const firstEnv = await runtime.getRecord(
+        svc,
+        B22_PROFILES_COLLECTION,
+        "prof_victim_shared_id",
+      );
+      const firstKeyId = firstEnv.data.encryptedSelection.keyId;
+
+      const updatedVictim = await service.upsertFutureSelfProfile(
+        victim,
+        {
+          profileId: "prof_victim_shared_id",
+          participantId: "part_victim",
+          selectedThemes: ["learning"],
+          responses: [
+            {
+              questionId: "q_v1",
+              theme: "learning",
+              isSensitiveQuestion: false,
+              skipped: false,
+              userFacts: ["VICTIM_FACT_V2_INTACT_2002"],
+            },
+          ],
+        },
+        "idem_victim_v2",
+      );
+      assert.equal(updatedVictim.value.outcome, "profile_saved");
+
+      // Superseded v1 DEK was destroyed upon v2 commit; v2 has a distinct immutable keyId
+      const firstKeyAfterUpdate = await runtime.getRecord(svc, B22_KEYRING_COLLECTION, firstKeyId);
+      assert.equal(firstKeyAfterUpdate.data.status, "destroyed");
+      assert.equal(firstKeyAfterUpdate.data.wrappedDekB64, null);
+
+      const secondEnv = await runtime.getRecord(
+        svc,
+        B22_PROFILES_COLLECTION,
+        "prof_victim_shared_id",
+      );
+      const secondKeyId = secondEnv.data.encryptedSelection.keyId;
+      assert.notEqual(secondKeyId, firstKeyId);
+
+      // Foreign attacker supplies victim's profileId + attacker's own valid B04 participantId!
+      await assert.rejects(
+        () =>
+          service.upsertFutureSelfProfile(
+            attacker,
+            {
+              profileId: "prof_victim_shared_id",
+              participantId: "part_attacker",
+              selectedThemes: ["career"],
+              responses: [
+                {
+                  questionId: "q_att",
+                  theme: "career",
+                  isSensitiveQuestion: false,
+                  skipped: false,
+                  userFacts: ["ATTACKER_CLOBBER_ATTEMPT"],
+                },
+              ],
+            },
+            "idem_attacker_clobber_attempt",
+          ),
+        (err) => err instanceof DomainError && err.code === "AUTH_FORBIDDEN",
+      );
+
+      // Victim's profile MUST still decrypt to VICTIM_FACT_V2_INTACT_2002 with zero data loss!
+      const victimReadAfterAttack = await service.getFutureSelfProfile(
+        victim,
+        "prof_victim_shared_id",
+      );
+      assert.equal(
+        victimReadAfterAttack.selection.nonSkippedUserFacts[0].text,
+        "VICTIM_FACT_V2_INTACT_2002",
+      );
+
+      // =====================================================================
+      // P2-F02: Active in_progress idempotency action lease fails closed with retryable VERSION_CONFLICT until lease expires!
+      // =====================================================================
+      const contendedPayload = {
+        profileId: "prof_contended_lock",
+        participantId: "part_victim",
+        selectedThemes: ["learning"],
+        responses: [
+          {
+            questionId: "q_lock",
+            theme: "learning",
+            isSensitiveQuestion: false,
+            skipped: false,
+            userFacts: ["LOCKED_FACT_3003"],
+          },
+        ],
+      };
+      // Build exact actionId & fingerprintSha256 used by upsertFutureSelfProfile
+      const contendedIdem = "idem_contended_in_progress";
+      const contendedActionId = b22Sha256(
+        `${victim.tenantId}\0${victim.actorId}\0b22.upsertProfile\0${contendedIdem}`,
+      );
+      const contendedSelectionDigest = b22Sha256(
+        validateB22ProfileThemeSelection({
+          selectedThemes: contendedPayload.selectedThemes,
+          responses: contendedPayload.responses,
+        }),
+      );
+      const contendedFingerprint = b22Sha256({
+        actionName: "b22.upsertProfile",
+        actorId: victim.actorId,
+        payload: {
+          profileId: "prof_contended_lock",
+          participantId: "part_victim",
+          policyVersion: parseB22PolicyVersion(undefined),
+          linkedWorkId: null,
+          selectionDigest: contendedSelectionDigest,
+        },
+      });
+      await runtime.createRecord(svc, {
+        collection: B22_ACTIONS_COLLECTION,
+        id: contendedActionId,
+        processingPurpose: "future_self_narrative",
+        ownerActorId: victim.actorId,
+        participantIds: [],
+        data: {
+          actionId: contendedActionId,
+          actionName: "b22.upsertProfile",
+          actorId: victim.actorId,
+          fingerprintSha256: contendedFingerprint,
+          status: "in_progress",
+          claimNonce: "holder-nonce-active",
+          resultKind: "in_progress",
+          refId: null,
+          secondaryRefId: null,
+          tertiaryRefId: null,
+          metadata: {},
+          startedAt: clock().toISOString(),
+          updatedAt: clock().toISOString(),
+        },
+        idempotencyKey: "seed_contended_in_progress",
+      });
+
+      await assert.rejects(
+        () => service.upsertFutureSelfProfile(victim, contendedPayload, contendedIdem),
+        (err) =>
+          err instanceof DomainError &&
+          err.code === "VERSION_CONFLICT" &&
+          err.retryable === true,
+      );
+      await assert.rejects(
+        () => service.getFutureSelfProfile(victim, "prof_contended_lock"),
+        (err) => err instanceof DomainError && err.code === "RESOURCE_NOT_FOUND",
+      );
+
+      // Advance past 15s lease -> stale in_progress lock is safely reclaimed and profile is created!
+      advanceMs(16_000);
+      const reclaimedRes = await service.upsertFutureSelfProfile(
+        victim,
+        contendedPayload,
+        contendedIdem,
+      );
+      assert.equal(reclaimedRes.value.outcome, "profile_saved");
+      assert.equal(reclaimedRes.value.profile.profileId, "prof_contended_lock");
+
+      // =====================================================================
+      // P2-F03: Exact participantId scope matching & minorStatus="minor" guardian verification, revocation & succession!
+      // =====================================================================
+      // 1. Adult participant granted consent ONLY on future-self:someone_else MUST fail closed with CONSENT_REQUIRED!
+      const wrongScopeUser = makeActor("actor_wrong_scope");
+      const partExp = new Date(clock().getTime() + 180 * 24 * 3600_000).toISOString();
+      const registerSignedEvidence = async (mut, tag) => {
+        const evId = `ev_${tag}_${randomUUID().slice(0, 8)}`;
+        const ev = signExternalEvidence(
+          {
+            version: "ltm.external-evidence.v1",
+            evidenceId: evId,
+            tenantId: svc.tenantId,
+            issuer: trustedEvidenceKey.issuer,
+            provider: trustedEvidenceKey.provider,
+            environment: "sandbox",
+            scope: participantEvidenceScope(mut),
+            artifactSha256: sha256Of(mut),
+            issuedAt: clock().toISOString(),
+            expiresAt: partExp,
+            nonce: `nonce-${evId}`,
+            replayPolicy: "single_use",
+            algorithm: "Ed25519",
+            keyId: trustedEvidenceKey.keyId,
+          },
+          privatePem,
+        );
+        await runtime.registerExternalEvidence(
+          { ...svc, purpose: "age_transformation", operationId: `op-${evId}` },
+          { evidence: ev, idempotencyKey: `idem-${evId}` },
+        );
+        return evId;
+      };
+
+      const wrongMut = {
+        operation: "participant.register",
+        tenantId: svc.tenantId,
+        participantId: "part_wrong_scope",
+        ownerActorId: wrongScopeUser.actorId,
+        minorStatus: "adult",
+        expiresAt: partExp,
+        expectedVersion: null,
+      };
+      const wrongEvId = await registerSignedEvidence(wrongMut, "wrong_scope");
+      await runtime.registerParticipant(
+        { ...svc, purpose: "age_transformation", operationId: `op-reg-${wrongEvId}` },
+        { ...wrongMut, evidenceId: wrongEvId, idempotencyKey: "reg_part_wrong_scope" },
+      );
+      await runtime.grantConsent(
+        { ...wrongScopeUser, purpose: "future_self_narrative" },
+        {
+          participantId: "part_wrong_scope",
+          grantorCapacity: "self",
+          purpose: "future_self_narrative",
+          scope: { resource: "future-self:unrelated_other_subject", actions: ["process"] },
+          policyVersion: "2026-12",
+          evidenceHash: sha256Of("wrong-scope-consent"),
+          expiresAt: new Date(clock().getTime() + 90 * 24 * 3600_000).toISOString(),
+          idempotencyKey: "grant_wrong_scope_consent",
+        },
+      );
+      await assert.rejects(
+        () =>
+          service.upsertFutureSelfProfile(
+            wrongScopeUser,
+            {
+              participantId: "part_wrong_scope",
+              selectedThemes: ["learning"],
+              responses: [
+                {
+                  questionId: "q1",
+                  theme: "learning",
+                  isSensitiveQuestion: false,
+                  skipped: false,
+                  userFacts: ["错绑资源作用域不可放行"],
+                },
+              ],
+            },
+            "idem_wrong_scope_blocked",
+          ),
+        (err) => err instanceof DomainError && err.code === "CONSENT_REQUIRED",
+      );
+
+      // 2. Register minor participant (minorStatus: "minor") + verified Guardian 1
+      const guardian1 = makeActor("actor_guardian_1", {
+        roles: ["consumer", "guardian"],
+        guardianVerified: true,
+      });
+      const guardian1Unverified = makeActor("actor_guardian_1", {
+        roles: ["consumer", "guardian"],
+        guardianVerified: false,
+      });
+      const guardian2 = makeActor("actor_guardian_2", {
+        roles: ["consumer", "guardian"],
+        guardianVerified: true,
+      });
+
+      const minorRegMut = {
+        operation: "participant.register",
+        tenantId: svc.tenantId,
+        participantId: "part_minor_teen",
+        ownerActorId: guardian1.actorId,
+        minorStatus: "minor",
+        expiresAt: partExp,
+        expectedVersion: null,
+      };
+      const minorRegEv = await registerSignedEvidence(minorRegMut, "minor_reg");
+      await runtime.registerParticipant(
+        { ...svc, purpose: "age_transformation", operationId: `op-reg-${minorRegEv}` },
+        { ...minorRegMut, evidenceId: minorRegEv, idempotencyKey: "reg_part_minor_teen" },
+      );
+
+      const authExp = new Date(clock().getTime() + 150 * 24 * 3600_000).toISOString();
+      const minorScope = {
+        resource: "future-self:part_minor_teen",
+        actions: ["archive", "process", "share", "store", "transform"],
+      };
+      const g1AuthMut = {
+        operation: "participant-authority.grant",
+        tenantId: svc.tenantId,
+        authorizationId: "auth_g1_minor_teen",
+        authorizedActorId: guardian1.actorId,
+        participantId: "part_minor_teen",
+        capacity: "guardian",
+        scope: minorScope,
+        expiresAt: authExp,
+      };
+      const g1AuthEv = await registerSignedEvidence(g1AuthMut, "g1_auth");
+      const g1Auth = (
+        await runtime.grantParticipantAuthority(
+          { ...svc, purpose: "age_transformation", operationId: `op-auth-${g1AuthEv}` },
+          {
+            authorizationId: "auth_g1_minor_teen",
+            authorizedActorId: guardian1.actorId,
+            participantId: "part_minor_teen",
+            capacity: "guardian",
+            scope: minorScope,
+            expiresAt: authExp,
+            evidenceId: g1AuthEv,
+            idempotencyKey: "grant_auth_g1_minor",
+          },
+        )
+      ).value;
+
+      const consentExp = new Date(clock().getTime() + 120 * 24 * 3600_000).toISOString();
+      for (const [purpose, actions] of [
+        ["future_self_narrative", ["process", "transform"]],
+        ["future_self_memory", ["process", "store"]],
+        ["family_library", ["archive", "process", "share"]],
+      ]) {
+        await runtime.grantConsent(
+          { ...guardian1, purpose },
+          {
+            participantId: "part_minor_teen",
+            grantorCapacity: "guardian",
+            purpose,
+            scope: { resource: "future-self:part_minor_teen", actions },
+            policyVersion: "2026-12",
+            evidenceHash: sha256Of(`g1-minor-${purpose}`),
+            expiresAt: consentExp,
+            idempotencyKey: `grant_g1_minor_${purpose}`,
+          },
+        );
+      }
+
+      // Unverified guardian session MUST be rejected with GUARDIAN_VERIFICATION_REQUIRED
+      await assert.rejects(
+        () =>
+          service.upsertFutureSelfProfile(
+            guardian1Unverified,
+            {
+              profileId: "prof_minor_g1",
+              participantId: "part_minor_teen",
+              selectedThemes: ["learning"],
+              responses: [
+                {
+                  questionId: "qm1",
+                  theme: "learning",
+                  isSensitiveQuestion: false,
+                  skipped: false,
+                  userFacts: ["高中理科竞赛学习"],
+                },
+              ],
+            },
+            "idem_minor_unverified_blocked",
+          ),
+        (err) => err instanceof DomainError && err.code === "GUARDIAN_VERIFICATION_REQUIRED",
+      );
+
+      // Verified Guardian 1 creates minor profile with sensitive theme + generates narrative & memory
+      const minorProf1 = await service.upsertFutureSelfProfile(
+        guardian1,
+        {
+          profileId: "prof_minor_g1",
+          participantId: "part_minor_teen",
+          selectedThemes: ["learning", "values_faith"],
+          responses: [
+            {
+              questionId: "qm1",
+              theme: "learning",
+              isSensitiveQuestion: false,
+              skipped: false,
+              userFacts: ["正在准备天文社团观测"],
+            },
+            {
+              questionId: "qm2_sens",
+              theme: "values_faith",
+              isSensitiveQuestion: true,
+              skipped: false,
+              userAspirations: ["未成年人私密价值反思_MINOR_SENSITIVE_771"],
+            },
+          ],
+        },
+        "idem_minor_prof_g1",
+      );
+      assert.equal(minorProf1.value.profile.containsMinor, true);
+
+      const minorNar1 = await service.generateFutureSelfNarrativeBundle(
+        guardian1,
+        {
+          narrativeId: "nar_minor_g1",
+          profileId: "prof_minor_g1",
+          targetReflectionAge: 25,
+          persistToMemory: true,
+          memoryId: "mem_minor_g1",
+        },
+        "idem_minor_nar_g1",
+      );
+      assert.equal(minorNar1.value.narrativeRecord.containsMinor, true);
+      assert.equal(minorNar1.value.savedMemory.containsMinor, true);
+
+      // Minor sensitive narrative CANNOT be archived into household scope even with explicitSensitiveFamilyShareConsent=true!
+      await b11Service.createHouseholdSpace(
+        { ...guardian1, purpose: "family_library" },
+        { householdId: "hh_minor_g1", name: "监护人家庭空间" },
+        "idem_hh_minor_g1",
+      );
+      await b11Service.upsertStorageEntitlement(
+        { ...svc, purpose: "family_library" },
+        {
+          libraryScopeId: householdLibraryScopeId("hh_minor_g1"),
+          planTier: "family_plus",
+          expiresAt: partExp,
+        },
+        "idem_ent_hh_minor_g1",
+      );
+      await assert.rejects(
+        () =>
+          service.archiveNarrativeToB11Library(
+            guardian1,
+            "nar_minor_g1",
+            {
+              targetScope: "household",
+              householdId: "hh_minor_g1",
+              explicitSensitiveFamilyShareConsent: true,
+            },
+            "idem_minor_sens_hh_blocked",
+          ),
+        (err) => err instanceof DomainError && err.code === "AUTH_FORBIDDEN",
+      );
+      const minorPersonalArch = await service.archiveNarrativeToB11Library(
+        guardian1,
+        "nar_minor_g1",
+        { assetId: "b11_minor_personal_g1", targetScope: "personal" },
+        "idem_minor_personal_arch_ok",
+      );
+      assert.equal(minorPersonalArch.value.b11AssetId, "b11_minor_personal_g1");
+
+      // While Guardian 1 is STILL active, Guardian 2 (even if granted authority) cannot overwrite or hijack minor profile!
+      await assert.rejects(
+        () =>
+          service.upsertFutureSelfProfile(
+            guardian2,
+            {
+              profileId: "prof_minor_g2",
+              participantId: "part_minor_teen",
+              selectedThemes: ["learning"],
+              responses: [
+                {
+                  questionId: "q1",
+                  theme: "learning",
+                  isSensitiveQuestion: false,
+                  skipped: false,
+                  userFacts: ["G2 premature attempt"],
+                },
+              ],
+            },
+            "idem_g2_premature_blocked",
+          ),
+        (err) => err instanceof DomainError && err.code === "AUTH_FORBIDDEN",
+      );
+
+      // Revoke Guardian 1's participant-authority in B04!
+      const revokeG1Mut = {
+        operation: "participant-authority.revoke",
+        tenantId: svc.tenantId,
+        authorizationId: "auth_g1_minor_teen",
+        capacity: "guardian",
+        expectedVersion: g1Auth.version,
+        reason: "Guardianship transferred from Guardian 1 to Guardian 2",
+      };
+      const revokeG1Ev = await registerSignedEvidence(revokeG1Mut, "revoke_g1");
+      await runtime.revokeParticipantAuthority(
+        { ...svc, purpose: "age_transformation", operationId: `op-rev-${revokeG1Ev}` },
+        {
+          authorizationId: "auth_g1_minor_teen",
+          capacity: "guardian",
+          expectedVersion: g1Auth.version,
+          reason: revokeG1Mut.reason,
+          evidenceId: revokeG1Ev,
+          idempotencyKey: "revoke_auth_g1_minor",
+        },
+      );
+
+      // Ex-Guardian 1 is immediately blocked on ALL reads, prints, memory listings, replays, AND deletes!
+      await assert.rejects(
+        () => service.getFutureSelfProfile(guardian1, "prof_minor_g1"),
+        (err) => err instanceof DomainError && err.code === "CONSENT_WITHDRAWN",
+      );
+      await assert.rejects(
+        () => service.getNarrativeBundle(guardian1, "nar_minor_g1"),
+        (err) => err instanceof DomainError && err.code === "CONSENT_WITHDRAWN",
+      );
+      await assert.rejects(
+        () => service.getPrintableTimeCapsuleTemplate(guardian1, "nar_minor_g1"),
+        (err) => err instanceof DomainError && err.code === "CONSENT_WITHDRAWN",
+      );
+      assert.equal((await service.listNarrativeMemoryEntries(guardian1)).length, 0);
+      await assert.rejects(
+        () => service.listNarrativeMemoryEntries(guardian1, "part_minor_teen"),
+        (err) => err instanceof DomainError && err.code === "CONSENT_WITHDRAWN",
+      );
+      await assert.rejects(
+        () =>
+          service.deleteFutureSelfProfile(
+            guardian1,
+            "prof_minor_g1",
+            { reason: "ex-guardian unauthorized delete" },
+            "idem_ex_g1_del_prof_blocked",
+          ),
+        (err) => err instanceof DomainError && err.code === "AUTH_FORBIDDEN",
+      );
+      await assert.rejects(
+        () =>
+          service.deleteNarrativeBundle(
+            guardian1,
+            "nar_minor_g1",
+            { reason: "ex-guardian unauthorized delete" },
+            "idem_ex_g1_del_nar_blocked",
+          ),
+        (err) => err instanceof DomainError && err.code === "AUTH_FORBIDDEN",
+      );
+      await assert.rejects(
+        () =>
+          service.deleteNarrativeMemoryEntry(
+            guardian1,
+            "mem_minor_g1",
+            { reason: "ex-guardian unauthorized delete" },
+            "idem_ex_g1_del_mem_blocked",
+          ),
+        (err) => err instanceof DomainError && err.code === "AUTH_FORBIDDEN",
+      );
+
+      // Appoint Guardian 2 in B04 and grant minor consents -> Guardian 2 succeeds without cross-profile lockout AND purges G1's legacy minor profile!
+      const g2AuthMut = {
+        operation: "participant-authority.grant",
+        tenantId: svc.tenantId,
+        authorizationId: "auth_g2_minor_teen",
+        authorizedActorId: guardian2.actorId,
+        participantId: "part_minor_teen",
+        capacity: "guardian",
+        scope: minorScope,
+        expiresAt: authExp,
+      };
+      const g2AuthEv = await registerSignedEvidence(g2AuthMut, "g2_auth");
+      await runtime.grantParticipantAuthority(
+        { ...svc, purpose: "age_transformation", operationId: `op-auth-${g2AuthEv}` },
+        {
+          authorizationId: "auth_g2_minor_teen",
+          authorizedActorId: guardian2.actorId,
+          participantId: "part_minor_teen",
+          capacity: "guardian",
+          scope: minorScope,
+          expiresAt: authExp,
+          evidenceId: g2AuthEv,
+          idempotencyKey: "grant_auth_g2_minor",
+        },
+      );
+      for (const [purpose, actions] of [
+        ["future_self_narrative", ["process", "transform"]],
+        ["future_self_memory", ["process", "store"]],
+      ]) {
+        await runtime.grantConsent(
+          { ...guardian2, purpose },
+          {
+            participantId: "part_minor_teen",
+            grantorCapacity: "guardian",
+            purpose,
+            scope: { resource: "future-self:part_minor_teen", actions },
+            policyVersion: "2026-12",
+            evidenceHash: sha256Of(`g2-minor-${purpose}`),
+            expiresAt: consentExp,
+            idempotencyKey: `grant_g2_minor_${purpose}`,
+          },
+        );
+      }
+
+      const g2Prof = await service.upsertFutureSelfProfile(
+        guardian2,
+        {
+          profileId: "prof_minor_g2",
+          participantId: "part_minor_teen",
+          selectedThemes: ["learning"],
+          responses: [
+            {
+              questionId: "qg2_1",
+              theme: "learning",
+              isSensitiveQuestion: false,
+              skipped: false,
+              userFacts: ["新任监护人陪同下的科学实验目标"],
+            },
+          ],
+        },
+        "idem_g2_minor_prof_ok",
+      );
+      assert.equal(g2Prof.value.outcome, "profile_saved");
+      assert.equal(g2Prof.value.profile.containsMinor, true);
+
+      const g2PurgeLegacy = await service.deleteFutureSelfProfile(
+        guardian2,
+        "prof_minor_g1",
+        {
+          cascadePurgeNarratives: true,
+          cascadePurgeMemories: true,
+          cascadeDeleteArchivedLibraryCopies: true,
+          reason: "Successor guardian purged revoked ex-guardian minor records",
+        },
+        "idem_g2_purge_g1_legacy",
+      );
+      assert.equal(g2PurgeLegacy.value.status, "purged_by_owner");
+      assert.deepEqual(g2PurgeLegacy.value.purgedNarrativeIds, ["nar_minor_g1"]);
+      assert.deepEqual(g2PurgeLegacy.value.purgedMemoryIds, ["mem_minor_g1"]);
+      assert.deepEqual(g2PurgeLegacy.value.deletedArchivedB11AssetIds, ["b11_minor_personal_g1"]);
+    },
+  );
 });
