@@ -33,6 +33,7 @@ export const B11_DERIVED_ITEM_KINDS = [
   "video_story",
   "export_package",
   "print_master",
+  "future_self_time_capsule",
 ] as const;
 export type B11DerivedItemKind = (typeof B11_DERIVED_ITEM_KINDS)[number];
 

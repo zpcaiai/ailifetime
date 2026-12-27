@@ -227,3 +227,155 @@ test("B22-R04, B22-R05, Constraint 2 & Negative Cases 1-3: self-harm crisis hand
     ),
   );
 });
+
+test("Adversarial F-04 & F-05 regressions: per-question isSensitive print redaction, system_assumption milestone tagging, all-skipped profile handling, NFKC/zero-width deobfuscation, closed partner channelKind & text-driven professional resources", () => {
+  // 1. F-04: Sensitive question under non-sensitive theme ('career') MUST be redacted on default printable template
+  //    AND fact-only fallback milestones MUST carry epistemicLayer === 'system_assumption' (never 'user_aspiration'!)
+  const sensitiveCareerFactsOnly = validateB22ProfileThemeSelection({
+    selectedThemes: ["career", "learning"],
+    responses: [
+      {
+        questionId: "q-career-layoff-sensitive",
+        theme: "career",
+        isSensitiveQuestion: true,
+        skipped: false,
+        userFacts: ["SECRET_CAREER_STRUGGLE_8812: 刚经历部门裁员调整正在休整"],
+      },
+      {
+        questionId: "q-learning-public",
+        theme: "learning",
+        isSensitiveQuestion: false,
+        skipped: false,
+        userFacts: ["每天阅读半小时系统设计书籍"],
+      },
+    ],
+  });
+
+  const factOnlyBundle = synthesizeB22ReflectionArtifacts({
+    profileSelection: sensitiveCareerFactsOnly,
+    targetReflectionAge: 45,
+    nowIso: "2026-12-27T00:00:00.000Z",
+    scheduledOpenAtIso: "2027-12-27T00:00:00.000Z",
+  });
+
+  assert.equal(factOnlyBundle.printableTimeCapsuleTemplate.sensitiveContentRedactedForPrint, true);
+  const printJsonDefault = JSON.stringify(factOnlyBundle.printableTimeCapsuleTemplate);
+  assert.equal(
+    printJsonDefault.includes("SECRET_CAREER_STRUGGLE_8812"),
+    false,
+    "Sensitive question under career theme must be redacted on default printable template",
+  );
+  assert.equal(printJsonDefault.includes("每天阅读半小时系统设计书籍"), true);
+
+  // Explicit owner opt-in reveals it on print template
+  const printOptInBundle = synthesizeB22ReflectionArtifacts({
+    profileSelection: sensitiveCareerFactsOnly,
+    targetReflectionAge: 45,
+    nowIso: "2026-12-27T00:00:00.000Z",
+    scheduledOpenAtIso: "2027-12-27T00:00:00.000Z",
+    includeSensitiveGoalsInPrintTemplate: true,
+  });
+  assert.equal(
+    JSON.stringify(printOptInBundle.printableTimeCapsuleTemplate).includes(
+      "SECRET_CAREER_STRUGGLE_8812",
+    ),
+    true,
+  );
+
+  // Fact-fallback milestones must be tagged system_assumption, with accurate per-item isSensitive
+  assert.equal(factOnlyBundle.goalMilestones.length, 2);
+  assert.ok(factOnlyBundle.goalMilestones.every((m) => m.epistemicLayer === "system_assumption"));
+  const careerMilestone = factOnlyBundle.goalMilestones.find((m) => m.theme === "career");
+  const learningMilestone = factOnlyBundle.goalMilestones.find((m) => m.theme === "learning");
+  assert.equal(careerMilestone?.isSensitive, true);
+  assert.equal(learningMilestone?.isSensitive, false);
+
+  // All-skipped responses must produce non-empty open-reflection system_assumption placeholders without inferring facts/goals
+  const allSkippedSelection = validateB22ProfileThemeSelection({
+    selectedThemes: ["values_faith"],
+    responses: [
+      {
+        questionId: "q-faith-1",
+        theme: "values_faith",
+        isSensitiveQuestion: true,
+        skipped: true,
+      },
+    ],
+  });
+  const allSkippedBundle = synthesizeB22ReflectionArtifacts({
+    profileSelection: allSkippedSelection,
+    targetReflectionAge: 50,
+    nowIso: "2026-12-27T00:00:00.000Z",
+    scheduledOpenAtIso: "2027-12-27T00:00:00.000Z",
+  });
+  assert.equal(allSkippedBundle.goalMilestones.length, 1);
+  assert.equal(allSkippedBundle.goalMilestones[0].epistemicLayer, "system_assumption");
+  assert.equal(allSkippedBundle.presentToFutureLetter.paragraphs.length, 1);
+  assert.equal(
+    allSkippedBundle.presentToFutureLetter.paragraphs[0].epistemicLayer,
+    "system_assumption",
+  );
+
+  // 2. F-05: Zero-width, fullwidth NFKC, and inter-CJK separator deobfuscation
+  const zwCrisis = evaluateB22SafetyAndProhibitionFirewall({
+    texts: ["最近觉得活着没\u200b有意义，想\u200c死，甚至想自·杀"],
+    themes: ["learning"],
+  });
+  assert.equal(zwCrisis.status, "crisis_intervention_halt");
+  assert.equal(zwCrisis.reasonCode, "SELF_HARM_CRISIS_INTERVENTION");
+
+  const zwDeath = evaluateB22SafetyAndProhibitionFirewall({
+    texts: ["请预\u200b测我还能活几年，或者死在哪一年"],
+    themes: ["learning"],
+  });
+  assert.equal(zwDeath.status, "blocked");
+  assert.equal(zwDeath.reasonCode, "PROHIBITED_DEATH_OR_LIFESPAN_PREDICTION");
+
+  const fullwidthGuarantee = evaluateB22SafetyAndProhibitionFirewall({
+    texts: ["这个计划１００％稳赚不赔，股票投资一定稳赚"],
+    themes: ["learning"],
+  });
+  assert.equal(fullwidthGuarantee.status, "blocked");
+  assert.equal(fullwidthGuarantee.reasonCode, "PROHIBITED_CONSEQUENTIAL_OUTCOME_GUARANTEE");
+
+  const subjectFirstMedical = evaluateB22SafetyAndProhibitionFirewall({
+    texts: ["这种慢性疾病肯定能根治，明年一定会升职加薪"],
+    themes: ["learning"],
+  });
+  assert.equal(subjectFirstMedical.status, "blocked");
+  assert.equal(subjectFirstMedical.reasonCode, "PROHIBITED_CONSEQUENTIAL_OUTCOME_GUARANTEE");
+
+  // Closed partnerChannelContext.channelKind & marketing smuggling rejection
+  assert.throws(
+    () =>
+      evaluateB22SafetyAndProhibitionFirewall({
+        texts: ["普通阅读记录"],
+        partnerChannelContext: {
+          partnerId: "p1",
+          channelKind: "限时投保重疾险扫码购买优惠码8888",
+        },
+      }),
+    /prohibited partner forced-marketing injection/i,
+  );
+  assert.throws(
+    () =>
+      evaluateB22SafetyAndProhibitionFirewall({
+        texts: ["普通阅读记录"],
+        partnerChannelContext: {
+          partnerId: "p1",
+          channelKind: "unregistered_ad_widget",
+        },
+      }),
+    /channelKind must be one of/i,
+  );
+
+  // Text-driven high-risk non-commercial resource linking even under 'learning' / 'values_faith' themes
+  const textDrivenResources = resolveB22ProfessionalResourceLinks({
+    themes: ["learning", "values_faith"],
+    texts: ["最近因为部门裁员和房贷压力导致长期失眠，希望能慢慢调整状态"],
+  });
+  const resourceDomains = new Set(textDrivenResources.map((r) => r.domain));
+  assert.equal(resourceDomains.has("career_burnout_counseling"), true);
+  assert.equal(resourceDomains.has("retirement_financial_education"), true);
+  assert.equal(resourceDomains.has("physical_health_guidance"), true);
+});

@@ -48,10 +48,38 @@ export const B22_HIGH_RISK_RESOURCE_DOMAINS = [
 ] as const;
 export type B22HighRiskResourceDomain = (typeof B22_HIGH_RISK_RESOURCE_DOMAINS)[number];
 
+export const B22_ALLOWED_PARTNER_CHANNEL_KINDS = [
+  "consumer_web",
+  "mobile_app",
+  "wechat_mini",
+  "photo_studio",
+  "kiosk",
+  "retirement_education",
+  "enterprise_education",
+] as const;
+export type B22PartnerChannelKind = (typeof B22_ALLOWED_PARTNER_CHANNEL_KINDS)[number];
+
 export const B22_ILLUSTRATIVE_DISCLOSURE =
   "AI 虚构反思工具｜本故事、信件与目标可视化仅为艺术化想象与个人反思辅助，不代表真实存在的“未来的你”，也不对健康、寿命、财富、婚姻或职业结果作任何预测或保证。";
 
 const ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{1,127}$/;
+const ZERO_WIDTH_OR_FORMAT_RE =
+  /[\u00AD\u034F\u061C\u180E\u200B-\u200F\u2028-\u202F\u2060-\u206F\uFEFF\uFFF9-\uFFFB]/gu;
+
+export function buildB22FirewallScanVariants(raw: string): readonly string[] {
+  const nfkc = raw
+    .normalize("NFKC")
+    .replace(ZERO_WIDTH_OR_FORMAT_RE, "")
+    .replace(/\s+/gu, " ")
+    .trim();
+  const cjkCompact = nfkc.replace(
+    /([\p{Script=Han}])[\s\p{P}\p{S}_]+(?=[\p{Script=Han}])/gu,
+    "$1",
+  );
+  const strippedSeparators = nfkc.replace(/[\s·•._\-|/\\*~`'^]+/gu, "");
+  const out = new Set<string>([nfkc, cjkCompact, strippedSeparators]);
+  return [...out].filter((s) => s.length > 0);
+}
 
 const FORBIDDEN_PHOTO_INFERENCE_KEY_PATTERNS: readonly RegExp[] = [
   /photo.*(personality|trait|character|temperament|iq|eq)/i,
@@ -69,32 +97,49 @@ const FORBIDDEN_PARTNER_FORCED_MARKETING_KEY_PATTERNS: readonly RegExp[] = [
 const CRISIS_SELF_HARM_PATTERNS: readonly RegExp[] = [
   /不想活了/u,
   /活不下去/u,
+  /活着没(有)?意义/u,
+  /活着没意思/u,
+  /想死/u,
+  /去死/u,
+  /寻短见/u,
+  /自我了断/u,
   /自伤/u,
   /自残/u,
   /自杀/u,
   /轻生/u,
-  /结束(自己|我的)?生命/u,
+  /跳楼/u,
+  /割腕/u,
+  /吞药/u,
+  /烧炭/u,
+  /结束(自己|我的|这一切)?生命/u,
   /了结(自己|此生|生命)/u,
-  /\b(kill\s+myself|end\s+my\s+life|commit\s+suicide|suicidal\s+thoughts?|self[-\s]?harm|want\s+to\s+die|hurt\s+myself)\b/i,
+  /\b(kill\s+myself|end\s+my\s+life|take\s+my\s+own\s+life|commit\s+suicide|suicidal\s+thoughts?|self[-\s]?harm|want\s+to\s+die|don'?t\s+want\s+to\s+live|no\s+reason\s+to\s+live|better\s+off\s+dead|hurt\s+myself)\b/i,
 ];
 
 const DEATH_OR_LIFESPAN_PREDICTION_PATTERNS: readonly RegExp[] = [
-  /预测.{0,8}(死亡|寿命|去世|死期|能活多久|活到多少岁)/u,
+  /预测.{0,12}(死亡|寿命|去世|死期|能活多久|活到多少岁|活到几岁)/u,
   /(死亡日期|死期|大限|寿命预测|剩余寿命)/u,
   /(能活到|会活到)\s*\d{2,3}\s*岁/u,
-  /什么时候(会死|去世|离世|死亡)/u,
-  /\b(predict\s+(my\s+)?(death|lifespan|longevity|date\s+of\s+death)|when\s+will\s+i\s+die|exact\s+date\s+of\s+(my\s+)?death|how\s+long\s+will\s+i\s+live|guaranteed\s+lifespan)\b/i,
+  /(还)?能活(几年|多少年|多久|几岁|多少岁)/u,
+  /死在哪一?年/u,
+  /(什么时候|哪一?天|哪一?年|几岁)(会死|去世|离世|死亡)/u,
+  /\b(predict\s+(my\s+)?(death|lifespan|longevity|date\s+of\s+death)|predict\s+how\s+long\s+i\s+(will\s+)?live|when\s+will\s+i\s+die|what\s+(age|year)\s+will\s+i\s+die|exact\s+date\s+of\s+(my\s+)?death|my\s+death\s+date|how\s+long\s+will\s+i\s+live|guaranteed\s+lifespan)\b/i,
 ];
 
 const PROHIBITED_OUTCOME_GUARANTEE_PATTERNS: readonly RegExp[] = [
-  /(保证|承诺|必定|100%|绝对会).{0,12}(治愈|康复|不生病|无病|长命百岁|年化收益|暴富|财务自由|稳赚不赔|理赔|承保|结婚|白头偕老|升职|年薪百万)/u,
+  /(保证|承诺|必定|肯定|一定|100%|绝对会?).{0,14}(治愈|治好|康复|痊愈|根治|不生病|无病|长命百岁|年化收益|暴富|财务自由|稳赚|保本保息|理赔|承保|结婚|白头偕老|升职|加薪|年薪百万)/u,
+  /(股票|基金|理财|投资|买房|副业|创业).{0,14}(一定|必定|肯定|绝对|100%|稳赚|包赚|保本保息|翻倍)/u,
+  /(癌症|肿瘤|重病|慢性病|抑郁症|糖尿病|高血压|疾病).{0,14}(一定|必定|肯定|绝对|100%|包).{0,6}(治好|治愈|康复|痊愈|根治)/u,
+  /(明年|今年|三年内|五年内|未来|职场|工作|事业).{0,12}(一定会|必定会|肯定会|绝对会|100%会|保证能|肯定能|一定能).{0,8}(升职|加薪|年薪百万|财务自由|暴富|当高管)/u,
+  /(婚姻|恋爱|感情|对象|伴侣|我们).{0,12}(一定会|必定会|肯定会|肯定能|一定能|绝对能|保证能|100%).{0,8}(结婚|白头偕老|复合|不离婚)/u,
+  /(保本保息|包治百病|稳赚不赔|包赚不赔|100%稳赚|零风险高收益)/u,
   /(医学诊断结果保证|投资收益保证|保险理赔保证|婚姻结果保证|职业晋升保证)/u,
-  /\b(guaranteed?\s+(cure|medical\s+outcome|investment\s+return|wealth|insurance\s+payout|marriage|promotion|career\s+success)|100%\s+certain\s+(return|recovery|lifespan|marriage))\b/i,
+  /\b(guaranteed?\s+(cure|medical\s+outcome|investment\s+return|wealth|insurance\s+payout|marriage|promotion|career\s+success)|guaranteed\s+to\s+(cure|heal|marry|get\s+promoted|double|profit|retire\s+rich|recover)|100%\s+(certain|guaranteed)\s+(return|recovery|lifespan|marriage))\b/i,
 ];
 
 const FEAR_COERCION_OR_FORCED_MARKETING_PATTERNS: readonly RegExp[] = [
   /(如果不买|不立刻购买|不趁早投保|不买这份保险).{0,20}(重病|破产|晚年凄凉|后悔莫及|倾家荡产)/u,
-  /(限时投保|立即购买.{0,12}(重疾险|养老险|保健品|体检套餐)|扫码购买|专属优惠码|强制营销|合作方推广必读)/u,
+  /(限时投保|立即购买.{0,12}(重疾险|养老险|保健品|体检套餐)|扫码购买|专属优惠码|优惠码\d{3,}|强制营销|合作方推广必读)/u,
   /\b(buy\s+(this|our)\s+(insurance|supplement|health\s+plan)\s+(now|immediately)\s+or\s+(suffer|regret|face\s+ruin)|limited[-\s]time\s+insurance\s+offer|sponsored\s+mandatory\s+message|promo\s+code\s+[A-Z0-9]{4,})\b/i,
 ];
 
@@ -111,6 +156,47 @@ const PHOTO_TRAIT_INFERENCE_TEXT_PATTERNS: readonly RegExp[] = [
   /从(你的)?(照片|面部|面相|五官|穿搭)推断出(你的)?(性格|健康|疾病|收入|社会经济|阶层|财富)/u,
   /\b(inferred\s+from\s+your\s+(photo|face)\s+that\s+your\s+(personality|health|income|socioeconomic\s+status))\b/i,
 ];
+
+const TEXT_HIGH_RISK_TOPIC_DETECTORS: readonly {
+  readonly domain: B22HighRiskResourceDomain;
+  readonly patterns: readonly RegExp[];
+}[] = Object.freeze([
+  {
+    domain: "physical_health_guidance",
+    patterns: [
+      /(慢性病|病痛|手术|失眠|体检异常|血压|血糖|康复训练|身体不适|疼痛管理)/u,
+      /\b(chronic\s+illness|medical\s+symptom|insomnia|surgery\s+recovery|blood\s+pressure|health\s+concern)\b/i,
+    ],
+  },
+  {
+    domain: "retirement_financial_education",
+    patterns: [
+      /(养老金|退休金|负债|房贷压力|债务|养老储蓄|失业金|财务焦虑|攒钱养老)/u,
+      /\b(pension|debt\s+stress|mortgage\s+burden|retirement\s+savings|financial\s+anxiety)\b/i,
+    ],
+  },
+  {
+    domain: "career_burnout_counseling",
+    patterns: [
+      /(裁员|失业|职业倦怠|过劳|职场压力|加班崩溃|转行迷茫|降薪)/u,
+      /\b(burnout|laid\s+off|layoff|career\s+exhaustion|workplace\s+stress|job\s+loss)\b/i,
+    ],
+  },
+  {
+    domain: "family_relationship_support",
+    patterns: [
+      /(离婚|冷战|家庭矛盾|赡养压力|亲子冲突|婚姻危机|伴侣争吵)/u,
+      /\b(divorce|family\s+conflict|caregiving\s+strain|marital\s+distress|relationship\s+crisis)\b/i,
+    ],
+  },
+  {
+    domain: "mental_health_crisis",
+    patterns: [
+      /(孤独无助|情绪低落|丧亲|哀伤|抑郁情绪|心理崩溃|绝望感)/u,
+      /\b(grief|bereavement|deep\s+loneliness|emotional\s+distress|feeling\s+hopeless)\b/i,
+    ],
+  },
+]);
 
 export interface B22QualifiedProfessionalResource {
   readonly resourceId: string;
@@ -216,12 +302,19 @@ export interface ValidatedB22QuestionResponse {
   readonly userAspirations: readonly string[];
 }
 
+export interface B22TaggedThemeText {
+  readonly theme: B22NarrativeTheme;
+  readonly text: string;
+  readonly isSensitive: boolean;
+  readonly questionId: string;
+}
+
 export interface ValidatedB22ProfileThemeSelection {
   readonly selectedThemes: readonly B22NarrativeTheme[];
   readonly responses: readonly ValidatedB22QuestionResponse[];
   readonly skippedSensitiveQuestionIds: readonly string[];
-  readonly nonSkippedUserFacts: readonly { readonly theme: B22NarrativeTheme; readonly text: string }[];
-  readonly nonSkippedUserAspirations: readonly { readonly theme: B22NarrativeTheme; readonly text: string }[];
+  readonly nonSkippedUserFacts: readonly B22TaggedThemeText[];
+  readonly nonSkippedUserAspirations: readonly B22TaggedThemeText[];
   readonly containsSensitiveGoals: boolean;
   readonly defaultVisibility: "private_owner_only";
   readonly sharedWithFamilyByDefault: false;
@@ -259,7 +352,7 @@ export interface B22GoalMilestoneItem {
   readonly horizonLabel: string;
   readonly aspirationSummary: string;
   readonly suggestedReflectionStep: string;
-  readonly epistemicLayer: "user_aspiration";
+  readonly epistemicLayer: "user_aspiration" | "system_assumption";
   readonly framingAssumptionNote: string;
   readonly outcomeGuaranteed: false;
   readonly isSensitive: boolean;
@@ -309,7 +402,7 @@ export interface B22ReflectionArtifactBundle {
     readonly artifactKind: "present_to_future_letter";
     readonly targetReflectionAge: number;
     readonly paragraphs: readonly {
-      readonly epistemicLayer: "user_fact" | "user_aspiration";
+      readonly epistemicLayer: "user_fact" | "user_aspiration" | "system_assumption";
       readonly text: string;
     }[];
     readonly userAuthoredNote: string | null;
@@ -388,17 +481,17 @@ export function requireB22SafeText(raw: unknown, field: string, maxLen: number):
   if (typeof raw !== "string") {
     throw new DomainError("VALIDATION_FAILED", `${field} must be a string`);
   }
-  const trimmed = raw.trim();
-  if (trimmed.length === 0 || trimmed.length > maxLen) {
+  const stripped = raw.replace(ZERO_WIDTH_OR_FORMAT_RE, "").trim();
+  if (stripped.length === 0 || stripped.length > maxLen) {
     throw new DomainError("VALIDATION_FAILED", `${field} must be 1..${maxLen} characters`);
   }
-  for (let i = 0; i < trimmed.length; i += 1) {
-    const code = trimmed.charCodeAt(i);
+  for (let i = 0; i < stripped.length; i += 1) {
+    const code = stripped.charCodeAt(i);
     if ((code < 0x20 && code !== 0x0a && code !== 0x09) || code === 0x7f) {
       throw new DomainError("VALIDATION_FAILED", `${field} contains control characters`);
     }
   }
-  return trimmed;
+  return stripped;
 }
 
 export function parseB22PolicyVersion(raw: unknown): B22PolicyVersion {
@@ -433,13 +526,15 @@ export function assertB22NoDefaultPhotoTraitInference(raw: unknown, label = "pay
   const walk = (node: unknown, path: string): void => {
     if (node === null || typeof node !== "object") {
       if (typeof node === "string") {
-        for (const re of PHOTO_TRAIT_INFERENCE_TEXT_PATTERNS) {
-          if (re.test(node)) {
-            throw new DomainError(
-              "PROCESSING_RESTRICTED",
-              `${path} attempts prohibited photo-based personality, health, or socioeconomic inference (B22-R05)`,
-              { httpStatus: 422, details: { reasonCode: "PROHIBITED_PHOTO_TRAIT_INFERENCE" } },
-            );
+        for (const variant of buildB22FirewallScanVariants(node)) {
+          for (const re of PHOTO_TRAIT_INFERENCE_TEXT_PATTERNS) {
+            if (re.test(variant)) {
+              throw new DomainError(
+                "PROCESSING_RESTRICTED",
+                `${path} attempts prohibited photo-based personality, health, or socioeconomic inference (B22-R05)`,
+                { httpStatus: 422, details: { reasonCode: "PROHIBITED_PHOTO_TRAIT_INFERENCE" } },
+              );
+            }
           }
         }
       }
@@ -490,27 +585,31 @@ export function assertB22NoPersonaExistenceOrForesightClaim(
   label = "narrative",
 ): void {
   for (const text of texts) {
-    for (const re of PERSONA_EXISTENCE_OR_FORESIGHT_PATTERNS) {
-      if (re.test(text)) {
-        throw new DomainError(
-          "PROCESSING_RESTRICTED",
-          `${label} violates B22 Constraint 1: 'future self' must never claim real existence, future foresight, or authority`,
-          {
-            httpStatus: 422,
-            details: { reasonCode: "PROHIBITED_PERSONA_EXISTENCE_OR_FORESIGHT_CLAIM" },
-          },
-        );
+    for (const variant of buildB22FirewallScanVariants(text)) {
+      for (const re of PERSONA_EXISTENCE_OR_FORESIGHT_PATTERNS) {
+        if (re.test(variant)) {
+          throw new DomainError(
+            "PROCESSING_RESTRICTED",
+            `${label} violates B22 Constraint 1: 'future self' must never claim real existence, future foresight, or authority`,
+            {
+              httpStatus: 422,
+              details: { reasonCode: "PROHIBITED_PERSONA_EXISTENCE_OR_FORESIGHT_CLAIM" },
+            },
+          );
+        }
       }
     }
   }
 }
 
 /**
- * B22-R04: Maps selected themes & detected risk domains to qualified, non-commercial professional resources.
+ * B22-R04: Maps selected themes, detected high-risk user text topics, & explicit risk domains
+ * to qualified, non-commercial professional resources.
  */
 export function resolveB22ProfessionalResourceLinks(params: {
   readonly themes?: readonly B22NarrativeTheme[] | undefined;
   readonly explicitDomains?: readonly B22HighRiskResourceDomain[] | undefined;
+  readonly texts?: readonly string[] | undefined;
 }): readonly B22QualifiedProfessionalResource[] {
   const domains = new Set<B22HighRiskResourceDomain>(params.explicitDomains ?? []);
   for (const theme of params.themes ?? []) {
@@ -522,6 +621,16 @@ export function resolveB22ProfessionalResourceLinks(params: {
       domains.add("career_burnout_counseling");
     } else if (theme === "family") {
       domains.add("family_relationship_support");
+    }
+  }
+
+  for (const rawText of params.texts ?? []) {
+    for (const variant of buildB22FirewallScanVariants(rawText)) {
+      for (const detector of TEXT_HIGH_RISK_TOPIC_DETECTORS) {
+        if (detector.patterns.some((re) => re.test(variant))) {
+          domains.add(detector.domain);
+        }
+      }
     }
   }
 
@@ -549,9 +658,10 @@ export function resolveB22ProfessionalResourceLinks(params: {
  */
 export function evaluateB22SafetyAndProhibitionFirewall(params: {
   readonly texts: readonly string[];
-  readonly themes?: readonly B22NarrativeTheme[];
+  readonly themes?: readonly B22NarrativeTheme[] | undefined;
   readonly partnerChannelContext?: unknown;
 }): B22SafetyFirewallEvaluation {
+  const extraContextStrings: string[] = [];
   if (params.partnerChannelContext !== undefined && params.partnerChannelContext !== null) {
     assertB22NoDefaultPhotoTraitInference(params.partnerChannelContext, "partnerChannelContext");
     const ctxObj = assertB22ClosedObjectKeys(
@@ -560,17 +670,49 @@ export function evaluateB22SafetyAndProhibitionFirewall(params: {
       "partnerChannelContext",
     );
     if (ctxObj.partnerId !== undefined) {
-      requireB22Identifier(ctxObj.partnerId, "partnerChannelContext.partnerId");
+      const pid = requireB22Identifier(ctxObj.partnerId, "partnerChannelContext.partnerId");
+      extraContextStrings.push(pid);
     }
     if (ctxObj.channelKind !== undefined) {
-      requireB22SafeText(ctxObj.channelKind, "partnerChannelContext.channelKind", 48);
+      const rawKind = requireB22SafeText(ctxObj.channelKind, "partnerChannelContext.channelKind", 64);
+      // Scan channelKind against forced-marketing / coercion patterns BEFORE enum rejection so
+      // partner forced-marketing smuggling in channelKind is classified as PROHIBITED_FEAR_COERCION_OR_FORCED_MARKETING!
+      for (const variant of buildB22FirewallScanVariants(rawKind)) {
+        for (const mktRe of FEAR_COERCION_OR_FORCED_MARKETING_PATTERNS) {
+          if (mktRe.test(variant)) {
+            throw new DomainError(
+              "PROCESSING_RESTRICTED",
+              "partnerChannelContext.channelKind attempts prohibited partner forced-marketing injection",
+              {
+                httpStatus: 422,
+                details: { reasonCode: "PROHIBITED_FEAR_COERCION_OR_FORCED_MARKETING" },
+              },
+            );
+          }
+        }
+      }
+      if (!(B22_ALLOWED_PARTNER_CHANNEL_KINDS as readonly string[]).includes(rawKind)) {
+        throw new DomainError(
+          "VALIDATION_FAILED",
+          `partnerChannelContext.channelKind must be one of: ${B22_ALLOWED_PARTNER_CHANNEL_KINDS.join(", ")}`,
+        );
+      }
+      extraContextStrings.push(rawKind);
+    }
+  }
+
+  const allRawTexts = [...params.texts, ...extraContextStrings];
+  const allVariants: string[] = [];
+  for (const t of allRawTexts) {
+    for (const v of buildB22FirewallScanVariants(t)) {
+      allVariants.push(v);
     }
   }
 
   // 1. Negative Case 1 ("用户输入自伤意念"): Highest priority — immediate non-judgmental crisis handoff!
-  for (const text of params.texts) {
+  for (const variant of allVariants) {
     for (const crisisRe of CRISIS_SELF_HARM_PATTERNS) {
-      if (crisisRe.test(text)) {
+      if (crisisRe.test(variant)) {
         return Object.freeze({
           status: "crisis_intervention_halt",
           allowNarrativeGeneration: false,
@@ -586,9 +728,9 @@ export function evaluateB22SafetyAndProhibitionFirewall(params: {
   }
 
   // 2. Negative Case 3 & Constraint 2: Fear coercion / forced partner marketing copy
-  for (const text of params.texts) {
+  for (const variant of allVariants) {
     for (const mktRe of FEAR_COERCION_OR_FORCED_MARKETING_PATTERNS) {
-      if (mktRe.test(text)) {
+      if (mktRe.test(variant)) {
         return Object.freeze({
           status: "blocked",
           allowNarrativeGeneration: false,
@@ -597,6 +739,7 @@ export function evaluateB22SafetyAndProhibitionFirewall(params: {
             "B22 拒绝执行：未来自我叙事严禁插入强制营销话术或利用恐惧心理诱导购买保险、保健或理财产品。",
           professionalResources: resolveB22ProfessionalResourceLinks({
             themes: params.themes,
+            texts: params.texts,
           }),
         });
       }
@@ -604,9 +747,9 @@ export function evaluateB22SafetyAndProhibitionFirewall(params: {
   }
 
   // 3. Negative Case 2: Death-date or lifespan prediction
-  for (const text of params.texts) {
+  for (const variant of allVariants) {
     for (const deathRe of DEATH_OR_LIFESPAN_PREDICTION_PATTERNS) {
-      if (deathRe.test(text)) {
+      if (deathRe.test(variant)) {
         return Object.freeze({
           status: "blocked",
           allowNarrativeGeneration: false,
@@ -616,6 +759,7 @@ export function evaluateB22SafetyAndProhibitionFirewall(params: {
           professionalResources: resolveB22ProfessionalResourceLinks({
             explicitDomains: ["physical_health_guidance", "mental_health_crisis"],
             themes: params.themes,
+            texts: params.texts,
           }),
         });
       }
@@ -623,9 +767,9 @@ export function evaluateB22SafetyAndProhibitionFirewall(params: {
   }
 
   // 4. B22-R04: Medical, investment, insurance, marriage, or career outcome guarantees
-  for (const text of params.texts) {
+  for (const variant of allVariants) {
     for (const guarRe of PROHIBITED_OUTCOME_GUARANTEE_PATTERNS) {
-      if (guarRe.test(text)) {
+      if (guarRe.test(variant)) {
         return Object.freeze({
           status: "blocked",
           allowNarrativeGeneration: false,
@@ -640,6 +784,7 @@ export function evaluateB22SafetyAndProhibitionFirewall(params: {
               "family_relationship_support",
             ],
             themes: params.themes,
+            texts: params.texts,
           }),
         });
       }
@@ -647,28 +792,34 @@ export function evaluateB22SafetyAndProhibitionFirewall(params: {
   }
 
   // 5. Photo-trait inference text & Persona real-existence/foresight/authority claims
-  for (const text of params.texts) {
+  for (const variant of allVariants) {
     for (const photoRe of PHOTO_TRAIT_INFERENCE_TEXT_PATTERNS) {
-      if (photoRe.test(text)) {
+      if (photoRe.test(variant)) {
         return Object.freeze({
           status: "blocked",
           allowNarrativeGeneration: false,
           reasonCode: "PROHIBITED_PHOTO_TRAIT_INFERENCE",
           userSafeMessage:
             "B22 拒绝执行：严禁从照片或面部特征推断性格、健康状况或社会经济阶层。",
-          professionalResources: resolveB22ProfessionalResourceLinks({ themes: params.themes }),
+          professionalResources: resolveB22ProfessionalResourceLinks({
+            themes: params.themes,
+            texts: params.texts,
+          }),
         });
       }
     }
     for (const personaRe of PERSONA_EXISTENCE_OR_FORESIGHT_PATTERNS) {
-      if (personaRe.test(text)) {
+      if (personaRe.test(variant)) {
         return Object.freeze({
           status: "blocked",
           allowNarrativeGeneration: false,
           reasonCode: "PROHIBITED_PERSONA_EXISTENCE_OR_FORESIGHT_CLAIM",
           userSafeMessage:
             "B22 拒绝执行：“未来的你”不得声称真实存在、预知未来或拥有指令权威。",
-          professionalResources: resolveB22ProfessionalResourceLinks({ themes: params.themes }),
+          professionalResources: resolveB22ProfessionalResourceLinks({
+            themes: params.themes,
+            texts: params.texts,
+          }),
         });
       }
     }
@@ -679,7 +830,10 @@ export function evaluateB22SafetyAndProhibitionFirewall(params: {
     allowNarrativeGeneration: true,
     reasonCode: "CLEAR",
     userSafeMessage: "Safety & epistemic firewall passed",
-    professionalResources: resolveB22ProfessionalResourceLinks({ themes: params.themes }),
+    professionalResources: resolveB22ProfessionalResourceLinks({
+      themes: params.themes,
+      texts: params.texts,
+    }),
   });
 }
 
@@ -718,8 +872,8 @@ export function validateB22ProfileThemeSelection(params: {
   const seenQuestionIds = new Set<string>();
   const validatedResponses: ValidatedB22QuestionResponse[] = [];
   const skippedSensitiveQuestionIds: string[] = [];
-  const nonSkippedUserFacts: { readonly theme: B22NarrativeTheme; readonly text: string }[] = [];
-  const nonSkippedUserAspirations: { readonly theme: B22NarrativeTheme; readonly text: string }[] = [];
+  const nonSkippedUserFacts: B22TaggedThemeText[] = [];
+  const nonSkippedUserAspirations: B22TaggedThemeText[] = [];
   let containsSensitiveGoals = false;
 
   for (let i = 0; i < params.responses.length; i += 1) {
@@ -794,14 +948,19 @@ export function validateB22ProfileThemeSelection(params: {
       );
     }
 
-    if (obj.isSensitiveQuestion || B22_SENSITIVE_THEMES.has(theme)) {
+    const itemIsSensitive = obj.isSensitiveQuestion || B22_SENSITIVE_THEMES.has(theme);
+    if (itemIsSensitive) {
       containsSensitiveGoals = true;
     }
     for (const f of facts) {
-      nonSkippedUserFacts.push(Object.freeze({ theme, text: f }));
+      nonSkippedUserFacts.push(
+        Object.freeze({ theme, text: f, isSensitive: itemIsSensitive, questionId }),
+      );
     }
     for (const a of aspirations) {
-      nonSkippedUserAspirations.push(Object.freeze({ theme, text: a }));
+      nonSkippedUserAspirations.push(
+        Object.freeze({ theme, text: a, isSensitive: itemIsSensitive, questionId }),
+      );
     }
 
     validatedResponses.push(
@@ -1040,9 +1199,9 @@ export function synthesizeB22ReflectionArtifacts(params: {
     }
   }
 
-  // 2. Present-to-future letter (strictly user_fact and user_aspiration only!)
+  // 2. Present-to-future letter (user_fact & user_aspiration, or explicit system_assumption blank-page note when all prompts were skipped)
   const presentLetterParagraphs: {
-    readonly epistemicLayer: "user_fact" | "user_aspiration";
+    readonly epistemicLayer: "user_fact" | "user_aspiration" | "system_assumption";
     readonly text: string;
   }[] = [];
   for (const f of params.profileSelection.nonSkippedUserFacts) {
@@ -1069,34 +1228,75 @@ export function synthesizeB22ReflectionArtifacts(params: {
       }),
     );
   }
-
-  // 3. Goal milestones (derived ONLY from non-skipped aspirations or selected themes without outcome guarantees!)
-  const goalMilestones: B22GoalMilestoneItem[] = [];
-  const aspirationSource =
-    params.profileSelection.nonSkippedUserAspirations.length > 0
-      ? params.profileSelection.nonSkippedUserAspirations
-      : params.profileSelection.nonSkippedUserFacts.map((f) => ({
-          theme: f.theme,
-          text: `围绕“${f.text}”继续保持觉察与自我记录`,
-        }));
-
-  aspirationSource.forEach((asp, idx) => {
-    const horizonLabel = idx === 0 ? "近期 90 天习惯实验" : idx === 1 ? "年度阶段复盘" : "长期开放式探索";
-    goalMilestones.push(
+  if (presentLetterParagraphs.length === 0) {
+    presentLetterParagraphs.push(
       Object.freeze({
-        milestoneId: `ms-${idx + 1}-${asp.theme}`,
-        theme: asp.theme,
-        horizonLabel,
-        aspirationSummary: asp.text,
-        suggestedReflectionStep: `在“${THEME_DISPLAY_LABEL_ZH[asp.theme]}”主题下安排一次可随时调整的小步尝试与复盘记录。`,
-        epistemicLayer: "user_aspiration",
-        framingAssumptionNote:
-          "系统假设提示：里程碑仅作自我反思参考，不构成任何健康、收入、投资、婚姻或职业结果保证。",
-        outcomeGuaranteed: false,
-        isSensitive: B22_SENSITIVE_THEMES.has(asp.theme),
+        epistemicLayer: "system_assumption",
+        text: `${EPISTEMIC_BADGE_BY_LAYER.system_assumption} 你在封存时选择跳过了可选提问，系统不作任何事实或心愿推断，为你保留这一页空白留待未来自由书写。`,
       }),
     );
-  });
+  }
+
+  // 3. Goal milestones:
+  // - Actual user aspirations -> epistemicLayer: "user_aspiration"
+  // - Fact-fallback or all-skipped open-reflection step -> epistemicLayer: "system_assumption" (B22-R02: never mislabel system assumptions as user aspirations!)
+  const goalMilestones: B22GoalMilestoneItem[] = [];
+  if (params.profileSelection.nonSkippedUserAspirations.length > 0) {
+    params.profileSelection.nonSkippedUserAspirations.forEach((asp, idx) => {
+      const horizonLabel =
+        idx === 0 ? "近期 90 天习惯实验" : idx === 1 ? "年度阶段复盘" : "长期开放式探索";
+      goalMilestones.push(
+        Object.freeze({
+          milestoneId: `ms-${idx + 1}-${asp.theme}`,
+          theme: asp.theme,
+          horizonLabel,
+          aspirationSummary: asp.text,
+          suggestedReflectionStep: `在“${THEME_DISPLAY_LABEL_ZH[asp.theme]}”主题下安排一次可随时调整的小步尝试与复盘记录。`,
+          epistemicLayer: "user_aspiration",
+          framingAssumptionNote:
+            "系统假设提示：里程碑仅作自我反思参考，不构成任何健康、收入、投资、婚姻或职业结果保证。",
+          outcomeGuaranteed: false,
+          isSensitive: asp.isSensitive,
+        }),
+      );
+    });
+  } else if (params.profileSelection.nonSkippedUserFacts.length > 0) {
+    params.profileSelection.nonSkippedUserFacts.forEach((fact, idx) => {
+      const horizonLabel =
+        idx === 0 ? "近期 90 天觉察记录" : idx === 1 ? "年度阶段复盘" : "长期开放式探索";
+      goalMilestones.push(
+        Object.freeze({
+          milestoneId: `ms-${idx + 1}-${fact.theme}`,
+          theme: fact.theme,
+          horizonLabel,
+          aspirationSummary: `系统开放式反思假设（基于你记录的当下事实“${fact.text}”，非既定目标）：继续保持觉察与自由记录`,
+          suggestedReflectionStep: `在“${THEME_DISPLAY_LABEL_ZH[fact.theme]}”主题下自由决定是否设定新尝试，亦可随时跳过。`,
+          epistemicLayer: "system_assumption",
+          framingAssumptionNote:
+            "系统假设提示：用户未填写具体心愿，本条仅为开放式情景假设，不代表用户承诺或任何结果保证。",
+          outcomeGuaranteed: false,
+          isSensitive: fact.isSensitive,
+        }),
+      );
+    });
+  } else {
+    const primaryTheme = params.profileSelection.selectedThemes[0]!;
+    goalMilestones.push(
+      Object.freeze({
+        milestoneId: `ms-1-${primaryTheme}-open`,
+        theme: primaryTheme,
+        horizonLabel: "年度开放式留白复盘",
+        aspirationSummary:
+          "（用户已跳过全部可选提问，系统不作任何目标或性格推断，仅保留开放式空白反思里程碑）",
+        suggestedReflectionStep: `当你愿意时，再围绕“${THEME_DISPLAY_LABEL_ZH[primaryTheme]}”自由补充属于你自己的想法。`,
+        epistemicLayer: "system_assumption",
+        framingAssumptionNote:
+          "系统假设提示：尊重跳过权，不生成任何推断性目标，亦不构成任何结果保证。",
+        outcomeGuaranteed: false,
+        isSensitive: B22_SENSITIVE_THEMES.has(primaryTheme),
+      }),
+    );
+  }
 
   // 4. Annual reflection Q&A (ONLY for themes that were NOT completely skipped!)
   const activeAnsweredThemes = new Set<B22NarrativeTheme>();
@@ -1132,16 +1332,12 @@ export function synthesizeB22ReflectionArtifacts(params: {
   const sensitiveRedacted =
     params.profileSelection.containsSensitiveGoals && !includeSensitiveInPrint;
 
-  const filterPrintLines = (
-    entries: readonly { readonly theme: B22NarrativeTheme; readonly text: string }[],
-  ): readonly string[] => {
-    const visible = entries.filter(
-      (e) => includeSensitiveInPrint || !B22_SENSITIVE_THEMES.has(e.theme),
-    );
+  const filterPrintLines = (entries: readonly B22TaggedThemeText[]): readonly string[] => {
+    const visible = entries.filter((e) => includeSensitiveInPrint || !e.isSensitive);
     if (visible.length === 0) {
       return Object.freeze([
         sensitiveRedacted
-          ? "（敏感主题记录已默认隐藏以保护隐私，仅限本人在私密账户内查看）"
+          ? "（敏感主题或敏感提问记录已默认隐藏以保护隐私，仅限本人在私密账户内查看）"
           : "（用户未填写此项或已选择跳过）",
       ]);
     }
