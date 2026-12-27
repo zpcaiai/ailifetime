@@ -80,6 +80,10 @@ import {
 } from "./b10-export-share-api.js";
 import { handleB11FamilyLibraryRequest } from "./b11-family-library-api.js";
 import { handleB19FamilyGraphRequest } from "./b19-family-graph-api.js";
+import {
+  handleB21ChildSafeguardsRequest,
+  handleB21PublicChildShareRequest,
+} from "./b21-child-safeguards-api.js";
 import { handleB22FutureSelfNarrativeRequest } from "./b22-future-self-narrative-api.js";
 import { handleB87DoubleEntryLedgerRequest } from "./b87-double-entry-ledger-api.js";
 import { TimelineDeliveryService } from "./timeline-delivery.js";
@@ -1520,6 +1524,68 @@ async function handleRequest(
           {
             "cache-control": "private, no-store",
             ...(handledB19.headers ?? {}),
+          },
+        );
+        return;
+      }
+    }
+
+    if (path.startsWith("/v1/public/child-shares/b21/")) {
+      assertServerResolvedContext(request);
+      response.setHeader("cache-control", "private, no-store, must-revalidate");
+      response.setHeader("surrogate-control", "max-age=0");
+      response.setHeader("x-robots-tag", "noindex, nofollow, noarchive, noimageindex, nosnippet");
+      const hasAuthHeader = headerValue(request, "authorization") !== undefined;
+      const optionalViewerActor = hasAuthHeader
+        ? await authenticate(options, request, requestId, "sharing")
+        : null;
+      const viewerKey =
+        optionalViewerActor !== null
+          ? `actor:${optionalViewerActor.tenantId}:${optionalViewerActor.actorId}`
+          : `ip:${request.socket.remoteAddress ?? "loopback"}`;
+      const rawPasscodeHeader = headerValue(request, "x-share-passcode");
+      const passcode = rawPasscodeHeader === undefined ? null : rawPasscodeHeader;
+      const handledPublicB21 = await handleB21PublicChildShareRequest({
+        method,
+        path,
+        url,
+        viewerKey,
+        passcode,
+        runtime: options.runtime,
+        ...(options.clock === undefined ? {} : { now: options.clock }),
+      });
+      if (handledPublicB21 !== undefined) {
+        sendJsonWithHeaders(
+          response,
+          handledPublicB21.status,
+          { data: handledPublicB21.data, meta: { requestId } },
+          handledPublicB21.headers,
+        );
+        return;
+      }
+    }
+
+    if (path === "/v1/child-safety/b21" || path.startsWith("/v1/child-safety/b21/")) {
+      const b21Context = await authenticate(options, request, requestId, "child_safeguarding");
+      const b21IdempotencyKey = method === "POST" ? requireIdempotencyKey(request) : undefined;
+      const handledB21 = await handleB21ChildSafeguardsRequest({
+        method,
+        path,
+        url,
+        context: b21Context,
+        ...(b21IdempotencyKey === undefined ? {} : { idempotencyKey: b21IdempotencyKey }),
+        readBody: () => readJsonBody(request, bodyLimit),
+        runtime: options.runtime,
+        ...(options.clock === undefined ? {} : { now: options.clock }),
+      });
+      if (handledB21 !== undefined) {
+        sendJsonWithHeaders(
+          response,
+          handledB21.status,
+          { data: handledB21.data, meta: { requestId } },
+          {
+            "cache-control": "private, no-store, must-revalidate",
+            ...(handledB21.headers ?? {}),
           },
         );
         return;
