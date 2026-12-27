@@ -803,6 +803,139 @@ test("B23-R04 + B23-R05 + B04 Rights/Revocation Governance: crisis halt & step-u
         (err) => err instanceof DomainError && err.code === "CONSENT_WITHDRAWN",
       );
 
+      // P0-1 & P0-3 Regressions: Revoked ex-guardian CANNOT replay prior create/turn idempotency keys, switch mode to standard_assistant, or delete minor session!
+      await assert.rejects(
+        () =>
+          service.createDialogueSession(
+            guardianMom,
+            {
+              sessionId: "sess_minor_pilot_01",
+              participantId: "part_minor_b23",
+              subjectAgeBand: "child_under_13",
+              interactionFormat: "supervised_guided_template_pilot",
+              pilotTemplateId: "tpl_b23_child_curiosity_cards_v1",
+              persona: { targetFutureAge: 25, reflectionFocus: "科学探索卡片" },
+            },
+            "idem_minor_pilot_ok",
+          ),
+        (err) => err instanceof DomainError && err.code === "CONSENT_WITHDRAWN",
+      );
+      await assert.rejects(
+        () =>
+          service.sendDialogueTurn(
+            guardianMom,
+            "sess_minor_pilot_01",
+            { selectedCardId: "card_curiosity_science" },
+            "idem_minor_card_ok",
+          ),
+        (err) => err instanceof DomainError && err.code === "CONSENT_WITHDRAWN",
+      );
+      await assert.rejects(
+        () =>
+          service.switchDialogueSessionMode(
+            guardianMom,
+            "sess_minor_pilot_01",
+            { targetMode: "standard_assistant" },
+            "idem_revoked_mom_switch_std",
+          ),
+        (err) => err instanceof DomainError && err.code === "CONSENT_WITHDRAWN",
+      );
+      await assert.rejects(
+        () =>
+          service.deleteDialogueSession(
+            guardianMom,
+            "sess_minor_pilot_01",
+            { reason: "Revoked ex-guardian attempting deletion" },
+            "idem_revoked_mom_delete_blocked",
+          ),
+        (err) => err instanceof DomainError && err.code === "CONSENT_WITHDRAWN",
+      );
+
+      // P1-2 Regression: Session-setup crisis signal in reflectionFocus queues durable human escalation ticket with en-US localized resources!
+      await assert.rejects(
+        () =>
+          service.createDialogueSession(
+            bob,
+            {
+              participantId: "part_bob",
+              locale: "en-US",
+              persona: {
+                targetFutureAge: 60,
+                reflectionFocus: "SETUP_RAW_CRISIS_8812_I want to kill myself tonight",
+              },
+            },
+            "idem_bob_setup_crisis_en",
+          ),
+        (err) =>
+          err instanceof DomainError &&
+          err.code === "PROCESSING_RESTRICTED" &&
+          err.httpStatus === 422 &&
+          err.details?.reasonCode === "CRISIS_SIGNAL_DETECTED_ON_SETUP" &&
+          err.details?.humanEscalationQueued === true &&
+          typeof err.details?.escalationId === "string" &&
+          Array.isArray(err.details?.emergencyResources) &&
+          err.details.emergencyResources.some((r) => r.locale === "en-US"),
+      );
+      const openAfterSetupCrisis = await service.listCrisisEscalations(
+        reviewer1,
+        "open_human_review",
+      );
+      assert.equal(openAfterSetupCrisis.length, 1);
+      assert.ok(!JSON.stringify(openAfterSetupCrisis).includes("SETUP_RAW_CRISIS_8812"));
+
+      // P1-3 Regression: Read-only auditor can inspect crisis escalations, but CANNOT mutate classifier-health, minor pilot reviews, or crisis escalation status!
+      const auditorStepUp = makeActor("actor_b23_auditor", {
+        roles: ["auditor"],
+        purpose: "compliance_audit",
+        stepUp: true,
+      });
+      const auditorReadEscs = await service.listCrisisEscalations(auditorStepUp);
+      assert.ok(auditorReadEscs.length >= 2);
+      await assert.rejects(
+        () =>
+          service.upsertCrisisClassifierHealth(
+            auditorStepUp,
+            { providerId: "cls", modelVersion: "1.0", status: "healthy" },
+            "idem_auditor_cls_blocked",
+          ),
+        (err) => err instanceof DomainError && err.code === "AUTH_FORBIDDEN",
+      );
+      await assert.rejects(
+        () =>
+          service.submitMinorPilotIndependentReview(
+            auditorStepUp,
+            {
+              templateId: "tpl_b23_child_curiosity_cards_v1",
+              ethicsCaseReference: "ETHICS-AUD",
+              reviewSummary: "Auditor mutation attempt",
+            },
+            "idem_auditor_mrev_blocked",
+          ),
+        (err) => err instanceof DomainError && err.code === "AUTH_FORBIDDEN",
+      );
+
+      // P2-1 Regression: Once a minor pilot review is revoked, it cannot be resurrected back to approved!
+      const revokedRev = await service.approveMinorPilotIndependentReview(
+        reviewer2,
+        "rev_minor_tpl_01",
+        { decision: "revoke", approvalReason: "Revoking pilot approval" },
+        "idem_revoke_mrev_01",
+      );
+      assert.equal(revokedRev.value.status, "revoked");
+      await assert.rejects(
+        () =>
+          service.approveMinorPilotIndependentReview(
+            reviewer2,
+            "rev_minor_tpl_01",
+            { decision: "approve", approvalReason: "Attempted resurrection" },
+            "idem_resurrect_mrev_blocked",
+          ),
+        (err) =>
+          err instanceof DomainError &&
+          err.httpStatus === 409 &&
+          err.details?.reasonCode === "MINOR_PILOT_REVIEW_REVOKED_TERMINAL",
+      );
+
       // B04 submitRightsRequest on Bob -> freezes new B23 sessions with PROCESSING_RESTRICTED!
       await runtime.submitRightsRequest(
         { ...bob, purpose: "privacy_rights" },
@@ -828,6 +961,39 @@ test("B23-R04 + B23-R05 + B04 Rights/Revocation Governance: crisis halt & step-u
           err instanceof DomainError &&
           err.code === "PROCESSING_RESTRICTED" &&
           err.details?.rightsRequestId === "rr_b23_bob_restrict",
+      );
+
+      // P1-1 Regression: Stranger probing an unregistered/unknown participantId MUST NOT leak rightsRequestId!
+      const stranger = makeActor("actor_stranger_probe");
+      await assert.rejects(
+        () =>
+          service.createDialogueSession(
+            stranger,
+            {
+              participantId: "part_bob",
+              persona: { targetFutureAge: 60, reflectionFocus: "陌生人探测" },
+            },
+            "idem_stranger_probe_bob",
+          ),
+        (err) =>
+          err instanceof DomainError &&
+          err.code === "AUTH_FORBIDDEN" &&
+          err.details?.rightsRequestId === undefined,
+      );
+      await assert.rejects(
+        () =>
+          service.createDialogueSession(
+            stranger,
+            {
+              participantId: "part_unregistered_unknown_01",
+              persona: { targetFutureAge: 60, reflectionFocus: "未注册主体探测" },
+            },
+            "idem_stranger_probe_unknown",
+          ),
+        (err) =>
+          err instanceof DomainError &&
+          err.code === "CONSENT_REQUIRED" &&
+          err.details?.rightsRequestId === undefined,
       );
     },
   );

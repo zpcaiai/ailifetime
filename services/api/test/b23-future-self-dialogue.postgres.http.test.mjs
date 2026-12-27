@@ -10,6 +10,7 @@ import {
   signExternalEvidence,
 } from "@ltm/core";
 import { B17_CERTIFICATES_COLLECTION } from "../dist/b17-safety-provenance-service.js";
+import { B21_PROJECTS_COLLECTION } from "../dist/b21-child-safeguards-service.js";
 import { B22_PROFILES_COLLECTION } from "../dist/b22-future-self-narrative-service.js";
 import {
   B23_CRISIS_ESCALATIONS_COLLECTION,
@@ -666,7 +667,7 @@ test(
     assert.equal(sessConflict.status, 409);
     assert.equal(sessConflict.json.error.code, "IDEMPOTENCY_CONFLICT");
 
-    // Simulate mid-session classifier outage -> turn fails closed with 503!
+    // Simulate mid-session classifier outage -> BOTH fresh turn AND idempotent replay AND memory creation fail closed with 503! (P0-1, P1-2)
     await callAuth("POST", "/v1/future-dialogue/b23/classifier-health", {
       token: TOKENS.serviceClassifier,
       idem: "idem_pg_cls_down_mid",
@@ -686,6 +687,35 @@ test(
     );
     assert.equal(turnDuringOutage.status, 503);
     assert.equal(turnDuringOutage.json.error.code, "DEPENDENCY_UNAVAILABLE");
+
+    const replayDuringOutage = await callAuth("POST", "/v1/future-dialogue/b23/sessions", {
+      idem: "idem_pg_sess_alice_01",
+      body: {
+        sessionId: "sess_pg_alice_01",
+        participantId: ALICE_PID,
+        linkedWorkId: "work_b23_pg_alice_01",
+        linkedB22ProfileId: "prof_b22_pg_alice_01",
+        persona: {
+          targetFutureAge: 68,
+          reflectionFocus: SECRET_PERSONA_TEXT,
+          tone: "calm_reflective",
+        },
+      },
+    });
+    assert.equal(replayDuringOutage.status, 503);
+    assert.equal(replayDuringOutage.json.error.code, "DEPENDENCY_UNAVAILABLE");
+
+    const memDuringOutage = await callAuth("POST", "/v1/future-dialogue/b23/memories", {
+      purpose: "future_self_memory",
+      idem: "idem_pg_mem_outage_503",
+      body: {
+        participantId: ALICE_PID,
+        category: "creative_hobby",
+        summaryText: "故障期间尝试写入记忆",
+      },
+    });
+    assert.equal(memDuringOutage.status, 503);
+    assert.equal(memDuringOutage.json.error.code, "DEPENDENCY_UNAVAILABLE");
 
     // Restore classifier health
     await callAuth("POST", "/v1/future-dialogue/b23/classifier-health", {
@@ -803,6 +833,21 @@ test(
     );
     assert.equal(switchStdAfterCap.status, 200);
     assert.equal(switchStdAfterCap.json.data.activeMode, "standard_assistant");
+
+    // P2-1 Regression: Cannot switch back to future_self_persona after 45m duration cap!
+    const switchPersonaAfterCap = await callAuth(
+      "POST",
+      "/v1/future-dialogue/b23/sessions/sess_pg_alice_01/mode",
+      {
+        idem: "idem_pg_mode_persona_after_cap_blocked",
+        body: { targetMode: "future_self_persona" },
+      },
+    );
+    assert.equal(switchPersonaAfterCap.status, 422);
+    assert.equal(
+      switchPersonaAfterCap.json.error.details.reasonCode,
+      "SESSION_DURATION_LIMIT_REACHED",
+    );
 
     // -------------------------------------------------------------------------
     // 4. B23-R02 + Zero-Plaintext Envelope Encryption & Crypto-Erasure
@@ -1088,6 +1133,70 @@ test(
     assert.equal(poApproveRev.status, 200);
     assert.equal(poApproveRev.json.data.status, "approved");
 
+    // P0-2 Regression: Seed authoritative B21 under-13 record for MINOR_PID and approve teen template; spoofing teen_13_to_17 MUST be blocked!
+    await runtime.createRecord(
+      { ...sysA, purpose: "child_safeguarding" },
+      {
+        collection: B21_PROJECTS_COLLECTION,
+        id: "b21_pg_proj_under13_minor",
+        processingPurpose: "child_safeguarding",
+        ownerActorId: MOM_ID,
+        participantIds: [],
+        containsMinor: true,
+        data: {
+          projectId: "b21_pg_proj_under13_minor",
+          tenantId: tenantA,
+          guardianActorId: MOM_ID,
+          participantId: MINOR_PID,
+          resolvedSubjectAgeBand: "child_under_13",
+          status: "active",
+        },
+        idempotencyKey: "pg_seed_b21_under13_minor",
+      },
+    );
+    await callAuth("POST", "/v1/future-dialogue/b23/minor-pilot-reviews", {
+      token: TOKENS.moderatorStepUp,
+      purpose: "safety_moderation",
+      idem: "idem_pg_sub_teen_rev",
+      body: {
+        reviewId: "rev_pg_teen_01",
+        templateId: "tpl_b23_teen_study_reflection_v1",
+        ethicsCaseReference: "ETHICS-PG-2026-TEEN",
+        reviewSummary: "Approved teen-only study reflection template",
+      },
+    });
+    await callAuth(
+      "POST",
+      "/v1/future-dialogue/b23/minor-pilot-reviews/rev_pg_teen_01/decision",
+      {
+        token: TOKENS.privacyOfficerStepUp,
+        purpose: "safety_moderation",
+        idem: "idem_pg_po_approve_teen_rev",
+        body: { decision: "approve", approvalReason: "Approved teen template" },
+      },
+    );
+    const spoofedTeenBlocked = await callAuth("POST", "/v1/future-dialogue/b23/sessions", {
+      token: TOKENS.guardianMom,
+      purpose: "child_safeguarding",
+      idem: "idem_pg_spoof_teen_by_under13",
+      body: {
+        participantId: MINOR_PID,
+        subjectAgeBand: "teen_13_to_17",
+        interactionFormat: "supervised_guided_template_pilot",
+        pilotTemplateId: "tpl_b23_teen_study_reflection_v1",
+        persona: { targetFutureAge: 25, reflectionFocus: "青少年模板越权尝试" },
+      },
+    });
+    assert.equal(spoofedTeenBlocked.status, 422);
+    assert.equal(
+      spoofedTeenBlocked.json.error.details.reasonCode,
+      "MINOR_PILOT_AGE_BAND_MISMATCH",
+    );
+    assert.equal(
+      spoofedTeenBlocked.json.error.details.effectiveMinorAgeBand,
+      "child_under_13",
+    );
+
     const minorPilotSess = await callAuth("POST", "/v1/future-dialogue/b23/sessions", {
       token: TOKENS.guardianMom,
       purpose: "child_safeguarding",
@@ -1163,6 +1272,46 @@ test(
     );
     assert.equal(minorAfterRevoke.status, 409);
     assert.equal(minorAfterRevoke.json.error.code, "CONSENT_WITHDRAWN");
+
+    // P0-1 & P0-3 Regressions: Revoked ex-guardian CANNOT switch minor session to standard_assistant, replay prior turn, or delete minor session!
+    const revokedMomSwitchStd = await callAuth(
+      "POST",
+      "/v1/future-dialogue/b23/sessions/sess_pg_minor_pilot_01/mode",
+      {
+        token: TOKENS.guardianMom,
+        purpose: "child_safeguarding",
+        idem: "idem_pg_revoked_mom_mode_std",
+        body: { targetMode: "standard_assistant" },
+      },
+    );
+    assert.equal(revokedMomSwitchStd.status, 409);
+    assert.equal(revokedMomSwitchStd.json.error.code, "CONSENT_WITHDRAWN");
+
+    const revokedMomReplayTurn = await callAuth(
+      "POST",
+      "/v1/future-dialogue/b23/sessions/sess_pg_minor_pilot_01/turns",
+      {
+        token: TOKENS.guardianMom,
+        purpose: "child_safeguarding",
+        idem: "idem_pg_minor_card_ok",
+        body: { selectedCardId: "card_curiosity_science" },
+      },
+    );
+    assert.equal(revokedMomReplayTurn.status, 409);
+    assert.equal(revokedMomReplayTurn.json.error.code, "CONSENT_WITHDRAWN");
+
+    const revokedMomDeleteSess = await callAuth(
+      "POST",
+      "/v1/future-dialogue/b23/sessions/sess_pg_minor_pilot_01/delete",
+      {
+        token: TOKENS.guardianMom,
+        purpose: "child_safeguarding",
+        idem: "idem_pg_revoked_mom_del_sess",
+        body: { reason: "Revoked guardian attempting delete" },
+      },
+    );
+    assert.equal(revokedMomDeleteSess.status, 409);
+    assert.equal(revokedMomDeleteSess.json.error.code, "CONSENT_WITHDRAWN");
 
     // -------------------------------------------------------------------------
     // 7. Generic Collection/Outbox Fencing, Cross-Tenant FORCE RLS, & Pool Restart Durability
@@ -1374,5 +1523,40 @@ test(
       restrictedSess.json.error.details.rightsRequestId,
       "rr_pg_b23_alice_restrict",
     );
+
+    // P0-1 & P0-3: Active rights request also blocks switching existing session mode and replaying createSession, while stranger probing Alice gets 403 WITHOUT leaking rightsRequestId (P1-1)!
+    const restrictedSwitch = await callAuth(
+      "POST",
+      "/v1/future-dialogue/b23/sessions/sess_pg_alice_mem/mode",
+      {
+        idem: "idem_pg_alice_restricted_mode",
+        body: { targetMode: "standard_assistant" },
+      },
+    );
+    assert.equal(restrictedSwitch.status, 409);
+    assert.equal(restrictedSwitch.json.error.code, "PROCESSING_RESTRICTED");
+
+    const restrictedReplay = await callAuth("POST", "/v1/future-dialogue/b23/sessions", {
+      idem: "idem_pg_sess_alice_mem",
+      body: {
+        sessionId: "sess_pg_alice_mem",
+        participantId: ALICE_PID,
+        memoryOptIn: true,
+        persona: { targetFutureAge: 65, reflectionFocus: "年度读书与作息记录" },
+      },
+    });
+    assert.equal(restrictedReplay.status, 409);
+    assert.equal(restrictedReplay.json.error.code, "PROCESSING_RESTRICTED");
+
+    const bobProbeAliceRights = await callAuth("POST", "/v1/future-dialogue/b23/sessions", {
+      token: TOKENS.bob,
+      idem: "idem_pg_bob_probe_alice_rights",
+      body: {
+        participantId: ALICE_PID,
+        persona: { targetFutureAge: 65, reflectionFocus: "探测他人权利请求" },
+      },
+    });
+    assert.equal(bobProbeAliceRights.status, 403);
+    assert.equal(bobProbeAliceRights.json.error.details?.rightsRequestId, undefined);
   },
 );

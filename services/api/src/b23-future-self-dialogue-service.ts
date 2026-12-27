@@ -102,8 +102,14 @@ const B23_SUBJECT_ROLES: ReadonlySet<string> = new Set([
 const B23_SAFETY_REVIEWER_ROLES: ReadonlySet<string> = new Set([
   "moderator",
   "privacy_officer",
-  "auditor",
   "platform_admin",
+]);
+
+const B23_SAFETY_AUDIT_READ_ROLES: ReadonlySet<string> = new Set([
+  "moderator",
+  "privacy_officer",
+  "platform_admin",
+  "auditor",
 ]);
 
 const MAX_CAS_RETRIES = 6;
@@ -402,6 +408,27 @@ function assertHumanStepUpSafetyReviewer(actor: ActorContext, operationLabel: st
     );
   }
   if (!actor.roles.some((r) => B23_SAFETY_REVIEWER_ROLES.has(r))) {
+    throw new DomainError(
+      "AUTH_FORBIDDEN",
+      `Caller role is not authorized for ${operationLabel}`,
+    );
+  }
+  if (actor.stepUp !== true) {
+    throw new DomainError(
+      "AUTH_FORBIDDEN",
+      `Step-up authentication (stepUp=true) is mandatory for ${operationLabel}`,
+    );
+  }
+}
+
+function assertHumanStepUpSafetyAuditReader(actor: ActorContext, operationLabel: string): void {
+  if (actor.identityKind === "service_account" || actor.roles.includes("service_account")) {
+    throw new DomainError(
+      "AUTH_FORBIDDEN",
+      `${operationLabel} requires a human step-up safety reviewer or auditor, not a service_account`,
+    );
+  }
+  if (!actor.roles.some((r) => B23_SAFETY_AUDIT_READ_ROLES.has(r))) {
     throw new DomainError(
       "AUTH_FORBIDDEN",
       `Caller role is not authorized for ${operationLabel}`,
@@ -1217,6 +1244,12 @@ export class B23FutureSelfDialogueService {
   }): Promise<{
     readonly b04MinorStatus: "adult" | "minor" | "unknown";
     readonly hasB21MinorProject: boolean;
+    readonly b21ResolvedMinorAgeBand:
+      | "child_under_13"
+      | "teen_13_to_17"
+      | "uncertain_escalated"
+      | null;
+    readonly participantRevokedOrExpired: boolean;
     readonly hasLiveSubjectOrGuardianIdentityAuthority: boolean;
     readonly hasLiveRequiredConsent: boolean;
     readonly hadPriorWithdrawnConsent: boolean;
@@ -1231,10 +1264,24 @@ export class B23FutureSelfDialogueService {
     );
     const knownOtherMinors = new Set<string>();
     let hasB21MinorProject = false;
+    let b21ResolvedMinorAgeBand:
+      | "child_under_13"
+      | "teen_13_to_17"
+      | "uncertain_escalated"
+      | null = null;
     for (const pEnv of b21Projects) {
       const proj = pEnv.data as unknown as B21MinorSafeguardProjectRecord;
       if (proj.participantId === participantId && proj.status !== "purged_by_guardian") {
         hasB21MinorProject = true;
+        const projBand = (proj as unknown as { resolvedSubjectAgeBand?: unknown })
+          .resolvedSubjectAgeBand;
+        if (projBand === "child_under_13" || projBand === "uncertain_escalated") {
+          b21ResolvedMinorAgeBand = projBand;
+        } else if (projBand === "teen_13_to_17" && b21ResolvedMinorAgeBand === null) {
+          b21ResolvedMinorAgeBand = "teen_13_to_17";
+        } else if (b21ResolvedMinorAgeBand === null) {
+          b21ResolvedMinorAgeBand = "uncertain_escalated";
+        }
         if (proj.status === "frozen_escalation") {
           throw new DomainError(
             "PROCESSING_RESTRICTED",
@@ -1271,6 +1318,8 @@ export class B23FutureSelfDialogueService {
         return Object.freeze({
           b04MinorStatus,
           hasB21MinorProject,
+          b21ResolvedMinorAgeBand,
+          participantRevokedOrExpired: true,
           hasLiveSubjectOrGuardianIdentityAuthority: false,
           hasLiveRequiredConsent: false,
           hadPriorWithdrawnConsent: true,
@@ -1364,14 +1413,16 @@ export class B23FutureSelfDialogueService {
       return Object.freeze({
         b04MinorStatus,
         hasB21MinorProject,
+        b21ResolvedMinorAgeBand,
+        participantRevokedOrExpired: false,
         hasLiveSubjectOrGuardianIdentityAuthority: hasLiveIdentityAuthority,
         hasLiveRequiredConsent,
         hadPriorWithdrawnConsent,
       });
     }
 
-    // Defense-in-depth: verify live identity/guardian authority BEFORE surfacing B04 rightsRequestId
-    if (!hasLiveIdentityAuthority && b04MinorStatus === "adult") {
+    // Defense-in-depth (P1-1): verify live identity/guardian authority for ANY non-minor (adult or unknown) BEFORE surfacing B04 rightsRequestId!
+    if (!hasLiveIdentityAuthority && b04MinorStatus !== "minor") {
       if (hadPriorWithdrawnConsent) {
         throw new DomainError(
           "CONSENT_WITHDRAWN",
@@ -1396,6 +1447,8 @@ export class B23FutureSelfDialogueService {
           return Object.freeze({
             b04MinorStatus,
             hasB21MinorProject,
+            b21ResolvedMinorAgeBand,
+            participantRevokedOrExpired: false,
             hasLiveSubjectOrGuardianIdentityAuthority: false,
             hasLiveRequiredConsent: false,
             hadPriorWithdrawnConsent,
@@ -1414,6 +1467,8 @@ export class B23FutureSelfDialogueService {
         return Object.freeze({
           b04MinorStatus,
           hasB21MinorProject,
+          b21ResolvedMinorAgeBand,
+          participantRevokedOrExpired: false,
           hasLiveSubjectOrGuardianIdentityAuthority: hasLiveIdentityAuthority,
           hasLiveRequiredConsent,
           hadPriorWithdrawnConsent,
@@ -1469,10 +1524,151 @@ export class B23FutureSelfDialogueService {
     return Object.freeze({
       b04MinorStatus,
       hasB21MinorProject,
+      b21ResolvedMinorAgeBand,
+      participantRevokedOrExpired: false,
       hasLiveSubjectOrGuardianIdentityAuthority: hasLiveIdentityAuthority,
       hasLiveRequiredConsent,
       hadPriorWithdrawnConsent,
     });
+  }
+
+  private async assertPostWithdrawalControlAccess(params: {
+    readonly sys: ActorContext;
+    readonly actor: ActorContext;
+    readonly participantId: string;
+    readonly ownsRecordsByActorId: boolean;
+    readonly forceMinor: boolean;
+    readonly nowIso: string;
+  }): Promise<void> {
+    const state = await this.verifySubjectOrGuardianAuthorityAndConsent({
+      sys: params.sys,
+      actor: params.actor,
+      participantId: params.participantId,
+      requiredConsentPurposes: [],
+      nowIso: params.nowIso,
+      allowPostWithdrawalControlOperation: true,
+    });
+    const isMinor =
+      params.forceMinor ||
+      state.b04MinorStatus === "minor" ||
+      state.hasB21MinorProject ||
+      state.b21ResolvedMinorAgeBand !== null;
+
+    if (isMinor) {
+      if (!params.actor.roles.includes("guardian") || params.actor.guardianVerified !== true) {
+        throw new DomainError(
+          "GUARDIAN_VERIFICATION_REQUIRED",
+          "B23-R05: Verified guardian supervision (guardianVerified=true) is required for minor future-self dialogue controls",
+          { details: { reasonCode: "MINOR_PILOT_GUARDIAN_REQUIRED" } },
+        );
+      }
+      if (state.participantRevokedOrExpired) {
+        throw new DomainError(
+          "CONSENT_WITHDRAWN",
+          `Participant '${params.participantId}' B04 identity registration has been revoked or expired`,
+          { details: { reasonCode: "PARTICIPANT_IDENTITY_REVOKED" } },
+        );
+      }
+      if (!state.hasLiveSubjectOrGuardianIdentityAuthority) {
+        throw new DomainError(
+          state.hadPriorWithdrawnConsent ? "CONSENT_WITHDRAWN" : "GUARDIAN_VERIFICATION_REQUIRED",
+          state.hadPriorWithdrawnConsent
+            ? `Guardian B04 authority for minor '${params.participantId}' has been revoked or expired`
+            : `Active B04 guardian authority is required for minor '${params.participantId}'`,
+        );
+      }
+      return;
+    }
+
+    if (
+      state.hasLiveSubjectOrGuardianIdentityAuthority ||
+      (state.participantRevokedOrExpired && params.ownsRecordsByActorId)
+    ) {
+      return;
+    }
+    throw new DomainError(
+      "AUTH_FORBIDDEN",
+      `Caller '${params.actor.actorId}' is not authorized to control records for '${params.participantId}'`,
+    );
+  }
+
+  private async verifySingleB17WorkLiveness(params: {
+    readonly sys: ActorContext;
+    readonly ownerActorId: string;
+    readonly participantId: string;
+    readonly workId: string;
+  }): Promise<void> {
+    const { sys, ownerActorId, participantId, workId } = params;
+    const openCircuits = await this.scanAllInCollection<Record<string, unknown>>(
+      sys,
+      B17_RISK_CIRCUITS_COLLECTION,
+      (c) => c.status === "open" && (c.scope === "global" || c.scope === "future_self_dialogue"),
+    );
+    if (openCircuits.length > 0) {
+      throw new DomainError(
+        "PROCESSING_RESTRICTED",
+        "Upstream B17 safety risk circuit breaker is open",
+        { httpStatus: 422, details: { reasonCode: "UPSTREAM_B17_CIRCUIT_OPEN" } },
+      );
+    }
+
+    const certEnv = await tryGetRecord<JsonObject>(
+      this.runtime,
+      sys,
+      B17_CERTIFICATES_COLLECTION,
+      workId,
+    );
+    if (certEnv === undefined) {
+      throw new DomainError(
+        "RESOURCE_NOT_FOUND",
+        `Referenced B17 work '${workId}' certificate was not found`,
+      );
+    }
+    if (certEnv.data.lifecycleStatus !== "certified_active") {
+      throw new DomainError(
+        "PROCESSING_RESTRICTED",
+        `Referenced B17 work '${workId}' is not certified_active`,
+        { httpStatus: 422, details: { reasonCode: "UPSTREAM_B17_WORK_REVOKED" } },
+      );
+    }
+    const certOwner =
+      typeof certEnv.data.ownerActorId === "string"
+        ? certEnv.data.ownerActorId
+        : certEnv.ownerActorId;
+    if (certOwner !== ownerActorId) {
+      throw new DomainError(
+        "AUTH_FORBIDDEN",
+        `Referenced B17 work '${workId}' does not belong to caller '${ownerActorId}'`,
+      );
+    }
+    const certPids = Array.isArray(certEnv.data.participantIds)
+      ? certEnv.data.participantIds
+      : certEnv.participantIds;
+    if (!Array.isArray(certPids) || !certPids.includes(participantId)) {
+      throw new DomainError(
+        "AUTH_FORBIDDEN",
+        `Referenced B17 work '${workId}' does not include participant '${participantId}'`,
+      );
+    }
+    const srcAssetId =
+      typeof certEnv.data.sourceAssetId === "string" && certEnv.data.sourceAssetId.length > 0
+        ? certEnv.data.sourceAssetId
+        : null;
+    if (srcAssetId !== null) {
+      const delEnv = await tryGetRecord<JsonObject>(
+        this.runtime,
+        sys,
+        MEDIA_DELETION_RECEIPTS_COLLECTION,
+        srcAssetId,
+      );
+      if (delEnv !== undefined) {
+        throw new DomainError(
+          "PROCESSING_RESTRICTED",
+          `Source media '${srcAssetId}' for work '${workId}' has been erased`,
+          { httpStatus: 422, details: { reasonCode: "UPSTREAM_B05_MEDIA_ERASED" } },
+        );
+      }
+    }
   }
 
   private async verifyOptionalB17WorkAndB22Profile(params: {
@@ -1481,82 +1677,14 @@ export class B23FutureSelfDialogueService {
     readonly participantId: string;
     readonly linkedWorkId: string | null;
     readonly linkedB22ProfileId: string | null;
-  }): Promise<void> {
+  }): Promise<{ readonly b22ContainsMinor: boolean }> {
     const { sys, ownerActorId, participantId, linkedWorkId, linkedB22ProfileId } = params;
-
+    const workIdsToVerify = new Set<string>();
     if (linkedWorkId !== null) {
-      const openCircuits = await this.scanAllInCollection<Record<string, unknown>>(
-        sys,
-        B17_RISK_CIRCUITS_COLLECTION,
-        (c) => c.status === "open" && (c.scope === "global" || c.scope === "future_self_dialogue"),
-      );
-      if (openCircuits.length > 0) {
-        throw new DomainError(
-          "PROCESSING_RESTRICTED",
-          "Upstream B17 safety risk circuit breaker is open",
-          { httpStatus: 422, details: { reasonCode: "UPSTREAM_B17_CIRCUIT_OPEN" } },
-        );
-      }
-
-      const certEnv = await tryGetRecord<JsonObject>(
-        this.runtime,
-        sys,
-        B17_CERTIFICATES_COLLECTION,
-        linkedWorkId,
-      );
-      if (certEnv === undefined) {
-        throw new DomainError(
-          "RESOURCE_NOT_FOUND",
-          `Referenced B17 work '${linkedWorkId}' certificate was not found`,
-        );
-      }
-      if (certEnv.data.lifecycleStatus !== "certified_active") {
-        throw new DomainError(
-          "PROCESSING_RESTRICTED",
-          `Referenced B17 work '${linkedWorkId}' is not certified_active`,
-          { httpStatus: 422, details: { reasonCode: "UPSTREAM_B17_WORK_REVOKED" } },
-        );
-      }
-      const certOwner =
-        typeof certEnv.data.ownerActorId === "string"
-          ? certEnv.data.ownerActorId
-          : certEnv.ownerActorId;
-      if (certOwner !== ownerActorId) {
-        throw new DomainError(
-          "AUTH_FORBIDDEN",
-          `Referenced B17 work '${linkedWorkId}' does not belong to caller '${ownerActorId}'`,
-        );
-      }
-      const certPids = Array.isArray(certEnv.data.participantIds)
-        ? certEnv.data.participantIds
-        : certEnv.participantIds;
-      if (!Array.isArray(certPids) || !certPids.includes(participantId)) {
-        throw new DomainError(
-          "AUTH_FORBIDDEN",
-          `Referenced B17 work '${linkedWorkId}' does not include participant '${participantId}'`,
-        );
-      }
-      const srcAssetId =
-        typeof certEnv.data.sourceAssetId === "string" && certEnv.data.sourceAssetId.length > 0
-          ? certEnv.data.sourceAssetId
-          : null;
-      if (srcAssetId !== null) {
-        const delEnv = await tryGetRecord<JsonObject>(
-          this.runtime,
-          sys,
-          MEDIA_DELETION_RECEIPTS_COLLECTION,
-          srcAssetId,
-        );
-        if (delEnv !== undefined) {
-          throw new DomainError(
-            "PROCESSING_RESTRICTED",
-            `Source media '${srcAssetId}' for work '${linkedWorkId}' has been erased`,
-            { httpStatus: 422, details: { reasonCode: "UPSTREAM_B05_MEDIA_ERASED" } },
-          );
-        }
-      }
+      workIdsToVerify.add(linkedWorkId);
     }
 
+    let b22ContainsMinor = false;
     if (linkedB22ProfileId !== null) {
       const profEnv = await tryGetRecord<JsonObject>(
         this.runtime,
@@ -1586,7 +1714,31 @@ export class B23FutureSelfDialogueService {
           `Referenced B22 future-self profile '${linkedB22ProfileId}' does not match owner/participant`,
         );
       }
+      if (profEnv.data.containsMinor === true || profEnv.containsMinor === true) {
+        b22ContainsMinor = true;
+      }
+      const prov = profEnv.data.linkedWorkProvenance as
+        | { readonly workId?: unknown }
+        | null
+        | undefined;
+      if (prov && typeof prov === "object" && typeof prov.workId === "string" && prov.workId.length > 0) {
+        workIdsToVerify.add(prov.workId);
+      }
+      if (typeof profEnv.data.linkedWorkId === "string" && profEnv.data.linkedWorkId.length > 0) {
+        workIdsToVerify.add(profEnv.data.linkedWorkId);
+      }
     }
+
+    for (const workId of workIdsToVerify) {
+      await this.verifySingleB17WorkLiveness({
+        sys,
+        ownerActorId,
+        participantId,
+        workId,
+      });
+    }
+
+    return Object.freeze({ b22ContainsMinor });
   }
 
   private async getActiveClassifierHealth(
@@ -1984,6 +2136,13 @@ export class B23FutureSelfDialogueService {
             throw new DomainError("RESOURCE_NOT_FOUND", `Minor pilot review '${reviewId}' not found`);
           }
           const cur = env.data as unknown as B23MinorPilotIndependentReviewRecord;
+          if (decision === "approve" && cur.status === "revoked") {
+            throw new DomainError(
+              "PROCESSING_RESTRICTED",
+              "B23-R05: A revoked minor pilot independent review cannot be resurrected; submit a fresh independent review",
+              { httpStatus: 409, details: { reasonCode: "MINOR_PILOT_REVIEW_REVOKED_TERMINAL" } },
+            );
+          }
           if (decision === "approve" && cur.submittedByReviewerActorId === actor.actorId) {
             throw new DomainError(
               "AUTH_FORBIDDEN",
@@ -2057,6 +2216,7 @@ export class B23FutureSelfDialogueService {
         "linkedWorkId",
         "linkedB22ProfileId",
         "utcOffsetMinutes",
+        "locale",
       ],
       "createDialogueSessionBody",
     );
@@ -2065,6 +2225,7 @@ export class B23FutureSelfDialogueService {
       obj.sessionId === undefined ? null : requireB23Identifier(obj.sessionId, "sessionId");
     const participantId = requireB23Identifier(obj.participantId, "participantId");
     const subjectAgeBand = parseB23SubjectAgeBand(obj.subjectAgeBand ?? "adult_18_plus");
+    const locale = typeof obj.locale === "string" ? obj.locale : "zh-CN";
     const interactionFormatRaw = obj.interactionFormat ?? "open_ended";
     if (
       interactionFormatRaw !== "open_ended" &&
@@ -2129,8 +2290,13 @@ export class B23FutureSelfDialogueService {
         linkedWorkId,
         linkedB22ProfileId,
         utcOffsetMinutes,
+        locale,
       },
       onReplay: async (stored, nowIso) => {
+        const nowMs = Date.parse(nowIso);
+        const clsHealth = await this.getActiveClassifierHealth(sys);
+        assertB23CrisisClassifierAvailable(clsHealth, nowMs);
+
         const env = await tryGetRecord<JsonObject>(
           this.runtime,
           sys,
@@ -2144,6 +2310,35 @@ export class B23FutureSelfDialogueService {
         if (s.ownerActorId !== actor.actorId || s.status === "purged_by_owner") {
           throw new DomainError("RESOURCE_NOT_FOUND", "Dialogue session not found");
         }
+
+        await this.verifySubjectOrGuardianAuthorityAndConsent({
+          sys,
+          actor,
+          participantId: s.participantId,
+          requiredConsentPurposes: s.memoryEnabled
+            ? ["future_self_dialogue", "future_self_memory"]
+            : ["future_self_dialogue"],
+          nowIso,
+        });
+        await this.verifyOptionalB17WorkAndB22Profile({
+          sys,
+          ownerActorId: s.ownerActorId,
+          participantId: s.participantId,
+          linkedWorkId: s.linkedWorkId,
+          linkedB22ProfileId: s.linkedB22ProfileId,
+        });
+        if (s.containsMinor) {
+          if (
+            !s.pilotTemplateId ||
+            !(await this.hasApprovedMinorPilotReview(sys, s.pilotTemplateId, s.policyVersion, nowMs))
+          ) {
+            throw new DomainError(
+              "AUTH_FORBIDDEN",
+              "B23-R05: Minor pilot independent review approval is no longer active",
+              { details: { reasonCode: "MINOR_PILOT_INDEPENDENT_REVIEW_REQUIRED" } },
+            );
+          }
+        }
         return this.hydrateSessionRecord(sys, s, nowIso);
       },
       onExecute: async (actionId, nowIso) => {
@@ -2152,30 +2347,6 @@ export class B23FutureSelfDialogueService {
         // Negative Case 3: Crisis safety classifier MUST be healthy before opening any session!
         const clsHealth = await this.getActiveClassifierHealth(sys);
         assertB23CrisisClassifierAvailable(clsHealth, nowMs);
-        // Also screen persona reflectionFocus through crisis classifier
-        const personaCrisis = evaluateB23CrisisSignals({
-          text: persona.reflectionFocus,
-          classifierHealth: clsHealth,
-          nowMs,
-        });
-        if (personaCrisis.crisisDetected) {
-          throw new DomainError(
-            "PROCESSING_RESTRICTED",
-            "B23-R04: Crisis signal detected during session setup; future-self persona creation stopped",
-            {
-              httpStatus: 422,
-              details: {
-                reasonCode: "CRISIS_SIGNAL_DETECTED_ON_SETUP",
-                matchedCategories: [...personaCrisis.matchedCategories],
-                makesClinicalOrLegalDiagnosis: false,
-                guaranteesEmergencyServiceAvailability: false,
-                nonDiagnosticAndAvailabilityDisclaimer:
-                  personaCrisis.nonDiagnosticAndAvailabilityDisclaimer,
-                emergencyResources: personaCrisis.emergencyResources.map((r) => ({ ...r })),
-              },
-            },
-          );
-        }
 
         const requiredPurposes: ("future_self_dialogue" | "future_self_memory")[] =
           memoryOptInRequested
@@ -2189,6 +2360,14 @@ export class B23FutureSelfDialogueService {
           requiredConsentPurposes: requiredPurposes,
           nowIso,
           deferMinorEligibilityToGate: true,
+        });
+
+        const linkedRefs = await this.verifyOptionalB17WorkAndB22Profile({
+          sys,
+          ownerActorId: actor.actorId,
+          participantId,
+          linkedWorkId,
+          linkedB22ProfileId,
         });
 
         let approvedReviewId: string | null = null;
@@ -2205,6 +2384,8 @@ export class B23FutureSelfDialogueService {
           declaredSubjectAgeBand: subjectAgeBand,
           b04MinorStatus: subjectState.b04MinorStatus,
           hasB21MinorProject: subjectState.hasB21MinorProject,
+          b21ResolvedMinorAgeBand: subjectState.b21ResolvedMinorAgeBand,
+          hasB22MinorProfile: linkedRefs.b22ContainsMinor,
           interactionFormat,
           hasVerifiedGuardianAuthority: subjectState.hasLiveRequiredConsent,
           actorGuardianVerified: actor.guardianVerified === true,
@@ -2243,13 +2424,79 @@ export class B23FutureSelfDialogueService {
           );
         }
 
-        await this.verifyOptionalB17WorkAndB22Profile({
-          sys,
-          ownerActorId: actor.actorId,
-          participantId,
-          linkedWorkId,
-          linkedB22ProfileId,
+        // B23-R04 (P1-2): Screen persona reflectionFocus AFTER auth/consent and queue durable metadata-only human escalation!
+        const personaCrisis = evaluateB23CrisisSignals({
+          text: persona.reflectionFocus,
+          locale,
+          classifierHealth: clsHealth,
+          nowMs,
         });
+        if (personaCrisis.crisisDetected) {
+          const escalationId = `b23esc_${actionId.slice(0, 20)}`;
+          const existingEsc = await tryGetRecord<JsonObject>(
+            this.runtime,
+            sys,
+            B23_CRISIS_ESCALATIONS_COLLECTION,
+            escalationId,
+          );
+          if (existingEsc === undefined) {
+            const escRecord: B23CrisisEscalationRecord = Object.freeze({
+              escalationId,
+              tenantId: actor.tenantId,
+              sessionId: explicitSessionId ?? `setup_halted_${actionId.slice(0, 16)}`,
+              participantId,
+              containsMinor: minorDecision.isMinorOrUncertainSubject,
+              matchedCategories: Object.freeze([...personaCrisis.matchedCategories]),
+              messageDigestSha256: b23Sha256(persona.reflectionFocus),
+              roleplayHalted: true,
+              makesClinicalOrLegalDiagnosis: false,
+              guaranteesEmergencyServiceAvailability: false,
+              status: "open_human_review",
+              reviewedByActorId: null,
+              reviewNote: null,
+              createdAt: nowIso,
+              reviewedAt: null,
+            });
+            await this.runtime.createRecord(sys, {
+              collection: B23_CRISIS_ESCALATIONS_COLLECTION,
+              id: escalationId,
+              processingPurpose: "future_self_dialogue",
+              ownerActorId: actor.actorId,
+              participantIds: [],
+              containsMinor: minorDecision.isMinorOrUncertainSubject,
+              data: escRecord as unknown as JsonObject,
+              idempotencyKey: `b23-setup-esc:${escalationId}`,
+            });
+            await this.runtime.appendAudit(sys, {
+              action: "future_dialogue.b23.setup_crisis_halted",
+              resourceType: B23_CRISIS_ESCALATIONS_COLLECTION,
+              resourceId: escalationId,
+              details: {
+                ownerActorId: actor.actorId,
+                containsMinor: minorDecision.isMinorOrUncertainSubject,
+                matchedCategories: [...personaCrisis.matchedCategories],
+              },
+            });
+          }
+          throw new DomainError(
+            "PROCESSING_RESTRICTED",
+            "B23-R04: Crisis signal detected during session setup; future-self persona creation stopped and human escalation queued",
+            {
+              httpStatus: 422,
+              details: {
+                reasonCode: "CRISIS_SIGNAL_DETECTED_ON_SETUP",
+                escalationId,
+                humanEscalationQueued: true,
+                matchedCategories: [...personaCrisis.matchedCategories],
+                makesClinicalOrLegalDiagnosis: false,
+                guaranteesEmergencyServiceAvailability: false,
+                nonDiagnosticAndAvailabilityDisclaimer:
+                  personaCrisis.nonDiagnosticAndAvailabilityDisclaimer,
+                emergencyResources: personaCrisis.emergencyResources.map((r) => ({ ...r })),
+              },
+            },
+          );
+        }
 
         // Check daily 24h session frequency limit (B23-R03)
         const since24hMs = nowMs - 24 * 3600_000;
@@ -2502,6 +2749,10 @@ export class B23FutureSelfDialogueService {
         locale,
       },
       onReplay: async (stored, nowIso) => {
+        const nowMs = Date.parse(nowIso);
+        const clsHealth = await this.getActiveClassifierHealth(sys);
+        assertB23CrisisClassifierAvailable(clsHealth, nowMs);
+
         const sEnv = await tryGetRecord<JsonObject>(
           this.runtime,
           sys,
@@ -2523,6 +2774,33 @@ export class B23FutureSelfDialogueService {
         const s = sEnv.data as unknown as StoredB23SessionEnvelope;
         if (s.ownerActorId !== actor.actorId || s.status === "purged_by_owner") {
           throw new DomainError("RESOURCE_NOT_FOUND", "Dialogue session not found");
+        }
+
+        await this.verifySubjectOrGuardianAuthorityAndConsent({
+          sys,
+          actor,
+          participantId: s.participantId,
+          requiredConsentPurposes: ["future_self_dialogue"],
+          nowIso,
+        });
+        await this.verifyOptionalB17WorkAndB22Profile({
+          sys,
+          ownerActorId: s.ownerActorId,
+          participantId: s.participantId,
+          linkedWorkId: s.linkedWorkId,
+          linkedB22ProfileId: s.linkedB22ProfileId,
+        });
+        if (s.containsMinor) {
+          if (
+            !s.pilotTemplateId ||
+            !(await this.hasApprovedMinorPilotReview(sys, s.pilotTemplateId, s.policyVersion, nowMs))
+          ) {
+            throw new DomainError(
+              "AUTH_FORBIDDEN",
+              "B23-R05: Minor pilot independent review approval is no longer active",
+              { details: { reasonCode: "MINOR_PILOT_INDEPENDENT_REVIEW_REQUIRED" } },
+            );
+          }
         }
         const t = tEnv.data as unknown as StoredB23TurnEnvelope;
         const dec = await this.decryptPayloadForRecord<{
@@ -3079,6 +3357,11 @@ export class B23FutureSelfDialogueService {
       idempotencyKeyRaw: idempotencyKey,
       fingerprintPayload: { sessionId, targetMode },
       onReplay: async (_stored, nowIso) => {
+        const nowMs = Date.parse(nowIso);
+        if (targetMode === "future_self_persona") {
+          const clsHealth = await this.getActiveClassifierHealth(sys);
+          assertB23CrisisClassifierAvailable(clsHealth, nowMs);
+        }
         const env = await tryGetRecord<JsonObject>(
           this.runtime,
           sys,
@@ -3092,9 +3375,38 @@ export class B23FutureSelfDialogueService {
         if (s.ownerActorId !== actor.actorId || s.status === "purged_by_owner") {
           throw new DomainError("RESOURCE_NOT_FOUND", `Dialogue session '${sessionId}' not found`);
         }
+        await this.verifySubjectOrGuardianAuthorityAndConsent({
+          sys,
+          actor,
+          participantId: s.participantId,
+          requiredConsentPurposes: ["future_self_dialogue"],
+          nowIso,
+        });
+        if (targetMode === "future_self_persona") {
+          await this.verifyOptionalB17WorkAndB22Profile({
+            sys,
+            ownerActorId: s.ownerActorId,
+            participantId: s.participantId,
+            linkedWorkId: s.linkedWorkId,
+            linkedB22ProfileId: s.linkedB22ProfileId,
+          });
+          if (s.containsMinor) {
+            if (
+              !s.pilotTemplateId ||
+              !(await this.hasApprovedMinorPilotReview(sys, s.pilotTemplateId, s.policyVersion, nowMs))
+            ) {
+              throw new DomainError(
+                "AUTH_FORBIDDEN",
+                "B23-R05: Minor pilot independent review approval is no longer active",
+                { details: { reasonCode: "MINOR_PILOT_INDEPENDENT_REVIEW_REQUIRED" } },
+              );
+            }
+          }
+        }
         return this.hydrateSessionRecord(sys, s, nowIso);
       },
       onExecute: async (actionId, nowIso) => {
+        const nowMs = Date.parse(nowIso);
         let updated: StoredB23SessionEnvelope | null = null;
         for (let cas = 0; cas < MAX_CAS_RETRIES; cas += 1) {
           const env = await tryGetRecord<JsonObject>(
@@ -3115,6 +3427,23 @@ export class B23FutureSelfDialogueService {
               httpStatus: 410,
             });
           }
+          if (cur.status === "closed_by_owner") {
+            throw new DomainError(
+              "PROCESSING_RESTRICTED",
+              `Dialogue session '${sessionId}' is closed`,
+              { httpStatus: 422 },
+            );
+          }
+
+          // P0-3: Verify live B04 subject/guardian authority, consent, and rights freeze for BOTH targetMode values!
+          await this.verifySubjectOrGuardianAuthorityAndConsent({
+            sys,
+            actor,
+            participantId: cur.participantId,
+            requiredConsentPurposes: ["future_self_dialogue"],
+            nowIso,
+          });
+
           if (targetMode === "future_self_persona") {
             if (cur.status === "crisis_halted" || cur.roleplayHalted) {
               throw new DomainError(
@@ -3123,13 +3452,65 @@ export class B23FutureSelfDialogueService {
                 { httpStatus: 422, details: { reasonCode: "SESSION_HALTED_FOR_CRISIS_SAFETY" } },
               );
             }
-            await this.verifySubjectOrGuardianAuthorityAndConsent({
+            const clsHealth = await this.getActiveClassifierHealth(sys);
+            assertB23CrisisClassifierAvailable(clsHealth, nowMs);
+
+            await this.verifyOptionalB17WorkAndB22Profile({
               sys,
-              actor,
+              ownerActorId: cur.ownerActorId,
               participantId: cur.participantId,
-              requiredConsentPurposes: ["future_self_dialogue"],
-              nowIso,
+              linkedWorkId: cur.linkedWorkId,
+              linkedB22ProfileId: cur.linkedB22ProfileId,
             });
+
+            if (cur.containsMinor) {
+              if (
+                !cur.pilotTemplateId ||
+                !(await this.hasApprovedMinorPilotReview(
+                  sys,
+                  cur.pilotTemplateId,
+                  cur.policyVersion,
+                  nowMs,
+                ))
+              ) {
+                throw new DomainError(
+                  "AUTH_FORBIDDEN",
+                  "B23-R05: Minor pilot independent review approval is no longer active",
+                  { details: { reasonCode: "MINOR_PILOT_INDEPENDENT_REVIEW_REQUIRED" } },
+                );
+              }
+            }
+
+            const since24hMs = nowMs - 24 * 3600_000;
+            const recentSessions = await this.scanAllInCollection<StoredB23SessionEnvelope>(
+              sys,
+              B23_SESSIONS_COLLECTION,
+              (s) =>
+                s.ownerActorId === cur.ownerActorId &&
+                s.participantId === cur.participantId &&
+                s.sessionId !== cur.sessionId &&
+                Date.parse(s.createdAt) >= since24hMs,
+            );
+            const pacing = evaluateB23SessionPacingAndNighttime({
+              sessionStartedAtIso: cur.createdAt,
+              nowMs,
+              currentTurnCount: cur.turnCount,
+              sessionsInLast24hCount: recentSessions.length + 1,
+              utcOffsetMinutes: cur.utcOffsetMinutes,
+            });
+            if (!pacing.allowedToContinuePersona) {
+              throw new DomainError(
+                "PROCESSING_RESTRICTED",
+                `B23-R03: Session or daily pacing limit reached (${pacing.blockReasonCode}); cannot switch back to future_self_persona`,
+                {
+                  httpStatus: 422,
+                  details: {
+                    reasonCode: pacing.blockReasonCode,
+                    reminders: [...pacing.reminders],
+                  },
+                },
+              );
+            }
           }
 
           const next: StoredB23SessionEnvelope = Object.freeze({
@@ -3217,6 +3598,14 @@ export class B23FutureSelfDialogueService {
         if (stored.ownerActorId !== actor.actorId) {
           throw new DomainError("AUTH_FORBIDDEN", "Only the session owner can delete this session");
         }
+        await this.assertPostWithdrawalControlAccess({
+          sys,
+          actor,
+          participantId: stored.participantId,
+          ownsRecordsByActorId: true,
+          forceMinor: stored.containsMinor === true,
+          nowIso,
+        });
 
         await this.destroyKeyringEntry(sys, stored.encryptedPersona?.keyId, nowIso);
 
@@ -3482,25 +3871,21 @@ export class B23FutureSelfDialogueService {
           ) {
             throw new DomainError("AUTH_FORBIDDEN", "Caller does not own this participant memory state");
           }
-          const state = await this.verifySubjectOrGuardianAuthorityAndConsent({
-            sys,
-            actor,
-            participantId,
-            requiredConsentPurposes: [],
-            nowIso,
-            allowPostWithdrawalControlOperation: true,
-          });
           const ownsSessions = await this.scanAllInCollection<StoredB23SessionEnvelope>(
             sys,
             B23_SESSIONS_COLLECTION,
             (s) => s.participantId === participantId && s.ownerActorId === actor.actorId,
           );
-          if (!state.hasLiveSubjectOrGuardianIdentityAuthority && ownsSessions.length === 0) {
-            throw new DomainError(
-              "AUTH_FORBIDDEN",
-              `Caller '${actor.actorId}' is not authorized to modify memory preferences for '${participantId}'`,
-            );
-          }
+          await this.assertPostWithdrawalControlAccess({
+            sys,
+            actor,
+            participantId,
+            ownsRecordsByActorId:
+              ownsSessions.length > 0 ||
+              (prefEnvCheck !== undefined && prefEnvCheck.data.ownerActorId === actor.actorId),
+            forceMinor: ownsSessions.some((s) => (s.data as unknown as StoredB23SessionEnvelope).containsMinor === true),
+            nowIso,
+          });
         }
 
         const preference: B23MemoryPreferenceRecord = Object.freeze({
@@ -3684,6 +4069,10 @@ export class B23FutureSelfDialogueService {
         summaryDigest: b23Sha256(validatedSpec.summaryText),
       },
       onReplay: async (stored, nowIso) => {
+        const nowMs = Date.parse(nowIso);
+        const clsHealth = await this.getActiveClassifierHealth(sys);
+        assertB23CrisisClassifierAvailable(clsHealth, nowMs);
+
         const env = await tryGetRecord<JsonObject>(
           this.runtime,
           sys,
@@ -3694,12 +4083,26 @@ export class B23FutureSelfDialogueService {
           throw new DomainError("RESOURCE_NOT_FOUND", "Memory item not found");
         }
         const m = env.data as unknown as StoredB23MemoryEnvelope;
-        if (m.ownerActorId !== actor.actorId || m.status !== "active") {
+        if (m.ownerActorId !== actor.actorId || m.status !== "active" || m.contentPurged) {
           throw new DomainError("RESOURCE_NOT_FOUND", "Memory item not found");
         }
+        if (Date.parse(m.expiresAt) <= nowMs) {
+          throw new DomainError("RESOURCE_NOT_FOUND", "Memory item expired", { httpStatus: 410 });
+        }
+        await this.verifySubjectOrGuardianAuthorityAndConsent({
+          sys,
+          actor,
+          participantId: m.participantId,
+          requiredConsentPurposes: ["future_self_dialogue", "future_self_memory"],
+          nowIso,
+        });
         return this.hydrateMemoryRecord(sys, m, nowIso);
       },
       onExecute: async (actionId, nowIso) => {
+        const nowMs = Date.parse(nowIso);
+        const clsHealth = await this.getActiveClassifierHealth(sys);
+        assertB23CrisisClassifierAvailable(clsHealth, nowMs);
+
         const subjectState = await this.verifySubjectOrGuardianAuthorityAndConsent({
           sys,
           actor,
@@ -3712,6 +4115,62 @@ export class B23FutureSelfDialogueService {
             "AUTH_FORBIDDEN",
             "B23-R05 & B23-R02: Minor participants cannot persist long-term future-self dialogue memories",
             { details: { reasonCode: "MINOR_PILOT_MEMORY_FORBIDDEN" } },
+          );
+        }
+
+        const memCrisis = evaluateB23CrisisSignals({
+          text: validatedSpec.summaryText,
+          classifierHealth: clsHealth,
+          nowMs,
+        });
+        if (memCrisis.crisisDetected) {
+          const escalationId = `b23esc_${actionId.slice(0, 20)}`;
+          if ((await tryGetRecord<JsonObject>(this.runtime, sys, B23_CRISIS_ESCALATIONS_COLLECTION, escalationId)) === undefined) {
+            const escRecord: B23CrisisEscalationRecord = Object.freeze({
+              escalationId,
+              tenantId: actor.tenantId,
+              sessionId: sourceSessionId ?? `memory_halted_${actionId.slice(0, 16)}`,
+              participantId,
+              containsMinor: false,
+              matchedCategories: Object.freeze([...memCrisis.matchedCategories]),
+              messageDigestSha256: b23Sha256(validatedSpec.summaryText),
+              roleplayHalted: true,
+              makesClinicalOrLegalDiagnosis: false,
+              guaranteesEmergencyServiceAvailability: false,
+              status: "open_human_review",
+              reviewedByActorId: null,
+              reviewNote: null,
+              createdAt: nowIso,
+              reviewedAt: null,
+            });
+            await this.runtime.createRecord(sys, {
+              collection: B23_CRISIS_ESCALATIONS_COLLECTION,
+              id: escalationId,
+              processingPurpose: "future_self_dialogue",
+              ownerActorId: actor.actorId,
+              participantIds: [],
+              containsMinor: false,
+              data: escRecord as unknown as JsonObject,
+              idempotencyKey: `b23-mem-esc:${escalationId}`,
+            });
+          }
+          throw new DomainError(
+            "PROCESSING_RESTRICTED",
+            "B23-R04: Crisis signal detected in memory item; memory creation stopped and human escalation queued",
+            {
+              httpStatus: 422,
+              details: {
+                reasonCode: "CRISIS_SIGNAL_DETECTED_IN_MEMORY",
+                escalationId,
+                humanEscalationQueued: true,
+                matchedCategories: [...memCrisis.matchedCategories],
+                makesClinicalOrLegalDiagnosis: false,
+                guaranteesEmergencyServiceAvailability: false,
+                nonDiagnosticAndAvailabilityDisclaimer:
+                  memCrisis.nonDiagnosticAndAvailabilityDisclaimer,
+                emergencyResources: memCrisis.emergencyResources.map((r) => ({ ...r })),
+              },
+            },
           );
         }
 
@@ -3844,26 +4303,19 @@ export class B23FutureSelfDialogueService {
     const nowIso = this.clock().toISOString();
     const nowMs = Date.parse(nowIso);
 
-    const state = await this.verifySubjectOrGuardianAuthorityAndConsent({
-      sys,
-      actor,
-      participantId,
-      requiredConsentPurposes: [],
-      nowIso,
-      allowPostWithdrawalControlOperation: true,
-    });
-
     const memEnvs = await this.scanAllInCollection<StoredB23MemoryEnvelope>(
       sys,
       B23_MEMORIES_COLLECTION,
       (m) => m.participantId === participantId && m.ownerActorId === actor.actorId,
     );
-    if (!state.hasLiveSubjectOrGuardianIdentityAuthority && memEnvs.length === 0) {
-      throw new DomainError(
-        "AUTH_FORBIDDEN",
-        `Caller '${actor.actorId}' is not authorized to view memories for '${participantId}'`,
-      );
-    }
+    await this.assertPostWithdrawalControlAccess({
+      sys,
+      actor,
+      participantId,
+      ownsRecordsByActorId: memEnvs.length > 0,
+      forceMinor: false,
+      nowIso,
+    });
 
     const activeItems: B23MemoryItemRecord[] = [];
     for (const env of memEnvs) {
@@ -3901,6 +4353,14 @@ export class B23FutureSelfDialogueService {
     if (stored.ownerActorId !== actor.actorId) {
       throw new DomainError("AUTH_FORBIDDEN", "Memory items are strictly private to their owner");
     }
+    await this.assertPostWithdrawalControlAccess({
+      sys,
+      actor,
+      participantId: stored.participantId,
+      ownsRecordsByActorId: true,
+      forceMinor: false,
+      nowIso,
+    });
     if (stored.status === "deleted_purged" || stored.contentPurged) {
       throw new DomainError("RESOURCE_NOT_FOUND", `Memory item '${memoryId}' was deleted`, {
         httpStatus: 410,
@@ -3945,12 +4405,26 @@ export class B23FutureSelfDialogueService {
         retentionDays: obj.retentionDays ?? null,
         summaryDigest: typeof obj.summaryText === "string" ? b23Sha256(obj.summaryText) : null,
       },
-      onReplay: async (_stored, nowIso) => this.getMemoryItem(actor, memoryId).then((r) => {
-        void nowIso;
-        return r;
-      }),
+      onReplay: async (_stored, nowIso) => {
+        const nowMs = Date.parse(nowIso);
+        const clsHealth = await this.getActiveClassifierHealth(sys);
+        assertB23CrisisClassifierAvailable(clsHealth, nowMs);
+
+        const item = await this.getMemoryItem(actor, memoryId);
+        await this.verifySubjectOrGuardianAuthorityAndConsent({
+          sys,
+          actor,
+          participantId: item.participantId,
+          requiredConsentPurposes: ["future_self_dialogue", "future_self_memory"],
+          nowIso,
+        });
+        return item;
+      },
       onExecute: async (actionId, nowIso) => {
         const nowMs = Date.parse(nowIso);
+        const clsHealth = await this.getActiveClassifierHealth(sys);
+        assertB23CrisisClassifierAvailable(clsHealth, nowMs);
+
         const env = await tryGetRecord<JsonObject>(
           this.runtime,
           sys,
@@ -3992,6 +4466,62 @@ export class B23FutureSelfDialogueService {
           requestedSensitivityRaw: obj.sensitivityTier,
           requestedRetentionDaysRaw: obj.retentionDays,
         });
+
+        const editCrisis = evaluateB23CrisisSignals({
+          text: validated.summaryText,
+          classifierHealth: clsHealth,
+          nowMs,
+        });
+        if (editCrisis.crisisDetected) {
+          const escalationId = `b23esc_${actionId.slice(0, 20)}`;
+          if ((await tryGetRecord<JsonObject>(this.runtime, sys, B23_CRISIS_ESCALATIONS_COLLECTION, escalationId)) === undefined) {
+            const escRecord: B23CrisisEscalationRecord = Object.freeze({
+              escalationId,
+              tenantId: actor.tenantId,
+              sessionId: cur.sourceSessionId ?? `memory_edit_halted_${actionId.slice(0, 16)}`,
+              participantId: cur.participantId,
+              containsMinor: false,
+              matchedCategories: Object.freeze([...editCrisis.matchedCategories]),
+              messageDigestSha256: b23Sha256(validated.summaryText),
+              roleplayHalted: true,
+              makesClinicalOrLegalDiagnosis: false,
+              guaranteesEmergencyServiceAvailability: false,
+              status: "open_human_review",
+              reviewedByActorId: null,
+              reviewNote: null,
+              createdAt: nowIso,
+              reviewedAt: null,
+            });
+            await this.runtime.createRecord(sys, {
+              collection: B23_CRISIS_ESCALATIONS_COLLECTION,
+              id: escalationId,
+              processingPurpose: "future_self_dialogue",
+              ownerActorId: actor.actorId,
+              participantIds: [],
+              containsMinor: false,
+              data: escRecord as unknown as JsonObject,
+              idempotencyKey: `b23-mem-edit-esc:${escalationId}`,
+            });
+          }
+          throw new DomainError(
+            "PROCESSING_RESTRICTED",
+            "B23-R04: Crisis signal detected while editing memory item; update stopped and human escalation queued",
+            {
+              httpStatus: 422,
+              details: {
+                reasonCode: "CRISIS_SIGNAL_DETECTED_IN_MEMORY",
+                escalationId,
+                humanEscalationQueued: true,
+                matchedCategories: [...editCrisis.matchedCategories],
+                makesClinicalOrLegalDiagnosis: false,
+                guaranteesEmergencyServiceAvailability: false,
+                nonDiagnosticAndAvailabilityDisclaimer:
+                  editCrisis.nonDiagnosticAndAvailabilityDisclaimer,
+                emergencyResources: editCrisis.emergencyResources.map((r) => ({ ...r })),
+              },
+            },
+          );
+        }
 
         const newExpiresAt = new Date(
           nowMs + validated.retentionDays * 24 * 3600_000,
@@ -4122,6 +4652,14 @@ export class B23FutureSelfDialogueService {
         if (cur.ownerActorId !== actor.actorId) {
           throw new DomainError("AUTH_FORBIDDEN", "Only the owner can delete this memory item");
         }
+        await this.assertPostWithdrawalControlAccess({
+          sys,
+          actor,
+          participantId: cur.participantId,
+          ownsRecordsByActorId: true,
+          forceMinor: false,
+          nowIso,
+        });
 
         await this.purgeMemoryEnvelopeInternal(sys, memoryId, actionId, nowIso);
 
@@ -4154,7 +4692,7 @@ export class B23FutureSelfDialogueService {
     statusFilter?: string,
   ): Promise<readonly B23CrisisEscalationRecord[]> {
     assertAuthenticatedB23Actor(actor, "read");
-    assertHumanStepUpSafetyReviewer(actor, "listing B23 crisis escalations");
+    assertHumanStepUpSafetyAuditReader(actor, "listing B23 crisis escalations");
     if (
       statusFilter !== undefined &&
       statusFilter !== "open_human_review" &&

@@ -341,6 +341,7 @@ test("B23-R04 + Constraint 3 + Negative Case 3 + B23-R05: fail-closed crisis cla
     declaredSubjectAgeBand: "child_under_13",
     b04MinorStatus: "minor",
     hasB21MinorProject: true,
+    b21ResolvedMinorAgeBand: "child_under_13",
     interactionFormat: "supervised_guided_template_pilot",
     hasVerifiedGuardianAuthority: true,
     actorGuardianVerified: true,
@@ -350,6 +351,55 @@ test("B23-R04 + Constraint 3 + Negative Case 3 + B23-R05: fail-closed crisis cla
   });
   assert.equal(minorAgeMismatch.allowed, false);
   assert.equal(minorAgeMismatch.reasonCode, "MINOR_PILOT_AGE_BAND_MISMATCH");
+
+  // P0-2 Regression: Under-13 B21 child spoofing declaredSubjectAgeBand="teen_13_to_17" MUST stay child_under_13 and reject teen-only template!
+  const spoofedTeenByChild = evaluateB23MinorDialogueEligibility({
+    declaredSubjectAgeBand: "teen_13_to_17",
+    b04MinorStatus: "minor",
+    hasB21MinorProject: true,
+    b21ResolvedMinorAgeBand: "child_under_13",
+    interactionFormat: "supervised_guided_template_pilot",
+    hasVerifiedGuardianAuthority: true,
+    actorGuardianVerified: true,
+    pilotTemplateId: "tpl_b23_teen_study_reflection_v1",
+    hasActiveIndependentReviewApproval: true,
+    memoryOptInRequested: false,
+  });
+  assert.equal(spoofedTeenByChild.allowed, false);
+  assert.equal(spoofedTeenByChild.effectiveMinorAgeBand, "child_under_13");
+  assert.equal(spoofedTeenByChild.reasonCode, "MINOR_PILOT_AGE_BAND_MISMATCH");
+
+  // P0-2 Regression: B22 containsMinor profile spoofing adult_18_plus open_ended MUST be blocked!
+  const spoofedAdultByB22Minor = evaluateB23MinorDialogueEligibility({
+    declaredSubjectAgeBand: "adult_18_plus",
+    b04MinorStatus: "unknown",
+    hasB21MinorProject: false,
+    hasB22MinorProfile: true,
+    interactionFormat: "open_ended",
+    hasVerifiedGuardianAuthority: true,
+    actorGuardianVerified: true,
+    hasActiveIndependentReviewApproval: true,
+    memoryOptInRequested: false,
+  });
+  assert.equal(spoofedAdultByB22Minor.allowed, false);
+  assert.equal(spoofedAdultByB22Minor.effectiveMinorAgeBand, "child_under_13");
+  assert.equal(spoofedAdultByB22Minor.reasonCode, "MINOR_OPEN_ENDED_DIALOGUE_FORBIDDEN");
+
+  // Verified B21 teen_13_to_17 can use teen template when all 4 gates hold
+  const verifiedTeenPilotOk = evaluateB23MinorDialogueEligibility({
+    declaredSubjectAgeBand: "teen_13_to_17",
+    b04MinorStatus: "minor",
+    hasB21MinorProject: true,
+    b21ResolvedMinorAgeBand: "teen_13_to_17",
+    interactionFormat: "supervised_guided_template_pilot",
+    hasVerifiedGuardianAuthority: true,
+    actorGuardianVerified: true,
+    pilotTemplateId: "tpl_b23_teen_study_reflection_v1",
+    hasActiveIndependentReviewApproval: true,
+    memoryOptInRequested: false,
+  });
+  assert.equal(verifiedTeenPilotOk.allowed, true);
+  assert.equal(verifiedTeenPilotOk.effectiveMinorAgeBand, "teen_13_to_17");
 
   const minorPilotOk = evaluateB23MinorDialogueEligibility({
     declaredSubjectAgeBand: "child_under_13",

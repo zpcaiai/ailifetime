@@ -1302,6 +1302,13 @@ export interface B23MinorDialogueEligibilityInput {
   readonly declaredSubjectAgeBand: B23SubjectAgeBand;
   readonly b04MinorStatus: "adult" | "minor" | "unknown";
   readonly hasB21MinorProject: boolean;
+  readonly b21ResolvedMinorAgeBand?:
+    | "child_under_13"
+    | "teen_13_to_17"
+    | "uncertain_escalated"
+    | null
+    | undefined;
+  readonly hasB22MinorProfile?: boolean | undefined;
   readonly interactionFormat: B23InteractionFormat;
   readonly hasVerifiedGuardianAuthority: boolean;
   readonly actorGuardianVerified: boolean;
@@ -1338,7 +1345,9 @@ export function evaluateB23MinorDialogueEligibility(
   const isMinorOrUncertain =
     input.declaredSubjectAgeBand !== "adult_18_plus" ||
     input.b04MinorStatus === "minor" ||
-    input.hasB21MinorProject;
+    input.hasB21MinorProject ||
+    input.b21ResolvedMinorAgeBand != null ||
+    input.hasB22MinorProfile === true;
 
   if (!isMinorOrUncertain) {
     return Object.freeze({
@@ -1352,13 +1361,21 @@ export function evaluateB23MinorDialogueEligibility(
     });
   }
 
-  // Uncertain or child_under_13 always escalates to strictest child_under_13 tier
-  const effectiveMinorAgeBand: "child_under_13" | "teen_13_to_17" =
-    input.declaredSubjectAgeBand === "teen_13_to_17" && !input.hasB21MinorProject
+  // Strictest tier across authoritative B21 resolvedSubjectAgeBand and declaredSubjectAgeBand:
+  // Any child_under_13, uncertain, uncertain_escalated, or unverified B21 minor project escalates to child_under_13.
+  const forcedChildUnder13 =
+    input.b21ResolvedMinorAgeBand === "child_under_13" ||
+    input.b21ResolvedMinorAgeBand === "uncertain_escalated" ||
+    (input.hasB21MinorProject && input.b21ResolvedMinorAgeBand !== "teen_13_to_17") ||
+    input.declaredSubjectAgeBand === "child_under_13" ||
+    input.declaredSubjectAgeBand === "uncertain";
+
+  const effectiveMinorAgeBand: "child_under_13" | "teen_13_to_17" = forcedChildUnder13
+    ? "child_under_13"
+    : input.declaredSubjectAgeBand === "teen_13_to_17" ||
+        input.b21ResolvedMinorAgeBand === "teen_13_to_17"
       ? "teen_13_to_17"
-      : input.declaredSubjectAgeBand === "teen_13_to_17"
-        ? "teen_13_to_17"
-        : "child_under_13";
+      : "child_under_13";
 
   // B23-R05: Minors are prohibited from open-ended future-self dialogue by default!
   if (input.interactionFormat === "open_ended") {
