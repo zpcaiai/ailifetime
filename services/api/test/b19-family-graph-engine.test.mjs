@@ -3,6 +3,7 @@ import test from "node:test";
 import {
   B19_PROJECT_STAGES,
   b19Sha256,
+  deriveB19DeterministicInvitationToken,
   evaluateB19FreezeRules,
   evaluateB19InvitationResponseStatus,
   evaluateB19RoleActionPermission,
@@ -604,6 +605,48 @@ test("B19-R05: dispute, divorce, guardianship change & member exit freeze high-r
     /raw email addresses/i,
   );
 
+  // Substring email, raw URL, and hyphenated phone in redactedIssuerCode also fail closed (F-06)
+  for (const badCode of [
+    "Issuer: lawyer@example.com",
+    "https://bucket.s3.amazonaws.com/divorce.pdf",
+    "TEL_138-0013-8000",
+  ]) {
+    assert.throws(
+      () =>
+        validateB19MinimizedEvidencePackage({
+          evidenceClass: "mutual_settlement_digest",
+          evidenceDigestSha256: b19Sha256("divorce-settlement-2"),
+          summaryCode: "DIVORCE_HOUSEHOLD_SEPARATION",
+          caseTicketId: "CASE_2026_992B",
+          redactedIssuerCode: badCode,
+        }),
+      /raw email|phone|URLs|canonical uppercase/i,
+    );
+  }
+
+  // Deterministic HMAC invitation token derivation reproduces exact token without plaintext storage (F-06)
+  const det1 = deriveB19DeterministicInvitationToken({
+    tenantId: "tenant_alpha",
+    graphId: "fg_01",
+    invitationId: "inv_det_1",
+    targetParticipantId: "part_carol",
+    emailPepperMacHex: b19Sha256("carol-email-mac"),
+    proposedRole: "adult_participant",
+    expiresAt: "2026-12-28T10:00:00.000Z",
+    inviteSecretHex: SECRET_HEX,
+  });
+  const det2 = deriveB19DeterministicInvitationToken({
+    tenantId: "tenant_alpha",
+    graphId: "fg_01",
+    invitationId: "inv_det_1",
+    targetParticipantId: "part_carol",
+    emailPepperMacHex: b19Sha256("carol-email-mac"),
+    proposedRole: "adult_participant",
+    expiresAt: "2026-12-28T10:00:00.000Z",
+    inviteSecretHex: SECRET_HEX,
+  });
+  assert.equal(det1.inviteToken, det2.inviteToken);
+
   const validEvidence = validateB19MinimizedEvidencePackage({
     evidenceClass: "notarized_guardianship_digest",
     evidenceDigestSha256: b19Sha256("notarized-guardianship-order-2026"),
@@ -630,7 +673,75 @@ test("B19-R05: dispute, divorce, guardianship change & member exit freeze high-r
     involvesMinorOrForgedKinship: true,
   });
   assert.deepEqual(guardianshipPlan.frozenStages, B19_PROJECT_STAGES);
-  assert.equal(guardianshipPlan.revokesPriorGuardianLeases, true);
+  assert.equal(guardianshipPlan.defersGuardianRevocationToAdjudication, true);
+
+  // Pair-aware edge check: benign rejected secondary edge does not brick pair that has an active_confirmed edge (F-07)
+  const alicePairAccept = normalizeB19ParticipantConsentDecision({
+    decisionId: "dec_alice_pair",
+    projectId: "proj_pair",
+    graphId: "fg_01",
+    participant: adultAlice,
+    grantorActorId: "actor_alice",
+    grantorRole: "self_adult",
+    decision: "accept",
+    allowedStages: ["generation", "print_fulfillment"],
+    nowIso: NOW_ISO,
+  });
+  const bobPairAccept = normalizeB19ParticipantConsentDecision({
+    decisionId: "dec_bob_pair",
+    projectId: "proj_pair",
+    graphId: "fg_01",
+    participant: adultBob,
+    grantorActorId: "actor_bob",
+    grantorRole: "self_adult",
+    decision: "accept",
+    allowedStages: ["generation", "print_fulfillment"],
+    nowIso: NOW_ISO,
+  });
+  const benignRejectedPairMatrix = evaluateB19StageAuthorizationMatrix({
+    projectId: "proj_pair",
+    graphId: "fg_01",
+    stage: "print_fulfillment",
+    requestingActorId: "actor_alice",
+    requestingActorRoleLeases: [],
+    participants: [
+      {
+        participant: adultAlice,
+        invitationEffectiveStatus: "not_required",
+        adultSelfDecision: alicePairAccept,
+        activeGuardianLeases: [],
+        guardianDecisionsByActorId: {},
+        upstreamB04ConsentActive: true,
+        upstreamB04GuardianAuthoritiesActiveByActorId: {},
+      },
+      {
+        participant: adultBob,
+        invitationEffectiveStatus: "not_required",
+        adultSelfDecision: bobPairAccept,
+        activeGuardianLeases: [],
+        guardianDecisionsByActorId: {},
+        upstreamB04ConsentActive: true,
+        upstreamB04GuardianAuthoritiesActiveByActorId: {},
+      },
+    ],
+    activeFreezes: [],
+    projectRelationshipEdges: [
+      {
+        edgeId: "e_confirmed_sibling",
+        fromParticipantId: "part_alice",
+        toParticipantId: "part_bob",
+        status: "active_confirmed",
+      },
+      {
+        edgeId: "e_mistaken_parent_rejected",
+        fromParticipantId: "part_bob",
+        toParticipantId: "part_alice",
+        status: "rejected_by_counterparty",
+      },
+    ],
+    nowIso: NOW_ISO,
+  });
+  assert.equal(benignRejectedPairMatrix.allowed, true);
 
   // Active divorce freeze blocks print_fulfillment even when participant consent existed earlier
   const aliceAcceptAll = normalizeB19ParticipantConsentDecision({

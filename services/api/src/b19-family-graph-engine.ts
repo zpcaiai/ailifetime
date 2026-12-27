@@ -1,4 +1,4 @@
-import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
+import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 import { DomainError, type JsonObject } from "@ltm/core";
 
 export const B19_SUPPORTED_POLICY_VERSIONS = ["ltm.b19.family-graph-consent.v1"] as const;
@@ -217,8 +217,10 @@ export const B19_ROLE_POLICY_TABLE: Readonly<Record<B19GraphRole, B19RolePolicyS
 });
 
 const IDENTIFIER_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{1,127}$/;
+const CANONICAL_EVIDENCE_CODE_RE = /^[A-Z0-9][A-Z0-9._:-]{1,63}$/;
 const SHA256_RE = /^[a-f0-9]{64}$/;
 const EMAIL_RE = /^[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+$/;
+const SUBSTRING_EMAIL_RE = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/;
 
 const FORBIDDEN_KINSHIP_OR_PROFILING_KEY_PATTERNS: readonly RegExp[] = [
   /face[_-]?sim/i,
@@ -240,13 +242,16 @@ const FORBIDDEN_KINSHIP_OR_PROFILING_KEY_PATTERNS: readonly RegExp[] = [
 ];
 
 const RAW_PII_PATTERNS: readonly RegExp[] = [
-  /(?<![0-9])\d{17}[0-9Xx](?![0-9A-Za-z])/, // CN 18-digit ID number (even after underscore/prefix)
+  /(?<![0-9])\d{6}[-.\s]?\d{8}[-.\s]?\d{3}[0-9Xx](?![0-9A-Za-z])/, // CN 18-digit ID number (with or without separators/prefix)
   /(?<![0-9])\d{15}(?![0-9])/, // 15-digit legacy ID / long numeric identifier
   /(?<![0-9])\d{3}-\d{2}-\d{4}(?![0-9])/, // US SSN
-  /(?<![0-9])(?:\+?86[- ]?)?1[3-9]\d{9}(?![0-9])/, // raw mobile phone number
+  /(?<![0-9])(?:\+?[0-9]{1,3}[-.\s]?)?(?:1[3-9][0-9][-.\s]?[0-9]{4}[-.\s]?[0-9]{4}|[0-9]{3}[-.\s][0-9]{3,4}[-.\s][0-9]{4})(?![0-9])/, // raw or hyphenated phone number
   /-----BEGIN [A-Z0-9 ]+-----/,
-  /data:(image|application\/pdf|audio|video)\//i,
-  /https?:\/\/[^\s]+[?&](token|sig|signature|key|passcode)=/i,
+  /[a-z][a-z0-9+.-]*:\/\//i, // any raw URL / URI scheme (https://, s3://, file://, etc.)
+  /data:[a-z0-9/+.-]+[,;]/i, // any data: URI blob
+  /\beyJ[A-Za-z0-9_-]{10,}\./, // JWT token
+  /\bbearer\s+[A-Za-z0-9._~+/=-]{8,}/i, // bearer token
+  /\bb19inv_v1\./i, // raw invitation token
 ];
 
 function canonicalizeValue(value: unknown): unknown {
@@ -480,6 +485,7 @@ export interface ValidatedB19DeclaredRelationshipEdge {
   readonly requiredConfirmingParticipantId: string | null;
   readonly verifiedGuardianAuthorityId: string | null;
   readonly status: B19RelationshipStatus;
+  readonly priorStatusBeforeFreeze?: "pending_counterparty_confirmation" | "active_confirmed" | null;
   readonly declaredAt: string;
 }
 
@@ -584,6 +590,7 @@ export function validateB19DeclaredRelationshipEdge(
         "verifiedGuardianAuthorityId",
       ),
       status: "active_confirmed",
+      priorStatusBeforeFreeze: null,
       declaredAt: nowIso,
     });
   }
@@ -603,6 +610,7 @@ export function validateB19DeclaredRelationshipEdge(
     requiredConfirmingParticipantId: input.toParticipant.participantId,
     verifiedGuardianAuthorityId: null,
     status: "pending_counterparty_confirmation",
+    priorStatusBeforeFreeze: null,
     declaredAt: nowIso,
   });
 }
@@ -637,9 +645,50 @@ export interface MintedB19ParticipantInvitation {
   readonly expiresAt: string;
 }
 
+export function deriveB19DeterministicInvitationToken(params: {
+  readonly tenantId: string;
+  readonly graphId: string;
+  readonly invitationId: string;
+  readonly targetParticipantId: string;
+  readonly emailPepperMacHex: string;
+  readonly proposedRole: B19GraphRole | "adult_participant";
+  readonly expiresAt: string;
+  readonly inviteSecretHex: string;
+}): {
+  readonly inviteToken: string;
+  readonly tokenDigestSha256: string;
+} {
+  const secretBuf = Buffer.from(params.inviteSecretHex, "hex");
+  const nonceHex = createHmac("sha256", secretBuf)
+    .update(
+      `ltm.b19.invite-nonce.v1|${params.tenantId}|${params.graphId}|${params.invitationId}|${params.targetParticipantId}|${params.emailPepperMacHex}|${params.proposedRole}|${params.expiresAt}`,
+      "utf8",
+    )
+    .digest("hex")
+    .slice(0, 32);
+  const macPayload = b19CanonicalJson({
+    v: "ltm.b19.invite.v1",
+    tenantId: params.tenantId,
+    graphId: params.graphId,
+    invitationId: params.invitationId,
+    targetParticipantId: params.targetParticipantId,
+    emailPepperMacHex: params.emailPepperMacHex,
+    proposedRole: params.proposedRole,
+    expiresAt: params.expiresAt,
+    nonceHex,
+  });
+  const macHex = createHmac("sha256", secretBuf).update(macPayload).digest("hex");
+  const inviteToken = `b19inv_v1.${params.invitationId}.${nonceHex}.${macHex}`;
+  return Object.freeze({
+    inviteToken,
+    tokenDigestSha256: b19Sha256(inviteToken),
+  });
+}
+
 /**
  * B19-R02: Secure HMAC-authenticated invitation flow for registered or unregistered adult participants
- * and bounded role invitees.
+ * and bounded role invitees. Uses deterministic HMAC nonce derivation so plaintext inviteToken never
+ * needs to be persisted in idempotency action tables at rest.
  */
 export function mintB19ParticipantInvitationToken(
   input: MintB19InvitationInput,
@@ -682,9 +731,7 @@ export function mintB19ParticipantInvitationToken(
 
   const emailInfo = normalizeAndHashB19Email(input.inviteeEmail, input.emailPepperHex);
   const expiresAt = new Date(nowMs + Math.round(input.expiresInHours * 3600_000)).toISOString();
-  const nonceHex = randomBytes(16).toString("hex");
-  const macPayload = b19CanonicalJson({
-    v: "ltm.b19.invite.v1",
+  const { inviteToken, tokenDigestSha256 } = deriveB19DeterministicInvitationToken({
     tenantId,
     graphId,
     invitationId,
@@ -692,13 +739,8 @@ export function mintB19ParticipantInvitationToken(
     emailPepperMacHex: emailInfo.emailPepperMacHex,
     proposedRole,
     expiresAt,
-    nonceHex,
+    inviteSecretHex: input.inviteSecretHex,
   });
-  const macHex = createHmac("sha256", Buffer.from(input.inviteSecretHex, "hex"))
-    .update(macPayload)
-    .digest("hex");
-  const inviteToken = `b19inv_v1.${invitationId}.${nonceHex}.${macHex}`;
-  const tokenDigestSha256 = b19Sha256(inviteToken);
 
   return Object.freeze({
     invitationId,
@@ -1230,8 +1272,14 @@ export function evaluateB19StageAuthorizationMatrix(params: {
   readonly requestingActorRoleLeases: readonly B19RoleLeaseRecord[];
   readonly participants: readonly B19StageParticipantEvaluationInput[];
   readonly activeFreezes: readonly B19ActiveFreezeHold[];
-  readonly unconfirmedOrContestedEdgesForProject: readonly {
+  readonly unconfirmedOrContestedEdgesForProject?: readonly {
     readonly edgeId: string;
+    readonly status: B19RelationshipStatus;
+  }[];
+  readonly projectRelationshipEdges?: readonly {
+    readonly edgeId: string;
+    readonly fromParticipantId: string;
+    readonly toParticipantId: string;
     readonly status: B19RelationshipStatus;
   }[];
   readonly nowIso: string;
@@ -1280,12 +1328,44 @@ export function evaluateB19StageAuthorizationMatrix(params: {
     }
   }
 
-  // Contested / forged relationship edges block immediately
-  for (const edge of params.unconfirmedOrContestedEdgesForProject) {
-    if (edge.status === "contested_frozen" || edge.status === "rejected_by_counterparty" || edge.status === "severed") {
-      blockingReasons.add("RELATIONSHIP_EDGE_CONTESTED_OR_REJECTED");
-    } else if (edge.status === "pending_counterparty_confirmation" && B19_HIGH_RISK_STAGES.includes(stage)) {
-      blockingReasons.add("RELATIONSHIP_EDGE_UNCONFIRMED_FOR_HIGH_RISK_STAGE");
+  // Pair-aware relationship edge evaluation (prevents benign rejected secondary edge DoS while strictly blocking contested/severed/unconfirmed pairs)
+  if (params.projectRelationshipEdges !== undefined) {
+    const depictedIds = new Set(params.participants.map((p) => p.participant.participantId));
+    const edgesByPair = new Map<string, B19RelationshipStatus[]>();
+    for (const edge of params.projectRelationshipEdges) {
+      const touchesAny =
+        depictedIds.has(edge.fromParticipantId) || depictedIds.has(edge.toParticipantId);
+      if (touchesAny && edge.status === "contested_frozen") {
+        blockingReasons.add("RELATIONSHIP_EDGE_CONTESTED_OR_REJECTED");
+      }
+      if (depictedIds.has(edge.fromParticipantId) && depictedIds.has(edge.toParticipantId)) {
+        const pairKey = [edge.fromParticipantId, edge.toParticipantId].sort().join("::");
+        const list = edgesByPair.get(pairKey) ?? [];
+        list.push(edge.status);
+        edgesByPair.set(pairKey, list);
+      }
+    }
+    for (const statuses of edgesByPair.values()) {
+      const hasConfirmed = statuses.includes("active_confirmed");
+      if (statuses.includes("contested_frozen")) {
+        blockingReasons.add("RELATIONSHIP_EDGE_CONTESTED_OR_REJECTED");
+      } else if (statuses.includes("severed") && !hasConfirmed) {
+        blockingReasons.add("RELATIONSHIP_EDGE_CONTESTED_OR_REJECTED");
+      } else if (
+        statuses.includes("pending_counterparty_confirmation") &&
+        !hasConfirmed &&
+        B19_HIGH_RISK_STAGES.includes(stage)
+      ) {
+        blockingReasons.add("RELATIONSHIP_EDGE_UNCONFIRMED_FOR_HIGH_RISK_STAGE");
+      }
+    }
+  } else if (params.unconfirmedOrContestedEdgesForProject !== undefined) {
+    for (const edge of params.unconfirmedOrContestedEdgesForProject) {
+      if (edge.status === "contested_frozen" || edge.status === "severed") {
+        blockingReasons.add("RELATIONSHIP_EDGE_CONTESTED_OR_REJECTED");
+      } else if (edge.status === "pending_counterparty_confirmation" && B19_HIGH_RISK_STAGES.includes(stage)) {
+        blockingReasons.add("RELATIONSHIP_EDGE_UNCONFIRMED_FOR_HIGH_RISK_STAGE");
+      }
     }
   }
 
@@ -1662,15 +1742,15 @@ export function validateB19MinimizedEvidencePackage(
     obj.evidenceDigestSha256,
     "minimizedEvidence.evidenceDigestSha256",
   );
-  const caseTicketId = requireB19Identifier(obj.caseTicketId, "minimizedEvidence.caseTicketId");
-  const redactedIssuerCode = requireB19SafeText(
+  const rawCaseTicket = requireB19SafeText(obj.caseTicketId, "minimizedEvidence.caseTicketId", 64);
+  const rawRedactedIssuer = requireB19SafeText(
     obj.redactedIssuerCode,
     "minimizedEvidence.redactedIssuerCode",
     64,
   );
 
-  for (const fieldVal of [caseTicketId, redactedIssuerCode]) {
-    if (EMAIL_RE.test(fieldVal)) {
+  for (const fieldVal of [rawCaseTicket, rawRedactedIssuer]) {
+    if (EMAIL_RE.test(fieldVal) || SUBSTRING_EMAIL_RE.test(fieldVal)) {
       throw new DomainError(
         "PROCESSING_RESTRICTED",
         "minimizedEvidence must not embed raw email addresses (DATA_MINIMIZATION_VIOLATION)",
@@ -1681,19 +1761,32 @@ export function validateB19MinimizedEvidencePackage(
       if (piiRe.test(fieldVal)) {
         throw new DomainError(
           "PROCESSING_RESTRICTED",
-          "minimizedEvidence must not embed raw government IDs, PEMs, media blobs, or signed URLs",
+          "minimizedEvidence must not embed raw government IDs, phone numbers, URLs, PEMs, media blobs, or tokens",
           { httpStatus: 422 },
         );
       }
     }
   }
 
+  if (!CANONICAL_EVIDENCE_CODE_RE.test(rawCaseTicket)) {
+    throw new DomainError(
+      "VALIDATION_FAILED",
+      "minimizedEvidence.caseTicketId must use canonical uppercase code format (^[A-Z0-9][A-Z0-9._:-]{1,63}$)",
+    );
+  }
+  if (!CANONICAL_EVIDENCE_CODE_RE.test(rawRedactedIssuer)) {
+    throw new DomainError(
+      "VALIDATION_FAILED",
+      "minimizedEvidence.redactedIssuerCode must use canonical uppercase code format without spaces or free-form prose",
+    );
+  }
+
   return Object.freeze({
     evidenceClass: obj.evidenceClass as B19MinimizedEvidenceClass,
     evidenceDigestSha256,
     summaryCode: obj.summaryCode as B19MinimizedEvidenceSummaryCode,
-    caseTicketId,
-    redactedIssuerCode,
+    caseTicketId: rawCaseTicket,
+    redactedIssuerCode: rawRedactedIssuer,
   });
 }
 
@@ -1702,13 +1795,16 @@ export interface B19FreezeEvaluationPlan {
   readonly frozenStages: readonly B19ProjectStage[];
   readonly blocksRoleEscalation: true;
   readonly requiresB10ShareRevocation: true;
-  readonly revokesPriorGuardianLeases: boolean;
+  readonly revokesPriorGuardianLeases: false;
+  readonly defersGuardianRevocationToAdjudication: true;
   readonly marksExitedParticipantFrozen: boolean;
 }
 
 /**
  * B19-R05: Computes deterministic high-risk freeze consequences when relationship
  * dispute, divorce/separation, guardianship change, or member exit is triggered.
+ * Guardian/co-guardian leases are frozen via the active hold and never stripped
+ * before independent step-up adjudication.
  */
 export function evaluateB19FreezeRules(params: {
   readonly trigger: B19FreezeTrigger;
@@ -1730,7 +1826,8 @@ export function evaluateB19FreezeRules(params: {
     frozenStages: Object.freeze(frozenStages),
     blocksRoleEscalation: true,
     requiresB10ShareRevocation: true,
-    revokesPriorGuardianLeases: trigger === "guardianship_change",
+    revokesPriorGuardianLeases: false,
+    defersGuardianRevocationToAdjudication: true,
     marksExitedParticipantFrozen: trigger === "member_exit",
   });
 }
