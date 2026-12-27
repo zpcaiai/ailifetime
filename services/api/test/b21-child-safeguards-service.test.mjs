@@ -1193,3 +1193,626 @@ test("B21 Adversarial R2 Regressions (P0-1, P0-2, P1-1..P1-4, P2-1): zero-consen
     },
   );
 });
+
+test("B21 R3 Adversarial Regressions: revokeParticipant on zero-consent minor, explicit revokeParticipantAuthority multi-guardian & full lockout, purpose-scoped & guardian B04 submitRightsRequest, and >250 outbox + >550 audit zero-gap & zero-audit.read immunity", async () => {
+  await withB21Service(
+    async ({ runtime, service, clock, registerSignedEvidence, seedMinorAndGuardian }) => {
+      const svc = makeServiceActor();
+      const guardianMom = makeActor("actor_r3_mom", {
+        permissions: [
+          "record:create",
+          "record:read",
+          "consent:grant",
+          "consent:withdraw",
+          "rights-request:create",
+          "rights-request:read:self",
+        ],
+      });
+      const guardianDad = makeActor("actor_r3_dad", {
+        permissions: [
+          "record:create",
+          "record:read",
+          "consent:grant",
+          "consent:withdraw",
+          "rights-request:create",
+          "rights-request:read:self",
+        ],
+      });
+      const partExp = new Date(clock().getTime() + 240 * 24 * 3600_000).toISOString();
+      const authExp = new Date(clock().getTime() + 180 * 24 * 3600_000).toISOString();
+      const scopeFor = (pid) => ({
+        resource: `privacy.subject:${pid}`,
+        actions: ["process", "rights.delete", "rights.restrict_processing", "share", "transform"],
+      });
+
+      // 1. P1-F1: Zero-consent minor revoked via runtime.revokeParticipant -> createMinorSafeguardProject rejects CONSENT_WITHDRAWN (PARTICIPANT_IDENTITY_REVOKED)!
+      const zcRegMut = {
+        operation: "participant.register",
+        tenantId: svc.tenantId,
+        participantId: "part_r3_zc_revoked",
+        ownerActorId: guardianMom.actorId,
+        minorStatus: "minor",
+        expiresAt: partExp,
+        expectedVersion: null,
+      };
+      const zcRegEv = await registerSignedEvidence(svc, zcRegMut, "r3_zc_reg", partExp);
+      const zcPart = (
+        await runtime.registerParticipant(
+          { ...svc, purpose: "age_transformation", operationId: `op-reg-${zcRegEv}` },
+          { ...zcRegMut, evidenceId: zcRegEv, idempotencyKey: "r3_reg_zc" },
+        )
+      ).value;
+
+      const zcRevMut = {
+        operation: "participant.revoke",
+        tenantId: svc.tenantId,
+        participantId: "part_r3_zc_revoked",
+        expectedVersion: zcPart.version,
+        reason: "Minor registration revoked prior to any consent",
+      };
+      const zcRevEv = await registerSignedEvidence(svc, zcRevMut, "r3_zc_rev", partExp);
+      await runtime.revokeParticipant(
+        { ...svc, purpose: "age_transformation", operationId: `op-rev-${zcRevEv}` },
+        { ...zcRevMut, evidenceId: zcRevEv, idempotencyKey: "r3_rev_zc" },
+      );
+
+      await assert.rejects(
+        () =>
+          service.createMinorSafeguardProject(
+            guardianMom,
+            {
+              participantId: "part_r3_zc_revoked",
+              uploaderAgeBand: "adult_18_plus",
+              depictedSubjectDeclaredAgeBand: "child_under_13",
+            },
+            "idem_r3_zc_revoked_create",
+          ),
+        (err) =>
+          err instanceof DomainError &&
+          err.code === "CONSENT_WITHDRAWN" &&
+          err.details?.reasonCode === "PARTICIPANT_IDENTITY_REVOKED",
+      );
+
+      // 2. P0-F1 (Case A): Minor with ONLY age_transformation consent + B04 restrict_processing on age_transformation -> PROCESSING_RESTRICTED (never misclassified as GUARDIAN_VERIFICATION_REQUIRED!)
+      const pOnlyAgeMut = {
+        operation: "participant.register",
+        tenantId: svc.tenantId,
+        participantId: "part_r3_only_age",
+        ownerActorId: guardianMom.actorId,
+        minorStatus: "minor",
+        expiresAt: partExp,
+        expectedVersion: null,
+      };
+      const pOnlyAgeEv = await registerSignedEvidence(svc, pOnlyAgeMut, "r3_only_age", partExp);
+      await runtime.registerParticipant(
+        { ...svc, purpose: "age_transformation", operationId: `op-reg-${pOnlyAgeEv}` },
+        { ...pOnlyAgeMut, evidenceId: pOnlyAgeEv, idempotencyKey: "r3_reg_only_age" },
+      );
+      const authOnlyAgeMut = {
+        operation: "participant-authority.grant",
+        tenantId: svc.tenantId,
+        authorizationId: "auth_r3_mom_only_age",
+        authorizedActorId: guardianMom.actorId,
+        participantId: "part_r3_only_age",
+        capacity: "guardian",
+        scope: scopeFor("part_r3_only_age"),
+        expiresAt: authExp,
+      };
+      const authOnlyAgeEv = await registerSignedEvidence(
+        svc,
+        authOnlyAgeMut,
+        "r3_auth_only_age",
+        partExp,
+      );
+      await runtime.grantParticipantAuthority(
+        { ...svc, purpose: "age_transformation", operationId: `op-auth-${authOnlyAgeEv}` },
+        { ...authOnlyAgeMut, evidenceId: authOnlyAgeEv, idempotencyKey: "r3_grant_auth_only_age" },
+      );
+      await runtime.grantConsent(
+        { ...guardianMom, purpose: "age_transformation" },
+        {
+          participantId: "part_r3_only_age",
+          grantorCapacity: "guardian",
+          purpose: "age_transformation",
+          scope: scopeFor("part_r3_only_age"),
+          policyVersion: "2026-12",
+          evidenceHash: sha256Of("r3-only-age-consent"),
+          expiresAt: authExp,
+          idempotencyKey: "r3_consent_only_age",
+        },
+      );
+      await runtime.submitRightsRequest(
+        { ...guardianMom, purpose: "privacy_rights" },
+        {
+          requestId: "rr_r3_only_age_restrict",
+          participantId: "part_r3_only_age",
+          requestType: "restrict_processing",
+          requestedProcessingPurpose: "age_transformation",
+          idempotencyKey: "r3_rr_only_age",
+        },
+      );
+      await assert.rejects(
+        () =>
+          service.createMinorSafeguardProject(
+            guardianMom,
+            {
+              participantId: "part_r3_only_age",
+              uploaderAgeBand: "adult_18_plus",
+              depictedSubjectDeclaredAgeBand: "child_under_13",
+            },
+            "idem_r3_only_age_blocked",
+          ),
+        (err) =>
+          err instanceof DomainError &&
+          err.code === "PROCESSING_RESTRICTED" &&
+          err.details?.rightsRequestId === "rr_r3_only_age_restrict",
+      );
+
+      // 3. P0-F1 (Case B & C) + P1-F2 + P0-F2: Co-purpose rights request, guardian rights request, explicit revokeParticipantAuthority on multi-guardian, >250 outbox + >550 audit middle-gap & zero audit.read writes!
+      await seedMinorAndGuardian(svc, "part_r3_main", guardianMom, "auth_r3_mom_init");
+      // Upgrade guardianMom authority to wildcard actions so she can also submit B04 rights requests for part_r3_main
+      const momFullMut = {
+        operation: "participant-authority.grant",
+        tenantId: svc.tenantId,
+        authorizationId: "auth_r3_mom_main",
+        authorizedActorId: guardianMom.actorId,
+        participantId: "part_r3_main",
+        capacity: "guardian",
+        scope: scopeFor("part_r3_main"),
+        expiresAt: authExp,
+      };
+      const momFullEv = await registerSignedEvidence(svc, momFullMut, "r3_mom_full", partExp);
+      const momFullAuth = (
+        await runtime.grantParticipantAuthority(
+          { ...svc, purpose: "age_transformation", operationId: `op-auth-${momFullEv}` },
+          { ...momFullMut, evidenceId: momFullEv, idempotencyKey: "r3_grant_mom_full" },
+        )
+      ).value;
+      const momCsConsent = (
+        await runtime.grantConsent(
+          { ...guardianMom, purpose: "child_safeguarding" },
+          {
+            participantId: "part_r3_main",
+            grantorCapacity: "guardian",
+            purpose: "child_safeguarding",
+            scope: scopeFor("part_r3_main"),
+            policyVersion: "2026-12",
+            evidenceHash: sha256Of("r3-mom-cs"),
+            expiresAt: authExp,
+            idempotencyKey: "r3_mom_cs_consent",
+          },
+        )
+      ).value;
+      await runtime.grantConsent(
+        { ...guardianMom, purpose: "age_transformation" },
+        {
+          participantId: "part_r3_main",
+          grantorCapacity: "guardian",
+          purpose: "age_transformation",
+          scope: scopeFor("part_r3_main"),
+          policyVersion: "2026-12",
+          evidenceHash: sha256Of("r3-mom-age"),
+          expiresAt: authExp,
+          idempotencyKey: "r3_mom_age_consent",
+        },
+      );
+
+      // Grant co-guardian guardianDad distinct purpose ("family_graph") + authority
+      const dadMut = {
+        operation: "participant-authority.grant",
+        tenantId: svc.tenantId,
+        authorizationId: "auth_r3_dad_main",
+        authorizedActorId: guardianDad.actorId,
+        participantId: "part_r3_main",
+        capacity: "guardian",
+        scope: scopeFor("part_r3_main"),
+        expiresAt: authExp,
+      };
+      const dadEv = await registerSignedEvidence(svc, dadMut, "r3_dad_full", partExp);
+      const dadAuth = (
+        await runtime.grantParticipantAuthority(
+          { ...svc, purpose: "age_transformation", operationId: `op-auth-${dadEv}` },
+          { ...dadMut, evidenceId: dadEv, idempotencyKey: "r3_grant_dad_full" },
+        )
+      ).value;
+      await runtime.grantConsent(
+        { ...guardianDad, purpose: "family_graph" },
+        {
+          participantId: "part_r3_main",
+          grantorCapacity: "guardian",
+          purpose: "family_graph",
+          scope: scopeFor("part_r3_main"),
+          policyVersion: "2026-12",
+          evidenceHash: sha256Of("r3-dad-fg"),
+          expiresAt: authExp,
+          idempotencyKey: "r3_dad_fg_consent",
+        },
+      );
+
+      await runtime.createRecord(
+        { ...svc, purpose: "age_transformation" },
+        {
+          collection: B17_CERTIFICATES_COLLECTION,
+          id: "work_r3_01",
+          processingPurpose: "age_transformation",
+          ownerActorId: guardianMom.actorId,
+          participantIds: [],
+          data: {
+            workId: "work_r3_01",
+            ownerActorId: guardianMom.actorId,
+            participantIds: ["part_r3_main"],
+            sourceAssetId: null,
+            modelVersion: "seedream-v1",
+            templateId: "tpl_child_science_explorer",
+            channel: "consumer_web",
+            lifecycleStatus: "certified_active",
+          },
+          idempotencyKey: "r3_seed_b17_01",
+        },
+      );
+      await runtime.createRecord(
+        { ...svc, purpose: "age_transformation" },
+        {
+          collection: B17_CERTIFICATES_COLLECTION,
+          id: "work_r3_02",
+          processingPurpose: "age_transformation",
+          ownerActorId: guardianMom.actorId,
+          participantIds: [],
+          data: {
+            workId: "work_r3_02",
+            ownerActorId: guardianMom.actorId,
+            participantIds: ["part_r3_main"],
+            sourceAssetId: null,
+            modelVersion: "seedream-v1",
+            templateId: "tpl_child_science_explorer",
+            channel: "consumer_web",
+            lifecycleStatus: "certified_active",
+          },
+          idempotencyKey: "r3_seed_b17_02",
+        },
+      );
+
+      await service.createMinorSafeguardProject(
+        guardianMom,
+        {
+          projectId: "proj_r3_main",
+          participantId: "part_r3_main",
+          uploaderAgeBand: "adult_18_plus",
+          depictedSubjectDeclaredAgeBand: "child_under_13",
+        },
+        "idem_r3_create_main",
+      );
+      // Note: sibling minor rights request rr_r3_only_age_restrict MUST NOT falsely block part_r3_main!
+      await service.evaluateAndRecordMinorGeneration(
+        guardianMom,
+        "proj_r3_main",
+        {
+          workId: "work_r3_01",
+          templateId: "tpl_child_science_explorer",
+          targetAges: [10],
+        },
+        "idem_r3_gen_01",
+      );
+      const r3Share = await service.createRestrictedMinorShare(
+        guardianMom,
+        "proj_r3_main",
+        { recipientLabel: "R3 Share", ttlSeconds: 7200 },
+        "idem_r3_share_01",
+      );
+
+      // P0-F2: Verify ZERO audit.read writes during Guardian Center read & public restricted share redemption!
+      const auditsBeforeReads = await runtime.listAudit(svc, 50);
+      const auditReadCountBefore = auditsBeforeReads.filter((a) => a.action === "audit.read").length;
+      await service.getGuardianCenterOverview(guardianMom, "proj_r3_main");
+      await service.redeemRestrictedMinorShareToken(r3Share.value.shareToken);
+      const auditsAfterReads = await runtime.listAudit(svc, 50);
+      // Only the 2 test-side listAudit calls themselves emit audit.read (+1 between before & after), 0 from service!
+      const auditReadCountAfter = auditsAfterReads.filter((a) => a.action === "audit.read").length;
+      assert.equal(auditReadCountAfter - auditReadCountBefore, 1);
+
+      // P0-F1 (Case B): Submit B04 restrict_processing ONLY for age_transformation while child_safeguarding stays active!
+      // evaluateAndRecordMinorGeneration MUST fail with PROCESSING_RESTRICTED (co-purpose consent cannot wipe it out!)
+      await runtime.submitRightsRequest(
+        { ...guardianMom, purpose: "privacy_rights" },
+        {
+          requestId: "rr_r3_main_age_hold",
+          participantId: "part_r3_main",
+          requestType: "restrict_processing",
+          requestedProcessingPurpose: "age_transformation",
+          idempotencyKey: "r3_rr_main_age_hold",
+        },
+      );
+      await assert.rejects(
+        () =>
+          service.evaluateAndRecordMinorGeneration(
+            guardianMom,
+            "proj_r3_main",
+            {
+              workId: "work_r3_02",
+              templateId: "tpl_child_science_explorer",
+              targetAges: [12],
+            },
+            "idem_r3_gen_blocked_by_age_rr",
+          ),
+        (err) =>
+          err instanceof DomainError &&
+          err.code === "PROCESSING_RESTRICTED" &&
+          err.details?.rightsRequestId === "rr_r3_main_age_hold",
+      );
+
+      // P1-F2 + P0-F2: Explicitly revoke guardianDad's authority via runtime.revokeParticipantAuthority,
+      // then generate >250 outbox events AND >550 audit entries so the revocation falls into the middle gap
+      // between oldest-200 outbox and newest-500 audit, and register a new zero-consent minor AFTER outbox #250!
+      for (let i = 0; i < 210; i += 1) {
+        await runtime.createRecord(
+          { ...svc, purpose: "child_safeguarding" },
+          {
+            collection: "test.r3-outbox-filler-pre",
+            id: `pre_fill_${i}`,
+            processingPurpose: "child_safeguarding",
+            ownerActorId: svc.actorId,
+            participantIds: [],
+            data: { seq: i },
+            idempotencyKey: `r3_pre_fill_${i}`,
+          },
+        );
+      }
+
+      const dadRevMut = {
+        operation: "participant-authority.revoke",
+        tenantId: svc.tenantId,
+        authorizationId: "auth_r3_dad_main",
+        capacity: "guardian",
+        expectedVersion: dadAuth.version,
+        reason: "Co-guardian Dad authority explicitly revoked",
+      };
+      const dadRevEv = await registerSignedEvidence(svc, dadRevMut, "r3_dad_rev", partExp);
+      await runtime.revokeParticipantAuthority(
+        { ...svc, purpose: "age_transformation", operationId: `op-rev-dad-${dadRevEv}` },
+        { ...dadRevMut, evidenceId: dadRevEv, idempotencyKey: "r3_rev_dad_auth" },
+      );
+
+      // Register zero-consent minor AFTER >200 outbox events!
+      const lateZcMut = {
+        operation: "participant.register",
+        tenantId: svc.tenantId,
+        participantId: "part_r3_late_zero_consent_minor",
+        ownerActorId: guardianMom.actorId,
+        minorStatus: "minor",
+        expiresAt: partExp,
+        expectedVersion: null,
+      };
+      const lateZcEv = await registerSignedEvidence(svc, lateZcMut, "r3_late_zc", partExp);
+      await runtime.registerParticipant(
+        { ...svc, purpose: "age_transformation", operationId: `op-reg-late-${lateZcEv}` },
+        { ...lateZcMut, evidenceId: lateZcEv, idempotencyKey: "r3_reg_late_zc" },
+      );
+
+      // Push >560 audit events AFTER both events so both fall completely outside oldest-200 outbox AND newest-500 audits!
+      for (let i = 0; i < 560; i += 1) {
+        await runtime.appendAudit(svc, {
+          action: "test.r3.audit_filler",
+          resourceType: "test.filler",
+          resourceId: `aud_fill_${i}`,
+          details: { seq: i },
+        });
+      }
+
+      // Verify revoked guardianDad CANNOT read, revoke shares, or delete proj_r3_main even in the >200/>500 middle gap!
+      await assert.rejects(
+        () => service.getGuardianCenterOverview(guardianDad, "proj_r3_main"),
+        (err) => err instanceof DomainError && err.code === "CONSENT_WITHDRAWN",
+      );
+      await assert.rejects(
+        () =>
+          service.revokeAllMinorSharesOneClick(
+            guardianDad,
+            "proj_r3_main",
+            { reason: "Revoked Dad attempting share revocation across gap" },
+            "idem_r3_dad_rev_shares_blocked",
+          ),
+        (err) => err instanceof DomainError && err.code === "CONSENT_WITHDRAWN",
+      );
+      await assert.rejects(
+        () =>
+          service.initiateGuardianMinorDeletion(
+            guardianDad,
+            "proj_r3_main",
+            { reason: "Revoked Dad attempting project purge across gap" },
+            "idem_r3_dad_del_blocked",
+          ),
+        (err) => err instanceof DomainError && err.code === "CONSENT_WITHDRAWN",
+      );
+
+      // Verify late zero-consent minor registered in the >200/>500 middle gap STILL triggers 422 FALSE_ADULT_DECLARATION_DETECTED!
+      await assert.rejects(
+        () =>
+          service.createMinorSafeguardProject(
+            guardianMom,
+            {
+              participantId: "part_r3_late_zero_consent_minor",
+              uploaderAgeBand: "adult_18_plus",
+              depictedSubjectDeclaredAgeBand: "adult_18_plus",
+            },
+            "idem_r3_late_zc_false_adult",
+          ),
+        (err) =>
+          err instanceof DomainError &&
+          err.code === "PROCESSING_RESTRICTED" &&
+          err.details?.reasonCode === "FALSE_ADULT_DECLARATION_DETECTED",
+      );
+
+      // Meanwhile, active co-guardian guardianMom STILL retains valid access to Guardian Center!
+      const momGc = await service.getGuardianCenterOverview(guardianMom, "proj_r3_main");
+      assert.equal(momGc.project.projectId, "proj_r3_main");
+
+      // P1-F2 Part 2: Withdraw guardianMom's remaining active child_safeguarding consent ->
+      // normal Guardian Center read fails CONSENT_WITHDRAWN (since age_transformation consent was also disputed by rr_r3_main_age_hold, test pure CONSENT_WITHDRAWN on a dedicated minor first, plus emergency share revocation while authority is live)!
+      await seedMinorAndGuardian(svc, "part_r3_lockout", guardianMom, "auth_r3_mom_lockout_init");
+      const lockoutAuthMut = {
+        operation: "participant-authority.grant",
+        tenantId: svc.tenantId,
+        authorizationId: "auth_r3_mom_lockout",
+        authorizedActorId: guardianMom.actorId,
+        participantId: "part_r3_lockout",
+        capacity: "guardian",
+        scope: scopeFor("part_r3_lockout"),
+        expiresAt: authExp,
+      };
+      const lockoutAuthEv = await registerSignedEvidence(
+        svc,
+        lockoutAuthMut,
+        "r3_mom_lockout",
+        partExp,
+      );
+      const lockoutAuth = (
+        await runtime.grantParticipantAuthority(
+          { ...svc, purpose: "age_transformation", operationId: `op-auth-${lockoutAuthEv}` },
+          { ...lockoutAuthMut, evidenceId: lockoutAuthEv, idempotencyKey: "r3_grant_mom_lockout" },
+        )
+      ).value;
+      const lockoutConsent = (
+        await runtime.grantConsent(
+          { ...guardianMom, purpose: "child_safeguarding" },
+          {
+            participantId: "part_r3_lockout",
+            grantorCapacity: "guardian",
+            purpose: "child_safeguarding",
+            scope: scopeFor("part_r3_lockout"),
+            policyVersion: "2026-12",
+            evidenceHash: sha256Of("r3-mom-lockout-cs"),
+            expiresAt: authExp,
+            idempotencyKey: "r3_mom_lockout_cs_consent",
+          },
+        )
+      ).value;
+      await service.createMinorSafeguardProject(
+        guardianMom,
+        {
+          projectId: "proj_r3_lockout",
+          participantId: "part_r3_lockout",
+          uploaderAgeBand: "adult_18_plus",
+          depictedSubjectDeclaredAgeBand: "child_under_13",
+        },
+        "idem_r3_create_lockout",
+      );
+
+      // Withdraw guardianMom's consent -> normal read & generation fail CONSENT_WITHDRAWN, while emergency share revocation succeeds!
+      await runtime.withdrawConsent(
+        { ...guardianMom, purpose: "child_safeguarding" },
+        {
+          consentId: lockoutConsent.id,
+          expectedVersion: lockoutConsent.version,
+          reason: "Mom withdraws child_safeguarding consent",
+          idempotencyKey: "r3_withdraw_mom_lockout_cs",
+        },
+      );
+      await assert.rejects(
+        () => service.getGuardianCenterOverview(guardianMom, "proj_r3_lockout"),
+        (err) => err instanceof DomainError && err.code === "CONSENT_WITHDRAWN",
+      );
+      await assert.rejects(
+        () =>
+          service.evaluateAndRecordMinorGeneration(
+            guardianMom,
+            "proj_r3_lockout",
+            {
+              workId: "work_r3_lockout_blocked",
+              templateId: "tpl_child_science_explorer",
+              targetAges: [10],
+            },
+            "idem_r3_lockout_gen_blocked",
+          ),
+        (err) => err instanceof DomainError && err.code === "CONSENT_WITHDRAWN",
+      );
+      const momEmergencyRevoke = await service.revokeAllMinorSharesOneClick(
+        guardianMom,
+        "proj_r3_lockout",
+        { reason: "Emergency share revoke while Mom B04 guardian authority is still live" },
+        "idem_r3_mom_emerg_revoke",
+      );
+      assert.ok(momEmergencyRevoke.value.newRevocationEpoch >= 2);
+
+      // Now revoke guardianMom's B04 authority -> FULL lockout across ALL endpoints including revoke-shares and delete!
+      const lockoutRevMut = {
+        operation: "participant-authority.revoke",
+        tenantId: svc.tenantId,
+        authorizationId: "auth_r3_mom_lockout",
+        capacity: "guardian",
+        expectedVersion: lockoutAuth.version,
+        reason: "Mom guardian authority revoked",
+      };
+      const lockoutRevEv = await registerSignedEvidence(
+        svc,
+        lockoutRevMut,
+        "r3_mom_lockout_rev",
+        partExp,
+      );
+      await runtime.revokeParticipantAuthority(
+        { ...svc, purpose: "age_transformation", operationId: `op-rev-mom-lock-${lockoutRevEv}` },
+        { ...lockoutRevMut, evidenceId: lockoutRevEv, idempotencyKey: "r3_rev_mom_lockout_auth" },
+      );
+
+      await assert.rejects(
+        () =>
+          service.revokeAllMinorSharesOneClick(
+            guardianMom,
+            "proj_r3_lockout",
+            { reason: "Mom attempting share revoke after authority revoked" },
+            "idem_r3_mom_post_auth_rev_blocked",
+          ),
+        (err) => err instanceof DomainError && err.code === "CONSENT_WITHDRAWN",
+      );
+      await assert.rejects(
+        () =>
+          service.initiateGuardianMinorDeletion(
+            guardianMom,
+            "proj_r3_lockout",
+            { reason: "Mom attempting delete after authority revoked" },
+            "idem_r3_mom_post_auth_del_blocked",
+          ),
+        (err) => err instanceof DomainError && err.code === "CONSENT_WITHDRAWN",
+      );
+
+      // P0-F1 (Case C): Register guardianMom's own adult B04 participant and submit a delete rights request on guardianMom -> freezes proj_r3_main!
+      const momSelfPartMut = {
+        operation: "participant.register",
+        tenantId: svc.tenantId,
+        participantId: "part_r3_adult_mom_profile",
+        ownerActorId: guardianMom.actorId,
+        minorStatus: "adult",
+        expiresAt: partExp,
+        expectedVersion: null,
+      };
+      const momSelfPartEv = await registerSignedEvidence(
+        svc,
+        momSelfPartMut,
+        "r3_mom_self_part",
+        partExp,
+      );
+      await runtime.registerParticipant(
+        { ...svc, purpose: "age_transformation", operationId: `op-reg-${momSelfPartEv}` },
+        { ...momSelfPartMut, evidenceId: momSelfPartEv, idempotencyKey: "r3_reg_mom_self_part" },
+      );
+      await runtime.submitRightsRequest(
+        { ...guardianMom, purpose: "privacy_rights" },
+        {
+          requestId: "rr_r3_guardian_self_delete",
+          participantId: "part_r3_adult_mom_profile",
+          requestType: "delete",
+          requestedProcessingPurpose: "child_safeguarding",
+          idempotencyKey: "r3_rr_mom_self_del",
+        },
+      );
+      await assert.rejects(
+        () => service.getGuardianCenterOverview(guardianMom, "proj_r3_main"),
+        (err) =>
+          err instanceof DomainError &&
+          err.code === "PROCESSING_RESTRICTED" &&
+          err.details?.rightsRequestId === "rr_r3_guardian_self_delete",
+      );
+      void momCsConsent;
+      void momFullAuth;
+    },
+  );
+});

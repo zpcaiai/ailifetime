@@ -945,7 +945,7 @@ test(
     assert.equal(genOk.status, 201);
     assert.equal(genOk.json.data.generatedWorks.length, 1);
 
-    // P1-2: Request templateId mismatching B17 certificate templateId rejected 422 VALIDATION_FAILED!
+    // P1-2 & P2-F1: Request templateId mismatching B17 certificate templateId rejected 422 VALIDATION_FAILED!
     const tplMismatchBlocked = await callAuth(
       "POST",
       "/v1/child-safety/b21/projects/proj_pg_child_01/generations",
@@ -959,6 +959,24 @@ test(
       },
     );
     assert.equal(tplMismatchBlocked.status, 422);
+    assert.equal(tplMismatchBlocked.json.error.code, "VALIDATION_FAILED");
+
+    // P2-F1: targetAges exceeding template maxTargetAge (tpl_child_science_explorer maxTargetAge is 25) rejected 422 VALIDATION_FAILED (MINOR_TARGET_AGE_INVALID)!
+    const targetAgeInvalidBlocked = await callAuth(
+      "POST",
+      "/v1/child-safety/b21/projects/proj_pg_child_01/generations",
+      {
+        idem: "idem_pg_gen_age_out_of_bounds",
+        body: {
+          workId: "work_pg_child_age_oob",
+          templateId: "tpl_child_science_explorer",
+          targetAges: [12, 45],
+        },
+      },
+    );
+    assert.equal(targetAgeInvalidBlocked.status, 422);
+    assert.equal(targetAgeInvalidBlocked.json.error.code, "VALIDATION_FAILED");
+    assert.equal(targetAgeInvalidBlocked.json.error.details.reasonCode, "MINOR_TARGET_AGE_INVALID");
 
     // Non-replay duplicate workId rejected 409 VERSION_CONFLICT
     const dupWork = await callAuth(
@@ -974,6 +992,7 @@ test(
       },
     );
     assert.equal(dupWork.status, 409);
+    assert.equal(dupWork.json.error.code, "VERSION_CONFLICT");
 
     // -------------------------------------------------------------------------
     // 5. B21-R04 + Negative Case 2 + Upstream B19 Freeze & B17 Takedown + Guardian Succession
@@ -1589,5 +1608,147 @@ test(
       "sg_legacy_pg_01",
     );
     assert.equal(legacyStored.collection, "safety.child-controls");
+
+    // -------------------------------------------------------------------------
+    // 10. R3 PG17 HTTP Regressions: B04 Purpose-Scoped submitRightsRequest (409 PROCESSING_RESTRICTED) & revokeParticipant (409 CONSENT_WITHDRAWN)
+    // -------------------------------------------------------------------------
+    const r3MinorPid = "part_pg_r3_rights_minor";
+    const r3PartMut = {
+      operation: "participant.register",
+      tenantId: tenantA,
+      participantId: r3MinorPid,
+      ownerActorId: G2_ID,
+      minorStatus: "minor",
+      expiresAt: partExp,
+      expectedVersion: null,
+    };
+    const r3PartEv = await registerSignedEvidence(sysA, r3PartMut, "pg_r3_part", partExp);
+    const r3Part = (
+      await runtime.registerParticipant(
+        { ...sysA, operationId: `op-reg-${r3PartEv}` },
+        { ...r3PartMut, evidenceId: r3PartEv, idempotencyKey: "pg_reg_r3_minor" },
+      )
+    ).value;
+
+    const r3AuthScope = {
+      resource: `privacy.subject:${r3MinorPid}`,
+      actions: ["process", "rights.delete", "rights.restrict_processing", "share", "transform"],
+    };
+    const r3AuthMut = {
+      operation: "participant-authority.grant",
+      tenantId: tenantA,
+      authorizationId: "auth_pg_g2_r3_minor",
+      authorizedActorId: G2_ID,
+      participantId: r3MinorPid,
+      capacity: "guardian",
+      scope: r3AuthScope,
+      expiresAt: authExp,
+    };
+    const r3AuthEv = await registerSignedEvidence(sysA, r3AuthMut, "pg_r3_auth", partExp);
+    await runtime.grantParticipantAuthority(
+      { ...sysA, operationId: `op-auth-${r3AuthEv}` },
+      { ...r3AuthMut, evidenceId: r3AuthEv, idempotencyKey: "pg_grant_r3_auth" },
+    );
+    const g2ConsumerActor = {
+      actorId: G2_ID,
+      tenantId: tenantA,
+      identityKind: "consumer",
+      roles: ["consumer", "guardian"],
+      guardianVerified: true,
+      permissions: ["consent:grant", "rights-request:create", "rights-request:read:self"],
+      purpose: "child_safeguarding",
+      requestId: "req-pg-r3-g2",
+    };
+    await runtime.grantConsent(g2ConsumerActor, {
+      participantId: r3MinorPid,
+      grantorCapacity: "guardian",
+      purpose: "child_safeguarding",
+      scope: { resource: `privacy.subject:${r3MinorPid}`, actions: ["process", "share", "transform"] },
+      policyVersion: "2026-12",
+      evidenceHash: sha256Of("pg-r3-cs-consent"),
+      expiresAt: consentExp,
+      idempotencyKey: "pg_r3_cs_consent",
+    });
+    await runtime.grantConsent(
+      { ...g2ConsumerActor, purpose: "age_transformation" },
+      {
+        participantId: r3MinorPid,
+        grantorCapacity: "guardian",
+        purpose: "age_transformation",
+        scope: { resource: `privacy.subject:${r3MinorPid}`, actions: ["process", "transform"] },
+        policyVersion: "2026-12",
+        evidenceHash: sha256Of("pg-r3-age-consent"),
+        expiresAt: consentExp,
+        idempotencyKey: "pg_r3_age_consent",
+      },
+    );
+
+    const r3ProjRes = await callAuth("POST", "/v1/child-safety/b21/projects", {
+      token: TOKENS.guardian2,
+      idem: "idem_pg_r3_proj_create",
+      body: {
+        projectId: "proj_pg_r3_minor",
+        participantId: r3MinorPid,
+        uploaderAgeBand: "adult_18_plus",
+        depictedSubjectDeclaredAgeBand: "child_under_13",
+      },
+    });
+    assert.equal(r3ProjRes.status, 201);
+
+    // Submit B04 restrict_processing ONLY on age_transformation -> HTTP generation endpoint returns 409 PROCESSING_RESTRICTED!
+    await runtime.submitRightsRequest(
+      { ...g2ConsumerActor, purpose: "privacy_rights" },
+      {
+        requestId: "rr_pg_r3_age_restrict",
+        participantId: r3MinorPid,
+        requestType: "restrict_processing",
+        requestedProcessingPurpose: "age_transformation",
+        idempotencyKey: "pg_r3_submit_age_restrict",
+      },
+    );
+
+    const r3GenRestricted = await callAuth(
+      "POST",
+      "/v1/child-safety/b21/projects/proj_pg_r3_minor/generations",
+      {
+        token: TOKENS.guardian2,
+        idem: "idem_pg_r3_gen_restricted",
+        body: {
+          workId: "work_pg_r3_blocked",
+          templateId: "tpl_child_science_explorer",
+          targetAges: [10],
+        },
+      },
+    );
+    assert.equal(r3GenRestricted.status, 409);
+    assert.equal(r3GenRestricted.json.error.code, "PROCESSING_RESTRICTED");
+    assert.equal(r3GenRestricted.json.error.details.rightsRequestId, "rr_pg_r3_age_restrict");
+
+    // Revoke participant identity via runtime.revokeParticipant -> Guardian Center returns 409 CONSENT_WITHDRAWN!
+    const r3RevPartMut = {
+      operation: "participant.revoke",
+      tenantId: tenantA,
+      participantId: r3MinorPid,
+      expectedVersion: r3Part.version,
+      reason: "PG17 minor identity revoked",
+    };
+    const r3RevPartEv = await registerSignedEvidence(
+      sysA,
+      r3RevPartMut,
+      "pg_r3_rev_part",
+      partExp,
+    );
+    await runtime.revokeParticipant(
+      { ...sysA, operationId: `op-rev-${r3RevPartEv}` },
+      { ...r3RevPartMut, evidenceId: r3RevPartEv, idempotencyKey: "pg_rev_r3_minor" },
+    );
+
+    const r3GcAfterRevoke = await callAuth(
+      "GET",
+      "/v1/child-safety/b21/projects/proj_pg_r3_minor/guardian-center",
+      { token: TOKENS.guardian2 },
+    );
+    assert.equal(r3GcAfterRevoke.status, 409);
+    assert.equal(r3GcAfterRevoke.json.error.code, "CONSENT_WITHDRAWN");
   },
 );

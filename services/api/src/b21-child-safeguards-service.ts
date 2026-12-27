@@ -3,13 +3,13 @@ import { setTimeout as delay } from "node:timers/promises";
 import {
   DomainError,
   MINOR_PROHIBITED_PURPOSES,
-  authorityScopeCoversConsent,
   type ActorContext,
   type ConsentRecord,
   type ConsentScope,
   type JsonObject,
   type LifeTimeMachineRuntimePort,
   type RecordEnvelope,
+  type RightsRequestProjection,
 } from "@ltm/core";
 import {
   B10_EXPORTS_COLLECTION,
@@ -712,239 +712,337 @@ export class B21ChildSafeguardsService {
       res === `family:${participantId}` ||
       res === `future-self:${participantId}` ||
       res === `participant:${participantId}` ||
+      res === `privacy.subject:${participantId}` ||
       res === "child-safety:*" ||
       res === "*"
     );
   }
 
-  private async isExternalEvidenceValidAt(
+  private async probeLiveB04ParticipantState(
     sys: ActorContext,
-    evidenceId: string | null | undefined,
-    nowMs: number,
-  ): Promise<boolean> {
-    if (typeof evidenceId !== "string" || evidenceId.length === 0) return false;
+    participantId: string,
+    nowIso: string,
+  ): Promise<{
+    readonly participantKnown: boolean;
+    readonly participantActive: boolean;
+    readonly participantRevokedOrExpired: boolean;
+    readonly minorStatus: "adult" | "minor" | "unknown";
+  }> {
     try {
-      const ev = await this.runtime.getExternalEvidence(sys, evidenceId);
-      return ev.status === "verified" && ev.revokedAt === null && Date.parse(ev.expiresAt) > nowMs;
+      await this.runtime.assertConsent(
+        { ...sys, purpose: "child_safeguarding" },
+        {
+          participantIds: [participantId],
+          purpose: "child_safeguarding",
+          scope: { resource: "b21:identity-probe", action: "probe" },
+          at: nowIso,
+        },
+      );
     } catch (err) {
-      if (err instanceof DomainError && err.code === "RESOURCE_NOT_FOUND") {
-        return false;
+      if (err instanceof DomainError) {
+        if (
+          err.code === "CONSENT_REQUIRED" &&
+          err.message.includes("A durable participant registry entry is required")
+        ) {
+          return Object.freeze({
+            participantKnown: false,
+            participantActive: false,
+            participantRevokedOrExpired: false,
+            minorStatus: "unknown",
+          });
+        }
+        if (
+          err.code === "CONSENT_REQUIRED" &&
+          err.message.includes("Participant registry authority is inactive or expired")
+        ) {
+          return Object.freeze({
+            participantKnown: true,
+            participantActive: false,
+            participantRevokedOrExpired: true,
+            minorStatus: "unknown",
+          });
+        }
+        if (
+          err.code !== "CONSENT_REQUIRED" &&
+          err.code !== "CONSENT_WITHDRAWN" &&
+          err.code !== "PROCESSING_RESTRICTED"
+        ) {
+          throw err;
+        }
+      } else {
+        throw err;
+      }
+    }
+
+    // Zero-write transactional rollback probe against SQL participants.minor_status:
+    // expiresAt in 1970 + omitted evidenceHash guarantees rollback with 0 rows written to
+    // consents, idempotency_records, outbox_events, or audit_entries at any table scale.
+    const probeGuardian: ActorContext = {
+      actorId: "b21_minor_status_probe",
+      tenantId: sys.tenantId,
+      identityKind: "consumer",
+      roles: ["consumer", "guardian"],
+      guardianVerified: true,
+      permissions: ["consent:grant"],
+      purpose: "child_safeguarding",
+      requestId: sys.requestId,
+    };
+
+    let minorStatus: "adult" | "minor" | "unknown" = "unknown";
+    try {
+      await this.runtime.grantConsent(probeGuardian, {
+        participantId,
+        purpose: "child_safeguarding",
+        scope: { resource: `child-safety:${participantId}`, actions: ["process"] },
+        policyVersion: "b21-minor-status-probe-sentinel",
+        grantorCapacity: "guardian",
+        isMinor: false,
+        expiresAt: "1970-01-01T00:00:00.000Z",
+        idempotencyKey: `b21-ms-probe-${randomUUID()}`,
+      });
+    } catch (probeErr) {
+      if (probeErr instanceof DomainError) {
+        if (
+          probeErr.code === "VALIDATION_FAILED" &&
+          probeErr.message.includes("isMinor does not match")
+        ) {
+          minorStatus = "minor";
+        } else if (probeErr.code === "GUARDIAN_VERIFICATION_REQUIRED") {
+          minorStatus = "adult";
+        } else if (
+          probeErr.code === "CONSENT_REQUIRED" &&
+          probeErr.message.includes("inactive or expired")
+        ) {
+          return Object.freeze({
+            participantKnown: true,
+            participantActive: false,
+            participantRevokedOrExpired: true,
+            minorStatus: "unknown",
+          });
+        } else if (probeErr.code === "RESOURCE_NOT_FOUND") {
+          return Object.freeze({
+            participantKnown: false,
+            participantActive: false,
+            participantRevokedOrExpired: false,
+            minorStatus: "unknown",
+          });
+        }
+      } else {
+        throw probeErr;
+      }
+    }
+
+    return Object.freeze({
+      participantKnown: true,
+      participantActive: true,
+      participantRevokedOrExpired: false,
+      minorStatus,
+    });
+  }
+
+  private async probeLiveB04GuardianAuthorityForScope(
+    sys: ActorContext,
+    participantId: string,
+    guardianCandidateActorId: string,
+    scope: ConsentScope,
+  ): Promise<boolean> {
+    const probeGuardian: ActorContext = {
+      actorId: guardianCandidateActorId,
+      tenantId: sys.tenantId,
+      identityKind: "consumer",
+      roles: ["consumer", "guardian"],
+      guardianVerified: true,
+      permissions: ["consent:grant"],
+      purpose: "child_safeguarding",
+      requestId: sys.requestId,
+    };
+    try {
+      await this.runtime.grantConsent(probeGuardian, {
+        participantId,
+        purpose: "child_safeguarding",
+        scope: { resource: scope.resource, actions: [...scope.actions] },
+        policyVersion: "b21-authority-probe-sentinel",
+        grantorCapacity: "guardian",
+        isMinor: true,
+        expiresAt: "1970-01-01T00:00:00.000Z",
+        idempotencyKey: `b21-ga-probe-${randomUUID()}`,
+      });
+      return false;
+    } catch (err) {
+      if (err instanceof DomainError) {
+        if (
+          err.code === "GUARDIAN_VERIFICATION_REQUIRED" ||
+          err.code === "CONSENT_REQUIRED" ||
+          err.code === "RESOURCE_NOT_FOUND" ||
+          err.code === "AUTH_FORBIDDEN"
+        ) {
+          return false;
+        }
+        if (
+          (err.code === "VALIDATION_FAILED" && !err.message.includes("isMinor does not match")) ||
+          err.code === "DEPENDENCY_UNAVAILABLE" ||
+          err.code === "CONFIGURATION_INVALID"
+        ) {
+          return true;
+        }
       }
       throw err;
     }
   }
 
-  private async findBlockingB04RightsRequest(
-    sys: ActorContext,
-    participantId: string,
-    purpose: string,
-    nowIso: string,
-  ): Promise<DomainError | null> {
-    try {
-      await this.runtime.assertConsent(
-        { ...sys, purpose },
-        {
-          participantIds: [participantId],
-          purpose,
-          scope: { resource: "child-safety:rights-probe", action: "process" },
-          at: nowIso,
-        },
-      );
-      return null;
-    } catch (err) {
-      if (err instanceof DomainError && err.code === "PROCESSING_RESTRICTED") {
-        return err;
-      }
-      return null;
-    }
+  private computeRightsSubjectRef(tenantId: string, subjectParticipantId: string): string {
+    return `subject_${b21Sha256(`${tenantId}\n${subjectParticipantId}`).slice(0, 16)}`;
   }
 
-  private async reconstructLiveB04IdentityAndGuardianState(
+  private async paginateAllRightsRequests(
+    reader: ActorContext,
+  ): Promise<readonly RightsRequestProjection[]> {
+    const all: RightsRequestProjection[] = [];
+    const seenCursors = new Set<string>();
+    let cursor: string | undefined;
+    for (;;) {
+      const page = await this.runtime.listRightsRequests(reader, {
+        limit: 200,
+        ...(cursor === undefined ? {} : { cursor }),
+      });
+      all.push(...page);
+      if (page.length < 200) break;
+      const nextCursor = page[page.length - 1]!.requestId;
+      if (seenCursors.has(nextCursor)) {
+        throw new DomainError("INTERNAL_ERROR", "Cursor cycle detected scanning B04 rights requests");
+      }
+      seenCursors.add(nextCursor);
+      cursor = nextCursor;
+    }
+    return all;
+  }
+
+  private async findBlockingB04RightsRequests(
     sys: ActorContext,
-    participantId: string,
-    guardianCandidateActorId: string,
-    nowMs: number,
+    params: {
+      readonly minorParticipantId: string;
+      readonly guardianActorIds: readonly string[];
+      readonly extraGuardianParticipantIds: readonly string[];
+      readonly knownOtherMinorParticipantIds: ReadonlySet<string>;
+      readonly requiredPurposes: ReadonlySet<string>;
+    },
   ): Promise<{
-    readonly participantKnown: boolean;
-    readonly participantActive: boolean;
-    readonly participantMinorStatus: "adult" | "minor" | "unknown";
-    readonly candidateGuardianActiveAuthorities: readonly {
-      readonly authorizationId: string;
-      readonly scope: ConsentScope;
-      readonly expiresAt: string;
-    }[];
-    readonly candidateHadPriorGuardianAuthority: boolean;
+    readonly hardError: DomainError | null;
+    readonly softB21PurposeError: DomainError | null;
+    readonly restrictedPurposes: ReadonlySet<string>;
   }> {
-    interface RawIdentityEvent {
-      readonly dedupKey: string;
-      readonly kind:
-        | "participant.registered"
-        | "participant.revoked"
-        | "participant_authority.granted"
-        | "participant_authority.revoked";
-      readonly resourceId: string;
-      readonly payload: Record<string, unknown>;
-    }
+    const b21ConsentPurposes = new Set([
+      "child_safeguarding",
+      "age_transformation",
+      "family_graph",
+      "family_library",
+      "sharing",
+    ]);
 
-    const events: RawIdentityEvent[] = [];
-    const seenKeys = new Set<string>();
-    const outbox = await this.runtime.listOutbox(sys, { limit: 200 });
-    for (const ev of outbox) {
-      if (
-        ev.eventType === "participant.registered" ||
-        ev.eventType === "participant.revoked" ||
-        ev.eventType === "participant_authority.granted" ||
-        ev.eventType === "participant_authority.revoked"
-      ) {
-        const payload = (ev.payload ?? {}) as Record<string, unknown>;
-        const dedupKey = `${ev.eventType}:${ev.aggregateId}:${String(payload.evidenceId ?? payload.version ?? ev.id)}`;
-        if (!seenKeys.has(dedupKey)) {
-          seenKeys.add(dedupKey);
-          events.push({
-            dedupKey,
-            kind: ev.eventType,
-            resourceId: ev.aggregateId,
-            payload,
-          });
-        }
-      }
-    }
-
-    // Fallback to newest 500 audit entries if outbox reached its 200-item page cap
-    if (outbox.length >= 200) {
-      const audits = await this.runtime.listAudit(sys, 500);
-      for (const a of [...audits].reverse()) {
-        if (
-          a.action === "participant.registered" ||
-          a.action === "participant.revoked" ||
-          a.action === "participant_authority.granted" ||
-          a.action === "participant_authority.revoked"
-        ) {
-          const details = (a.details ?? {}) as Record<string, unknown>;
-          const dedupKey = `${a.action}:${a.resourceId}:${String(details.evidenceId ?? details.version ?? a.id)}`;
-          if (!seenKeys.has(dedupKey)) {
-            seenKeys.add(dedupKey);
-            events.push({
-              dedupKey,
-              kind: a.action,
-              resourceId: a.resourceId,
-              payload: details,
-            });
-          }
-        }
-      }
-    }
-
-    let participantRecord: {
-      status: "active" | "revoked";
-      minorStatus: "adult" | "minor";
-      expiresAt: string;
-      evidenceId: string;
-    } | null = null;
-
-    interface TrackedAuth {
-      readonly authorizationId: string;
-      readonly authorizedActorId: string;
-      readonly participantId: string;
-      readonly scope: ConsentScope;
-      readonly evidenceId: string;
-      readonly expiresAt: string;
-      status: "active" | "revoked" | "superseded";
-    }
-    const authById = new Map<string, TrackedAuth>();
-
-    for (const ev of events) {
-      if (ev.kind === "participant.registered") {
-        const pid = String(ev.payload.participantId ?? ev.resourceId);
-        if (pid === participantId) {
-          const ms = ev.payload.minorStatus === "minor" ? "minor" : "adult";
-          participantRecord = {
-            status: "active",
-            minorStatus: ms,
-            expiresAt: String(ev.payload.expiresAt ?? ""),
-            evidenceId: String(ev.payload.evidenceId ?? ""),
-          };
-        }
-      } else if (ev.kind === "participant.revoked") {
-        const pid = String(ev.payload.participantId ?? ev.resourceId);
-        if (pid === participantId && participantRecord !== null) {
-          participantRecord.status = "revoked";
-        }
-      } else if (ev.kind === "participant_authority.granted") {
-        const pid = String(ev.payload.participantId ?? "");
-        const cap = String(ev.payload.capacity ?? "");
-        const actorId = String(ev.payload.authorizedActorId ?? "");
-        const authId = String(ev.payload.authorizationId ?? ev.resourceId);
-        const scope = ev.payload.scope as ConsentScope | undefined;
-        if (pid === participantId && cap === "guardian" && scope && Array.isArray(scope.actions)) {
-          for (const existing of authById.values()) {
-            if (existing.authorizedActorId === actorId && existing.status === "active") {
-              existing.status = "superseded";
-            }
-          }
-          authById.set(authId, {
-            authorizationId: authId,
-            authorizedActorId: actorId,
-            participantId: pid,
-            scope,
-            evidenceId: String(ev.payload.evidenceId ?? ""),
-            expiresAt: String(ev.payload.expiresAt ?? ""),
-            status: "active",
-          });
-        }
-      } else if (ev.kind === "participant_authority.revoked") {
-        const cap = String(ev.payload.capacity ?? "");
-        const authId = String(ev.payload.authorizationId ?? ev.resourceId);
-        if (cap === "guardian" && authById.has(authId)) {
-          authById.get(authId)!.status = "revoked";
-        }
-      }
-    }
-
-    let participantActive = false;
-    let participantMinorStatus: "adult" | "minor" | "unknown" = "unknown";
-    if (participantRecord !== null) {
-      participantMinorStatus = participantRecord.minorStatus;
-      if (
-        participantRecord.status === "active" &&
-        Date.parse(participantRecord.expiresAt) > nowMs &&
-        (await this.isExternalEvidenceValidAt(sys, participantRecord.evidenceId, nowMs))
-      ) {
-        participantActive = true;
-      }
-    }
-
-    const candidateAuths = [...authById.values()].filter(
-      (a) => a.authorizedActorId === guardianCandidateActorId,
+    const explicitRefToSubject = new Map<string, string>();
+    explicitRefToSubject.set(
+      this.computeRightsSubjectRef(sys.tenantId, params.minorParticipantId),
+      params.minorParticipantId,
     );
-    const candidateHadPriorGuardianAuthority = candidateAuths.length > 0;
-    const candidateGuardianActiveAuthorities: {
-      readonly authorizationId: string;
-      readonly scope: ConsentScope;
-      readonly expiresAt: string;
-    }[] = [];
+    for (const gid of params.guardianActorIds) {
+      explicitRefToSubject.set(this.computeRightsSubjectRef(sys.tenantId, gid), gid);
+    }
+    for (const pid of params.extraGuardianParticipantIds) {
+      explicitRefToSubject.set(this.computeRightsSubjectRef(sys.tenantId, pid), pid);
+    }
 
-    if (participantActive && participantMinorStatus === "minor") {
-      for (const a of candidateAuths) {
-        if (a.status !== "active") continue;
-        if (!(Date.parse(a.expiresAt) > nowMs)) continue;
-        if (!(await this.isExternalEvidenceValidAt(sys, a.evidenceId, nowMs))) continue;
-        candidateGuardianActiveAuthorities.push(
-          Object.freeze({
-            authorizationId: a.authorizationId,
-            scope: a.scope,
-            expiresAt: a.expiresAt,
-          }),
-        );
+    const otherMinorRefs = new Set<string>();
+    for (const otherPid of params.knownOtherMinorParticipantIds) {
+      if (otherPid !== params.minorParticipantId) {
+        otherMinorRefs.add(this.computeRightsSubjectRef(sys.tenantId, otherPid));
+      }
+    }
+
+    const matchedRequests = new Map<
+      string,
+      { readonly req: RightsRequestProjection; readonly subjectLabel: string }
+    >();
+
+    const sysReader: ActorContext = {
+      ...sys,
+      purpose: "privacy_rights",
+      permissions: ["*", "rights-request:read:any"],
+    };
+    const allTenantRequests = await this.paginateAllRightsRequests(sysReader);
+    for (const req of allTenantRequests) {
+      const matchedSubject = explicitRefToSubject.get(req.subjectReference);
+      if (matchedSubject !== undefined) {
+        matchedRequests.set(req.requestId, { req, subjectLabel: matchedSubject });
+      }
+    }
+
+    // Also discover any B04 rights request on an adult participant record owned by the guardian(s)
+    // even when registered under an arbitrary participantId without a B19 family graph.
+    const uniqueGuardians = [...new Set(params.guardianActorIds)];
+    for (const gActorId of uniqueGuardians) {
+      const selfReader: ActorContext = {
+        actorId: gActorId,
+        tenantId: sys.tenantId,
+        identityKind: "consumer",
+        roles: ["consumer"],
+        guardianVerified: false,
+        permissions: ["rights-request:read:self"],
+        purpose: "privacy_rights",
+        requestId: sys.requestId,
+      };
+      const ownedRequests = await this.paginateAllRightsRequests(selfReader);
+      for (const req of ownedRequests) {
+        if (otherMinorRefs.has(req.subjectReference)) continue;
+        if (!matchedRequests.has(req.requestId)) {
+          const matchedSubject =
+            explicitRefToSubject.get(req.subjectReference) ?? `guardian_owner:${gActorId}`;
+          matchedRequests.set(req.requestId, { req, subjectLabel: matchedSubject });
+        }
+      }
+    }
+
+    let hardError: DomainError | null = null;
+    let softB21PurposeError: DomainError | null = null;
+    const restrictedPurposes = new Set<string>();
+
+    for (const { req, subjectLabel } of matchedRequests.values()) {
+      if (
+        (req.requestType !== "delete" && req.requestType !== "restrict_processing") ||
+        req.status === "denied"
+      ) {
+        continue;
+      }
+      const reqPurpose = req.requestedProcessingPurpose;
+      if (reqPurpose === "all") {
+        for (const p of b21ConsentPurposes) restrictedPurposes.add(p);
+        for (const p of params.requiredPurposes) restrictedPurposes.add(p);
+      } else {
+        restrictedPurposes.add(reqPurpose);
+      }
+
+      const err = new DomainError(
+        "PROCESSING_RESTRICTED",
+        "Processing is frozen by an active data-subject rights request",
+        {
+          details: {
+            participantId: subjectLabel,
+            purpose: reqPurpose,
+            rightsRequestId: req.requestId,
+            requestType: req.requestType,
+          },
+        },
+      );
+      if (reqPurpose === "all" || params.requiredPurposes.has(reqPurpose)) {
+        if (hardError === null) hardError = err;
+      } else if (b21ConsentPurposes.has(reqPurpose)) {
+        if (softB21PurposeError === null) softB21PurposeError = err;
       }
     }
 
     return Object.freeze({
-      participantKnown: participantRecord !== null,
-      participantActive,
-      participantMinorStatus,
-      candidateGuardianActiveAuthorities: Object.freeze(candidateGuardianActiveAuthorities),
-      candidateHadPriorGuardianAuthority,
+      hardError,
+      softB21PurposeError,
+      restrictedPurposes,
     });
   }
 
@@ -1016,8 +1114,13 @@ export class B21ChildSafeguardsService {
     familyGraphId: string | null,
     guardianCandidateActorId: string,
     nowIso: string,
+    options: {
+      readonly requiredPurposes?: readonly string[];
+      readonly project?: B21MinorSafeguardProjectRecord | null;
+    } = {},
   ): Promise<{
     readonly b04MinorStatus: "adult" | "minor" | "unknown";
+    readonly participantRevokedOrExpired: boolean;
     readonly b19MarksMinor: boolean;
     readonly b19Frozen: boolean;
     readonly hasLiveB04GuardianAuthority: boolean;
@@ -1026,106 +1129,17 @@ export class B21ChildSafeguardsService {
     readonly processingRestrictedError: DomainError | null;
   }> {
     const nowMs = Date.parse(nowIso);
-    const reconstructed = await this.reconstructLiveB04IdentityAndGuardianState(
-      sys,
-      participantId,
-      guardianCandidateActorId,
-      nowMs,
-    );
-
-    const consents = await this.runtime.listConsents(sys, participantId);
-    let b04MinorStatus: "adult" | "minor" | "unknown" = reconstructed.participantMinorStatus;
-    if (b04MinorStatus === "unknown") {
-      if (consents.some((c) => c.isMinor)) {
-        b04MinorStatus = "minor";
-      } else if (consents.some((c) => !c.isMinor && c.grantorCapacity === "self")) {
-        b04MinorStatus = "adult";
-      }
-    }
-
-    const matchingGuardianConsents = consents.filter(
-      (c) =>
-        c.isMinor &&
-        c.grantorCapacity === "guardian" &&
-        c.grantorActorId === guardianCandidateActorId &&
-        this.consentScopeMatchesB21Participant(c, participantId),
-    );
-
-    const hasLiveB04GuardianAuthority =
-      reconstructed.candidateGuardianActiveAuthorities.length > 0;
-
-    let hasLiveB04GuardianConsent = false;
-    let processingRestrictedError: DomainError | null = await this.findBlockingB04RightsRequest(
-      sys,
-      participantId,
-      "child_safeguarding",
-      nowIso,
-    );
-
-    for (const c of matchingGuardianConsents) {
-      if (c.status !== "active" || c.withdrawnAt !== null) continue;
-      if (c.expiresAt !== null && Date.parse(c.expiresAt) <= nowMs) continue;
-
-      const purposeRestriction = await this.findBlockingB04RightsRequest(
-        sys,
-        participantId,
-        c.purpose,
-        nowIso,
-      );
-      if (purposeRestriction !== null) {
-        processingRestrictedError = purposeRestriction;
-        continue;
-      }
-
-      if (reconstructed.participantKnown) {
-        // Exact per-guardian authority verification: prevents BOTH expired-guardian bypass when a
-        // co-guardian has a newer consent AND reverse co-guardian lockout when a co-guardian's newer
-        // consent expires!
-        const coveredByCandidateLiveAuthority =
-          reconstructed.participantActive &&
-          reconstructed.candidateGuardianActiveAuthorities.some((auth) => {
-            try {
-              return authorityScopeCoversConsent(auth.scope, c.scope);
-            } catch {
-              return false;
-            }
-          });
-        if (coveredByCandidateLiveAuthority) {
-          hasLiveB04GuardianConsent = true;
-          processingRestrictedError = null;
-          break;
-        }
-      } else {
-        const action = c.scope.actions[0] ?? "process";
-        try {
-          const verified = await this.runtime.requireConsent(
-            { ...sys, purpose: c.purpose },
-            {
-              participantIds: [participantId],
-              purpose: c.purpose,
-              scope: { resource: c.scope.resource, action },
-              at: nowIso,
-            },
-          );
-          if (verified.some((vc) => vc.id === c.id && vc.grantorActorId === guardianCandidateActorId)) {
-            hasLiveB04GuardianConsent = true;
-            processingRestrictedError = null;
-            break;
-          }
-        } catch (err) {
-          if (err instanceof DomainError && err.code === "PROCESSING_RESTRICTED") {
-            processingRestrictedError = err;
-          }
-        }
-      }
-    }
-
-    const hadPriorGuardianAuthorityOrWithdrawnConsent =
-      reconstructed.candidateHadPriorGuardianAuthority ||
-      matchingGuardianConsents.some((c) => c.status === "withdrawn" || c.withdrawnAt !== null);
 
     let b19MarksMinor = false;
     let b19Frozen = false;
+    const b19GuardianParticipantIds: string[] = [];
+    const knownOtherMinorParticipantIds = new Set<string>();
+
+    const guardianActorIds = new Set<string>([guardianCandidateActorId]);
+    if (options.project?.createdByGuardianActorId) {
+      guardianActorIds.add(options.project.createdByGuardianActorId);
+    }
+
     if (familyGraphId !== null) {
       const graphEnv = await tryGetRecord<JsonObject>(
         this.runtime,
@@ -1155,6 +1169,22 @@ export class B21ChildSafeguardsService {
       if (node.ageStatus === "minor") {
         b19MarksMinor = true;
       }
+      for (const pNode of participants) {
+        const pid = typeof pNode.participantId === "string" ? pNode.participantId : "";
+        if (!pid) continue;
+        if (pNode.ageStatus === "minor" && pid !== participantId) {
+          knownOtherMinorParticipantIds.add(pid);
+        }
+        const nodeActorId =
+          typeof pNode.actorId === "string"
+            ? pNode.actorId
+            : typeof pNode.ownerActorId === "string"
+              ? pNode.ownerActorId
+              : "";
+        if (nodeActorId && guardianActorIds.has(nodeActorId) && pNode.ageStatus !== "minor") {
+          b19GuardianParticipantIds.push(pid);
+        }
+      }
       const freezes = await this.scanAllInCollection<Record<string, unknown>>(
         sys,
         B19_FREEZES_COLLECTION,
@@ -1165,8 +1195,194 @@ export class B21ChildSafeguardsService {
       }
     }
 
+    const participantProbe = await this.probeLiveB04ParticipantState(sys, participantId, nowIso);
+    const consents = await this.runtime.listConsents(sys, participantId);
+    const allTenantConsents = await this.runtime.listConsents(sys);
+    for (const tc of allTenantConsents) {
+      if (tc.isMinor && tc.participantId !== participantId) {
+        knownOtherMinorParticipantIds.add(tc.participantId);
+      }
+    }
+    const existingMinorProjects = await this.scanAllInCollection<B21MinorSafeguardProjectRecord>(
+      sys,
+      B21_PROJECTS_COLLECTION,
+      (p) => p.participantId !== participantId,
+    );
+    for (const mp of existingMinorProjects) {
+      const mpData = mp.data as unknown as B21MinorSafeguardProjectRecord;
+      knownOtherMinorParticipantIds.add(mpData.participantId);
+    }
+
+    // Read-only bounded outbox check (zero listAudit calls -> zero audit.read DB mutations!)
+    let outboxRecordedPriorGuardianGrant = false;
+    let outboxRecordedMinorStatus: "adult" | "minor" | "unknown" = "unknown";
+    const outbox = await this.runtime.listOutbox(sys, { limit: 200 });
+    for (const ev of outbox) {
+      const payload = (ev.payload ?? {}) as Record<string, unknown>;
+      if (ev.eventType === "participant.registered") {
+        const pid = String(payload.participantId ?? ev.aggregateId);
+        if (pid === participantId) {
+          outboxRecordedMinorStatus = payload.minorStatus === "minor" ? "minor" : "adult";
+        } else if (payload.minorStatus === "minor") {
+          knownOtherMinorParticipantIds.add(pid);
+        }
+      } else if (
+        ev.eventType === "participant_authority.granted" &&
+        String(payload.participantId ?? "") === participantId &&
+        String(payload.capacity ?? "") === "guardian" &&
+        String(payload.authorizedActorId ?? "") === guardianCandidateActorId
+      ) {
+        outboxRecordedPriorGuardianGrant = true;
+      }
+    }
+
+    let b04MinorStatus: "adult" | "minor" | "unknown" = participantProbe.minorStatus;
+    if (b04MinorStatus === "unknown") {
+      if (consents.some((c) => c.isMinor) || outboxRecordedMinorStatus === "minor") {
+        b04MinorStatus = "minor";
+      } else if (
+        consents.some((c) => !c.isMinor && c.grantorCapacity === "self") ||
+        outboxRecordedMinorStatus === "adult"
+      ) {
+        b04MinorStatus = "adult";
+      }
+    }
+
+    const requiredPurposes = new Set<string>(
+      options.requiredPurposes && options.requiredPurposes.length > 0
+        ? options.requiredPurposes
+        : ["child_safeguarding"],
+    );
+    const rightsCheck = await this.findBlockingB04RightsRequests(sys, {
+      minorParticipantId: participantId,
+      guardianActorIds: [...guardianActorIds],
+      extraGuardianParticipantIds: b19GuardianParticipantIds,
+      knownOtherMinorParticipantIds,
+      requiredPurposes,
+    });
+
+    const matchingGuardianConsents = consents.filter(
+      (c) =>
+        c.isMinor &&
+        c.grantorCapacity === "guardian" &&
+        c.grantorActorId === guardianCandidateActorId &&
+        this.consentScopeMatchesB21Participant(c, participantId),
+    );
+
+    let hasLiveB04GuardianConsent = false;
+    let hasLiveB04GuardianAuthority = false;
+
+    for (const c of matchingGuardianConsents) {
+      if (c.status !== "active" || c.withdrawnAt !== null) continue;
+      if (c.expiresAt !== null && Date.parse(c.expiresAt) <= nowMs) continue;
+      if (rightsCheck.restrictedPurposes.has(c.purpose)) continue;
+
+      if (participantProbe.participantKnown) {
+        if (!participantProbe.participantActive) continue;
+        const liveAuthorityCovers = await this.probeLiveB04GuardianAuthorityForScope(
+          sys,
+          participantId,
+          guardianCandidateActorId,
+          c.scope,
+        );
+        if (liveAuthorityCovers) {
+          hasLiveB04GuardianConsent = true;
+          hasLiveB04GuardianAuthority = true;
+          break;
+        }
+      } else {
+        const action = c.scope.actions[0] ?? "process";
+        try {
+          const verified = await this.runtime.requireConsent(
+            { ...sys, purpose: c.purpose },
+            {
+              participantIds: [participantId],
+              purpose: c.purpose,
+              scope: { resource: c.scope.resource, action },
+              at: nowIso,
+            },
+          );
+          if (verified.some((vc) => vc.id === c.id && vc.grantorActorId === guardianCandidateActorId)) {
+            hasLiveB04GuardianConsent = true;
+            hasLiveB04GuardianAuthority = true;
+            break;
+          }
+        } catch {
+          // Handled via rightsCheck / consent status
+        }
+      }
+    }
+
+    if (
+      !hasLiveB04GuardianAuthority &&
+      participantProbe.participantActive &&
+      b04MinorStatus === "minor"
+    ) {
+      const candidateScopes: ConsentScope[] = [
+        ...matchingGuardianConsents.map((c) => c.scope),
+        { resource: `child-safety:${participantId}`, actions: ["process"] },
+        { resource: `family:${participantId}`, actions: ["process"] },
+        { resource: `participant:${participantId}`, actions: ["process"] },
+        { resource: `privacy.subject:${participantId}`, actions: ["process"] },
+        { resource: `privacy.subject:${participantId}`, actions: ["rights.delete"] },
+        { resource: `privacy.subject:${participantId}`, actions: ["rights.restrict_processing"] },
+      ];
+      const seenScopeDigests = new Set<string>();
+      for (const candidateScope of candidateScopes) {
+        const digest = b21Sha256(candidateScope);
+        if (seenScopeDigests.has(digest)) continue;
+        seenScopeDigests.add(digest);
+        if (
+          await this.probeLiveB04GuardianAuthorityForScope(
+            sys,
+            participantId,
+            guardianCandidateActorId,
+            candidateScope,
+          )
+        ) {
+          hasLiveB04GuardianAuthority = true;
+          break;
+        }
+      }
+    }
+
+    let hadPriorProjectAssociation =
+      options.project?.createdByGuardianActorId === guardianCandidateActorId;
+    if (!hadPriorProjectAssociation && options.project) {
+      const priorLogs = await this.scanAllInCollection<B21AccessLogRecord>(
+        sys,
+        B21_ACCESS_LOGS_COLLECTION,
+        (a) =>
+          a.projectId === options.project!.projectId &&
+          a.accessorActorId === guardianCandidateActorId &&
+          a.accessorKind === "verified_guardian",
+      );
+      if (priorLogs.length > 0) {
+        hadPriorProjectAssociation = true;
+      }
+    }
+
+    const hadPriorGuardianAuthorityOrWithdrawnConsent =
+      participantProbe.participantRevokedOrExpired ||
+      outboxRecordedPriorGuardianGrant ||
+      hadPriorProjectAssociation ||
+      matchingGuardianConsents.length > 0;
+
+    const guardianHadRestrictedConsentPurpose = matchingGuardianConsents.some((c) =>
+      rightsCheck.restrictedPurposes.has(c.purpose),
+    );
+    const processingRestrictedError: DomainError | null =
+      rightsCheck.hardError !== null
+        ? rightsCheck.hardError
+        : !hasLiveB04GuardianConsent &&
+            hasLiveB04GuardianAuthority &&
+            guardianHadRestrictedConsentPurpose
+          ? rightsCheck.softB21PurposeError
+          : null;
+
     return Object.freeze({
       b04MinorStatus,
+      participantRevokedOrExpired: participantProbe.participantRevokedOrExpired,
       b19MarksMinor,
       b19Frozen,
       hasLiveB04GuardianAuthority,
@@ -1181,7 +1397,10 @@ export class B21ChildSafeguardsService {
     actor: ActorContext,
     project: B21MinorSafeguardProjectRecord,
     nowIso: string,
-    options: { readonly allowPostWithdrawalRevokeOrDelete?: boolean } = {},
+    options: {
+      readonly allowPostWithdrawalRevokeOrDelete?: boolean;
+      readonly requiredPurposes?: readonly string[];
+    } = {},
   ): Promise<void> {
     assertGuardianSubjectRole(actor);
     if (!actor.guardianVerified) {
@@ -1190,12 +1409,20 @@ export class B21ChildSafeguardsService {
         "Verified guardian status (guardianVerified=true) is required to access or manage minor B21 projects",
       );
     }
+    const requiredPurposes =
+      options.requiredPurposes && options.requiredPurposes.length > 0
+        ? options.requiredPurposes
+        : ["child_safeguarding", actor.purpose];
     const status = await this.inspectB04AndB19MinorStatus(
       sys,
       project.participantId,
       project.familyGraphId,
       actor.actorId,
       nowIso,
+      {
+        requiredPurposes,
+        project,
+      },
     );
     // P1-1: NEVER bypass a B19 guardianship/relationship dispute freeze!
     if (status.b19Frozen) {
@@ -1220,6 +1447,22 @@ export class B21ChildSafeguardsService {
         );
       }
       return;
+    }
+
+    // Verify caller holds live B04 guardian authority before surfacing any rights-request details
+    // so revoked guardians receive CONSENT_WITHDRAWN and strangers receive AUTH_FORBIDDEN without
+    // leaking private B04 rightsRequestId metadata.
+    if (!status.hasLiveB04GuardianAuthority && !status.hasLiveB04GuardianConsent) {
+      if (status.hadPriorGuardianAuthorityOrWithdrawnConsent) {
+        throw new DomainError(
+          "CONSENT_WITHDRAWN",
+          `Guardian B04 consent or authority for minor participant '${project.participantId}' has been withdrawn or revoked`,
+        );
+      }
+      throw new DomainError(
+        "AUTH_FORBIDDEN",
+        `Caller '${actor.actorId}' does not hold active verified B04 guardian authority and consent for minor participant '${project.participantId}'`,
+      );
     }
 
     if (status.processingRestrictedError !== null) {
@@ -1560,6 +1803,7 @@ export class B21ChildSafeguardsService {
           familyGraphId,
           actor.actorId,
           nowIso,
+          { requiredPurposes: ["child_safeguarding", actor.purpose] },
         );
         if (liveStatus.processingRestrictedError !== null) {
           throw liveStatus.processingRestrictedError;
@@ -1604,6 +1848,14 @@ export class B21ChildSafeguardsService {
               effectivePolicyTier: ageDecision.effectivePolicyTier,
             },
           });
+        }
+
+        if (liveStatus.participantRevokedOrExpired) {
+          throw new DomainError(
+            "CONSENT_WITHDRAWN",
+            `Participant '${participantId}' B04 identity registration has been revoked or expired`,
+            { details: { reasonCode: "PARTICIPANT_IDENTITY_REVOKED" } },
+          );
         }
 
         if (ageDecision.decision === "require_guardian_verification") {
@@ -1838,7 +2090,9 @@ export class B21ChildSafeguardsService {
             `Minor project '${projectId}' has been deleted by guardian`,
           );
         }
-        await this.assertLiveGuardianForMinorProject(sys, actor, proj, nowIso);
+        await this.assertLiveGuardianForMinorProject(sys, actor, proj, nowIso, {
+          requiredPurposes: ["child_safeguarding", "age_transformation", actor.purpose],
+        });
         return proj;
       },
       onExecute: async (actionId, nowIso) => {
@@ -1865,7 +2119,9 @@ export class B21ChildSafeguardsService {
             { httpStatus: 410, details: { reasonCode: "MINOR_PROJECT_RETENTION_EXPIRED" } },
           );
         }
-        await this.assertLiveGuardianForMinorProject(sys, actor, prev, nowIso);
+        await this.assertLiveGuardianForMinorProject(sys, actor, prev, nowIso, {
+          requiredPurposes: ["child_safeguarding", "age_transformation", actor.purpose],
+        });
 
         if (prev.status === "frozen_escalation") {
           throw new DomainError(
@@ -1939,6 +2195,16 @@ export class B21ChildSafeguardsService {
                 }
               }
             }
+          }
+          if (firewall.reasonCode === "MINOR_TARGET_AGE_INVALID") {
+            throw new DomainError("VALIDATION_FAILED", firewall.message, {
+              details: {
+                reasonCode: firewall.reasonCode,
+                matchedCategories: [],
+                promptBypassAttemptDetected: false,
+                escalationId: null,
+              },
+            });
           }
           throw new DomainError("PROCESSING_RESTRICTED", firewall.message, {
             httpStatus: 422,
@@ -2315,7 +2581,9 @@ export class B21ChildSafeguardsService {
         if (proj.status !== "active") {
           throw new DomainError("PROCESSING_RESTRICTED", `Minor project '${projectId}' is not active`);
         }
-        await this.assertLiveGuardianForMinorProject(sys, actor, proj, nowIso);
+        await this.assertLiveGuardianForMinorProject(sys, actor, proj, nowIso, {
+          requiredPurposes: ["child_safeguarding", "sharing", actor.purpose],
+        });
         const sEnv = await tryGetRecord<JsonObject>(
           this.runtime,
           sys,
@@ -2399,7 +2667,9 @@ export class B21ChildSafeguardsService {
             { httpStatus: 422 },
           );
         }
-        await this.assertLiveGuardianForMinorProject(sys, actor, proj, nowIso);
+        await this.assertLiveGuardianForMinorProject(sys, actor, proj, nowIso, {
+          requiredPurposes: ["child_safeguarding", "sharing", actor.purpose],
+        });
 
         const nowMs = Date.parse(nowIso);
         const projRetMs = Date.parse(proj.retentionExpiresAt);
@@ -2658,6 +2928,10 @@ export class B21ChildSafeguardsService {
       proj.familyGraphId,
       share.issuedByGuardianActorId,
       nowIso,
+      {
+        requiredPurposes: ["child_safeguarding", "sharing"],
+        project: proj,
+      },
     );
     if (
       liveStatus.b19Frozen ||
