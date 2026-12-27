@@ -786,6 +786,12 @@ function callerMutableCollection(value: unknown): string {
       "B19 family relationship graph, invitations, role leases, and stage consent state is server-managed; use /v1/family/b19",
     );
   }
+  if (collection.startsWith("future-self.b22-")) {
+    throw new DomainError(
+      "AUTH_FORBIDDEN",
+      "B22 future-self profiles, narratives, time-capsules, and narrative memories are server-managed; use /v1/future-self/b22",
+    );
+  }
   if (collection.startsWith("media.quality-") || collection.startsWith("media.qsample.")) {
     throw new DomainError("AUTH_FORBIDDEN", "Quality state is server-managed");
   }
@@ -846,6 +852,12 @@ function callerReadableCollection(value: unknown): string {
     throw new DomainError(
       "AUTH_FORBIDDEN",
       "Use the governed B19 family relationship graph and per-person stage consent API (/v1/family/b19)",
+    );
+  }
+  if (collection.startsWith("future-self.b22-")) {
+    throw new DomainError(
+      "AUTH_FORBIDDEN",
+      "Use the governed B22 future-self narrative, time-capsule, and memory API (/v1/future-self/b22)",
     );
   }
   if ((collection.startsWith("media.quality-") && collection !== "media.quality-decisions") || collection.startsWith("media.qsample.")) {
