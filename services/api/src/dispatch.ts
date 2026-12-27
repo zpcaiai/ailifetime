@@ -656,8 +656,8 @@ export async function dispatchQuery(
     }
     case "inbox.get":
       return runtime.getInboxEvent(context, string(input.eventId, "input.eventId", 128));
-    case "outbox.list":
-      return runtime.listOutbox(context, {
+    case "outbox.list": {
+      const events = await runtime.listOutbox(context, {
         ...(input.status === undefined
           ? {}
           : {
@@ -669,6 +669,12 @@ export async function dispatchQuery(
             }),
         ...(input.limit === undefined ? {} : { limit: integer(input.limit, "input.limit", 1, 200) }),
       });
+      return events.filter(
+        (ev) =>
+          !ev.aggregateType.startsWith("future-self.b22-") &&
+          !ev.aggregateType.endsWith("-tenant-secrets"),
+      );
+    }
     case "audit.list":
       return runtime.listAudit(context, input.limit === undefined ? 100 : integer(input.limit, "input.limit", 1, 500));
     case "audit.verify":

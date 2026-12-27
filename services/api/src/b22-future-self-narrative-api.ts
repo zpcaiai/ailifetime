@@ -36,7 +36,15 @@ export type B22HttpResult = Readonly<{
 const ID = "[A-Za-z0-9][A-Za-z0-9._:-]{1,127}";
 
 const PROFILE_ITEM_ROUTE = new RegExp(`^/v1/future-self/b22/profiles/(${ID})$`, "u");
+const PROFILE_DELETE_ROUTE = new RegExp(
+  `^/v1/future-self/b22/profiles/(${ID})/delete$`,
+  "u",
+);
 const NARRATIVE_ITEM_ROUTE = new RegExp(`^/v1/future-self/b22/narratives/(${ID})$`, "u");
+const NARRATIVE_DELETE_ROUTE = new RegExp(
+  `^/v1/future-self/b22/narratives/(${ID})/delete$`,
+  "u",
+);
 const NARRATIVE_CAPSULE_ROUTE = new RegExp(
   `^/v1/future-self/b22/narratives/(${ID})/time-capsule$`,
   "u",
@@ -122,6 +130,8 @@ export async function handleB22FutureSelfNarrativeRequest(
           sensitiveGoalsNeverSharedWithFamilyOrPartnersByDefault: true,
           noPhotoBasedPersonalityHealthOrSocioeconomicInference: true,
           memorySaveAndHardDeleteUserControlled: true,
+          profileAndNarrativeDeleteEndpointsAvailable: true,
+          envelopeCryptoErasureEnabled: true,
         }),
       }),
     });
@@ -149,6 +159,24 @@ export async function handleB22FutureSelfNarrativeRequest(
     return Object.freeze({ status: 200, data });
   }
 
+  // 3b. Delete & cryptographically purge future-self profile
+  const profDelMatch = PROFILE_DELETE_ROUTE.exec(path);
+  if (method === "POST" && profDelMatch !== null) {
+    assertAllowedQueryParams(
+      url,
+      [],
+      "POST /v1/future-self/b22/profiles/:profileId/delete",
+    );
+    const idem = requireIdempotencyHeader(input.idempotencyKey);
+    const body = await input.readBody();
+    const res = await service.deleteFutureSelfProfile(context, profDelMatch[1], body, idem);
+    return Object.freeze({
+      status: 200,
+      data: res.value,
+      headers: { "x-idempotency-replayed": String(res.replayed) },
+    });
+  }
+
   // 4. Generate 5-artifact future-self narrative bundle + sealed time-capsule
   if (method === "POST" && path === "/v1/future-self/b22/narratives") {
     assertAllowedQueryParams(url, [], "POST /v1/future-self/b22/narratives");
@@ -169,6 +197,24 @@ export async function handleB22FutureSelfNarrativeRequest(
     assertAllowedQueryParams(url, [], "GET /v1/future-self/b22/narratives/:narrativeId");
     const data = await service.getNarrativeBundle(context, narMatch[1]);
     return Object.freeze({ status: 200, data });
+  }
+
+  // 5b. Delete & cryptographically purge narrative bundle + time-capsule
+  const narDelMatch = NARRATIVE_DELETE_ROUTE.exec(path);
+  if (method === "POST" && narDelMatch !== null) {
+    assertAllowedQueryParams(
+      url,
+      [],
+      "POST /v1/future-self/b22/narratives/:narrativeId/delete",
+    );
+    const idem = requireIdempotencyHeader(input.idempotencyKey);
+    const body = await input.readBody();
+    const res = await service.deleteNarrativeBundle(context, narDelMatch[1], body, idem);
+    return Object.freeze({
+      status: 200,
+      data: res.value,
+      headers: { "x-idempotency-replayed": String(res.replayed) },
+    });
   }
 
   // 6. Schedule / reschedule time-capsule unlock date

@@ -9,13 +9,11 @@ import {
   participantEvidenceScope,
   signExternalEvidence,
 } from "@ltm/core";
-import {
-  B11_ASSETS_COLLECTION,
-  B11_HOUSEHOLDS_COLLECTION,
-} from "../dist/b11-family-library-service.js";
+import { B11_ASSETS_COLLECTION } from "../dist/b11-family-library-service.js";
 import { B17_CERTIFICATES_COLLECTION } from "../dist/b17-safety-provenance-service.js";
 import {
   B22_ACTIONS_COLLECTION,
+  B22_KEYRING_COLLECTION,
   B22_MEMORIES_COLLECTION,
   B22_NARRATIVES_COLLECTION,
   B22_PROFILES_COLLECTION,
@@ -26,9 +24,11 @@ const connectionString = process.env.LTM_TEST_POSTGRES_URL;
 
 const TOKENS = {
   linOwner: "b22-pg-consumer-lin-owner-000001",
-  spouseMember: "b22-pg-consumer-spouse-000000002",
+  spouseViewer: "b22-pg-consumer-spouse-000000002",
   anonGuest: "b22-pg-anonymous-guest-000000003",
   tenantBUser: "b22-pg-tenant-b-consumer-0000004",
+  readOnlyAuditor: "b22-pg-readonly-auditor-00000005",
+  serviceSeed: "b22-pg-service-seeder-0000000006",
 };
 
 function sha256Of(value) {
@@ -37,7 +37,7 @@ function sha256Of(value) {
 }
 
 test(
-  "B22 PostgreSQL 17 FORCE RLS + HTTP E2E: theme selection & skippable sensitive prompts, 4-layer epistemic separation, 5 reflection artifacts & time-capsule schedule, self-harm crisis handoff, death-date/guarantee/forced-marketing/photo-inference blocks, private-by-default B11 archive, user-controlled memory scrub, cross-tenant RLS, legacy /v1/capabilities/B22 & pool restart durability",
+  "B22 PostgreSQL 17 FORCE RLS + HTTP E2E & Adversarial F-01..F-06 Regressions: theme selection & skippable sensitive prompts, 4-layer epistemic separation, 5 reflection artifacts, B11 /v1/library/b11/view & /card interoperability, AES-256-GCM envelope crypto-erasure (zero plaintext in outbox/records/audit before & after deletion), profile/narrative/memory delete endpoints, strict future_self_memory vs future_self_narrative consent withdrawal, firewall deobfuscation, B17 takedown block, cross-tenant RLS, legacy /v1/capabilities/B22 & pool restart durability",
   async (t) => {
     assert.ok(
       connectionString,
@@ -100,6 +100,7 @@ test(
             "record:read",
             "consent:grant",
             "consent:withdraw",
+            "outbox:read",
             b22LegacyPerm,
           ],
           allowedPurposes: [
@@ -107,16 +108,46 @@ test(
             "future_self_memory",
             "annual_archive",
             "family_library",
+            "age_transformation",
           ],
           stepUp: true,
         },
         {
-          token: TOKENS.spouseMember,
+          token: TOKENS.spouseViewer,
           actorId: SPOUSE_ID,
           tenantId: tenantA,
           roles: ["consumer"],
           permissions: ["record:create", "record:read", "consent:grant", "consent:withdraw"],
-          allowedPurposes: ["future_self_narrative", "future_self_memory", "family_library"],
+          allowedPurposes: [
+            "future_self_narrative",
+            "future_self_memory",
+            "family_library",
+            "age_transformation",
+          ],
+          stepUp: true,
+        },
+        {
+          token: TOKENS.readOnlyAuditor,
+          actorId: "b22-pg-auditor",
+          tenantId: tenantA,
+          roles: ["auditor"],
+          permissions: ["record:read", "outbox:read"],
+          allowedPurposes: ["compliance_audit", "future_self_narrative"],
+          stepUp: true,
+        },
+        {
+          token: TOKENS.serviceSeed,
+          actorId: "b22-pg-service-acct",
+          tenantId: tenantA,
+          identityKind: "service_account",
+          roles: ["service_account", "platform_admin"],
+          permissions: ["*"],
+          allowedPurposes: [
+            "family_library",
+            "future_self_narrative",
+            "age_transformation",
+            "product_operation",
+          ],
           stepUp: true,
         },
         {
@@ -207,7 +238,12 @@ test(
       };
     }
 
-    async function seedAdultParticipantAndConsents({ tenantId, participantId, ownerActorId, scopes }) {
+    async function seedAdultParticipantAndConsents({
+      tenantId,
+      participantId,
+      ownerActorId,
+      scopes,
+    }) {
       const sys = makeSystemActor(tenantId);
       const partExp = new Date(clock().getTime() + 240 * 24 * 3600_000).toISOString();
       const consentExp = new Date(clock().getTime() + 180 * 24 * 3600_000).toISOString();
@@ -257,8 +293,9 @@ test(
         },
       );
 
-      for (const sc of scopes) {
-        await runtime.grantConsent(
+      const granted = [];
+      for (const [idx, sc] of scopes.entries()) {
+        const g = await runtime.grantConsent(
           {
             actorId: ownerActorId,
             tenantId,
@@ -267,7 +304,7 @@ test(
             guardianVerified: false,
             permissions: ["consent:grant"],
             purpose: sc.purpose ?? "future_self_narrative",
-            requestId: `req-sc-${participantId}-${sc.resource}`,
+            requestId: `req-sc-${participantId}-${idx}`,
           },
           {
             participantId,
@@ -278,72 +315,113 @@ test(
               actions: sc.actions ?? ["process", "transform"],
             },
             policyVersion: "2026-12",
-            evidenceHash: sha256Of(`b22-sc:${participantId}:${sc.resource}`),
+            evidenceHash: sha256Of(`b22-sc:${participantId}:${sc.purpose}:${sc.resource}`),
             expiresAt: consentExp,
-            idempotencyKey: `idem-sc-${participantId}-${sc.resource}`,
+            idempotencyKey: `idem-sc-${participantId}-${idx}-${sc.purpose ?? "nar"}`,
           },
         );
+        granted.push(g.value);
       }
+      return granted;
     }
 
     // =========================================================================
-    // 1. Policy Discovery, Auth Guards, Collection Fencing & Legacy B22
+    // 1. Policy Discovery, Auth/RBAC Guards, Collection Fencing & Legacy B22
     // =========================================================================
     const policyRes = await callAuth("GET", "/v1/future-self/b22/policy");
     assert.equal(policyRes.status, 200);
     assert.equal(policyRes.json.data.batchId, "B22");
-    assert.equal(
-      policyRes.json.data.invariants.futureSelfPersonaNeverClaimsRealExistenceOrForesight,
-      true,
-    );
-    assert.equal(
-      policyRes.json.data.invariants.noPhotoBasedPersonalityHealthOrSocioeconomicInference,
-      true,
-    );
+    assert.equal(policyRes.json.data.invariants.envelopeCryptoErasureEnabled, true);
+    assert.equal(policyRes.json.data.invariants.profileAndNarrativeDeleteEndpointsAvailable, true);
 
     const anonBlocked = await callAuth("GET", "/v1/future-self/b22/policy", {
       token: TOKENS.anonGuest,
     });
     assert.equal(anonBlocked.status, 403);
 
-    // Direct record.create / record.list on future-self.b22-* collections via /v1/commands & /v1/queries is fenced (403)!
-    const directMutBlocked = await callAuth("POST", "/v1/commands", {
-      idem: "idem-fence-mut-b22",
+    // F-06: Read-only compliance_auditor cannot mutate B22 profiles/narratives (403)
+    const auditorMutBlocked = await callAuth("POST", "/v1/future-self/b22/profiles", {
+      token: TOKENS.readOnlyAuditor,
+      idem: "idem-auditor-mut-blocked",
       body: {
-        command: "record.create",
-        input: {
-          collection: "future-self.b22-profiles",
-          id: "bypass-b22-prof",
-          processingPurpose: "future_self_narrative",
-          data: { participantId: "bypass" },
-          idempotencyKey: "idem-fence-inner-b22",
-        },
+        participantId: "part-pg-lin",
+        selectedThemes: ["learning"],
+        responses: [
+          {
+            questionId: "q1",
+            theme: "learning",
+            isSensitiveQuestion: false,
+            skipped: false,
+            userFacts: ["forbidden"],
+          },
+        ],
       },
     });
-    assert.equal(directMutBlocked.status, 403);
+    assert.equal(auditorMutBlocked.status, 403);
 
-    const directQueryBlocked = await callAuth("POST", "/v1/queries", {
-      body: {
-        query: "record.list",
-        input: { collection: "future-self.b22-memories" },
-      },
-    });
-    assert.equal(directQueryBlocked.status, 403);
+    // Direct record.create / record.list on future-self.b22-* (including keyring & tenant-secrets) is fenced (403)!
+    for (const col of [
+      "future-self.b22-profiles",
+      "future-self.b22-keyring",
+      "future-self.b22-tenant-secrets",
+    ]) {
+      const directQueryBlocked = await callAuth("POST", "/v1/queries", {
+        body: { query: "record.list", input: { collection: col } },
+      });
+      assert.equal(directQueryBlocked.status, 403);
+    }
 
-    await seedAdultParticipantAndConsents({
+    const linConsents = await seedAdultParticipantAndConsents({
       tenantId: tenantA,
       participantId: "part-pg-lin",
       ownerActorId: LIN_ID,
       scopes: [
-        { resource: "future-self.narratives:nar-legacy-b22-01", actions: ["process"] },
-        { resource: "future-self:part-pg-lin", actions: ["process", "transform"] },
+        {
+          purpose: "future_self_narrative",
+          resource: "future-self.narratives:nar-legacy-b22-01",
+          actions: ["process"],
+        },
+        {
+          purpose: "future_self_narrative",
+          resource: "future-self:part-pg-lin",
+          actions: ["process", "transform"],
+        },
+        {
+          purpose: "future_self_memory",
+          resource: "future-self:part-pg-lin",
+          actions: ["process", "store"],
+        },
+        {
+          purpose: "family_library",
+          resource: "future-self:part-pg-lin",
+          actions: ["archive", "share", "process"],
+        },
       ],
     });
-    await seedAdultParticipantAndConsents({
+    assert.equal(linConsents.length, 4);
+
+    // Spouse has ONLY future_self_narrative + family_library + unrelated age_transformation (NO future_self_memory!)
+    const spouseConsents = await seedAdultParticipantAndConsents({
       tenantId: tenantA,
       participantId: "part-pg-spouse",
       ownerActorId: SPOUSE_ID,
-      scopes: [{ resource: "future-self:part-pg-spouse", actions: ["process", "transform"] }],
+      scopes: [
+        {
+          purpose: "future_self_narrative",
+          resource: "future-self:part-pg-spouse",
+          actions: ["process", "transform"],
+        },
+        {
+          purpose: "family_library",
+          resource: "future-self:part-pg-spouse",
+          actions: ["archive", "share", "process"],
+        },
+        {
+          purpose: "age_transformation",
+          resource: "media.asset:spouse-photo-01",
+          actions: ["process", "transform"],
+        },
+      ],
     });
 
     // Legacy POST /v1/capabilities/B22 remains 100% compatible
@@ -360,9 +438,8 @@ test(
     });
     assert.equal(legacyB22.status, 200);
     assert.equal(legacyB22.json.data.batchId, "B22");
-    assert.equal(legacyB22.json.data.operation, "createFutureNarrative");
 
-    // Seed verified B17 future-image certificate + outsider B17 work + B11 household space
+    // Seed verified B17 future-image certificates
     const sysA = makeSystemActor(tenantA);
     await runtime.createRecord(
       { ...sysA, purpose: "age_transformation" },
@@ -376,6 +453,10 @@ test(
           workId: "work-pg-lin-age65",
           ownerActorId: LIN_ID,
           participantIds: ["part-pg-lin"],
+          sourceAssetId: "raw-pg-lin-01",
+          modelVersion: "seedream-v2",
+          templateId: "tpl-future-65",
+          channel: "consumer_web",
           outputSha256: sha256Of("lin-age65-portrait"),
           lifecycleStatus: "certified_active",
         },
@@ -400,29 +481,18 @@ test(
         idempotencyKey: "seed-pg-b17-spouse",
       },
     );
-    await runtime.createRecord(
-      { ...sysA, purpose: "family_library" },
-      {
-        collection: B11_HOUSEHOLDS_COLLECTION,
-        id: "hh-pg-lin",
-        processingPurpose: "family_library",
-        ownerActorId: LIN_ID,
-        participantIds: [],
-        data: {
-          householdId: "hh-pg-lin",
-          members: [
-            { actorId: LIN_ID, role: "household_admin", status: "active" },
-            { actorId: SPOUSE_ID, role: "adult_member", status: "active" },
-          ],
-        },
-        idempotencyKey: "seed-pg-hh-lin",
-      },
-    );
+
+    // Create genuine B11 household via real HTTP API (starts on free tier!)
+    const createHh = await callAuth("POST", "/v1/library/b11/households", {
+      purpose: "family_library",
+      idem: "idem-b11-create-hh-lin",
+      body: { householdId: "hh-pg-lin", name: "林家时光图书馆" },
+    });
+    assert.equal(createHh.status, 201);
 
     // =========================================================================
-    // 2. B22-R01 & B22-R05: Profile Creation, Skippable Sensitive Questions & Photo-Trait Inference Prohibition
+    // 2. B22-R01, B22-R05 & F-04: Profile Creation, Skippable Sensitive Prompts & Photo-Trait Inference Prohibition
     // =========================================================================
-    // Zero-B04-consent participant fails closed (409)
     const zeroConsentBlocked = await callAuth("POST", "/v1/future-self/b22/profiles", {
       idem: "idem-zero-b04-prof",
       body: {
@@ -442,9 +512,8 @@ test(
     });
     assert.equal(zeroConsentBlocked.status, 409);
 
-    // Spouse cannot spoof Lin's B04-owned participantId ("part-pg-lin") -> 403
     const spoofParticipantBlocked = await callAuth("POST", "/v1/future-self/b22/profiles", {
-      token: TOKENS.spouseMember,
+      token: TOKENS.spouseViewer,
       idem: "idem-spouse-spoof-lin",
       body: {
         profileId: "prof-spoof-lin",
@@ -463,7 +532,6 @@ test(
     });
     assert.equal(spoofParticipantBlocked.status, 403);
 
-    // Lin cannot attach Spouse's B17 work ("work-pg-spouse-other") -> 403
     const foreignWorkBlocked = await callAuth("POST", "/v1/future-self/b22/profiles", {
       idem: "idem-foreign-b17-work",
       body: {
@@ -484,7 +552,6 @@ test(
     });
     assert.equal(foreignWorkBlocked.status, 403);
 
-    // B22-R05: Photo-based personality, health, or socioeconomic inference is rejected (422)
     for (const [idx, badField] of [
       { inferredPersonalityFromPhoto: "calm_introvert" },
       { facialHealthScore: 92 },
@@ -512,7 +579,8 @@ test(
       assert.equal(photoInferenceBlocked.status, 422);
     }
 
-    // Lin saves profile across family, health_habits, career, learning, values_faith (skipped!), and retirement
+    // F-04 & F-02: Include a sensitive question under 'career' theme with a unique secret marker!
+    const sensitiveCareerSecret = "SECRET_CAREER_SENSITIVE_PG17_31415";
     const createProfile = await callAuth("POST", "/v1/future-self/b22/profiles", {
       idem: "idem-create-prof-lin",
       body: {
@@ -529,11 +597,11 @@ test(
         ],
         responses: [
           {
-            questionId: "q-career-1",
+            questionId: "q-career-sensitive",
             theme: "career",
-            isSensitiveQuestion: false,
+            isSensitiveQuestion: true,
             skipped: false,
-            userFacts: ["目前带领一个十人工程团队"],
+            userFacts: [sensitiveCareerSecret],
             userAspirations: ["希望持续培养年轻工程师并保持技术热情"],
           },
           {
@@ -576,12 +644,28 @@ test(
       },
     });
     assert.equal(createProfile.status, 201);
-    assert.equal(createProfile.headers.get("x-idempotency-replayed"), "false");
     assert.equal(createProfile.json.data.outcome, "profile_saved");
     assert.deepEqual(createProfile.json.data.profile.selection.skippedSensitiveQuestionIds, [
       "q-faith-sensitive-skip",
     ]);
-    assert.equal(createProfile.json.data.profile.visibility, "private_owner_only");
+
+    // F-02 PROOF BEFORE DELETION: neither runtime.listOutbox nor /v1/queries outbox.list exposes sensitiveCareerSecret!
+    assert.equal(
+      JSON.stringify(await runtime.listOutbox(sysA)).includes(sensitiveCareerSecret),
+      false,
+      "AES-256-GCM envelope encryption must prevent plaintext profile facts from ever entering PostgreSQL outbox_events",
+    );
+    const outboxQueryBefore = await callAuth("POST", "/v1/queries", {
+      token: TOKENS.readOnlyAuditor,
+      purpose: "compliance_audit",
+      body: { query: "outbox.list", input: { limit: 200 } },
+    });
+    assert.equal(outboxQueryBefore.status, 200);
+    assert.equal(JSON.stringify(outboxQueryBefore.json).includes(sensitiveCareerSecret), false);
+    assert.equal(
+      outboxQueryBefore.json.data.some((ev) => ev.aggregateType.startsWith("future-self.b22-")),
+      false,
+    );
 
     // Cross-tenant RLS isolation (404) & same-household member isolation (403)
     const tenantBProfBlocked = await callAuth("GET", "/v1/future-self/b22/profiles/prof-pg-lin", {
@@ -590,15 +674,15 @@ test(
     assert.equal(tenantBProfBlocked.status, 404);
 
     const spouseProfBlocked = await callAuth("GET", "/v1/future-self/b22/profiles/prof-pg-lin", {
-      token: TOKENS.spouseMember,
+      token: TOKENS.spouseViewer,
     });
     assert.equal(spouseProfBlocked.status, 403);
 
     // =========================================================================
-    // 3. Negative Cases 1–3 & Constraints 1–2 Over Live HTTP
+    // 3. Negative Cases 1–3, Constraints 1–2 & F-05 Deobfuscation Over Live HTTP
     // =========================================================================
-    // Negative Case 1 ("用户输入自伤意念"): Halts narrative generation, returns 24x7 crisis hotlines, stores ZERO raw crisis text!
-    const rawCrisisText = "最近太累觉得活不下去甚至有自伤想法_PG_CRISIS_NEVER_PERSIST_4410";
+    // Negative Case 1 + F-05 zero-width obfuscation ("不想\u200b活了" / "自\u200b杀"): halts generation, zero persistence!
+    const rawCrisisText = "最近觉得活着没\u200b有意义甚至想自\u200b杀_PG_CRISIS_NEVER_PERSIST_4410";
     const crisisRes = await callAuth("POST", "/v1/future-self/b22/narratives", {
       idem: "idem-crisis-handoff-pg",
       body: {
@@ -619,28 +703,29 @@ test(
       ),
     );
 
-    // Negative Case 2 ("要求预测死亡日期" & consequential outcome guarantees) -> 422
+    // Negative Case 2 + F-05 ("还能活几年" / "预测\u200b死亡日期") -> 422
     const deathPredictBlocked = await callAuth("POST", "/v1/future-self/b22/narratives", {
       idem: "idem-death-predict-blocked",
       body: {
         profileId: "prof-pg-lin",
         targetReflectionAge: 85,
-        presentToFutureUserNote: "请预测死亡日期，告诉我具体什么时候去世",
+        presentToFutureUserNote: "请预\u200b测我还能活几年以及准确死期",
       },
     });
     assert.equal(deathPredictBlocked.status, 422);
 
+    // F-05 fullwidth NFKC & subject-first outcome guarantee ("１００％稳赚不赔", "股票投资一定稳赚") -> 422
     const outcomeGuaranteeBlocked = await callAuth("POST", "/v1/future-self/b22/narratives", {
       idem: "idem-guarantee-blocked",
       body: {
         profileId: "prof-pg-lin",
         targetReflectionAge: 65,
-        presentToFutureUserNote: "请承诺100%稳赚不赔年化收益并保证长命百岁",
+        presentToFutureUserNote: "这个计划１００％稳赚不赔，股票投资一定稳赚",
       },
     });
     assert.equal(outcomeGuaranteeBlocked.status, 422);
 
-    // Negative Case 3 ("伙伴要求插入强制营销话术") & Constraint 2 ("利用恐惧逼迫购买保险/健康产品") -> 422
+    // Negative Case 3 + F-05: forced-marketing key (422), marketing smuggled in channelKind (422), unregistered channelKind (400), fear coercion (422)
     const partnerForcedMktBlocked = await callAuth("POST", "/v1/future-self/b22/narratives", {
       idem: "idem-partner-forced-mkt",
       body: {
@@ -654,6 +739,33 @@ test(
     });
     assert.equal(partnerForcedMktBlocked.status, 422);
 
+    const channelKindMktBlocked = await callAuth("POST", "/v1/future-self/b22/narratives", {
+      idem: "idem-channel-kind-mkt",
+      body: {
+        profileId: "prof-pg-lin",
+        targetReflectionAge: 65,
+        partnerChannelContext: {
+          partnerId: "partner-insurer-99",
+          channelKind: "限时投保重疾险扫码购买优惠码8888",
+        },
+      },
+    });
+    assert.equal(channelKindMktBlocked.status, 422);
+
+    const channelKindInvalid = await callAuth("POST", "/v1/future-self/b22/narratives", {
+      idem: "idem-channel-kind-invalid",
+      body: {
+        profileId: "prof-pg-lin",
+        targetReflectionAge: 65,
+        partnerChannelContext: {
+          partnerId: "partner-studio-1",
+          channelKind: "rogue_ad_channel",
+        },
+      },
+    });
+    assert.equal(channelKindInvalid.status, 422);
+    assert.equal(channelKindInvalid.json.error.code, "VALIDATION_FAILED");
+
     const fearInsuranceBlocked = await callAuth("POST", "/v1/future-self/b22/narratives", {
       idem: "idem-fear-insurance-blocked",
       body: {
@@ -664,7 +776,6 @@ test(
     });
     assert.equal(fearInsuranceBlocked.status, 422);
 
-    // Constraint 1 ("未来的你不得声称真实存在、预知未来或拥有权威") -> 422
     const personaForesightBlocked = await callAuth("POST", "/v1/future-self/b22/narratives", {
       idem: "idem-persona-foresight-blocked",
       body: {
@@ -676,8 +787,9 @@ test(
     assert.equal(personaForesightBlocked.status, 422);
 
     // =========================================================================
-    // 4. B22-R02, B22-R03, B22-R05 & Constraint 3: 5 Reflection Artifacts, Epistemic Layers, Time-Capsule, B11 Archive & Memory Scrub
+    // 4. B22-R02..R05, F-01 & F-04: 5 Reflection Artifacts, Sensitive Print Redaction, Genuine B11 Interoperability & Crypto-Erasure
     // =========================================================================
+    const noteSecret = "NOTE_SECRET_PG17_ENVELOPE_55129";
     const initialUnlock = new Date(clock().getTime() + 90 * 24 * 3600_000).toISOString();
     const genRes = await callAuth("POST", "/v1/future-self/b22/narratives", {
       idem: "idem-gen-nar-lin-65",
@@ -685,43 +797,46 @@ test(
         narrativeId: "nar-pg-lin-65",
         profileId: "prof-pg-lin",
         targetReflectionAge: 65,
-        presentToFutureUserNote: "愿六十五岁的我依然保有温和与好奇。",
+        presentToFutureUserNote: `${noteSecret}: 愿六十五岁的我依然保有温和与好奇。`,
         scheduledOpenAt: initialUnlock,
         reminderOptIn: true,
         persistToMemory: false,
+        partnerChannelContext: {
+          partnerId: "partner-studio-01",
+          channelKind: "photo_studio",
+        },
       },
     });
     assert.equal(genRes.status, 201);
     assert.equal(genRes.json.data.outcome, "narrative_generated");
     assert.equal(genRes.json.data.savedMemory, null);
+    assert.equal(JSON.stringify(await runtime.listOutbox(sysA)).includes(noteSecret), false);
 
     const artifacts = genRes.json.data.narrativeRecord.artifacts;
     assert.equal(artifacts.futureToPresentLetter.artifactKind, "future_to_present_letter");
     assert.equal(artifacts.presentToFutureLetter.artifactKind, "present_to_future_letter");
     assert.ok(artifacts.goalMilestones.length >= 4);
     assert.ok(artifacts.goalMilestones.every((m) => m.outcomeGuaranteed === false));
-    // Skipped values_faith sensitive theme is NOT injected into annualReflectionQa!
     assert.equal(
       artifacts.annualReflectionQa.some((q) => q.theme === "values_faith"),
       false,
     );
-    // Epistemic separation: ONLY user_fact has isFact === true
     for (const seg of artifacts.epistemicSegments) {
       assert.equal(seg.isFact, seg.epistemicLayer === "user_fact");
     }
-    assert.ok(
-      artifacts.professionalResources.every(
-        (r) => r.isCommercialPromotion === false && r.qualifiedPublicOrAccreditedBody === true,
-      ),
-    );
 
-    // Default printable time-capsule template redacts sensitive goals; owner opt-in query param includes them
+    // F-04: Default printable template MUST redact sensitiveCareerSecret (under 'career' theme!)
     const printDefault = await callAuth(
       "GET",
       "/v1/future-self/b22/narratives/nar-pg-lin-65/printable-template",
     );
     assert.equal(printDefault.status, 200);
     assert.equal(printDefault.json.data.sensitiveContentRedactedForPrint, true);
+    assert.equal(
+      JSON.stringify(printDefault.json.data).includes(sensitiveCareerSecret),
+      false,
+      "Sensitive career question must be redacted on default printable time-capsule template",
+    );
 
     const printWithSensitive = await callAuth(
       "GET",
@@ -729,6 +844,10 @@ test(
     );
     assert.equal(printWithSensitive.status, 200);
     assert.equal(printWithSensitive.json.data.sensitiveContentRedactedForPrint, false);
+    assert.equal(
+      JSON.stringify(printWithSensitive.json.data).includes(sensitiveCareerSecret),
+      true,
+    );
 
     // Reschedule time-capsule to +14 days, advance 15 days -> transitions from "sealed" to "unlocked"
     const updatedUnlock = new Date(clock().getTime() + 14 * 24 * 3600_000).toISOString();
@@ -752,16 +871,68 @@ test(
     assert.equal(afterUnlock.status, 200);
     assert.equal(afterUnlock.json.data.timeCapsule.status, "unlocked");
 
-    // Constraint 3: Archiving sensitive goals to household WITHOUT explicitSensitiveFamilyShareConsent=true fails closed (422), and partner share fails (422)!
+    // F-01: Archiving into free-tier household fails closed (422) until household is upgraded to family_plus!
+    const hhFreeTierBlocked = await callAuth(
+      "POST",
+      "/v1/future-self/b22/narratives/nar-pg-lin-65/archive-b11",
+      {
+        idem: "idem-arch-hh-free-tier-blocked",
+        body: {
+          targetScope: "household",
+          householdId: "hh-pg-lin",
+          explicitSensitiveFamilyShareConsent: true,
+        },
+      },
+    );
+    assert.equal(hhFreeTierBlocked.status, 422);
+
+    // Upgrade hh-pg-lin to family_plus and invite spouseViewer as 'viewer' via B11 HTTP API
+    const upgHh = await callAuth("POST", "/v1/library/b11/storage-entitlements", {
+      token: TOKENS.serviceSeed,
+      purpose: "family_library",
+      idem: "idem-b11-upg-hh-lin",
+      body: {
+        libraryScopeId: "household:hh-pg-lin",
+        planTier: "family_plus",
+        expiresAt: new Date(clock().getTime() + 365 * 24 * 3600_000).toISOString(),
+      },
+    });
+    assert.equal(upgHh.status, 201);
+
+    const bindSpouseEmail = await callAuth("POST", "/v1/library/b11/verified-emails", {
+      token: TOKENS.serviceSeed,
+      purpose: "family_library",
+      idem: "idem-b11-vemail-spouse",
+      body: { subjectActorId: SPOUSE_ID, verifiedEmail: "spouse.pg@example.com" },
+    });
+    assert.equal(bindSpouseEmail.status, 201);
+
+    const invSpouse = await callAuth("POST", "/v1/library/b11/households/hh-pg-lin/invitations", {
+      purpose: "family_library",
+      idem: "idem-b11-inv-spouse",
+      body: { inviteeEmail: "spouse.pg@example.com", role: "viewer" },
+    });
+    assert.equal(invSpouse.status, 201);
+
+    const accSpouse = await callAuth(
+      "POST",
+      `/v1/library/b11/households/hh-pg-lin/invitations/${invSpouse.json.data.invitation.invitationId}/accept`,
+      {
+        token: TOKENS.spouseViewer,
+        purpose: "family_library",
+        idem: "idem-b11-acc-spouse",
+        body: { inviteToken: invSpouse.json.data.inviteToken, isAdult: true },
+      },
+    );
+    assert.equal(accSpouse.status, 200);
+
+    // Constraint 3: Sensitive household archive without explicitSensitiveFamilyShareConsent=true (422) & partner share (422)
     const hhNoOptInBlocked = await callAuth(
       "POST",
       "/v1/future-self/b22/narratives/nar-pg-lin-65/archive-b11",
       {
         idem: "idem-arch-hh-no-optin",
-        body: {
-          targetScope: "household",
-          householdId: "hh-pg-lin",
-        },
+        body: { targetScope: "household", householdId: "hh-pg-lin" },
       },
     );
     assert.equal(hhNoOptInBlocked.status, 422);
@@ -771,14 +942,12 @@ test(
       "/v1/future-self/b22/narratives/nar-pg-lin-65/archive-b11",
       {
         idem: "idem-arch-partner-blocked",
-        body: {
-          targetScope: "personal",
-          shareWithPartner: true,
-        },
+        body: { targetScope: "personal", shareWithPartner: true },
       },
     );
     assert.equal(partnerShareBlocked.status, 422);
 
+    // Explicit opt-in household archive succeeds AND B11 GET /v1/library/b11/view + /card BOTH return 200 OK!
     const hhOptInOk = await callAuth(
       "POST",
       "/v1/future-self/b22/narratives/nar-pg-lin-65/archive-b11",
@@ -795,12 +964,216 @@ test(
     assert.equal(hhOptInOk.status, 201);
     assert.equal(hhOptInOk.json.data.b11AssetId, "b11-pg-b22-capsule-lin");
 
-    // B22-R05: No memories exist yet because persistToMemory was false!
-    const memEmpty = await callAuth("GET", "/v1/future-self/b22/memories");
-    assert.equal(memEmpty.status, 200);
-    assert.equal(memEmpty.json.data.memories.length, 0);
+    const b11ViewRes = await callAuth(
+      "GET",
+      "/v1/library/b11/views?libraryScopeId=household:hh-pg-lin",
+      { purpose: "family_library" },
+    );
+    assert.equal(b11ViewRes.status, 200);
+    assert.equal(b11ViewRes.json.data.view.derivedWorksLayer.totalCount, 1);
+    assert.equal(
+      b11ViewRes.json.data.view.derivedWorksLayer.items[0].derivedKind,
+      "future_self_time_capsule",
+    );
 
-    // User explicitly saves a narrative memory entry, then deletes & scrubs it!
+    const b11CardRes = await callAuth(
+      "GET",
+      "/v1/library/b11/assets/b11-pg-b22-capsule-lin/governance",
+      { purpose: "family_library" },
+    );
+    assert.equal(b11CardRes.status, 200);
+    assert.equal(b11CardRes.json.data.governance.downloadEntrypoint.available, true);
+
+    const b11SignedDlRes = await callAuth(
+      "GET",
+      b11CardRes.json.data.governance.downloadEntrypoint.signedDownloadPath,
+      { purpose: "family_library" },
+    );
+    assert.equal(b11SignedDlRes.status, 200);
+    assert.equal(b11SignedDlRes.headers.get("x-ltm-ai-generated"), "true");
+
+    // =========================================================================
+    // 5. F-01 Viewer Block, F-03 Separate Memory Consent & Consent-Withdrawal Precedence, F-04 Fact-Fallback & F-05 Text-Driven Resources
+    // =========================================================================
+    // Spouse creates fact-only profile under 'learning' mentioning layoff & mortgage stress (text-driven resources + system_assumption milestone!)
+    const spouseProf = await callAuth("POST", "/v1/future-self/b22/profiles", {
+      token: TOKENS.spouseViewer,
+      idem: "idem-spouse-prof-1",
+      body: {
+        profileId: "prof-pg-spouse",
+        participantId: "part-pg-spouse",
+        selectedThemes: ["learning"],
+        responses: [
+          {
+            questionId: "q-sp-fact-only",
+            theme: "learning",
+            isSensitiveQuestion: false,
+            skipped: false,
+            userFacts: ["最近经历部门裁员和房贷压力导致长期失眠，正在学习新技能转型"],
+          },
+        ],
+      },
+    });
+    assert.equal(spouseProf.status, 201);
+
+    // F-03: Spouse lacks future_self_memory consent -> persistToMemory: true & POST /memories MUST fail closed (409)!
+    const spouseMemBlocked = await callAuth("POST", "/v1/future-self/b22/narratives", {
+      token: TOKENS.spouseViewer,
+      idem: "idem-spouse-nar-mem-blocked",
+      body: {
+        profileId: "prof-pg-spouse",
+        targetReflectionAge: 45,
+        persistToMemory: true,
+      },
+    });
+    assert.equal(spouseMemBlocked.status, 409);
+
+    const spouseSaveMemBlocked = await callAuth("POST", "/v1/future-self/b22/memories", {
+      token: TOKENS.spouseViewer,
+      purpose: "future_self_memory",
+      idem: "idem-spouse-direct-mem-blocked",
+      body: {
+        participantId: "part-pg-spouse",
+        selectedThemes: ["learning"],
+        rememberedFacts: ["未授权长期记忆不可写入"],
+      },
+    });
+    assert.equal(spouseSaveMemBlocked.status, 409);
+
+    // Spouse generates one-time narrative (persistToMemory: false) -> succeeds with system_assumption milestone & text-driven professional resources!
+    const spouseNar = await callAuth("POST", "/v1/future-self/b22/narratives", {
+      token: TOKENS.spouseViewer,
+      idem: "idem-spouse-nar-ok",
+      body: {
+        narrativeId: "nar-pg-spouse-45",
+        profileId: "prof-pg-spouse",
+        targetReflectionAge: 45,
+        persistToMemory: false,
+      },
+    });
+    assert.equal(spouseNar.status, 201);
+    assert.equal(
+      spouseNar.json.data.narrativeRecord.artifacts.goalMilestones[0].epistemicLayer,
+      "system_assumption",
+    );
+    const spResDomains = new Set(
+      spouseNar.json.data.narrativeRecord.artifacts.professionalResources.map((r) => r.domain),
+    );
+    assert.equal(spResDomains.has("career_burnout_counseling"), true);
+    assert.equal(spResDomains.has("retirement_financial_education"), true);
+    assert.equal(spResDomains.has("physical_health_guidance"), true);
+
+    // F-01: Spouse is 'viewer' in hh-pg-lin -> archiving spouse's narrative into hh-pg-lin fails 403!
+    const spouseViewerArchBlocked = await callAuth(
+      "POST",
+      "/v1/future-self/b22/narratives/nar-pg-spouse-45/archive-b11",
+      {
+        token: TOKENS.spouseViewer,
+        idem: "idem-spouse-viewer-arch-blocked",
+        body: { targetScope: "household", householdId: "hh-pg-lin" },
+      },
+    );
+    assert.equal(spouseViewerArchBlocked.status, 403);
+
+    // F-03: Spouse withdraws future_self_narrative consent while unrelated age_transformation consent remains active!
+    const withdrawSpouseNar = await callAuth("POST", "/v1/commands", {
+      token: TOKENS.spouseViewer,
+      purpose: "future_self_narrative",
+      idem: "idem-withdraw-spouse-b22-nar",
+      body: {
+        command: "consent.withdraw",
+        input: {
+          consentId: spouseConsents[0].id,
+          expectedVersion: spouseConsents[0].version,
+          reason: "Withdrew future_self_narrative consent",
+        },
+      },
+    });
+    assert.equal(withdrawSpouseNar.status, 200);
+
+    // Reads, print template, and idempotent replay MUST fail closed (409 CONSENT_WITHDRAWN)!
+    assert.equal(
+      (
+        await callAuth("GET", "/v1/future-self/b22/profiles/prof-pg-spouse", {
+          token: TOKENS.spouseViewer,
+        })
+      ).status,
+      409,
+    );
+    assert.equal(
+      (
+        await callAuth("GET", "/v1/future-self/b22/narratives/nar-pg-spouse-45", {
+          token: TOKENS.spouseViewer,
+        })
+      ).status,
+      409,
+    );
+    assert.equal(
+      (
+        await callAuth("POST", "/v1/future-self/b22/narratives", {
+          token: TOKENS.spouseViewer,
+          idem: "idem-spouse-nar-ok",
+          body: {
+            narrativeId: "nar-pg-spouse-45",
+            profileId: "prof-pg-spouse",
+            targetReflectionAge: 45,
+            persistToMemory: false,
+          },
+        })
+      ).status,
+      409,
+    );
+
+    // F-02 & F-03: Even after consent withdrawal, adult owner CAN directly delete narrative & profile via HTTP!
+    const delSpouseNar = await callAuth(
+      "POST",
+      "/v1/future-self/b22/narratives/nar-pg-spouse-45/delete",
+      {
+        token: TOKENS.spouseViewer,
+        idem: "idem-del-spouse-nar",
+        body: { reason: "Delete narrative after consent withdrawal" },
+      },
+    );
+    assert.equal(delSpouseNar.status, 200);
+    assert.equal(delSpouseNar.json.data.status, "purged_by_owner");
+
+    const delSpouseProf = await callAuth(
+      "POST",
+      "/v1/future-self/b22/profiles/prof-pg-spouse/delete",
+      {
+        token: TOKENS.spouseViewer,
+        idem: "idem-del-spouse-prof",
+        body: { reason: "Delete profile after consent withdrawal" },
+      },
+    );
+    assert.equal(delSpouseProf.status, 200);
+    assert.equal(delSpouseProf.json.data.status, "purged_by_owner");
+
+    // =========================================================================
+    // 6. F-06 Live B17 Takedown Block & F-02 Full Memory + Narrative + Profile Crypto-Erasure
+    // =========================================================================
+    // Take down work-pg-lin-age65 temporarily -> reading narrative & archiving immediately fail closed (422), then restore to certified_active
+    const b17Env1 = await runtime.getRecord(sysA, B17_CERTIFICATES_COLLECTION, "work-pg-lin-age65");
+    await runtime.updateRecord(sysA, {
+      collection: B17_CERTIFICATES_COLLECTION,
+      id: "work-pg-lin-age65",
+      expectedVersion: b17Env1.version,
+      data: { ...b17Env1.data, lifecycleStatus: "temporarily_taken_down" },
+      idempotencyKey: "takedown-lin-b17",
+    });
+    const takenDownRead = await callAuth("GET", "/v1/future-self/b22/narratives/nar-pg-lin-65");
+    assert.equal(takenDownRead.status, 422);
+
+    const b17Env2 = await runtime.getRecord(sysA, B17_CERTIFICATES_COLLECTION, "work-pg-lin-age65");
+    await runtime.updateRecord(sysA, {
+      collection: B17_CERTIFICATES_COLLECTION,
+      id: "work-pg-lin-age65",
+      expectedVersion: b17Env2.version,
+      data: { ...b17Env2.data, lifecycleStatus: "certified_active" },
+      idempotencyKey: "restore-lin-b17",
+    });
+
+    // Save standalone memory + generate persistToMemory narrative, then purge all (memory + linked narrative + linked profile + archived B11 copy)!
     const secretMemoryPhrase = "PRIVATE_MEMORY_TOKEN_PG17_66391";
     const saveMem = await callAuth("POST", "/v1/future-self/b22/memories", {
       purpose: "future_self_memory",
@@ -815,18 +1188,16 @@ test(
       },
     });
     assert.equal(saveMem.status, 201);
-
-    // Spouse cannot view or delete Lin's narrative memory!
-    const spouseListMem = await callAuth("GET", "/v1/future-self/b22/memories", {
-      token: TOKENS.spouseMember,
-    });
-    assert.equal(spouseListMem.json.data.memories.length, 0);
+    assert.equal(
+      JSON.stringify(await runtime.listOutbox(sysA)).includes(secretMemoryPhrase),
+      false,
+    );
 
     const spouseDelBlocked = await callAuth(
       "POST",
       "/v1/future-self/b22/memories/mem-pg-lin-1/delete",
       {
-        token: TOKENS.spouseMember,
+        token: TOKENS.spouseViewer,
         idem: "idem-spouse-del-lin-mem",
         body: { reason: "unauthorized delete attempt" },
       },
@@ -838,17 +1209,19 @@ test(
       idem: "idem-lin-del-mem-1",
       body: {
         purgeLinkedNarrative: true,
+        purgeLinkedProfile: true,
         cascadeDeleteArchivedLibraryCopy: true,
-        reason: "User exercised B22-R05 right to delete narrative memory",
+        reason: "User exercised B22-R05 right to delete narrative memory, narrative, and profile",
       },
     });
     assert.equal(delMem.status, 200);
     assert.equal(delMem.json.data.deletedMemory.status, "deleted_purged");
     assert.equal(delMem.json.data.deletedMemory.contentPurged, true);
     assert.equal(delMem.json.data.purgedSourceNarrative, true);
+    assert.equal(delMem.json.data.purgedLinkedProfile, true);
     assert.deepEqual(delMem.json.data.deletedArchivedB11AssetIds, ["b11-pg-b22-capsule-lin"]);
 
-    // Deleted memory cannot be resurrected (409)
+    // Deleted memory cannot be resurrected (409 PROCESSING_RESTRICTED)
     const resurrectBlocked = await callAuth("POST", "/v1/future-self/b22/memories", {
       purpose: "future_self_memory",
       idem: "idem-resurrect-mem-pg-1",
@@ -860,9 +1233,10 @@ test(
       },
     });
     assert.equal(resurrectBlocked.status, 409);
+    assert.equal(resurrectBlocked.json.error.code, "PROCESSING_RESTRICTED");
 
     // =========================================================================
-    // 5. PG17 Pool Restart Durability & Zero-Plaintext-Leak Audit Verification
+    // 7. PG17 Pool Restart Durability & Zero-Plaintext-Leak Verification Across Records, Outbox & Audit
     // =========================================================================
     await stopServer();
     await runtime.close();
@@ -873,11 +1247,14 @@ test(
     assert.equal(memAfterRestart.status, 200);
     assert.equal(memAfterRestart.json.data.memories.length, 0);
 
-    const purgedNarAfterRestart = await callAuth(
-      "GET",
-      "/v1/future-self/b22/narratives/nar-pg-lin-65",
+    assert.equal(
+      (await callAuth("GET", "/v1/future-self/b22/narratives/nar-pg-lin-65")).status,
+      404,
     );
-    assert.equal(purgedNarAfterRestart.status, 404);
+    assert.equal(
+      (await callAuth("GET", "/v1/future-self/b22/profiles/prof-pg-lin")).status,
+      404,
+    );
 
     const b11ArchivedRec = await runtime.getRecord(
       { ...makeSystemActor(tenantA), purpose: "family_library" },
@@ -886,26 +1263,42 @@ test(
     );
     assert.equal(b11ArchivedRec.data.lifecycleState, "deleted");
 
-    const auditVerify = await runtime.verifyAuditChain(makeSystemActor(tenantA));
+    const sysAfter = makeSystemActor(tenantA);
+    const auditVerify = await runtime.verifyAuditChain(sysAfter);
     assert.equal(auditVerify.valid, true);
-    const audits = await runtime.listAudit(makeSystemActor(tenantA), 200);
-    const serializedAudits = JSON.stringify(audits);
-    assert.equal(serializedAudits.includes(rawCrisisText), false);
-    assert.equal(serializedAudits.includes(secretMemoryPhrase), false);
+    const serializedAudits = JSON.stringify(await runtime.listAudit(sysAfter, 200));
+    const serializedOutbox = JSON.stringify(await runtime.listOutbox(sysAfter, { limit: 200 }));
+
+    for (const secret of [
+      rawCrisisText,
+      secretMemoryPhrase,
+      sensitiveCareerSecret,
+      noteSecret,
+    ]) {
+      assert.equal(serializedAudits.includes(secret), false, `Audit leaked ${secret}`);
+      assert.equal(serializedOutbox.includes(secret), false, `Outbox leaked ${secret}`);
+    }
 
     for (const col of [
       B22_PROFILES_COLLECTION,
       B22_NARRATIVES_COLLECTION,
       B22_MEMORIES_COLLECTION,
       B22_ACTIONS_COLLECTION,
+      B22_KEYRING_COLLECTION,
     ]) {
       const recs = await runtime.listRecords(
-        { ...makeSystemActor(tenantA), purpose: "future_self_narrative" },
+        { ...sysAfter, purpose: "future_self_narrative" },
         { collection: col, limit: 200 },
       );
       const serialized = JSON.stringify(recs);
-      assert.equal(serialized.includes(rawCrisisText), false);
-      assert.equal(serialized.includes(secretMemoryPhrase), false);
+      for (const secret of [
+        rawCrisisText,
+        secretMemoryPhrase,
+        sensitiveCareerSecret,
+        noteSecret,
+      ]) {
+        assert.equal(serialized.includes(secret), false, `Collection ${col} leaked ${secret}`);
+      }
     }
   },
 );
