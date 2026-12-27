@@ -764,6 +764,21 @@ test(
     });
     assert.equal(malloryInv.status, 201);
 
+    // P2-F02: While Silent Uncle's unregistered adult invitation ("part-pg-uncle") is pending,
+    // Mallory CANNOT squat "part-pg-uncle" by creating another family graph with creatorParticipantId: "part-pg-uncle"!
+    const squatUnregBlocked = await callAuth("POST", "/v1/family/b19/graphs", {
+      token: TOKENS.forgerMallory,
+      idem: "idem-mallory-squat-unreg-uncle",
+      body: {
+        graphId: "fg-mallory-squat-uncle",
+        title: "Squat Pending Uncle",
+        creatorParticipantId: "part-pg-uncle",
+        creatorDisplayLabel: "Squatted Uncle",
+        policyVersion: "ltm.b19.family-graph-consent.v1",
+      },
+    });
+    assert.equal(squatUnregBlocked.status, 403);
+
     // Wrong email (Mallory) cannot steal Aunt's invitation token
     const stealAttempt = await callAuth(
       "POST",
@@ -1182,6 +1197,43 @@ test(
     );
     assert.equal(momEscalatedLeaseBlocked.status, 403);
 
+    // P2-F03: Mom (holding delegated 4h household_admin lease) sends a 2h photographer role invitation,
+    // then Dad revokes Mom's household_admin lease -> pending role invitation becomes unclaimable (403)!
+    const momAdminRoleInv = await callAuth("POST", "/v1/family/b19/graphs/fg-pg-chen/invitations", {
+      token: TOKENS.momCoGuardian,
+      idem: "idem-mom-admin-role-inv",
+      body: {
+        invitationId: "inv-pg-from-mom-admin",
+        targetParticipantId: "role-seat-mom-studio",
+        targetDisplayLabel: "Mom Delegated Studio Invite",
+        inviteeEmail: "studio.pg@example.com",
+        proposedRole: "photographer_agent",
+        projectIds: ["proj-family-reunion"],
+        requestedStages: ["generation"],
+        expiresInHours: 2,
+      },
+    });
+    assert.equal(momAdminRoleInv.status, 201);
+    const revokeMomAdmin = await callAuth(
+      "POST",
+      "/v1/family/b19/graphs/fg-pg-chen/role-leases/lease-mom-short-admin-4h/revoke",
+      {
+        idem: "idem-revoke-mom-short-admin",
+        body: { reason: "Temporary admin delegation ended" },
+      },
+    );
+    assert.equal(revokeMomAdmin.status, 200);
+    const claimRevokedAdminRoleInv = await callAuth(
+      "POST",
+      "/v1/family/b19/graphs/fg-pg-chen/invitations/inv-pg-from-mom-admin/claim",
+      {
+        token: TOKENS.studioPhotographer,
+        idem: "idem-claim-revoked-admin-role",
+        body: { inviteToken: momAdminRoleInv.json.data.inviteToken },
+      },
+    );
+    assert.equal(claimRevokedAdminRoleInv.status, 403);
+
     // Assign studio photographer (24h TTL) and temporary collaborator (48h TTL) scoped ONLY to proj-family-reunion
     const studioLease = await callAuth("POST", "/v1/family/b19/graphs/fg-pg-chen/role-leases", {
       idem: "idem-lease-studio-24h",
@@ -1309,6 +1361,23 @@ test(
       [...auntRestrict.json.data.revokedB10ShareIds].sort(),
       ["b10sh-pg-reunion-1", "b10sh-pg-reunion-suspended"],
     );
+
+    // P2-N01: Client HTTP body supplying internal `isRollbackOrCancelOperation` key is rejected (422)
+    const clientRollbackKeyBlocked = await callAuth(
+      "POST",
+      "/v1/family/b19/projects/proj-family-reunion/consents",
+      {
+        token: TOKENS.auntInvitee,
+        idem: "idem-aunt-client-rollback-key",
+        body: {
+          participantId: "part-pg-aunt",
+          decision: "accept",
+          allowedStages: ["generation"],
+          isRollbackOrCancelOperation: true,
+        },
+      },
+    );
+    assert.equal(clientRollbackKeyBlocked.status, 422);
 
     // Negative Case 2 ("两名监护人意见冲突"): Dad approves minor generation + print_fulfillment, Mom objects/rejects
     await callAuth("POST", "/v1/family/b19/projects/proj-family-reunion/consents", {
@@ -1557,6 +1626,30 @@ test(
     );
     // Neither Dad's nor Mom's co-guardian lease was stripped before step-up adjudication!
     assert.equal(activeCgLeasesDuringHold.length, 2);
+
+    // P2-F04: `reassign_guardianship` without `revokedGuardianActorId` (when omitted on trigger too) is rejected (422)
+    const missingRevokedGuardBlocked = await callAuth(
+      "POST",
+      `/v1/family/b19/graphs/fg-pg-chen/freezes/${cgFreeze.json.data.freezeId}/resolve`,
+      {
+        token: TOKENS.privacyOfficer,
+        purpose: "privacy_rights",
+        idem: "idem-resolve-cg-missing-revoked",
+        body: {
+          outcome: "reassign_guardianship",
+          minorParticipantId: "part-pg-child",
+          newGuardianActorId: AUNT_ID,
+          resolutionEvidence: {
+            evidenceClass: "notarized_guardianship_digest",
+            evidenceDigestSha256: sha256Of("missing-revoked-guard-pg"),
+            summaryCode: "GUARDIANSHIP_REASSIGNMENT",
+            caseTicketId: "CASE_PG_903",
+            redactedIssuerCode: "PRIVACY_BOARD_CN",
+          },
+        },
+      },
+    );
+    assert.equal(missingRevokedGuardBlocked.status, 422);
 
     const cgDismissed = await callAuth(
       "POST",

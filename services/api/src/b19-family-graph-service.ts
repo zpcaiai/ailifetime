@@ -1,4 +1,4 @@
-import { randomBytes, randomUUID } from "node:crypto";
+import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import {
   DomainError,
@@ -589,14 +589,22 @@ export class B19FamilyGraphService {
   }
 
   /**
-   * F-01 & F-02: Prevents cross-account participantId spoofing across tenant family graphs and B04 consents.
+   * F-01, F-02 & P2-F02: Prevents cross-account participantId spoofing AND unclaimed
+   * `invited_unregistered` adult participantId squatting across tenant family graphs,
+   * tenant-wide pending/claimed B19 adult invitations, and B04 consents.
    */
   private async assertParticipantOwnershipAvailable(
     sys: ActorContext,
     participantId: string,
     expectedAdultActorId: string | null,
     expectedAgeStatus: "adult" | "minor",
+    options?: {
+      readonly prospectiveEmailPepperMacHex?: string | null;
+      readonly currentGraphId?: string | null;
+    },
   ): Promise<void> {
+    const nowIso = this.clock().toISOString();
+
     // 1. Check all existing B19 graphs in this tenant
     const graphEnvs = await this.scanAllInCollection<B19FamilyGraphRecord>(
       sys,
@@ -633,7 +641,60 @@ export class B19FamilyGraphService {
       }
     }
 
-    // 2. Cross-check B04 consent records if any exist for participantId
+    // 2. P2-F02: Check tenant-wide pending/claimed adult_participant invitations so no other actor can squat an unregistered invitee's participantId
+    if (expectedAgeStatus === "adult") {
+      let expectedEmailMacHex: string | null = options?.prospectiveEmailPepperMacHex ?? null;
+      if (expectedAdultActorId !== null && expectedEmailMacHex === null) {
+        const vidEnv = await tryGetRecord<JsonObject>(
+          this.runtime,
+          sys,
+          B19_VERIFIED_IDENTITIES_COLLECTION,
+          expectedAdultActorId,
+        );
+        if (vidEnv !== undefined && typeof vidEnv.data.emailPepperMacHex === "string") {
+          expectedEmailMacHex = vidEnv.data.emailPepperMacHex;
+        }
+      }
+
+      const tenantAdultInvs = await this.scanAllInCollection<StoredB19InvitationRecord>(
+        sys,
+        B19_INVITATIONS_COLLECTION,
+        (d) => d.proposedRole === "adult_participant" && d.targetParticipantId === participantId,
+      );
+      for (const ie of tenantAdultInvs) {
+        const inv = ie.data as unknown as StoredB19InvitationRecord;
+        const eff = evaluateB19InvitationResponseStatus({
+          currentStatus: inv.status,
+          expiresAt: inv.expiresAt,
+          nowIso,
+        }).effectiveStatus;
+
+        if (eff === "claimed") {
+          if (expectedAdultActorId === null || inv.claimedByActorId !== expectedAdultActorId) {
+            throw new DomainError(
+              "AUTH_FORBIDDEN",
+              `Adult participant '${participantId}' has already been claimed by another invited actor in this tenant`,
+            );
+          }
+        } else if (eff === "pending") {
+          const macMatches =
+            expectedEmailMacHex !== null &&
+            expectedEmailMacHex.length === inv.emailPepperMacHex.length &&
+            timingSafeEqual(
+              Buffer.from(expectedEmailMacHex, "hex"),
+              Buffer.from(inv.emailPepperMacHex, "hex"),
+            );
+          if (!macMatches) {
+            throw new DomainError(
+              "AUTH_FORBIDDEN",
+              `Adult participant '${participantId}' is reserved by an active pending invitation bound to another verified email in this tenant`,
+            );
+          }
+        }
+      }
+    }
+
+    // 3. Cross-check B04 consent records if any exist for participantId
     const b04Consents = await this.runtime.listConsents(sys, participantId);
     for (const c of b04Consents) {
       if (expectedAgeStatus === "adult" && c.isMinor) {
@@ -660,6 +721,62 @@ export class B19FamilyGraphService {
         );
       }
     }
+  }
+
+  /**
+   * P2-F01: Filters caller role leases to active leases AND requires `actor.guardianVerified === true`
+   * plus live upstream B04 guardian authority (`resolveLiveB04GuardianAuthority`) for `guardian` and
+   * `co_guardian` leases so B04-revoked or B04-expired ex-guardians lose all graph/minor-works/freeze access.
+   */
+  private async filterLiveAuthorizedCallerLeases(
+    sys: ActorContext,
+    actor: ActorContext,
+    leases: readonly B19RoleLeaseRecord[],
+    nowMs: number,
+  ): Promise<readonly B19RoleLeaseRecord[]> {
+    const rawActive = leases.filter(
+      (l) =>
+        l.actorId === actor.actorId &&
+        l.status === "active" &&
+        l.revokedAt === null &&
+        Date.parse(l.expiresAt) > nowMs,
+    );
+    const verified: B19RoleLeaseRecord[] = [];
+    for (const lease of rawActive) {
+      if (lease.role === "guardian" || lease.role === "co_guardian") {
+        if (!actor.guardianVerified || lease.targetParticipantIds.length === 0) {
+          continue;
+        }
+        const liveTargets: string[] = [];
+        for (const minorPid of lease.targetParticipantIds) {
+          const liveAuth = await this.resolveLiveB04GuardianAuthority(
+            sys,
+            actor.actorId,
+            minorPid,
+            nowMs,
+          );
+          if (liveAuth.active) {
+            liveTargets.push(minorPid);
+          }
+        }
+        if (liveTargets.length === 0) {
+          continue;
+        }
+        if (liveTargets.length === lease.targetParticipantIds.length) {
+          verified.push(lease);
+        } else {
+          verified.push(
+            Object.freeze({
+              ...lease,
+              targetParticipantIds: Object.freeze(liveTargets),
+            }),
+          );
+        }
+      } else {
+        verified.push(lease);
+      }
+    }
+    return Object.freeze(verified);
   }
 
   /**
@@ -965,12 +1082,11 @@ export class B19FamilyGraphService {
     const memberParticipant = graph.participants.find(
       (p) => p.actorId === actor.actorId && p.status === "active",
     );
-    const activeCallerLeases = leases.filter(
-      (l) =>
-        l.actorId === actor.actorId &&
-        l.status === "active" &&
-        l.revokedAt === null &&
-        Date.parse(l.expiresAt) > nowMs,
+    const activeCallerLeases = await this.filterLiveAuthorizedCallerLeases(
+      sys,
+      actor,
+      leases,
+      nowMs,
     );
 
     const hasGraphWideLease = activeCallerLeases.some(
@@ -1971,7 +2087,10 @@ export class B19FamilyGraphService {
                 "targetMinorParticipantIds is not allowed for adult_participant invitations",
               );
             }
-            await this.assertParticipantOwnershipAvailable(sys, targetParticipantId, null, "adult");
+            await this.assertParticipantOwnershipAvailable(sys, targetParticipantId, null, "adult", {
+              prospectiveEmailPepperMacHex: minted.emailPepperMacHex,
+              currentGraphId: graphId,
+            });
 
             const existingP = graph.participants.find((p) => p.participantId === targetParticipantId);
             if (existingP !== undefined) {
@@ -2382,9 +2501,30 @@ export class B19FamilyGraphService {
               stored.targetParticipantId,
               actor.actorId,
               "adult",
+              { currentGraphId: graphId },
             );
           } else {
             const role = stored.proposedRole;
+            // P2-F03: Verify the inviting household_admin still holds an active, unrevoked authorizing lease at claim time!
+            const graphLeasesNow = await this.loadGraphLeases(sys, graphId);
+            const grantorPermNow = evaluateB19RoleActionPermission({
+              leases: graphLeasesNow,
+              actorId: stored.invitedByActorId,
+              action: "invitation:send",
+              nowIso,
+            });
+            const grantorMaxExpMsNow = this.getMaxActiveAdminLeaseExpiryMs(
+              graphLeasesNow,
+              stored.invitedByActorId,
+              now.getTime(),
+            );
+            if (!grantorPermNow.allowed || grantorMaxExpMsNow <= now.getTime()) {
+              throw new DomainError(
+                "AUTH_FORBIDDEN",
+                `Role invitation '${invitationId}' is no longer valid because inviting household_admin '${stored.invitedByActorId}' no longer holds an active household_admin lease`,
+              );
+            }
+
             const targetNodes = (stored.targetMinorParticipantIds ?? []).map((mid) => {
               const mp = graph.participants.find((n) => n.participantId === mid);
               if (!mp || mp.ageStatus !== "minor" || mp.status !== "active") {
@@ -2425,10 +2565,18 @@ export class B19FamilyGraphService {
             }
 
             const desiredExpIso = stored.roleLeaseExpiresAt ?? stored.expiresAt;
-            const boundedExpIso =
-              verifiedAuthExp !== null && Date.parse(desiredExpIso) > Date.parse(verifiedAuthExp)
-                ? verifiedAuthExp
-                : desiredExpIso;
+            let boundedExpMs = Date.parse(desiredExpIso);
+            if (verifiedAuthExp !== null) {
+              boundedExpMs = Math.min(boundedExpMs, Date.parse(verifiedAuthExp));
+            }
+            boundedExpMs = Math.min(boundedExpMs, grantorMaxExpMsNow);
+            if (boundedExpMs <= now.getTime()) {
+              throw new DomainError(
+                "AUTH_FORBIDDEN",
+                `Role invitation '${invitationId}' lease window has expired`,
+              );
+            }
+            const boundedExpIso = new Date(boundedExpMs).toISOString();
 
             preparedRoleLease = validateB19RoleLeaseAssignment({
               leaseId: `b19lease_inv_${invitationId}`,
@@ -2823,6 +2971,48 @@ export class B19FamilyGraphService {
           data: updated as unknown as JsonObject,
           idempotencyKey: `b19-lease-rev:${leaseId}:v${lEnv.version}`,
         });
+
+        // P2-F03: When revoking a household_admin lease, if that actor has no remaining active household_admin lease,
+        // cascade-revoke any still-pending role invitations issued by that revoked admin!
+        if (stored.role === "household_admin") {
+          const nowMs = Date.parse(nowIso);
+          const hasOtherActiveAdminLease = leases.some(
+            (l) =>
+              l.leaseId !== stored.leaseId &&
+              l.actorId === stored.actorId &&
+              l.role === "household_admin" &&
+              l.status === "active" &&
+              l.revokedAt === null &&
+              Date.parse(l.expiresAt) > nowMs,
+          );
+          if (!hasOtherActiveAdminLease) {
+            const pendingAdminRoleInvs = await this.scanAllInCollection<StoredB19InvitationRecord>(
+              sys,
+              B19_INVITATIONS_COLLECTION,
+              (d) =>
+                d.graphId === graphId &&
+                d.invitedByActorId === stored.actorId &&
+                d.proposedRole !== "adult_participant" &&
+                d.status === "pending",
+            );
+            for (const pInvEnv of pendingAdminRoleInvs) {
+              const pInv = pInvEnv.data as unknown as StoredB19InvitationRecord;
+              await this.runtime.updateRecord(sys, {
+                collection: B19_INVITATIONS_COLLECTION,
+                id: pInv.invitationId,
+                expectedVersion: pInvEnv.version,
+                data: {
+                  ...pInv,
+                  status: "revoked",
+                  revokedReason: `INVITING_ADMIN_LEASE_REVOKED:${leaseId}`,
+                  updatedAt: nowIso,
+                } as unknown as JsonObject,
+                idempotencyKey: `b19-inv-adminrev:${leaseId}:${pInv.invitationId}:v${pInvEnv.version}`,
+              });
+            }
+          }
+        }
+
         await this.runtime.appendAudit(sys, {
           action: "family.b19.role_lease_revoked",
           resourceType: B19_ROLE_LEASES_COLLECTION,
@@ -3083,6 +3273,7 @@ export class B19FamilyGraphService {
     projectIdRaw: unknown,
     rawBody: unknown,
     idempotencyKey: unknown,
+    internalOptions?: { readonly isRollbackOrCancelOperation?: boolean },
   ): Promise<{
     readonly value: {
       readonly consentDecision: B19ParticipantProjectConsentRecord;
@@ -3095,24 +3286,11 @@ export class B19FamilyGraphService {
     const obj = asPlainObject(rawBody, "recordParticipantStageConsentBody");
     assertB19ClosedObjectKeys(
       obj,
-      [
-        "participantId",
-        "decision",
-        "allowedStages",
-        "upstreamB04ConsentId",
-        "expiresAt",
-        "isRollbackOrCancelOperation",
-      ],
+      ["participantId", "decision", "allowedStages", "upstreamB04ConsentId", "expiresAt"],
       "recordParticipantStageConsentBody",
     );
     const participantId = requireB19Identifier(obj.participantId, "participantId");
-    if (
-      obj.isRollbackOrCancelOperation !== undefined &&
-      typeof obj.isRollbackOrCancelOperation !== "boolean"
-    ) {
-      throw new DomainError("VALIDATION_FAILED", "isRollbackOrCancelOperation must be a boolean when provided");
-    }
-    const isRollbackOrCancelOperation = obj.isRollbackOrCancelOperation === true;
+    const isRollbackOrCancelOperation = internalOptions?.isRollbackOrCancelOperation === true;
 
     return this.runIdempotentAction(
       actor,
@@ -3489,11 +3667,17 @@ export class B19FamilyGraphService {
     }
 
     const leases = await this.loadGraphLeases(sys, graphId);
+    const liveCallerLeases = await this.filterLiveAuthorizedCallerLeases(
+      sys,
+      actor,
+      leases,
+      Date.parse(nowIso),
+    );
     const isSelfAdult = targetNode.ageStatus === "adult" && targetNode.actorId === actor.actorId;
     const isMinorGuardian =
       targetNode.ageStatus === "minor" &&
       evaluateB19RoleActionPermission({
-        leases,
+        leases: liveCallerLeases,
         actorId: actor.actorId,
         action: "project:view_minor_related",
         targetParticipantId: participantId,
@@ -3847,13 +4031,17 @@ export class B19FamilyGraphService {
           const callerParticipant = graph.participants.find(
             (p) => p.actorId === actor.actorId && p.status === "active",
           );
-          const activeAdminOrGuardianLeases = leases.filter(
+          const liveCallerLeases = await this.filterLiveAuthorizedCallerLeases(
+            sys,
+            actor,
+            leases,
+            now.getTime(),
+          );
+          const activeAdminOrGuardianLeases = liveCallerLeases.filter(
             (l) =>
-              l.actorId === actor.actorId &&
-              (l.role === "household_admin" || l.role === "guardian" || l.role === "co_guardian") &&
-              l.status === "active" &&
-              l.revokedAt === null &&
-              Date.parse(l.expiresAt) > now.getTime(),
+              l.role === "household_admin" ||
+              l.role === "guardian" ||
+              l.role === "co_guardian",
           );
           const isPrivilegedOp = hasAnyRole(actor, ADJUDICATOR_ROLES);
           const isOperatorInvocation =
@@ -4124,6 +4312,27 @@ export class B19FamilyGraphService {
               "reassign_guardianship requires both newGuardianActorId and minorParticipantId",
             );
           }
+          // P2-F04: Verify minorParticipantId is actually covered by this freeze's affectedParticipantIds!
+          if (!freeze.affectedParticipantIds.includes(minorParticipantId)) {
+            throw new DomainError(
+              "VALIDATION_FAILED",
+              `reassign_guardianship minorParticipantId '${minorParticipantId}' must be included in freeze.affectedParticipantIds`,
+            );
+          }
+          const targetRevokedGuardian =
+            explicitRevokedGuardianActorId ?? freeze.proposedRevokedGuardianActorId;
+          if (!targetRevokedGuardian) {
+            throw new DomainError(
+              "VALIDATION_FAILED",
+              "reassign_guardianship requires revokedGuardianActorId (either on freeze trigger or resolution body) so displaced guardian leases are revoked",
+            );
+          }
+          if (targetRevokedGuardian === newGuardianActorId) {
+            throw new DomainError(
+              "VALIDATION_FAILED",
+              "revokedGuardianActorId and newGuardianActorId must be distinct actors",
+            );
+          }
           const newGuardianVid = await this.requireVerifiedAdultIdentity(
             sys,
             newGuardianActorId,
@@ -4148,36 +4357,48 @@ export class B19FamilyGraphService {
             );
           }
 
-          // Only NOW upon verified step-up adjudication do we revoke the prior guardian's lease!
-          const targetRevokedGuardian =
-            explicitRevokedGuardianActorId ?? freeze.proposedRevokedGuardianActorId;
-          if (targetRevokedGuardian !== null) {
-            const priorLeaseEnvs = await this.scanAllInCollection<B19RoleLeaseRecord>(
-              sys,
-              B19_ROLE_LEASES_COLLECTION,
-              (d) =>
-                d.graphId === graphId &&
-                d.actorId === targetRevokedGuardian &&
-                (d.role === "guardian" || d.role === "co_guardian") &&
-                d.status === "active" &&
-                d.targetParticipantIds.includes(minorParticipantId),
+          // P2-F04: Verify and revoke (or narrow if multi-minor) the displaced guardian's active lease(s) covering minorParticipantId!
+          const priorLeaseEnvs = await this.scanAllInCollection<B19RoleLeaseRecord>(
+            sys,
+            B19_ROLE_LEASES_COLLECTION,
+            (d) =>
+              d.graphId === graphId &&
+              d.actorId === targetRevokedGuardian &&
+              (d.role === "guardian" || d.role === "co_guardian") &&
+              d.status === "active" &&
+              d.targetParticipantIds.includes(minorParticipantId),
+          );
+          if (priorLeaseEnvs.length === 0) {
+            throw new DomainError(
+              "RESOURCE_NOT_FOUND",
+              `Displaced guardian '${targetRevokedGuardian}' has no active guardian/co_guardian lease covering '${minorParticipantId}'`,
             );
-            for (const plEnv of priorLeaseEnvs) {
-              const storedL = plEnv.data as unknown as B19RoleLeaseRecord;
-              await this.runtime.updateRecord(sys, {
-                collection: B19_ROLE_LEASES_COLLECTION,
-                id: storedL.leaseId,
-                expectedVersion: plEnv.version,
-                data: {
-                  ...storedL,
-                  status: "revoked",
-                  revokedAt: nowIso,
-                  revokedReason: `ADJUDICATED_GUARDIANSHIP_REASSIGNMENT:${freezeId}`,
-                } as unknown as JsonObject,
-                idempotencyKey: `b19-lease-adjrev:${freezeId}:${storedL.leaseId}:v${plEnv.version}`,
-              });
-              revokedGuardianLeaseIds.push(storedL.leaseId);
-            }
+          }
+          for (const plEnv of priorLeaseEnvs) {
+            const storedL = plEnv.data as unknown as B19RoleLeaseRecord;
+            const remainingTargets = storedL.targetParticipantIds.filter(
+              (tid) => tid !== minorParticipantId,
+            );
+            const updatedPriorLease: JsonObject =
+              remainingTargets.length === 0
+                ? ({
+                    ...storedL,
+                    status: "revoked",
+                    revokedAt: nowIso,
+                    revokedReason: `ADJUDICATED_GUARDIANSHIP_REASSIGNMENT:${freezeId}`,
+                  } as unknown as JsonObject)
+                : ({
+                    ...storedL,
+                    targetParticipantIds: remainingTargets,
+                  } as unknown as JsonObject);
+            await this.runtime.updateRecord(sys, {
+              collection: B19_ROLE_LEASES_COLLECTION,
+              id: storedL.leaseId,
+              expectedVersion: plEnv.version,
+              data: updatedPriorLease,
+              idempotencyKey: `b19-lease-adjrev:${freezeId}:${storedL.leaseId}:v${plEnv.version}`,
+            });
+            revokedGuardianLeaseIds.push(storedL.leaseId);
           }
 
           const newLease = validateB19RoleLeaseAssignment({

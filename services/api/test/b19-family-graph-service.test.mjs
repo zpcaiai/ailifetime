@@ -649,7 +649,7 @@ test("B19-R01 & B19-R02: secure unregistered invite, adult confirmation, purpose
       "idem_bob_ab_withdraw",
     );
 
-    // F-07: Rollback/cancel operation attempting to resurrect withdrawn consent is blocked!
+    // P2-N01: Public request body rejects client-supplied isRollbackOrCancelOperation key!
     await assert.rejects(
       () =>
         service.recordParticipantStageConsent(
@@ -661,7 +661,24 @@ test("B19-R01 & B19-R02: secure unregistered invite, adult confirmation, purpose
             allowedStages: ["generation"],
             isRollbackOrCancelOperation: true,
           },
+          "idem_bob_client_rollback_key_blocked",
+        ),
+      /unsupported field: isRollbackOrCancelOperation/i,
+    );
+
+    // F-07: Internal rollback/cancel operation attempting to resurrect withdrawn consent is blocked!
+    await assert.rejects(
+      () =>
+        service.recordParticipantStageConsent(
+          bob,
+          "proj_alice_bob",
+          {
+            participantId: "part_bob",
+            decision: "accept",
+            allowedStages: ["generation"],
+          },
           "idem_bob_rollback_resurrect",
+          { isRollbackOrCancelOperation: true },
         ),
       /never resurrect withdrawn participant consent/i,
     );
@@ -1145,6 +1162,298 @@ test("B19-R03..R05 & F-01..F-07 adversarial regressions: B04 authority expiry, c
         "part_leo",
       );
       assert.equal(leoWorksForAlice[0].frozen, false);
+
+      // =====================================================================
+      // Pass-2 Adversarial Regressions (P2-F01, P2-F02, P2-F03, P2-F04)
+      // =====================================================================
+      // P2-F02: Unclaimed `invited_unregistered` participantId cannot be squatted across tenant graphs!
+      const auntReservedInv = await service.sendParticipantOrRoleInvitation(
+        alice,
+        "fg_guard",
+        {
+          invitationId: "inv_reserved_aunt",
+          targetParticipantId: "part_reserved_aunt",
+          targetDisplayLabel: "Reserved Aunt",
+          inviteeEmail: "reserved.aunt@example.com",
+          proposedRole: "adult_participant",
+          projectIds: [],
+          requestedStages: ["generation"],
+          expiresInHours: 48,
+        },
+        "idem_inv_reserved_aunt",
+      );
+      await assert.rejects(
+        () =>
+          service.createFamilyGraph(
+            mallory,
+            {
+              graphId: "fg_squat_reserved_aunt",
+              title: "Squat Attempt",
+              creatorParticipantId: "part_reserved_aunt",
+              creatorDisplayLabel: "Fake Aunt",
+              policyVersion: "ltm.b19.family-graph-consent.v1",
+            },
+            "idem_squat_reserved_aunt",
+          ),
+        /reserved by an active pending invitation/i,
+      );
+      // Real Aunt registers later and claims cleanly!
+      const realAunt = makeActor("actor_real_aunt");
+      await service.bindVerifiedIdentity(
+        svc,
+        { subjectActorId: "actor_real_aunt", verifiedEmail: "reserved.aunt@example.com", verifiedAgeStatus: "adult" },
+        "idem_vid_real_aunt",
+      );
+      const realAuntClaim = await service.claimInvitation(
+        realAunt,
+        "fg_guard",
+        "inv_reserved_aunt",
+        { inviteToken: auntReservedInv.value.inviteToken },
+        "idem_claim_reserved_aunt",
+      );
+      assert.equal(realAuntClaim.value.invitation.status, "claimed");
+
+      // P2-F03: Delegated household_admin sends a role invitation, then gets revoked -> pending role invitation is unclaimable!
+      const subAdmin = makeActor("actor_sub_admin");
+      await service.bindVerifiedIdentity(
+        svc,
+        { subjectActorId: "actor_sub_admin", verifiedEmail: "subadmin@example.com", verifiedAgeStatus: "adult" },
+        "idem_vid_sub_admin",
+      );
+      await service.assignRoleLease(
+        alice,
+        "fg_guard",
+        {
+          leaseId: "lease_subadmin_12h",
+          subjectActorId: "actor_sub_admin",
+          role: "household_admin",
+          targetParticipantIds: [],
+          projectScopeIds: [],
+          expiresAt: new Date(clock().getTime() + 12 * 3600_000).toISOString(),
+        },
+        "idem_assign_subadmin",
+      );
+      const subAdminRoleInv = await service.sendParticipantOrRoleInvitation(
+        subAdmin,
+        "fg_guard",
+        {
+          invitationId: "inv_from_subadmin_photo",
+          targetParticipantId: "role_slot_subadmin_photo",
+          targetDisplayLabel: "Subadmin Photo Invite",
+          inviteeEmail: "studio@example.com",
+          proposedRole: "photographer_agent",
+          projectIds: ["proj_leo_01"],
+          requestedStages: ["generation"],
+          expiresInHours: 6,
+        },
+        "idem_inv_subadmin_photo",
+      );
+      await service.revokeRoleLease(
+        alice,
+        "fg_guard",
+        "lease_subadmin_12h",
+        { reason: "Subadmin stepped down" },
+        "idem_rev_subadmin_lease",
+      );
+      await assert.rejects(
+        () =>
+          service.claimInvitation(
+            studioAgent,
+            "fg_guard",
+            "inv_from_subadmin_photo",
+            { inviteToken: subAdminRoleInv.value.inviteToken },
+            "idem_claim_after_subadmin_revoked",
+          ),
+        /revoked|no longer holds an active household_admin lease/i,
+      );
+
+      // P2-F01: External co-guardian whose B04 guardian authority expires loses minor related-works, full-graph read, and freeze trigger standing!
+      const extGuard = makeActor("actor_ext_guard", {
+        guardianVerified: true,
+        roles: ["consumer", "guardian"],
+      });
+      await service.bindVerifiedIdentity(
+        svc,
+        { subjectActorId: "actor_ext_guard", verifiedEmail: "extguard@example.com", verifiedAgeStatus: "adult" },
+        "idem_vid_ext_guard",
+      );
+      // Grant 4h B04 guardian authority, while B19 lease requests 48h (bounded to 4h, or revoke B04 consent directly!)
+      const extB04Consent = await seedMinorAndVerifiedGuardianInB04(
+        svc,
+        "part_leo",
+        extGuard,
+        "auth_ext_leo",
+        48 * 3600_000,
+      );
+      await service.assignRoleLease(
+        alice,
+        "fg_guard",
+        {
+          leaseId: "lease_ext_coguardian",
+          subjectActorId: "actor_ext_guard",
+          role: "co_guardian",
+          targetParticipantIds: ["part_leo"],
+          projectScopeIds: [],
+          expiresAt: new Date(clock().getTime() + 24 * 3600_000).toISOString(),
+        },
+        "idem_assign_ext_cg",
+      );
+      // Before B04 withdrawal, extGuard can view Leo's related works
+      const extWorksBefore = await service.listParticipantRelatedWorks(extGuard, "fg_guard", "part_leo");
+      assert.equal(extWorksBefore.length, 1);
+
+      // Withdraw extGuard's B04 guardian consent directly in B04 while lease_ext_coguardian is still marked "active" in B19!
+      await runtime.withdrawConsent(
+        { ...extGuard, permissions: ["consent:withdraw"], purpose: "family_graph" },
+        {
+          consentId: extB04Consent.id,
+          expectedVersion: extB04Consent.version,
+          reason: "Guardianship withdrawn upstream in B04",
+          idempotencyKey: "idem_withdraw_ext_b04",
+        },
+      );
+
+      await assert.rejects(
+        () => service.listParticipantRelatedWorks(extGuard, "fg_guard", "part_leo"),
+        /active verified guardian/i,
+      );
+      await assert.rejects(
+        () => service.getFamilyGraph(extGuard, "fg_guard"),
+        /not an active member or authorized role-lease holder/i,
+      );
+      await assert.rejects(
+        () =>
+          service.triggerDisputeOrLifecycleFreeze(
+            extGuard,
+            "fg_guard",
+            {
+              trigger: "guardianship_change",
+              affectedParticipantIds: ["part_leo"],
+              minimizedEvidence: {
+                evidenceClass: "notarized_guardianship_digest",
+                evidenceDigestSha256: b19Sha256("stale-ext-guard-freeze"),
+                summaryCode: "GUARDIANSHIP_REASSIGNMENT",
+                caseTicketId: "CASE_STALE_EXT",
+                redactedIssuerCode: "COURT_SH_09",
+              },
+            },
+            "idem_stale_ext_freeze",
+          ),
+        /active graph participant, guardian\/admin lease holder/i,
+      );
+
+      // P2-F04: reassign_guardianship requires minorParticipantId in freeze.affectedParticipantIds AND non-null displaced guardian revocation!
+      const newGuard = makeActor("actor_new_guard", {
+        guardianVerified: true,
+        roles: ["consumer", "guardian"],
+      });
+      await service.bindVerifiedIdentity(
+        svc,
+        { subjectActorId: "actor_new_guard", verifiedEmail: "newguard@example.com", verifiedAgeStatus: "adult" },
+        "idem_vid_new_guard",
+      );
+      await seedMinorAndVerifiedGuardianInB04(svc, "part_leo", newGuard, "auth_new_leo");
+      await seedMinorAndVerifiedGuardianInB04(svc, "part_other_kid", alice, "auth_alice_other_kid");
+      await service.registerMinorParticipantInGraph(
+        alice,
+        "fg_guard",
+        {
+          participantId: "part_other_kid",
+          displayLabel: "Other Kid",
+          coGuardianQuorumMode: "all_guardians_required",
+          guardianRole: "co_guardian",
+        },
+        "idem_reg_other_kid",
+      );
+
+      const reassignFrz = await service.triggerDisputeOrLifecycleFreeze(
+        alice,
+        "fg_guard",
+        {
+          trigger: "guardianship_change",
+          affectedParticipantIds: ["part_leo"],
+          minimizedEvidence: {
+            evidenceClass: "court_order_digest",
+            evidenceDigestSha256: b19Sha256("reassign-leo-guardian"),
+            summaryCode: "GUARDIANSHIP_REASSIGNMENT",
+            caseTicketId: "CASE_REASSIGN_301",
+            redactedIssuerCode: "FAMILY_COURT_01",
+          },
+        },
+        "idem_reassign_frz_301",
+      );
+      const officerP2 = makePrivacyOfficer(clock().getTime());
+
+      // Out-of-scope minor ("part_other_kid" not in freeze.affectedParticipantIds) is rejected!
+      await assert.rejects(
+        () =>
+          service.resolveDisputeFreeze(
+            officerP2,
+            "fg_guard",
+            reassignFrz.value.freezeId,
+            {
+              outcome: "reassign_guardianship",
+              minorParticipantId: "part_other_kid",
+              newGuardianActorId: "actor_new_guard",
+              revokedGuardianActorId: "actor_ext_guard",
+              resolutionEvidence: {
+                evidenceClass: "court_order_digest",
+                evidenceDigestSha256: b19Sha256("wrong-minor"),
+                summaryCode: "GUARDIANSHIP_REASSIGNMENT",
+                caseTicketId: "CASE_REASSIGN_301",
+                redactedIssuerCode: "PRIVACY_DESK_01",
+              },
+            },
+            "idem_reassign_wrong_minor",
+          ),
+        /must be included in freeze\.affectedParticipantIds/i,
+      );
+
+      // Missing revokedGuardianActorId (when omitted on both freeze and resolution) is rejected!
+      await assert.rejects(
+        () =>
+          service.resolveDisputeFreeze(
+            officerP2,
+            "fg_guard",
+            reassignFrz.value.freezeId,
+            {
+              outcome: "reassign_guardianship",
+              minorParticipantId: "part_leo",
+              newGuardianActorId: "actor_new_guard",
+              resolutionEvidence: {
+                evidenceClass: "court_order_digest",
+                evidenceDigestSha256: b19Sha256("missing-revoked-guard"),
+                summaryCode: "GUARDIANSHIP_REASSIGNMENT",
+                caseTicketId: "CASE_REASSIGN_301",
+                redactedIssuerCode: "PRIVACY_DESK_01",
+              },
+            },
+            "idem_reassign_no_revoked",
+          ),
+        /requires revokedGuardianActorId/i,
+      );
+
+      // Valid reassignment revokes displaced lease_ext_coguardian and mints new guardian lease for actor_new_guard!
+      const reassignOk = await service.resolveDisputeFreeze(
+        officerP2,
+        "fg_guard",
+        reassignFrz.value.freezeId,
+        {
+          outcome: "reassign_guardianship",
+          minorParticipantId: "part_leo",
+          newGuardianActorId: "actor_new_guard",
+          revokedGuardianActorId: "actor_ext_guard",
+          resolutionEvidence: {
+            evidenceClass: "court_order_digest",
+            evidenceDigestSha256: b19Sha256("valid-reassign-order"),
+            summaryCode: "GUARDIANSHIP_REASSIGNMENT",
+            caseTicketId: "CASE_REASSIGN_301",
+            redactedIssuerCode: "PRIVACY_DESK_01",
+          },
+        },
+        "idem_reassign_valid_301",
+      );
+      assert.deepEqual(reassignOk.value.revokedGuardianLeaseIds, ["lease_ext_coguardian"]);
     },
   );
 });
