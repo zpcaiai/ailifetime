@@ -3,7 +3,7 @@ import type { IncomingMessage,ServerResponse } from 'node:http';
 import { Pool,type PoolClient } from 'pg';
 import { importJWK,SignJWT,jwtVerify,calculateJwkThumbprint,type JWK } from 'jose';
 
-const PURPOSES=['age_transformation','sharing','privacy_rights','commerce','notifications','customer_support'];
+const PURPOSES=['age_transformation','spring_film','sharing','privacy_rights','commerce','notifications','customer_support'];
 const digest=(v:string)=>createHash('sha256').update(v).digest('hex');
 const identifier=(v:unknown,max=200):v is string=>typeof v==='string'&&v.length<=max&&/^[A-Za-z0-9][A-Za-z0-9._:-]{0,199}$/.test(v);
 type SecretFormatReason='too_short'|'too_long'|'internal_whitespace';

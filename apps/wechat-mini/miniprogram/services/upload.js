@@ -21,14 +21,16 @@ async function sanitize(path) {
   return result.tempFilePath;
 }
 
-async function resumableUpload(file, onProgress, signal = { cancelled: false }) {
+async function resumableUpload(file, onProgress, signal = { cancelled: false }, options = {}) {
+  const purpose = options.purpose || "age_transformation";
+  if (purpose !== purpose && purpose !== "spring_film") throw new Error("UNSUPPORTED_UPLOAD_PURPOSE");
   if (signal.cancelled) throw new Error("UPLOAD_CANCELLED");
-  const created = await api.requestForPurpose("/v1/uploads", "age_transformation", {
+  const created = await api.requestForPurpose("/v1/uploads", purpose, {
     data: {
       fileSize: file.size,
       fileDigest: file.digest,
       digestAlgorithm: file.digestAlgorithm,
-      contentType: "image/jpeg",
+      contentType: file.contentType || "image/jpeg",
       clientRequestId: api.idempotencyKey("wechat-upload"),
     },
     headers: { "Idempotency-Key": api.idempotencyKey("upload-create") },
@@ -38,15 +40,15 @@ async function resumableUpload(file, onProgress, signal = { cancelled: false }) 
   const filesystem = wx.getFileSystemManager();
   while (offset < file.size) {
     if (signal.cancelled) {
-      await api.requestForPurpose(`/v1/uploads/${encodeURIComponent(created.uploadId)}/cancel`, "age_transformation", { data: {}, headers: { "Idempotency-Key": api.idempotencyKey("upload-cancel") } });
+      await api.requestForPurpose(`/v1/uploads/${encodeURIComponent(created.uploadId)}/cancel`, purpose, { data: {}, headers: { "Idempotency-Key": api.idempotencyKey("upload-cancel") } });
       throw new Error("UPLOAD_CANCELLED");
     }
     const length = Math.min(CHUNK_BYTES, file.size - offset);
-    const bytes = await readChunk(filesystem, file.path, offset, length).catch(async error => { await checkCancelled(created.uploadId, signal); throw error; });
-    await checkCancelled(created.uploadId, signal);
+    const bytes = await readChunk(filesystem, file.path, offset, length).catch(async error => { await checkCancelled(created.uploadId, signal, purpose); throw error; });
+    await checkCancelled(created.uploadId, signal, purpose);
     const chunkDigest = createSha256();
     chunkDigest.update(new Uint8Array(bytes));
-    const result = await api.requestForPurpose(`/v1/uploads/${encodeURIComponent(created.uploadId)}/chunks`, "age_transformation", {
+    const result = await api.requestForPurpose(`/v1/uploads/${encodeURIComponent(created.uploadId)}/chunks`, purpose, {
       data: bytes,
       headers: {
         "Content-Type": "application/octet-stream",
@@ -60,15 +62,15 @@ async function resumableUpload(file, onProgress, signal = { cancelled: false }) 
     offset = result.nextOffset;
     onProgress(Math.floor(offset * 100 / file.size));
   }
-  await checkCancelled(created.uploadId, signal);
-  return api.requestForPurpose(`/v1/uploads/${encodeURIComponent(created.uploadId)}/complete`, "age_transformation", {
+  await checkCancelled(created.uploadId, signal, purpose);
+  return api.requestForPurpose(`/v1/uploads/${encodeURIComponent(created.uploadId)}/complete`, purpose, {
     data: { fileDigest: file.digest, digestAlgorithm: file.digestAlgorithm },
     headers: { "Idempotency-Key": `${created.uploadId}-complete` },
   });
 }
-async function checkCancelled(uploadId, signal) {
+async function checkCancelled(uploadId, signal, purpose = "age_transformation") {
   if (!signal.cancelled) return;
-  await api.requestForPurpose(`/v1/uploads/${encodeURIComponent(uploadId)}/cancel`, "age_transformation", { data: {}, headers: { "Idempotency-Key": api.idempotencyKey("upload-cancel") } });
+  await api.requestForPurpose(`/v1/uploads/${encodeURIComponent(uploadId)}/cancel`, purpose, { data: {}, headers: { "Idempotency-Key": api.idempotencyKey("upload-cancel") } });
   throw new Error("UPLOAD_CANCELLED");
 }
 
@@ -105,4 +107,4 @@ function readChunk(filesystem, filePath, position, length) { return new Promise(
   } catch { reject(new Error("MEDIA_READ_LENGTH_MISMATCH")); }
 }, fail: () => reject(new Error("MEDIA_READ_FAILED")) })); }
 
-module.exports = { preflight, sanitize, resumableUpload, CHUNK_BYTES, MAX_BYTES };
+module.exports = { preflight, sanitize, resumableUpload, imageInfo, fileStat, fileSha256, CHUNK_BYTES, MAX_BYTES };
