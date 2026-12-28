@@ -198,15 +198,26 @@ export class VertexSpringFilmAdapter implements SpringFilmModelProvider {
     }
     const data = await this.postJson("fetchPredictOperation", { operationName });
     if (data.error) {
-      throw new DomainError("DEPENDENCY_UNAVAILABLE", "Vertex video operation failed");
+      const errObj = data.error as { code?: unknown; message?: unknown };
+      const safeDetail = typeof errObj?.message === "string"
+        ? `: ${errObj.message.slice(0, 240).replace(/ya29\.[A-Za-z0-9._\-]+/g, "[REDACTED]")}`
+        : "";
+      throw new DomainError("DEPENDENCY_UNAVAILABLE", `Vertex video operation failed (code=${String(errObj?.code ?? "unknown")})${safeDetail}`);
     }
     if (data.done !== true) {
       return null;
     }
-    const resp = data.response as { videos?: Array<{ bytesBase64Encoded?: string }> } | undefined;
+    const resp = data.response as {
+      videos?: Array<{ bytesBase64Encoded?: string }>;
+      raiMediaFilteredCount?: number;
+      raiMediaFilteredReasons?: string[];
+    } | undefined;
     const videos = Array.isArray(resp?.videos) ? resp!.videos! : [];
     if (videos.length !== 1 || typeof videos[0]?.bytesBase64Encoded !== "string") {
-      throw new DomainError("DEPENDENCY_UNAVAILABLE", "Vertex completed operation missing video payload");
+      const raiInfo = resp?.raiMediaFilteredCount
+        ? ` (raiMediaFilteredCount=${resp.raiMediaFilteredCount}, reasons=${JSON.stringify(resp.raiMediaFilteredReasons ?? [])})`
+        : "";
+      throw new DomainError("DEPENDENCY_UNAVAILABLE", `Vertex completed operation missing video payload${raiInfo}`);
     }
     const decoded = Buffer.from(videos[0].bytesBase64Encoded, "base64");
     if (decoded.byteLength < 12 || decoded.subarray(4, 8).toString("ascii") !== "ftyp") {
