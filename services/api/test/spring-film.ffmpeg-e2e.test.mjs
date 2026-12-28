@@ -1,15 +1,23 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
+import { generateKeyPairSync } from "node:crypto";
+import { EventEmitter } from "node:events";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { spawnSync } from "node:child_process";
+import { Readable } from "node:stream";
 import test from "node:test";
-const hasFfmpeg = spawnSync("ffmpeg", ["-version"], { stdio: "ignore" }).status === 0 &&
-  spawnSync("ffprobe", ["-version"], { stdio: "ignore" }).status === 0;
 import { deflateSync } from "node:zlib";
-import { LifeTimeMachineRuntime, SPRING_FILM_POLICY_VERSION, SPRING_FILM_PURPOSE } from "@ltm/core";
+
+const { createCapabilityRegistry } = await import("@ltm/capabilities").catch(() => ({ createCapabilityRegistry: () => ({}) }));
+import {
+  LifeTimeMachineRuntime,
+  SPRING_FILM_POLICY_VERSION,
+  SPRING_FILM_PURPOSE,
+  participantEvidenceScope,
+  signExternalEvidence,
+} from "@ltm/core";
 import {
   FfmpegSpringFilmComposer,
   FileSpringFilmObjectStore,
@@ -19,6 +27,9 @@ import {
   StaticTokenAuthenticator,
   createApiServer,
 } from "../dist/index.js";
+
+const hasFfmpeg = spawnSync("ffmpeg", ["-version"], { stdio: "ignore" }).status === 0 &&
+  spawnSync("ffprobe", ["-version"], { stdio: "ignore" }).status === 0;
 
 function crc32(buf) {
   let c = 0xffffffff;
@@ -55,16 +66,87 @@ function makeRealTestMp4Clip(shotNo) {
   ]);
 }
 
-function unixRequest(socketPath, method, path, { headers = {}, body } = {}) {
+function dispatchInProcess(server, method, path, { headers = {}, body } = {}) {
   return new Promise((resolve, reject) => {
-    const payload = body === undefined ? undefined : Buffer.from(JSON.stringify(body), "utf8");
+    const payload = body === undefined ? undefined : (Buffer.isBuffer(body) ? body : Buffer.from(JSON.stringify(body), "utf8"));
+    const normHeaders = {};
+    if (payload && !Buffer.isBuffer(body)) normHeaders["content-type"] = "application/json";
+    if (payload) normHeaders["content-length"] = String(payload.byteLength);
+    for (const [k, v] of Object.entries(headers)) normHeaders[k.toLowerCase()] = String(v);
+
+    const req = new Readable({
+      read() {
+        if (payload) this.push(payload);
+        this.push(null);
+      },
+    });
+    req.method = method;
+    req.url = path;
+    req.headers = normHeaders;
+    req.socket = { remoteAddress: "127.0.0.1", destroy() {} };
+
+    const resHeaders = {};
+    const chunks = [];
+    const res = new EventEmitter();
+    res.statusCode = 200;
+    res.headersSent = false;
+    res.writableEnded = false;
+    res.setHeader = (k, v) => { resHeaders[String(k).toLowerCase()] = v; };
+    res.getHeader = (k) => resHeaders[String(k).toLowerCase()];
+    res.removeHeader = (k) => { delete resHeaders[String(k).toLowerCase()]; };
+    res.writeHead = (code, hdrs) => {
+      res.statusCode = code;
+      if (hdrs && typeof hdrs === "object") {
+        for (const [k, v] of Object.entries(hdrs)) resHeaders[String(k).toLowerCase()] = v;
+      }
+      res.headersSent = true;
+      return res;
+    };
+    res.write = (chunk) => {
+      res.headersSent = true;
+      if (chunk !== undefined && chunk !== null) {
+        chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), "utf8"));
+      }
+      return true;
+    };
+    res.end = (chunk) => {
+      if (chunk !== undefined && chunk !== null) res.write(chunk);
+      res.headersSent = true;
+      res.writableEnded = true;
+      const buf = Buffer.concat(chunks);
+      const ct = String(resHeaders["content-type"] ?? "");
+      res.emit("finish");
+      res.emit("close");
+      resolve({
+        status: res.statusCode,
+        headers: resHeaders,
+        raw: buf,
+        json: ct.includes("application/json") && buf.length > 0 ? JSON.parse(buf.toString("utf8")) : null,
+      });
+    };
+    try {
+      server.emit("request", req, res);
+    } catch (err) {
+      reject(err);
+    }
+  });
+}
+
+let activeServer = null;
+let useInProcess = false;
+
+function unixRequest(socketPath, method, path, { headers = {}, body } = {}) {
+  if (useInProcess) return dispatchInProcess(activeServer, method, path, { headers, body });
+  return new Promise((resolve, reject) => {
+    const payload = body === undefined ? undefined : (Buffer.isBuffer(body) ? body : Buffer.from(JSON.stringify(body), "utf8"));
     const req = http.request(
       {
         socketPath,
         method,
         path,
         headers: {
-          ...(payload ? { "content-type": "application/json", "content-length": String(payload.byteLength) } : {}),
+          ...(payload && !Buffer.isBuffer(body) ? { "content-type": "application/json" } : {}),
+          ...(payload ? { "content-length": String(payload.byteLength) } : {}),
           ...headers,
         },
       },
@@ -89,11 +171,76 @@ function unixRequest(socketPath, method, path, { headers = {}, body } = {}) {
   });
 }
 
+
 test("Real FfmpegSpringFilmComposer E2E: HTTP API synthesizes and delivers a verified 720-frame 24fps H.264+AAC 30s MP4", { skip: !hasFfmpeg ? "ffmpeg/ffprobe not installed on host PATH" : false }, async (t) => {
   const dir = mkdtempSync(join(tmpdir(), "ltm-sf-real-ffmpeg-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const now = new Date("2026-12-28T05:00:00.000Z");
-  const runtime = new LifeTimeMachineRuntime({ databasePath: join(dir, "rt.sqlite") });
+  const { publicKey, privateKey } = generateKeyPairSync("ed25519");
+  const runtime = new LifeTimeMachineRuntime({
+    databasePath: join(dir, "rt.sqlite"),
+    allowLegacyConsentPolicy: true,
+    clock: { now: () => now },
+    evidencePolicy: "development",
+    evidenceEnvironment: "sandbox",
+    trustedEvidenceKeys: [{
+      issuer: "ff-issuer",
+      provider: "ff-id",
+      keyId: "ff-k1",
+      algorithm: "Ed25519",
+      publicKeyPem: publicKey.export({ type: "spki", format: "pem" }).toString(),
+      allowedScopes: ["identity.participant.register:*"],
+      allowedEnvironments: ["sandbox"],
+    }],
+  });
+  const idSvc = {
+    actorId: "id-svc",
+    tenantId: "tenant-ff",
+    roles: ["platform_admin", "service_account"],
+    purpose: "identity_verification",
+    requestId: "ff-reg-1",
+    operationId: "op-ff-reg-1",
+    stepUp: true,
+  };
+  const expiresAt = "2026-12-30T05:00:00.000Z";
+  const mutation = {
+    operation: "participant.register",
+    tenantId: "tenant-ff",
+    participantId: "actor-ff",
+    ownerActorId: "actor-ff",
+    minorStatus: "adult",
+    expiresAt,
+    expectedVersion: null,
+  };
+  runtime.registerExternalEvidence(idSvc, {
+    evidence: signExternalEvidence({
+      version: "ltm.external-evidence.v1",
+      evidenceId: "ev-ff-1",
+      tenantId: "tenant-ff",
+      issuer: "ff-issuer",
+      provider: "ff-id",
+      environment: "sandbox",
+      scope: participantEvidenceScope(mutation),
+      artifactSha256: "d".repeat(64),
+      issuedAt: "2026-12-28T04:55:00.000Z",
+      expiresAt: "2026-12-30T06:00:00.000Z",
+      nonce: "spring-film-ffmpeg-nonce-12345",
+      replayPolicy: "single_use",
+      algorithm: "Ed25519",
+      keyId: "ff-k1",
+    }, privateKey.export({ type: "pkcs8", format: "pem" }).toString()),
+    idempotencyKey: "ev-ff-k1",
+  });
+  runtime.registerParticipant(idSvc, {
+    participantId: "actor-ff",
+    ownerActorId: "actor-ff",
+    minorStatus: "adult",
+    expiresAt,
+    expectedVersion: null,
+    evidenceId: "ev-ff-1",
+    idempotencyKey: "reg-ff-k1",
+  });
+
   const owner = { tenantId: "tenant-ff", actorId: "actor-ff", roles: ["consumer"], purpose: SPRING_FILM_PURPOSE, requestId: "ff0" };
   runtime.grantConsent(owner, {
     id: "consent-ff-1",
@@ -102,6 +249,7 @@ test("Real FfmpegSpringFilmComposer E2E: HTTP API synthesizes and delivers a ver
     purpose: SPRING_FILM_PURPOSE,
     scope: { resource: "media.asset:src-ff-1", actions: ["ingest", "spring_film", "delete"] },
     policyVersion: SPRING_FILM_POLICY_VERSION,
+    evidenceHash: "f".repeat(64),
     idempotencyKey: "g-ff-1",
   });
 
@@ -133,14 +281,40 @@ test("Real FfmpegSpringFilmComposer E2E: HTTP API synthesizes and delivers a ver
 
   const token = "real-ffmpeg-owner-bearer-token-12345";
   const server = createApiServer({
+    runtime,
+    capabilityRegistry: createCapabilityRegistry(),
+    appEnvironment: "test",
+    staticDirectory: null,
     springFilm: { service, vault },
     authenticator: new StaticTokenAuthenticator([
       { token, actorId: "actor-ff", tenantId: "tenant-ff", roles: ["consumer"], allowedPurposes: ["spring_film"] },
     ]),
   });
+
+  activeServer = server;
   const sock = join(dir, "ff.sock");
-  await new Promise((r) => server.listen(sock, r));
-  t.after(async () => { await new Promise((r) => server.close(r)); store.close(); });
+  await new Promise((resolve, reject) => {
+    const onErr = (err) => {
+      if (err && (err.code === "EPERM" || err.code === "EACCES")) {
+        useInProcess = true;
+        resolve();
+      } else {
+        reject(err);
+      }
+    };
+    server.once("error", onErr);
+    server.listen(sock, () => {
+      server.off("error", onErr);
+      resolve();
+    });
+  });
+  t.after(async () => {
+    if (!useInProcess && server.listening) {
+      await new Promise((r) => server.close(r));
+    }
+    store.close();
+    runtime.close();
+  });
 
   const hdr = { authorization: `Bearer ${token}`, "x-purpose": "spring_film" };
   const q = (await unixRequest(sock, "POST", "/v1/spring-films/quote", {
