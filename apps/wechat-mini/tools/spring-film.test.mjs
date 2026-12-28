@@ -53,13 +53,14 @@ test("each framing and motif propagates to reference sheets and all seven shots"
       assert.ok(prompts[0].text.startsWith(format));
       assert.ok(prompts[0].text.includes(motif));
       assert.match(prompts[0].text, /三团大卷.*黄铜铃铛.*腰线/);
-      assert.ok(prompts[1].text.includes((number === 6 ? 3 : 4) + "秒内完成"));
+      assert.ok(prompts[1].text.includes((number === 7 ? 6 : 4) + "秒内完成"));
     }
   }));
 });
 
 test("SRT stays inside the seven cuts and custom greetings cannot insert extra cues", () => {
-  const cuts = [0, 4, 8, 12, 16, 20, 23, 27];
+  const cuts = [0, 4, 8, 12, 16, 20, 24, 30];
+  assert.equal(cuts.at(-1) * 24, 720);
   const blocks = subtitles("平安\n\n新春").trim().split("\n\n");
   assert.equal(blocks.length, 7);
   blocks.forEach((block, i) => {
