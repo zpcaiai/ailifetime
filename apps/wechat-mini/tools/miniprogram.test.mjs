@@ -9,12 +9,13 @@ import { MiniProgramValidationError, validateMiniProgram } from "./validate-mini
 
 test("the checked-in mini-program has complete pages and fail-closed controls", () => {
   const result = validateMiniProgram();
-  assert.equal(result.pages, 13);
+  assert.equal(result.pages, 14);
   const app = JSON.parse(readFileSync(new URL("../miniprogram/app.json", import.meta.url)));
   assert.deepEqual(app.subpackages, [
     {root:"pages/wardrobe",pages:["index"]},
     {root:"pages/wardrobe-cinema",pages:["index"]},
-    {root:"pages/spring-film",pages:["index"]}
+    {root:"pages/spring-film",pages:["index"]},
+    {root:"pages/spring-film-studio",pages:["index"]}
   ]);
   assert.ok(result.packages.main > 0 && result.packages.main <= 2_000_000);
   assert.ok(result.packages["pages/wardrobe"] > 0 && result.packages["pages/wardrobe"] <= 2_000_000);

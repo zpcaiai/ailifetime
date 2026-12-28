@@ -12,3 +12,4 @@ export * from "./spring-film-vertex.js";
 export * from "./spring-film-renderer.js";
 export * from "./spring-film.js";
 export * from "./spring-film-http.js";
+export * from "./spring-film-worker.js";

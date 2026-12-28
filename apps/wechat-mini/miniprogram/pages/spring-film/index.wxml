@@ -15,6 +15,7 @@
     <view>一声爆竹，小羊躲到你身后。等烟花开了，它却自己靠了过来。</view>
   </view>
   <view class="muted">这里提供脚本和提示词。请在外部 AI 工具中制作图像和视频，本页不上传照片、不扣点。</view>
+  <navigator class="button secondary" url="/pages/spring-film-studio/index">进入云端春节短片工坊（独立授权）</navigator>
   <view class="steps">
     <button wx:for="{{tabs}}" wx:key="*this" class="step {{tab === index ? 'active' : ''}}" data-tab="{{index}}" bindtap="switchTab">{{index + 1}} · {{item}}</button>
   </view>
