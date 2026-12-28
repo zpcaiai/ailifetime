@@ -10,7 +10,7 @@
 </template>
 <view class="page">
   <view class="film-cover">
-    <view class="film-kicker">羊年春节　 /　 7 镜　 /　 27 秒</view>
+    <view class="film-kicker">羊年春节　 /　 7 镜　 /　 30 秒</view>
     <view class="page-title">年年都在一起</view>
     <view>一声爆竹，小羊躲到你身后。等烟花开了，它却自己靠了过来。</view>
   </view>
@@ -75,8 +75,8 @@
       <view class="field-hint">粘贴到纯文本文件，保存为 UTF-8 编码的 spring.srt，导入剪辑软件并对齐 0 秒。</view>
     </view>
     <view class="card">
-      <view class="section-title">把 27 秒剪在一起</view>
-      <view class="guide">选 {{formats[format]}}，在 0、4、8、12、16、20、23、27 秒切分。长片段剪去多余停顿，保留完整动作。春联和片尾文字在后期叠加。</view>
+      <view class="section-title">把 30 秒剪在一起</view>
+      <view class="guide">选 {{formats[format]}}，在 0、4、8、12、16、20、24、30 秒切分。长片段剪去多余停顿，保留完整动作。春联和片尾文字在后期叠加。</view>
       <view class="guide">静音各段自带配乐，铺一条有使用许可的音乐。让铃声串起第 1、5、6 镜。最后一秒停在背影上。</view>
       <view class="muted">导出 MP4 · H.264 · {{format === 0 ? '1920 × 1080' : '1080 × 1920'}}，帧率与素材统一。发布时注明 AI 生成。</view>
     </view>
