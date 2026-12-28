@@ -13,7 +13,8 @@
   ],
   "subpackages": [
     { "root": "pages/wardrobe", "pages": ["index"] },
-    { "root": "pages/wardrobe-cinema", "pages": ["index"] }
+    { "root": "pages/wardrobe-cinema", "pages": ["index"] },
+    { "root": "pages/spring-film", "pages": ["index"] }
   ],
   "resizable": true,
   "window": {

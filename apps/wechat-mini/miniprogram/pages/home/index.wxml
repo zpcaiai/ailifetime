@@ -6,6 +6,10 @@
   <view class="mode-card"><view class="mode-number">02</view><view class="mode-content"><view class="section-title">停在某一岁</view><view class="muted">选一个年龄，看看那时的模样</view><view class="mode-note">0–100 岁 · 1 张 ¥5.90</view></view><view class="mode-count">1<text>张</text></view></view>
   <view class="card"><view class="section-head"><view class="section-title">一生衣橱</view><text class="tag">整系列 ¥19.90</text></view><view class="muted">为已生成的照片换一身装扮。一个主题内，全部适用款式一起珍藏。</view></view>
   <button class="button hero-button" bindtap="start">选照片，开始创作</button><view class="hero-trust">支持单人照与双人合照 · 作品默认私密</view>
+  <navigator class="card" url="/pages/spring-film/index" hover-class="none">
+    <view class="section-head"><view class="section-title">羊年春节短片</view><text class="tag">制作指南 ›</text></view>
+    <view class="muted">我和小羊的 30 秒 · 定妆、分镜与字幕</view>
+  </navigator>
   <view class="home-section"><view class="home-steps"><view><text>1</text>选照片</view><view><text>2</text>选年龄</view><view><text>3</text>保存照片</view></view></view>
   <view class="home-account" wx:if="{{authenticated}}"><button class="button secondary" bindtap="commerce">我的订单</button><button class="button secondary" bindtap="service">帮助与客服</button></view>
   <view class="home-account" wx:else><button class="button secondary" bindtap="login">微信登录</button></view>
