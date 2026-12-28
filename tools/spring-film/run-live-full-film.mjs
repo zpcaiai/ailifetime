@@ -48,6 +48,36 @@ function sleep(ms) {
   return new Promise((r) => setTimeout(r, ms));
 }
 
+function isExplicitHttp429(err) {
+  const msg = err instanceof Error ? err.message : String(err);
+  return msg.includes("failed with HTTP 429");
+}
+
+function isExplicitHttp4xxPreOperationRejection(err) {
+  const msg = err instanceof Error ? err.message : String(err);
+  return /failed with HTTP 4\d\d\b/.test(msg);
+}
+
+async function callWith429Backoff(label, fn, { log, baseDelayMs = 15_000, maxAttempts = 7 } = {}) {
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    try {
+      return await fn();
+    } catch (err) {
+      if (!isExplicitHttp429(err) || attempt === maxAttempts) {
+        throw err;
+      }
+      const waitMs = baseDelayMs * attempt;
+      if (log) {
+        log(`[RATE_LIMIT_429_BACKOFF] ${label} attempt=${attempt}/${maxAttempts} waiting=${waitMs}ms`);
+      }
+      if (waitMs > 0) {
+        await sleep(waitMs);
+      }
+    }
+  }
+  throw new Error(`UNREACHABLE_BACKOFF:${label}`);
+}
+
 function buildToolEnv() {
   const homeBin = join(process.env.HOME || "", "bin");
   const extra = [homeBin, "/Users/stephen/.gemini/users/user1/bin", "/opt/homebrew/bin", "/usr/local/bin"].filter(Boolean);
@@ -243,6 +273,9 @@ export async function runLiveFullFilm(options) {
   const imageModel = String(options.imageModel || "gemini-2.5-flash-image");
   const videoModel = String(options.videoModel || "veo-3.1-generate-001");
   const pollIntervalMs = Number.isFinite(Number(options.pollIntervalMs)) ? Math.max(0, Number(options.pollIntervalMs)) : 10_000;
+  const backoffBaseMs = Number.isFinite(Number(options.backoffBaseMs)) ? Math.max(0, Number(options.backoffBaseMs)) : 15_000;
+  const interImagePaceMs = Number.isFinite(Number(options.interImagePaceMs)) ? Math.max(0, Number(options.interImagePaceMs)) : 4_000;
+  const interVideoPaceMs = Number.isFinite(Number(options.interVideoPaceMs)) ? Math.max(0, Number(options.interVideoPaceMs)) : 6_000;
   const maxPolls = Number.isFinite(Number(options.maxPolls)) ? Math.max(1, Number(options.maxPolls)) : 90;
   const retryShot = options.retryShot !== undefined && options.retryShot !== null ? Number(options.retryShot) : null;
   const probeMedia = options.probeMediaImpl ?? defaultProbeMedia;
@@ -330,9 +363,18 @@ export async function runLiveFullFilm(options) {
     if (!fNode) {
       throw new Error(`PLAN_NODE_MISSING:${nodeId}`);
     }
+    if (imageCallsThisRun > 0 && interImagePaceMs > 0) {
+      await sleep(interImagePaceMs);
+    }
     log(`[FRAME_START] ${nodeId} refs=${refIds.join(",")}`);
     const references = refIds.map((id) => ({ mimeType: sheets[id].mimeType, bytes: sheets[id].bytes }));
-    const generated = Buffer.from(await adapter.generateImage({ prompt: fNode.prompt, aspect, references }));
+    const generated = Buffer.from(
+      await callWith429Backoff(
+        nodeId,
+        () => adapter.generateImage({ prompt: fNode.prompt, aspect, references }),
+        { log, baseDelayMs: backoffBaseMs },
+      ),
+    );
     imageCallsThisRun += 1;
     const outPath = join(framesDir, `${nodeId}.${extFor(generated)}`);
     writeFileSync(outPath, generated, { mode: 0o600 });
@@ -374,8 +416,12 @@ export async function runLiveFullFilm(options) {
     const logicalSeconds = vNode.logicalSeconds;
     const prevClip = state.clips[clipKey] || null;
 
-    if (retryShot === shotNo && prevClip && prevClip.status === "terminal_provider_error") {
-      log(`[VIDEO_SINGLE_SHOT_RETRY_AUTHORIZED] ${clipKey} clearing terminal failed op=${prevClip.operationName}`);
+    if (
+      retryShot === shotNo &&
+      prevClip &&
+      (prevClip.status === "terminal_provider_error" || prevClip.status === "rejected_pre_operation")
+    ) {
+      log(`[VIDEO_SINGLE_SHOT_RETRY_AUTHORIZED] ${clipKey} clearing prior terminal state=${prevClip.status}`);
       delete state.clips[clipKey];
       if (existsSync(clipPath)) {
         rmSync(clipPath, { force: true });
@@ -418,6 +464,9 @@ export async function runLiveFullFilm(options) {
 
     let operationName = currentClip?.operationName || "";
     if (!operationName) {
+      if (videoSubmitCallsThisRun > 0 && interVideoPaceMs > 0) {
+        await sleep(interVideoPaceMs);
+      }
       state.clips[clipKey] = {
         shotNumber: shotNo,
         nodeId: vNodeId,
@@ -432,12 +481,35 @@ export async function runLiveFullFilm(options) {
           : vNode.prompt;
       log(`[VIDEO_SUBMITTING] ${vNodeId} (${logicalSeconds}s) from ${fNodeId}`);
       const frame = loadedFrames[fNodeId];
-      operationName = await adapter.startVideo({
-        firstFrame: { mimeType: frame.mimeType, bytes: frame.bytes },
-        prompt: promptText,
-        durationSeconds: logicalSeconds,
-        aspect,
-      });
+      try {
+        operationName = await callWith429Backoff(
+          vNodeId,
+          () =>
+            adapter.startVideo({
+              firstFrame: { mimeType: frame.mimeType, bytes: frame.bytes },
+              prompt: promptText,
+              durationSeconds: logicalSeconds,
+              aspect,
+            }),
+          { log, baseDelayMs: backoffBaseMs },
+        );
+      } catch (err) {
+        if (isExplicitHttp4xxPreOperationRejection(err)) {
+          // Synchronous HTTP 4xx proves Vertex rejected before creating an LRO (not ambiguous)
+          const msg = redactSecrets(err instanceof Error ? err.message : String(err));
+          state.clips[clipKey] = {
+            shotNumber: shotNo,
+            nodeId: vNodeId,
+            logicalSeconds,
+            status: "rejected_pre_operation",
+            errorDetail: msg,
+            failedAt: new Date().toISOString(),
+          };
+          saveState();
+          log(`[VIDEO_SUBMIT_REJECTED_4XX] ${vNodeId} err=${msg}`);
+        }
+        throw err;
+      }
       videoSubmitCallsThisRun += 1;
       state.clips[clipKey] = {
         shotNumber: shotNo,
@@ -462,7 +534,11 @@ export async function runLiveFullFilm(options) {
         await sleep(pollIntervalMs);
       }
       try {
-        const polled = await adapter.pollVideo(operationName);
+        const polled = await callWith429Backoff(
+          `poll:${vNodeId}`,
+          () => adapter.pollVideo(operationName),
+          { log, baseDelayMs: backoffBaseMs },
+        );
         transientErrors = 0;
         if (polled !== null) {
           videoBytes = Buffer.from(polled);
@@ -654,7 +730,8 @@ function parseCliArgs(argv) {
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  runLiveFullFilm(parseCliArgs(process.argv.slice(2)))
+  const cliOpts = parseCliArgs(process.argv.slice(2));
+  runLiveFullFilm(cliOpts)
     .then((res) => {
       process.stdout.write(
         `${JSON.stringify(
@@ -683,7 +760,15 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
       );
     })
     .catch((err) => {
-      process.stderr.write(`${redactSecrets(err instanceof Error ? err.message : String(err))}\n`);
+      const msg = redactSecrets(err instanceof Error ? err.message : String(err));
+      if (cliOpts.outDir && existsSync(resolve(cliOpts.outDir))) {
+        appendFileSync(
+          join(resolve(cliOpts.outDir), "live-run.log"),
+          `[${new Date().toISOString()}] [FATAL_ERROR] ${msg}\n`,
+          { encoding: "utf8", mode: 0o600 },
+        );
+      }
+      process.stderr.write(`${msg}\n`);
       process.exitCode = 1;
     });
 }

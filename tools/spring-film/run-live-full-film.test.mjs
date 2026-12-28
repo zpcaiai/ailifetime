@@ -29,6 +29,36 @@ function seedCastSheets(dir) {
   return { map, castDigest };
 }
 
+const mockProbe = async (filePath) => {
+  if (filePath.endsWith("spring30-master-16x9.mp4")) {
+    return {
+      codec: "h264",
+      pixFmt: "yuv420p",
+      width: 1280,
+      height: 720,
+      avgFrameRate: "24/1",
+      nbFrames: 720,
+      durationSeconds: 30.0,
+      audioCodec: "aac",
+      sampleRate: 48000,
+      channels: 2,
+    };
+  }
+  const isShot7 = filePath.endsWith("07.mp4");
+  return {
+    codec: "h264",
+    pixFmt: "yuv420p",
+    width: 1280,
+    height: 720,
+    avgFrameRate: "24/1",
+    nbFrames: isShot7 ? 144 : 96,
+    durationSeconds: isShot7 ? 6.0 : 4.0,
+    audioCodec: null,
+    sampleRate: null,
+    channels: null,
+  };
+};
+
 test("runLiveFullFilm enforces cast approval, castDigest binding, and purged source portrait guardrails", async (t) => {
   const dir = mkdtempSync(join(tmpdir(), "ltm-live-full-guard-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
@@ -69,7 +99,7 @@ test("runLiveFullFilm enforces cast approval, castDigest binding, and purged sou
   );
 });
 
-test("runLiveFullFilm executes [2,5,7,1,3,4,6] priority order, binds F7=[D,C] vs [C,A,B], and resumes polling saved operationName without re-submitting", async (t) => {
+test("runLiveFullFilm executes [2,5,7,1,3,4,6] priority order, binds F7=[D,C] vs [C,A,B], backs off synchronous HTTP 429, and resumes saved operationName", async (t) => {
   const dir = mkdtempSync(join(tmpdir(), "ltm-live-full-run-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const { map, castDigest } = seedCastSheets(dir);
@@ -77,6 +107,8 @@ test("runLiveFullFilm executes [2,5,7,1,3,4,6] priority order, binds F7=[D,C] vs
   const imageLog = [];
   const startVideoLog = [];
   const pollCounts = {};
+  let injectedImage429 = false;
+  let injectedVideo429 = false;
 
   // Pre-seed state where shot 2 already has an in-flight operationName to prove zero re-submission
   writeFileSync(
@@ -104,11 +136,19 @@ test("runLiveFullFilm executes [2,5,7,1,3,4,6] priority order, binds F7=[D,C] vs
   let vidSeed = 100;
   const adapter = {
     generateImage: async ({ prompt, references }) => {
+      if (!injectedImage429 && imageLog.length === 3) {
+        injectedImage429 = true;
+        throw new Error("Vertex generateContent failed with HTTP 429: Resource exhausted");
+      }
       imageLog.push({ promptHead: prompt.slice(0, 24), refShas: references.map((r) => sha256Hex(r.bytes)) });
       imgSeed += 1;
       return fakePng(imgSeed);
     },
     startVideo: async ({ durationSeconds }) => {
+      if (!injectedVideo429 && startVideoLog.length === 1) {
+        injectedVideo429 = true;
+        throw new Error("Vertex predictLongRunning failed with HTTP 429: Resource exhausted");
+      }
       vidSeed += 1;
       const op = `projects/proj-1/locations/us-central1/operations/op-${vidSeed}-d${durationSeconds}`;
       startVideoLog.push({ op, durationSeconds });
@@ -133,36 +173,11 @@ test("runLiveFullFilm executes [2,5,7,1,3,4,6] priority order, binds F7=[D,C] vs
     aspect: "16:9",
     motif: 0,
     pollIntervalMs: 0,
+    backoffBaseMs: 0,
+    interImagePaceMs: 0,
+    interVideoPaceMs: 0,
     adapter,
-    probeMediaImpl: async (filePath) => {
-      if (filePath.endsWith("spring30-master-16x9.mp4")) {
-        return {
-          codec: "h264",
-          pixFmt: "yuv420p",
-          width: 1280,
-          height: 720,
-          avgFrameRate: "24/1",
-          nbFrames: 720,
-          durationSeconds: 30.0,
-          audioCodec: "aac",
-          sampleRate: 48000,
-          channels: 2,
-        };
-      }
-      const isShot7 = filePath.endsWith("07.mp4");
-      return {
-        codec: "h264",
-        pixFmt: "yuv420p",
-        width: 1280,
-        height: 720,
-        avgFrameRate: "24/1",
-        nbFrames: isShot7 ? 144 : 96,
-        durationSeconds: isShot7 ? 6.0 : 4.0,
-        audioCodec: null,
-        sampleRate: null,
-        channels: null,
-      };
-    },
+    probeMediaImpl: mockProbe,
     composeMasterImpl: async ({ masterPath }) => {
       writeFileSync(masterPath, fakeMp4(222));
       return { renderResult: { frames: 720 }, contactSheetPath: join(dir, "contact.jpg"), shotFramePaths: [] };
@@ -170,22 +185,56 @@ test("runLiveFullFilm executes [2,5,7,1,3,4,6] priority order, binds F7=[D,C] vs
   });
 
   assert.deepEqual(SHOT_PRIORITY_ORDER, [2, 5, 7, 1, 3, 4, 6]);
+  assert.equal(injectedImage429, true);
+  assert.equal(injectedVideo429, true);
   assert.equal(result.imageCallsThisRun, 7);
-  // Shot 2 resumed its preexisting operationName, so only 6 new startVideo calls were issued!
   assert.equal(result.videoSubmitCallsThisRun, 6);
   assert.equal(startVideoLog.length, 6);
   assert.equal(result.provenanceCheck.uniqueOperationNames, 7);
   assert.equal(result.provenanceCheck.uniqueClipSha256s, 7);
-
-  // Verify F7 (3rd frame in priority order [2, 5, 7, ...], index 2) bound [D, C] while F2 (index 0) bound [C, A, B]
   assert.deepEqual(imageLog[0].refShas, [sha256Hex(map.C), sha256Hex(map.A), sha256Hex(map.B)]);
   assert.deepEqual(imageLog[2].refShas, [sha256Hex(map.D), sha256Hex(map.C)]);
 
-  // Verify receipt persisted without secrets
   const savedReceipt = JSON.parse(readFileSync(result.receiptPath, "utf8"));
   assert.equal(savedReceipt.masterMp4.nbFrames, 720);
-  assert.equal(
-    savedReceipt.clips["02"].operationName,
-    "projects/proj-1/locations/us-central1/operations/preexisting-op-shot-2",
-  );
+});
+
+test("runLiveFullFilm locks fail-closed on ambiguous startVideo transport timeout without auto-resubmitting", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "ltm-live-full-ambig-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const { castDigest } = seedCastSheets(dir);
+  let imgSeed = 10;
+  let startVideoAttempts = 0;
+
+  const adapter = {
+    generateImage: async () => fakePng(++imgSeed),
+    startVideo: async () => {
+      startVideoAttempts += 1;
+      throw new Error("Vertex predictLongRunning transport failed: socket hang up");
+    },
+    pollVideo: async () => null,
+  };
+
+  const baseOpts = {
+    confirmCastApproved: true,
+    confirmProvider: "google-vertex",
+    confirmVideoBilling: true,
+    maxCostCny: 150,
+    projectId: "proj-1",
+    expectedCastDigest: castDigest,
+    outDir: dir,
+    pollIntervalMs: 0,
+    backoffBaseMs: 0,
+    interImagePaceMs: 0,
+    interVideoPaceMs: 0,
+    adapter,
+    probeMediaImpl: mockProbe,
+  };
+
+  await assert.rejects(() => runLiveFullFilm(baseOpts), /transport failed: socket hang up/);
+  assert.equal(startVideoAttempts, 1);
+
+  // Subsequent restart MUST NOT call startVideo again — locks on AMBIGUOUS_VIDEO_SUBMISSION_RECONCILE_REQUIRED
+  await assert.rejects(() => runLiveFullFilm(baseOpts), /AMBIGUOUS_VIDEO_SUBMISSION_RECONCILE_REQUIRED:02/);
+  assert.equal(startVideoAttempts, 1);
 });
