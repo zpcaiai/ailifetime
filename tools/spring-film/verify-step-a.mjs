@@ -22,9 +22,11 @@ function redactCredentialSecrets(text) {
 }
 
 async function resolveDefaultAdcAccessToken() {
+  const adcFile = process.env.GOOGLE_APPLICATION_CREDENTIALS || join(process.env.HOME || "", ".config/gcloud/application_default_credentials.json");
   const { stdout } = await execFileAsync("gcloud", ["auth", "application-default", "print-access-token"], {
     timeout: 15_000,
     maxBuffer: 64 * 1024,
+    env: { ...process.env, ...(existsSync(adcFile) ? { CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE: adcFile } : {}) },
   });
   const token = String(stdout || "").trim();
   if (!token) {

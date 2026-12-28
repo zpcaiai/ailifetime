@@ -92,6 +92,7 @@ export class VertexSpringFilmAdapter implements SpringFilmModelProvider {
         headers: {
           authorization: `Bearer ${token}`,
           "content-type": "application/json",
+          "x-goog-user-project": this.project,
         },
         body: JSON.stringify(payload),
       });
@@ -100,8 +101,14 @@ export class VertexSpringFilmAdapter implements SpringFilmModelProvider {
       throw new DomainError("DEPENDENCY_UNAVAILABLE", `Vertex ${action} transport failed: ${safeMsg}`);
     }
     if (!response.ok) {
-      await response.body?.cancel().catch(() => {});
-      throw new DomainError("DEPENDENCY_UNAVAILABLE", `Vertex ${action} failed with HTTP ${response.status}`);
+      let detail = "";
+      try {
+        const errTxt = (await response.text()).slice(0, 400);
+        detail = errTxt ? `: ${errTxt.replaceAll(token, "[REDACTED]").replace(/ya29\.[A-Za-z0-9._\-]+/g, "[REDACTED]")}` : "";
+      } catch {
+        detail = "";
+      }
+      throw new DomainError("DEPENDENCY_UNAVAILABLE", `Vertex ${action} failed with HTTP ${response.status}${detail}`);
     }
     const parsed = (await response.json()) as unknown;
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
