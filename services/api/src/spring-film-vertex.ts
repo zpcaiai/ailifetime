@@ -135,7 +135,7 @@ export class VertexSpringFilmAdapter implements SpringFilmModelProvider {
     const data = await this.postJson("generateContent", {
       contents: [{ role: "user", parts }],
       generationConfig: {
-        responseModalities: ["TEXT", "IMAGE"],
+        responseModalities: ["IMAGE"],
         candidateCount: 1,
         imageConfig: { aspectRatio: input.aspect },
       },
@@ -147,7 +147,7 @@ export class VertexSpringFilmAdapter implements SpringFilmModelProvider {
       (p) => (p.inlineData?.mimeType === "image/png" || p.inlineData?.mimeType === "image/jpeg") && typeof p.inlineData?.data === "string",
     );
     if (images.length !== 1) {
-      throw new DomainError("DEPENDENCY_UNAVAILABLE", "Vertex did not return exactly one image candidate");
+      throw new DomainError("DEPENDENCY_UNAVAILABLE", `Vertex returned ${images.length} images (finishReason=${String((first as Record<string, unknown> | undefined)?.finishReason ?? "unknown")})`);
     }
     return new Uint8Array(Buffer.from(images[0]!.inlineData!.data!, "base64"));
   }

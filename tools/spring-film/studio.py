@@ -92,7 +92,7 @@ class Vertex:
         parts.append({"text": prompt})
         data = self.send("generateContent", {
             "contents": [{"role": "user", "parts": parts}],
-            "generationConfig": {"responseModalities": ["TEXT","IMAGE"], "candidateCount": 1,
+            "generationConfig": {"responseModalities": ["IMAGE"], "candidateCount": 1,
                                  "imageConfig": {"aspectRatio": aspect}}})
         images = [p["inlineData"]["data"] for p in data["candidates"][0]["content"]["parts"]
                   if p.get("inlineData", {}).get("mimeType") in ("image/png","image/jpeg")]
