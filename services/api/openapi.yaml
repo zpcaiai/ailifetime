@@ -926,6 +926,76 @@ paths:
           $ref: "#/components/responses/DispatchResult"
         default:
           $ref: "#/components/responses/Error"
+  /v1/spring-films/quote:
+    post:
+      summary: Quote a 30-second spring film using raw provider billable shot seconds
+      operationId: quoteSpringFilm
+      responses:
+        "200":
+          description: Server-computed quote
+  /v1/spring-films:
+    post:
+      summary: Transactionally reserve entitlements and enqueue async spring film generation
+      operationId: createSpringFilmJob
+      responses:
+        "202":
+          description: Async spring film job accepted
+  /v1/spring-films/{jobId}:
+    get:
+      summary: Read spring film job progress, ETag, and cast/frame/clip summaries
+      operationId: getSpringFilmJob
+      responses:
+        "200":
+          description: Job snapshot with ETag header
+    delete:
+      summary: Cascade delete spring film job, source intake, intermediate frames/clips, and delivery media
+      operationId: deleteSpringFilmJob
+      responses:
+        "200":
+          description: Deleted receipt
+  /v1/spring-films/{jobId}/approve:
+    post:
+      summary: Approve cast sheets A/B/C/D with If-Match ETag and castDigest optimistic concurrency
+      operationId: approveSpringFilmCast
+      responses:
+        "200":
+          description: Cast approved and shot tasks queued
+  /v1/spring-films/{jobId}/cancel:
+    post:
+      summary: Cancel active spring film job and quarantine late provider results
+      operationId: cancelSpringFilmJob
+      responses:
+        "200":
+          description: Cancelled job snapshot
+  /v1/spring-films/{jobId}/shots/{shotNumber}/retry:
+    post:
+      summary: Retry a single failed or rejected shot within per-job retry cap without rebuilding cast A-D
+      operationId: retrySpringFilmShot
+      responses:
+        "200":
+          description: Single-shot retry queued
+  /v1/spring-films/{jobId}/review:
+    post:
+      summary: Record human visual review approval or rejection prior to READY delivery
+      operationId: reviewSpringFilmMaster
+      responses:
+        "200":
+          description: Visual review recorded
+  /v1/spring-films/{jobId}/delivery:
+    get:
+      summary: Read verified 30s 720-frame H.264+AAC delivery metadata and scoped private media tokens
+      operationId: getSpringFilmDelivery
+      responses:
+        "200":
+          description: Verified delivery descriptor
+  /v1/spring-films/{jobId}/media/{assetId}:
+    get:
+      summary: Stream private scoped cast/frame/clip/srt/mp4 asset after tenant/owner/TTL authorization
+      operationId: getSpringFilmMedia
+      responses:
+        "200":
+          description: Authorized private asset bytes
+
 components:
   securitySchemes:
     bearerAuth:
