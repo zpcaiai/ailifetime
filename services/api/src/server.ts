@@ -87,6 +87,7 @@ import {
 } from "./b21-child-safeguards-api.js";
 import { handleB22FutureSelfNarrativeRequest } from "./b22-future-self-narrative-api.js";
 import { handleB23FutureSelfDialogueRequest } from "./b23-future-self-dialogue-api.js";
+import { handleB44PrivacySecurityComplianceRequest } from "./b44-privacy-security-compliance-api.js";
 import { handleB87DoubleEntryLedgerRequest } from "./b87-double-entry-ledger-api.js";
 import { TimelineDeliveryService } from "./timeline-delivery.js";
 import type { TimelinePhotoQualityService } from "./timeline-photo-quality.js";
@@ -1669,6 +1670,33 @@ async function handleRequest(
           {
             "cache-control": "private, no-store, must-revalidate",
             ...(handledB23.headers ?? {}),
+          },
+        );
+        return;
+      }
+    }
+
+    if (path === "/v1/compliance/b44" || path.startsWith("/v1/compliance/b44/")) {
+      const b44Context = await authenticate(options, request, requestId, "compliance_audit");
+      const b44IdempotencyKey = method === "POST" ? requireIdempotencyKey(request) : undefined;
+      const handledB44 = await handleB44PrivacySecurityComplianceRequest({
+        method,
+        path,
+        url,
+        context: b44Context,
+        ...(b44IdempotencyKey === undefined ? {} : { idempotencyKey: b44IdempotencyKey }),
+        readBody: () => readJsonBody(request, bodyLimit),
+        runtime: options.runtime,
+        ...(options.clock === undefined ? {} : { now: options.clock }),
+      });
+      if (handledB44 !== undefined) {
+        sendJsonWithHeaders(
+          response,
+          handledB44.status,
+          { data: handledB44.data, meta: { requestId } },
+          {
+            "cache-control": "private, no-store, must-revalidate",
+            ...(handledB44.headers ?? {}),
           },
         );
         return;

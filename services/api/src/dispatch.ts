@@ -675,6 +675,7 @@ export async function dispatchQuery(
           !ev.aggregateType.startsWith("future-self.b22-") &&
           !ev.aggregateType.startsWith("child-safety.b21-") &&
           !ev.aggregateType.startsWith("future-dialogue.b23-") &&
+          !ev.aggregateType.startsWith("compliance.b44-") &&
           !ev.aggregateType.endsWith("-tenant-secrets") &&
           !ev.aggregateType.endsWith("-keyring"),
       );
@@ -820,6 +821,12 @@ function callerMutableCollection(value: unknown): string {
       "B23 future-self dialogue sessions, encrypted turns, memory controls, crisis escalations, and minor pilot reviews are server-managed; use /v1/future-dialogue/b23",
     );
   }
+  if (collection.startsWith("compliance.b44-")) {
+    throw new DomainError(
+      "AUTH_FORBIDDEN",
+      "B44 privacy engineering, security baseline, and compliance control ledgers are server-managed; use /v1/compliance/b44",
+    );
+  }
   if (collection.startsWith("media.quality-") || collection.startsWith("media.qsample.")) {
     throw new DomainError("AUTH_FORBIDDEN", "Quality state is server-managed");
   }
@@ -904,6 +911,12 @@ function callerReadableCollection(value: unknown): string {
     throw new DomainError(
       "AUTH_FORBIDDEN",
       "Use the governed B23 future-self dialogue and anthropomorphic interaction safety API (/v1/future-dialogue/b23)",
+    );
+  }
+  if (collection.startsWith("compliance.b44-")) {
+    throw new DomainError(
+      "AUTH_FORBIDDEN",
+      "Use the governed B44 privacy, security baseline, and compliance control API (/v1/compliance/b44)",
     );
   }
   if ((collection.startsWith("media.quality-") && collection !== "media.quality-decisions") || collection.startsWith("media.qsample.")) {
