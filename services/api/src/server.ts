@@ -80,6 +80,7 @@ import {
 } from "./b10-export-share-api.js";
 import { handleB11FamilyLibraryRequest } from "./b11-family-library-api.js";
 import { handleB19FamilyGraphRequest } from "./b19-family-graph-api.js";
+import { handleB20MultiPersonScenesRequest } from "./b20-multi-person-scenes-api.js";
 import {
   handleB21ChildSafeguardsRequest,
   handleB21PublicChildShareRequest,
@@ -1614,6 +1615,33 @@ async function handleRequest(
           {
             "cache-control": "private, no-store",
             ...(handledB22.headers ?? {}),
+          },
+        );
+        return;
+      }
+    }
+
+    if (path === "/v1/family-scenes/b20" || path.startsWith("/v1/family-scenes/b20/")) {
+      const b20Context = await authenticate(options, request, requestId, "family_scene");
+      const b20IdempotencyKey = method === "POST" ? requireIdempotencyKey(request) : undefined;
+      const handledB20 = await handleB20MultiPersonScenesRequest({
+        method,
+        path,
+        url,
+        context: b20Context,
+        ...(b20IdempotencyKey === undefined ? {} : { idempotencyKey: b20IdempotencyKey }),
+        readBody: () => readJsonBody(request, bodyLimit),
+        runtime: options.runtime,
+        ...(options.clock === undefined ? {} : { now: options.clock }),
+      });
+      if (handledB20 !== undefined) {
+        sendJsonWithHeaders(
+          response,
+          handledB20.status,
+          { data: handledB20.data, meta: { requestId } },
+          {
+            "cache-control": "private, no-store, must-revalidate",
+            ...(handledB20.headers ?? {}),
           },
         );
         return;

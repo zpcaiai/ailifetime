@@ -671,6 +671,7 @@ export async function dispatchQuery(
       });
       return events.filter(
         (ev) =>
+          !ev.aggregateType.startsWith("family-scenes.b20-") &&
           !ev.aggregateType.startsWith("future-self.b22-") &&
           !ev.aggregateType.startsWith("child-safety.b21-") &&
           !ev.aggregateType.startsWith("future-dialogue.b23-") &&
@@ -795,6 +796,12 @@ function callerMutableCollection(value: unknown): string {
       "B19 family relationship graph, invitations, role leases, and stage consent state is server-managed; use /v1/family/b19",
     );
   }
+  if (collection.startsWith("family-scenes.b20-")) {
+    throw new DomainError(
+      "AUTH_FORBIDDEN",
+      "B20 multi-person family scenes, slot anchors, quality reports, showcase consents, and print orders are server-managed; use /v1/family-scenes/b20",
+    );
+  }
   if (collection.startsWith("future-self.b22-")) {
     throw new DomainError(
       "AUTH_FORBIDDEN",
@@ -873,6 +880,12 @@ function callerReadableCollection(value: unknown): string {
     throw new DomainError(
       "AUTH_FORBIDDEN",
       "Use the governed B19 family relationship graph and per-person stage consent API (/v1/family/b19)",
+    );
+  }
+  if (collection.startsWith("family-scenes.b20-")) {
+    throw new DomainError(
+      "AUTH_FORBIDDEN",
+      "Use the governed B20 multi-person family scenes and aging-together works API (/v1/family-scenes/b20)",
     );
   }
   if (collection.startsWith("future-self.b22-")) {
