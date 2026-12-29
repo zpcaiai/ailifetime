@@ -131,8 +131,20 @@ const CLIENT_BYPASS_ASSERTION_KEYS = new Set([
   "forceApproveRelease",
 ]);
 
-const FACIAL_FEATURE_DEIDENTIFICATION_RETENTION_PATTERN =
-  /(?:hash(?:ed)?[_\s-]*(?:face|facial|biometric|embedding|feature|vector|landmark)|de[_\s-]?identif(?:ied|y)[_\s-]*(?:face|facial|biometric|embedding|feature|vector)|anonymiz(?:ed|e)[_\s-]*(?:face|facial|embedding|vector)|pseudonymiz(?:ed|e)[_\s-]*(?:face|facial|embedding|vector)|哈希人脸特征|去标识(?:化)?(?:保留)?人脸(?:特征|向量)|匿名化人脸特征保留)/iu;
+const FACIAL_BIOMETRIC_CONCEPT_PATTERN =
+  /(?:face|facial|biometric|embedding|feature[\s_-]*vector|landmark|identity[\s_-]*anchor|portrait|人脸|人像|生物特征|特征向量|身份锚)/iu;
+
+const DEIDENTIFIED_OR_HASHED_RETENTION_CONCEPT_PATTERN =
+  /(?:hash(?:ed|ing)?|salted|sha-?256|sha-?512|hmac|simhash|lsh|de[_\s-]?identif(?:ied|y|ication)|anonymiz(?:ed|e|ation)|pseudonymiz(?:ed|e|ation)|desensitiz(?:ed|e|ation)|masked[_\s-]*(?:vector|embedding|feature)|哈希|散列|加盐|去标识|匿名化|假名化|脱敏)/iu;
+
+function containsDisguisedFacialFeatureRetention(texts: readonly (string | undefined)[]): boolean {
+  const combined = texts.filter((t): t is string => typeof t === "string" && t.length > 0).join(" | ");
+  if (combined.length === 0) return false;
+  return (
+    FACIAL_BIOMETRIC_CONCEPT_PATTERN.test(combined) &&
+    DEIDENTIFIED_OR_HASHED_RETENTION_CONCEPT_PATTERN.test(combined)
+  );
+}
 
 const PROHIBITED_LOG_PAYLOAD_CATEGORIES: ReadonlySet<string> = new Set([
   "raw_original_image",
@@ -339,14 +351,37 @@ export function evaluateB44RopaAndDsrControlMatrix(input: {
       storesUsed.add(act.targetStore);
     }
 
+    const categoryIndicatesFacial = act.dataCategories.some((c) =>
+      FACIAL_BIOMETRIC_CONCEPT_PATTERN.test(c),
+    );
+    const effectivelyInvolvesFacial =
+      act.involvesFacialData ||
+      act.dataClassification === "sensitive_personal_biometric" ||
+      categoryIndicatesFacial;
+
+    if (effectivelyInvolvesFacial && !act.involvesFacialData) {
+      reasons.push("FACIAL_DATA_FLAG_MISMATCH_MUST_DECLARE_INVOLVES_FACIAL");
+    }
+
     // Store separation rules (Section 12)
     if (act.targetStore === "audit_telemetry_log_store") {
       if (
-        act.involvesFacialData ||
+        effectivelyInvolvesFacial ||
+        act.involvesMinorData ||
+        act.dataClassification === "sensitive_personal_minor" ||
         act.dataCategories.some((c) => PROHIBITED_LOG_PAYLOAD_CATEGORIES.has(c))
       ) {
         reasons.push("SENSITIVE_MEDIA_OR_CONVERSATION_IN_LOGS_FORBIDDEN");
       }
+    }
+    if (
+      act.targetStore === "business_relational_store" &&
+      (effectivelyInvolvesFacial ||
+        act.dataCategories.includes("raw_source_photo") ||
+        act.dataCategories.includes("derived_age_media") ||
+        act.dataCategories.includes("facial_embedding_vector"))
+    ) {
+      reasons.push("FACIAL_MEDIA_OR_EMBEDDINGS_IN_BUSINESS_RELATIONAL_STORE_FORBIDDEN");
     }
     if (
       act.dataCategories.includes("facial_embedding_vector") &&
@@ -362,10 +397,7 @@ export function evaluateB44RopaAndDsrControlMatrix(input: {
     }
 
     // Sensitive personal info separate consent & guardian verification (B44-R01)
-    if (
-      act.involvesFacialData ||
-      act.dataClassification === "sensitive_personal_biometric"
-    ) {
+    if (effectivelyInvolvesFacial) {
       if (
         !act.separateSensitiveConsentEnforced ||
         (act.legalBasis !== "separate_sensitive_consent" &&
@@ -402,7 +434,7 @@ export function evaluateB44RopaAndDsrControlMatrix(input: {
       reasons.push("INVALID_OR_UNBOUNDED_RETENTION_WINDOW");
     }
     if (
-      act.involvesFacialData &&
+      (effectivelyInvolvesFacial || act.targetStore === "ephemeral_embeddings_store") &&
       act.targetStore === "ephemeral_embeddings_store" &&
       act.retentionDays > 1
     ) {
@@ -412,10 +444,13 @@ export function evaluateB44RopaAndDsrControlMatrix(input: {
       act.postPurposeFacialFeatureRetentionMode === "hashed_facial_embedding_retained" ||
       act.postPurposeFacialFeatureRetentionMode === "de_identified_feature_vector_retained" ||
       act.postPurposeFacialFeatureRetentionMode === "indefinite_retention" ||
-      (act.involvesFacialData &&
+      (effectivelyInvolvesFacial &&
         act.postPurposeFacialFeatureRetentionMode !== "immediate_cryptographic_purge") ||
-      (typeof act.retentionJustificationNote === "string" &&
-        FACIAL_FEATURE_DEIDENTIFICATION_RETENTION_PATTERN.test(act.retentionJustificationNote))
+      containsDisguisedFacialFeatureRetention([
+        act.name,
+        act.retentionJustificationNote,
+        ...act.dataCategories,
+      ])
     ) {
       zeroReidentifiableFacialRetention = false;
       reasons.push("REIDENTIFIABLE_FACIAL_FEATURE_RETENTION_FORBIDDEN");
@@ -437,6 +472,7 @@ export function evaluateB44RopaAndDsrControlMatrix(input: {
   const uniqueReasons = Array.from(new Set(reasons));
   const separateStoresVerified =
     !uniqueReasons.includes("SENSITIVE_MEDIA_OR_CONVERSATION_IN_LOGS_FORBIDDEN") &&
+    !uniqueReasons.includes("FACIAL_MEDIA_OR_EMBEDDINGS_IN_BUSINESS_RELATIONAL_STORE_FORBIDDEN") &&
     !uniqueReasons.includes("FACIAL_EMBEDDINGS_MUST_USE_ISOLATED_EPHEMERAL_STORE") &&
     !uniqueReasons.includes("RAW_MEDIA_MUST_USE_ISOLATED_RAW_STORE");
 
@@ -786,6 +822,7 @@ export function evaluateB44SecurityBaselineGate(
 
   // Cryptographic key rotation
   const overdueKeyIds: string[] = [];
+  let activeKeyCount = 0;
   if (input.keyRotations.length === 0) {
     reasons.push("CRYPTO_KEY_ROTATION_LEDGER_EMPTY");
   } else {
@@ -796,6 +833,7 @@ export function evaluateB44SecurityBaselineGate(
         continue;
       }
       if (k.status !== "active") continue;
+      activeKeyCount += 1;
       const rotMs = Date.parse(k.rotatedAt);
       const maxDays = Math.min(
         B44_MAX_CRYPTO_KEY_ROTATION_DAYS,
@@ -808,6 +846,9 @@ export function evaluateB44SecurityBaselineGate(
         overdueKeyIds.push(k.keyId);
         reasons.push("CRYPTO_KEY_ROTATION_OVERDUE");
       }
+    }
+    if (activeKeyCount === 0) {
+      reasons.push("CRYPTO_KEY_ROTATION_LEDGER_EMPTY");
     }
   }
 
@@ -999,8 +1040,11 @@ export function evaluateB44SpecializedAssessmentsGate(
     }
   }
 
-  // Cross-border transfer controls
+  // Cross-border transfer controls (must declare at least one localized or approved transfer route)
   const blockedTransferIds: string[] = [];
+  if (input.crossBorderTransfers.length === 0) {
+    reasons.push("CROSS_BORDER_ASSESSMENT_INVENTORY_EMPTY");
+  }
   for (const t of input.crossBorderTransfers) {
     const isCrossBorder = t.sourceRegion.trim() !== t.destinationRegion.trim();
     if (!isCrossBorder) {
@@ -1154,6 +1198,9 @@ export interface B44GovernanceAndLegalGateInput {
   readonly targetJurisdiction: string;
   readonly expectedPolicyVersion: B44PolicyVersion;
   readonly activeAuditTriggers: readonly B44AuditTriggerKind[];
+  readonly activeAuditTriggerTimestamps?: Readonly<Partial<Record<B44AuditTriggerKind, string>>>;
+  readonly controlAuthorActorIds?: readonly string[];
+  readonly evaluatingGateActorId?: string;
   readonly piAudits: readonly B44PiComplianceAuditInput[];
   readonly pentestAndRedTeamReports: readonly B44PentestOrRedTeamInput[];
   readonly policyDocuments: readonly B44PolicyDocumentVersionInput[];
@@ -1182,11 +1229,18 @@ export function evaluateB44GovernanceAndLegalGate(
     reasons.push("INVALID_EVALUATION_TIMESTAMP");
   }
 
-  // 1. Annual + Triggered PI Compliance Audits
+  const controlAuthorSet = new Set(input.controlAuthorActorIds ?? []);
+  const triggerTimestamps = input.activeAuditTriggerTimestamps ?? {};
+
+  // 1. Annual + Triggered PI Compliance Audits (with multi-party SoD & post-incident temporal ordering!)
   let annualFresh = false;
   const coveredTriggers = new Set<B44AuditTriggerKind>();
+  const qualifyingAuditorIds = new Set<string>();
   for (const aud of input.piAudits) {
-    if (aud.submitterActorId === aud.independentAuditorActorId) {
+    if (
+      aud.submitterActorId === aud.independentAuditorActorId ||
+      controlAuthorSet.has(aud.independentAuditorActorId)
+    ) {
       reasons.push("PI_AUDIT_SEPARATION_OF_DUTIES_VIOLATION");
       continue;
     }
@@ -1199,11 +1253,20 @@ export function evaluateB44GovernanceAndLegalGate(
     }
     const compMs = Date.parse(aud.completedAt);
     const ageDays = Number.isFinite(compMs) ? (nowMs - compMs) / 86_400_000 : Infinity;
-    if (ageDays >= -1 && ageDays <= B44_MAX_ANNUAL_PI_AUDIT_AGE_DAYS) {
+    if (Number.isFinite(compMs) && compMs <= nowMs + 5 * 60_000 && ageDays >= -1 && ageDays <= B44_MAX_ANNUAL_PI_AUDIT_AGE_DAYS) {
+      qualifyingAuditorIds.add(aud.independentAuditorActorId);
       if (aud.cadence === "annual") {
         annualFresh = true;
       }
       for (const trig of aud.coveredTriggers) {
+        const trigTsRaw = triggerTimestamps[trig];
+        if (trigTsRaw !== undefined) {
+          const trigMs = Date.parse(trigTsRaw);
+          if (!Number.isFinite(trigMs) || compMs < trigMs) {
+            // Audit was completed BEFORE the latest trigger incident -> cannot cover this trigger!
+            continue;
+          }
+        }
         coveredTriggers.add(trig);
       }
     }
@@ -1283,6 +1346,15 @@ export function evaluateB44GovernanceAndLegalGate(
   for (const lc of input.legalConfirmations) {
     if (lc.requesterActorId === lc.counselAttestorActorId) {
       reasons.push("LEGAL_CONFIRMATION_SELF_SIGNOFF_FORBIDDEN");
+      continue;
+    }
+    if (
+      controlAuthorSet.has(lc.counselAttestorActorId) ||
+      qualifyingAuditorIds.has(lc.counselAttestorActorId) ||
+      (input.evaluatingGateActorId !== undefined &&
+        lc.counselAttestorActorId === input.evaluatingGateActorId)
+    ) {
+      reasons.push("LEGAL_CONFIRMATION_SEPARATION_OF_DUTIES_VIOLATION");
       continue;
     }
     if (

@@ -4,8 +4,8 @@ import {
   type LifeTimeMachineRuntimePort,
 } from "@ltm/core";
 import {
-  ALLOWED_B44_PURPOSES,
   B44PrivacySecurityComplianceService,
+  assertAuthorizedB44Actor,
 } from "./b44-privacy-security-compliance-service.js";
 
 export interface B44PrivacySecurityComplianceHttpInput {
@@ -78,19 +78,13 @@ export async function handleB44PrivacySecurityComplianceRequest(
     return undefined;
   }
 
-  if (context.identityKind === "anonymous_guest") {
-    throw new DomainError(
-      "AUTH_FORBIDDEN",
-      "Anonymous guests cannot access B44 privacy, security, and compliance governance endpoints",
-    );
-  }
-
-  if (!ALLOWED_B44_PURPOSES.has(context.purpose)) {
-    throw new DomainError(
-      "PURPOSE_REQUIRED",
-      `Purpose '${context.purpose}' is not permitted on B44 privacy, security, and compliance endpoints`,
-    );
-  }
+  const now = input.now === undefined ? new Date() : input.now();
+  assertAuthorizedB44Actor(
+    context,
+    method === "GET" ? "read" : "write",
+    now,
+    `${method} ${path}`,
+  );
 
   const service = new B44PrivacySecurityComplianceService(
     runtime,

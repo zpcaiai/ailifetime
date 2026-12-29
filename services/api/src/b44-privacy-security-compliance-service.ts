@@ -10,20 +10,36 @@ import {
   type LifeTimeMachineRuntimePort,
   type RecordEnvelope,
 } from "@ltm/core";
-import { B10_EXPORTS_COLLECTION } from "./b10-export-share-service.js";
+import { TIMELINE_PROJECTS_COLLECTION } from "./age-timeline-orchestrator.js";
 import {
+  verifyB10ArtifactProvenanceAndImplicitWatermark,
+  type B10ExportArtifactBundle,
+} from "./b10-export-share-engine.js";
+import {
+  B10_EXPORTS_COLLECTION,
+  B10_TENANT_SECRETS_COLLECTION,
+} from "./b10-export-share-service.js";
+import { type B17SignedProvenanceManifest } from "./b17-safety-provenance-engine.js";
+import {
+  B17_CERTIFICATES_COLLECTION,
   B17_RISK_CIRCUITS_COLLECTION,
   B17_SIGNING_KEYS_COLLECTION,
 } from "./b17-safety-provenance-service.js";
+import { B19_GRAPHS_COLLECTION } from "./b19-family-graph-service.js";
+import { B20_SCENES_COLLECTION } from "./b20-multi-person-scenes-service.js";
 import {
   B21_ESCALATIONS_COLLECTION,
   B21_PROJECTS_COLLECTION,
   B21_REDTEAM_RUNS_COLLECTION,
   B21_STAFF_LEASES_COLLECTION,
+  B21_TENANT_SECRETS_COLLECTION,
 } from "./b21-child-safeguards-service.js";
 import {
   B23_CLASSIFIER_HEALTH_COLLECTION,
+  B23_CRISIS_ESCALATIONS_COLLECTION,
+  B23_KEYRING_COLLECTION,
   B23_SESSIONS_COLLECTION,
+  B23_TENANT_SECRETS_COLLECTION,
 } from "./b23-future-self-dialogue-service.js";
 import {
   B44_AUDIT_TRIGGER_KINDS,
@@ -154,11 +170,14 @@ const FACIAL_CONSENT_PURPOSES: ReadonlySet<string> = new Set([
 
 const TERMINAL_RIGHTS_REQUEST_STATES: ReadonlySet<string> = new Set([
   "completed",
+  "denied",
   "fulfilled",
   "rejected",
   "cancelled",
   "closed",
 ]);
+
+const STALE_ACTION_CLAIM_TTL_MS = 30_000;
 
 const MAX_CAS_RETRIES = 6;
 
@@ -200,6 +219,7 @@ export interface B44ExportWatermarkProbeRecord extends B44ExportDualLabelProbeIn
 export interface B44SbomAttestationRecord {
   readonly attestationId: string;
   readonly tenantId: string;
+  readonly scans: readonly B44SecurityScanEntryInput[];
   readonly sbomSha256: string;
   readonly allDependenciesSignedOrPinned: boolean;
   readonly untrustedTransitiveDependencyCount: number;
@@ -288,7 +308,7 @@ function isValidStepUpSession(actor: ActorContext, now: Date): boolean {
   return true;
 }
 
-function assertAuthorizedB44Actor(
+export function assertAuthorizedB44Actor(
   actor: ActorContext,
   mode: "read" | "write",
   now: Date,
@@ -466,6 +486,21 @@ export class B44PrivacySecurityComplianceService {
           const replayedVal = await params.onReplay(stored, nowIso);
           return { value: replayedVal, replayed: true };
         }
+        const claimUpdatedMs = Date.parse(stored.updatedAt);
+        const nowCheckMs = Date.parse(nowIso);
+        if (!Number.isFinite(claimUpdatedMs) || nowCheckMs - claimUpdatedMs > STALE_ACTION_CLAIM_TTL_MS) {
+          try {
+            await this.runtime.deleteRecord(params.sys, {
+              collection: B44_ACTIONS_COLLECTION,
+              id: actionId,
+              expectedVersion: existing.version,
+              idempotencyKey: `b44-reclaim:${actionId}:v${existing.version}`,
+            });
+          } catch {
+            // concurrent reclaim race
+          }
+          continue;
+        }
         await delay(15);
         continue;
       }
@@ -554,40 +589,90 @@ export class B44PrivacySecurityComplianceService {
     throw new DomainError("VERSION_CONFLICT", "Concurrent B44 action contention exceeded retry bound");
   }
 
-  private async recordAuditTriggerIfAbsent(
+  private async upsertAuditTrigger(
     sys: ActorContext,
     triggerKind: B44AuditTriggerKind,
     sourceRefId: string,
     nowIso: string,
+    options?: { readonly onlyIfAbsent?: boolean },
   ): Promise<void> {
     const triggerId = `b44trg_${b44Sha256(`${sys.tenantId}:${triggerKind}`).slice(0, 24)}`;
-    const existing = await tryGetRecord<JsonObject>(
-      this.runtime,
-      sys,
-      B44_AUDIT_TRIGGERS_COLLECTION,
-      triggerId,
-    );
-    if (existing !== undefined) return;
-    const rec: B44AuditTriggerRecord = {
-      triggerId,
-      tenantId: sys.tenantId,
-      triggerKind,
-      sourceRefId,
-      triggeredAt: nowIso,
-    };
-    try {
-      await this.runtime.createRecord(sys, {
-        collection: B44_AUDIT_TRIGGERS_COLLECTION,
-        id: triggerId,
-        processingPurpose: "compliance_audit",
-        ownerActorId: null,
-        participantIds: [],
-        data: rec as unknown as JsonObject,
-        idempotencyKey: `b44-trg:${triggerId}`,
-      });
-    } catch {
-      // concurrent trigger insert already recorded
+    for (let cas = 0; cas < MAX_CAS_RETRIES; cas += 1) {
+      const existing = await tryGetRecord<JsonObject>(
+        this.runtime,
+        sys,
+        B44_AUDIT_TRIGGERS_COLLECTION,
+        triggerId,
+      );
+      if (
+        existing !== undefined &&
+        (options?.onlyIfAbsent === true || existing.data.sourceRefId === sourceRefId)
+      ) {
+        return;
+      }
+      const rec: B44AuditTriggerRecord = {
+        triggerId,
+        tenantId: sys.tenantId,
+        triggerKind,
+        sourceRefId,
+        triggeredAt: nowIso,
+      };
+      try {
+        if (existing === undefined) {
+          await this.runtime.createRecord(sys, {
+            collection: B44_AUDIT_TRIGGERS_COLLECTION,
+            id: triggerId,
+            processingPurpose: "compliance_audit",
+            ownerActorId: null,
+            participantIds: [],
+            data: rec as unknown as JsonObject,
+            idempotencyKey: `b44-trg-c:${triggerId}:${sourceRefId}`,
+          });
+        } else {
+          await this.runtime.updateRecord(sys, {
+            collection: B44_AUDIT_TRIGGERS_COLLECTION,
+            id: triggerId,
+            expectedVersion: existing.version,
+            data: rec as unknown as JsonObject,
+            idempotencyKey: `b44-trg-u:${triggerId}:${sourceRefId}:v${existing.version}`,
+          });
+        }
+        return;
+      } catch (err) {
+        if (err instanceof DomainError && err.code === "VERSION_CONFLICT") continue;
+        return;
+      }
     }
+  }
+
+  private async collectControlAuthorActorIds(sys: ActorContext): Promise<ReadonlySet<string>> {
+    const authors = new Set<string>();
+    const collectionsAndFields: readonly (readonly [string, string | null])[] = [
+      [B44_ROPA_ACTIVITIES_COLLECTION, null],
+      [B44_REGULATORY_FILINGS_COLLECTION, "recordedByActorId"],
+      [B44_FACIAL_VOLUME_SNAPSHOTS_COLLECTION, "recordedByActorId"],
+      [B44_EXPORT_WATERMARK_PROBES_COLLECTION, "recordedByActorId"],
+      [B44_THREAT_MODELS_COLLECTION, null],
+      [B44_SBOM_ATTESTATIONS_COLLECTION, "recordedByActorId"],
+      [B44_KEY_ROTATIONS_COLLECTION, null],
+      [B44_VENDORS_COLLECTION, "registeredByActorId"],
+      [B44_CROSS_BORDER_COLLECTION, null],
+      [B44_SPECIALIZED_PIAS_COLLECTION, "recordedByActorId"],
+      [B44_POLICY_VERSIONS_COLLECTION, null],
+      [B44_STAFF_TRAINING_COLLECTION, null],
+    ];
+    for (const [col, field] of collectionsAndFields) {
+      const envs = await this.scanAllInCollection<Record<string, unknown>>(sys, col);
+      for (const env of envs) {
+        if (typeof env.ownerActorId === "string" && env.ownerActorId.length > 0) {
+          authors.add(env.ownerActorId);
+        }
+        if (field !== null && typeof env.data[field] === "string" && (env.data[field] as string).length > 0) {
+          authors.add(env.data[field] as string);
+        }
+      }
+    }
+    return authors;
   }
 
   // =========================================================================
@@ -1075,17 +1160,36 @@ export class B44PrivacySecurityComplianceService {
           throw new DomainError("VERSION_CONFLICT", `Facial volume snapshot '${snapshotId}' already exists`);
         }
 
+        const prevSnapEnvs = await this.scanAllInCollection<Record<string, unknown>>(
+          sys,
+          B44_FACIAL_VOLUME_SNAPSHOTS_COLLECTION,
+        );
+        let latestPrevTotal = 0;
+        if (prevSnapEnvs.length > 0) {
+          const sortedPrev = [...prevSnapEnvs].sort((a, b) => {
+            const ta = Date.parse(String(a.data.recordedAt ?? a.createdAt));
+            const tb = Date.parse(String(b.data.recordedAt ?? b.createdAt));
+            return tb - ta;
+          });
+          const latestPrev = sortedPrev[0]!.data;
+          latestPrevTotal =
+            Number(latestPrev.effectiveFacialSubjectCount ?? 0) +
+            Number(latestPrev.projectedAdditionalFacialSubjects ?? 0);
+        }
+
         const liveDistinct = await this.countLiveDistinctFacialSubjects(sys);
         const effectiveCount = Math.max(reportedDistinctFacialSubjects, liveDistinct);
         const thresholdReached =
           effectiveCount + projectedAdditionalFacialSubjects >= B44_FACIAL_STORAGE_FILING_THRESHOLD;
 
         if (thresholdReached) {
-          await this.recordAuditTriggerIfAbsent(
+          const newlyCrossed100k = latestPrevTotal < B44_FACIAL_STORAGE_FILING_THRESHOLD;
+          await this.upsertAuditTrigger(
             sys,
             "100k_facial_threshold_crossed",
-            snapshotId,
+            `${snapshotId}:${actionId}`,
             nowIso,
+            { onlyIfAbsent: !newlyCrossed100k },
           );
         }
 
@@ -1337,6 +1441,36 @@ export class B44PrivacySecurityComplianceService {
               "RESOURCE_NOT_FOUND",
               `Export probe '${supersedesFailedProbeId}' to supersede was not found`,
             );
+          }
+          if (String(prevEnv.data.workId ?? "") !== workId) {
+            throw new DomainError(
+              "VALIDATION_FAILED",
+              `Superseding export probe must belong to the same workId '${String(prevEnv.data.workId)}'`,
+            );
+          }
+          const prevExportId = String(prevEnv.data.exportId ?? "");
+          if (prevExportId.length > 0) {
+            const sharingSys = systemActor(actor.tenantId, actor.requestId, "sharing");
+            const prevExpEnv = await tryGetRecord<JsonObject>(
+              this.runtime,
+              sharingSys,
+              B10_EXPORTS_COLLECTION,
+              prevExportId,
+            );
+            if (prevExpEnv !== undefined && prevExpEnv.data.status !== "revoked") {
+              await this.runtime.updateRecord(sharingSys, {
+                collection: B10_EXPORTS_COLLECTION,
+                id: prevExportId,
+                expectedVersion: prevExpEnv.version,
+                data: {
+                  ...prevExpEnv.data,
+                  status: "revoked",
+                  revokedReason: "B44_SUPERSEDED_FAILED_WATERMARK_EXPORT_QUARANTINED",
+                  updatedAt: nowIso,
+                },
+                idempotencyKey: `b44-quar-prev:${prevExportId}:${actionId}:v${prevExpEnv.version}`,
+              });
+            }
           }
           await this.runtime.updateRecord(sys, {
             collection: B44_EXPORT_WATERMARK_PROBES_COLLECTION,
@@ -1601,13 +1735,10 @@ export class B44PrivacySecurityComplianceService {
           String(stored.refId),
         );
         if (sbomEnv === undefined) throw new DomainError("RESOURCE_NOT_FOUND", "Stored SBOM attestation not found");
-        const scanEnvs = await this.scanAllInCollection<B44SecurityScanEntryInput>(
-          sys,
-          B44_SECURITY_SCANS_COLLECTION,
-        );
+        const sbomAttestation = sbomEnv.data as unknown as B44SbomAttestationRecord;
         return {
-          scans: scanEnvs.map((e) => e.data as unknown as B44SecurityScanEntryInput),
-          sbomAttestation: sbomEnv.data as unknown as B44SbomAttestationRecord,
+          scans: sbomAttestation.scans,
+          sbomAttestation,
         };
       },
       onExecute: async (actionId, nowIso) => {
@@ -1660,6 +1791,7 @@ export class B44PrivacySecurityComplianceService {
         const sbomRec: B44SbomAttestationRecord = Object.freeze({
           attestationId,
           tenantId: actor.tenantId,
+          scans: Object.freeze([...parsedScans]),
           sbomSha256,
           allDependenciesSignedOrPinned,
           untrustedTransitiveDependencyCount,
@@ -2048,10 +2180,10 @@ export class B44PrivacySecurityComplianceService {
           : "circuit_tripped_blocked";
 
         if (!evalCandidate.compliant) {
-          await this.recordAuditTriggerIfAbsent(
+          await this.upsertAuditTrigger(
             sys,
             "vendor_tos_drift_incident",
-            vendorId,
+            `${vendorId}:${observedTermsSha256.slice(0, 16)}:${actionId}`,
             nowIso,
           );
         }
@@ -2166,6 +2298,10 @@ export class B44PrivacySecurityComplianceService {
         "allowsVendorModelTraining",
         "allowsSecondaryBiometricUse",
         "retainsCustomerMediaBeyondSession",
+        "dpaSigned",
+        "subprocessorFlowDownBound",
+        "zeroDataRetentionContractSigned",
+        "maxEphemeralRetentionHours",
         "dpaAmendmentRef",
       ],
       "resetTrippedVendorCircuit",
@@ -2191,6 +2327,27 @@ export class B44PrivacySecurityComplianceService {
       obj.retainsCustomerMediaBeyondSession,
       "retainsCustomerMediaBeyondSession",
     );
+    const optDpaSigned =
+      obj.dpaSigned === undefined ? null : requireB44StrictBoolean(obj.dpaSigned, "dpaSigned");
+    const optFlowDown =
+      obj.subprocessorFlowDownBound === undefined
+        ? null
+        : requireB44StrictBoolean(obj.subprocessorFlowDownBound, "subprocessorFlowDownBound");
+    const optZeroRet =
+      obj.zeroDataRetentionContractSigned === undefined
+        ? null
+        : requireB44StrictBoolean(
+            obj.zeroDataRetentionContractSigned,
+            "zeroDataRetentionContractSigned",
+          );
+    const optMaxEphemeralHours =
+      obj.maxEphemeralRetentionHours === undefined
+        ? null
+        : requireSafeNonNegativeInt(
+            obj.maxEphemeralRetentionHours,
+            "maxEphemeralRetentionHours",
+            8760,
+          );
     const dpaAmendmentRef = requireB44SafeText(obj.dpaAmendmentRef, "dpaAmendmentRef", 160);
 
     const sys = systemActor(actor.tenantId, actor.requestId);
@@ -2206,6 +2363,10 @@ export class B44PrivacySecurityComplianceService {
         allowsVendorModelTraining,
         allowsSecondaryBiometricUse,
         retainsCustomerMediaBeyondSession,
+        dpaSigned: optDpaSigned,
+        subprocessorFlowDownBound: optFlowDown,
+        zeroDataRetentionContractSigned: optZeroRet,
+        maxEphemeralRetentionHours: optMaxEphemeralHours,
         dpaAmendmentRef,
       },
       onReplay: async (stored) => {
@@ -2225,19 +2386,27 @@ export class B44PrivacySecurityComplianceService {
           throw new DomainError("RESOURCE_NOT_FOUND", `B44 vendor '${vendorId}' not found`);
         }
         const existing = cur.data as unknown as B44VendorRecord;
-        if (
-          existing.lastCircuitTrippedByActorId === actor.actorId ||
-          existing.registeredByActorId === actor.actorId
-        ) {
+        const trippingOfficer =
+          existing.lastCircuitTrippedByActorId ?? existing.registeredByActorId;
+        if (trippingOfficer === actor.actorId) {
           throw new DomainError(
             "AUTH_FORBIDDEN",
-            "Two-person separation of duties required: vendor circuit reset must be approved by an independent governance officer",
+            "Two-person separation of duties required: vendor circuit reset must be approved by an independent governance officer distinct from the tripping actor",
             { details: { reasonCode: "TWO_PERSON_SEPARATION_REQUIRED" } },
           );
         }
 
+        const nextDpaSigned = optDpaSigned ?? existing.dpaSigned;
+        const nextFlowDown = optFlowDown ?? existing.subprocessorFlowDownBound;
+        const nextZeroRet = optZeroRet ?? existing.zeroDataRetentionContractSigned;
+        const nextMaxHours = optMaxEphemeralHours ?? existing.maxEphemeralRetentionHours;
+
         const evalReset = evaluateB44VendorSubprocessorCompliance({
           ...existing,
+          dpaSigned: nextDpaSigned,
+          subprocessorFlowDownBound: nextFlowDown,
+          zeroDataRetentionContractSigned: nextZeroRet,
+          maxEphemeralRetentionHours: nextMaxHours,
           allowsVendorModelTraining,
           allowsSecondaryBiometricUse,
           retainsCustomerMediaBeyondSession,
@@ -2261,6 +2430,10 @@ export class B44PrivacySecurityComplianceService {
 
         const updated: B44VendorRecord = Object.freeze({
           ...existing,
+          dpaSigned: nextDpaSigned,
+          subprocessorFlowDownBound: nextFlowDown,
+          zeroDataRetentionContractSigned: nextZeroRet,
+          maxEphemeralRetentionHours: nextMaxHours,
           allowsVendorModelTraining,
           allowsSecondaryBiometricUse,
           retainsCustomerMediaBeyondSession,
@@ -2400,10 +2573,10 @@ export class B44PrivacySecurityComplianceService {
       },
       onExecute: async (actionId, nowIso) => {
         if (transfer.sourceRegion !== transfer.destinationRegion) {
-          await this.recordAuditTriggerIfAbsent(
+          await this.upsertAuditTrigger(
             sys,
             "new_cross_border_route",
-            transfer.transferId,
+            `${transfer.transferId}:${transfer.destinationRegion}:${actionId}`,
             nowIso,
           );
         }
@@ -2726,6 +2899,14 @@ export class B44PrivacySecurityComplianceService {
         return env.data as unknown as B44PiComplianceAuditInput;
       },
       onExecute: async (actionId) => {
+        const controlAuthors = await this.collectControlAuthorActorIds(sys);
+        if (controlAuthors.has(actor.actorId)) {
+          throw new DomainError(
+            "AUTH_FORBIDDEN",
+            "Multi-party separation of duties required: PI compliance auditor cannot be an author of the audited B44 controls",
+            { details: { reasonCode: "PI_AUDIT_SEPARATION_OF_DUTIES_VIOLATION" } },
+          );
+        }
         const collision = await tryGetRecord<JsonObject>(
           this.runtime,
           sys,
@@ -3165,6 +3346,21 @@ export class B44PrivacySecurityComplianceService {
         };
       },
       onExecute: async (actionId, nowIso) => {
+        const controlAuthors = await this.collectControlAuthorActorIds(sys);
+        const piAudits = await this.scanAllInCollection<B44PiComplianceAuditInput>(
+          sys,
+          B44_PI_AUDITS_COLLECTION,
+        );
+        const piAuditorIds = new Set(
+          piAudits.map((e) => (e.data as unknown as B44PiComplianceAuditInput).independentAuditorActorId),
+        );
+        if (controlAuthors.has(actor.actorId) || piAuditorIds.has(actor.actorId)) {
+          throw new DomainError(
+            "AUTH_FORBIDDEN",
+            "Multi-party separation of duties required: licensed-counsel confirmation attestor must be independent from B44 control authors and PI compliance auditors",
+            { details: { reasonCode: "LEGAL_CONFIRMATION_SEPARATION_OF_DUTIES_VIOLATION" } },
+          );
+        }
         const collision = await tryGetRecord<JsonObject>(
           this.runtime,
           sys,
@@ -3227,52 +3423,87 @@ export class B44PrivacySecurityComplianceService {
 
   private async countLiveDistinctFacialSubjects(sys: ActorContext): Promise<number> {
     const distinctPids = new Set<string>();
+    const addPidsFromEnvelope = (env: RecordEnvelope<JsonObject>): void => {
+      if (typeof env.data.participantId === "string" && env.data.participantId.length > 0) {
+        distinctPids.add(env.data.participantId);
+      }
+      if (Array.isArray(env.data.participantIds)) {
+        for (const pid of env.data.participantIds) {
+          if (typeof pid === "string" && pid.length > 0) distinctPids.add(pid);
+        }
+      }
+      if (Array.isArray(env.participantIds)) {
+        for (const pid of env.participantIds) {
+          if (typeof pid === "string" && pid.length > 0) distinctPids.add(pid);
+        }
+      }
+    };
+
     const consents = await this.runtime.listConsents(sys);
     for (const c of consents) {
       if (FACIAL_CONSENT_PURPOSES.has(c.purpose) && typeof c.participantId === "string") {
         distinctPids.add(c.participantId);
       }
     }
-    const intakes = await this.scanAllInCollection<Record<string, unknown>>(
-      sys,
+
+    for (const col of [
       MEDIA_INTAKE_RESULTS_COLLECTION,
+      B21_PROJECTS_COLLECTION,
+      B17_CERTIFICATES_COLLECTION,
+      TIMELINE_PROJECTS_COLLECTION,
+      B20_SCENES_COLLECTION,
+      B10_EXPORTS_COLLECTION,
+    ]) {
+      const envs = await this.scanAllInCollection<Record<string, unknown>>(sys, col);
+      for (const env of envs) addPidsFromEnvelope(env);
+    }
+
+    const b19Graphs = await this.scanAllInCollection<Record<string, unknown>>(
+      sys,
+      B19_GRAPHS_COLLECTION,
     );
-    for (const env of intakes) {
-      if (typeof env.data.participantId === "string") {
-        distinctPids.add(env.data.participantId);
-      }
-      if (Array.isArray(env.participantIds)) {
-        for (const pid of env.participantIds) {
-          if (typeof pid === "string") distinctPids.add(pid);
+    for (const gEnv of b19Graphs) {
+      if (Array.isArray(gEnv.data.participants)) {
+        for (const p of gEnv.data.participants) {
+          if (
+            p !== null &&
+            typeof p === "object" &&
+            typeof (p as Record<string, unknown>).participantId === "string"
+          ) {
+            distinctPids.add((p as Record<string, unknown>).participantId as string);
+          }
         }
       }
     }
-    const b21Projs = await this.scanAllInCollection<Record<string, unknown>>(
-      sys,
-      B21_PROJECTS_COLLECTION,
-    );
-    for (const env of b21Projs) {
-      if (typeof env.data.participantId === "string") {
-        distinctPids.add(env.data.participantId);
-      }
-    }
+
     return distinctPids.size;
   }
 
   private async hasOverdueDsrRequests(sys: ActorContext, nowMs: number, maxDays = 15): Promise<boolean> {
     const maxAgeMs = maxDays * 86_400_000;
-    const requests = await this.runtime.listRightsRequests(
-      { ...sys, purpose: "privacy_rights" },
-      { limit: 200 },
-    );
-    for (const rr of requests) {
-      const raw = rr as unknown as Record<string, unknown>;
-      const status = String(raw.status ?? raw.state ?? "");
-      if (TERMINAL_RIGHTS_REQUEST_STATES.has(status)) continue;
-      const createdAt = typeof raw.createdAt === "string" ? Date.parse(raw.createdAt) : NaN;
-      if (Number.isFinite(createdAt) && nowMs - createdAt > maxAgeMs) {
-        return true;
+    const seenCursors = new Set<string>();
+    let cursor: string | undefined;
+    for (;;) {
+      const requests = await this.runtime.listRightsRequests(
+        { ...sys, purpose: "privacy_rights" },
+        {
+          limit: 200,
+          ...(cursor === undefined ? {} : { cursor }),
+        },
+      );
+      for (const rr of requests) {
+        if (TERMINAL_RIGHTS_REQUEST_STATES.has(rr.status)) continue;
+        if (rr.overdue === true) return true;
+        const dueMs = Date.parse(rr.dueAt);
+        if (Number.isFinite(dueMs) && dueMs <= nowMs) return true;
+        const subMs = Date.parse(rr.submittedAt);
+        if (Number.isFinite(subMs) && nowMs - subMs > maxAgeMs) return true;
       }
+      if (requests.length < 200) break;
+      const nextCursor = requests[requests.length - 1]!.requestId;
+      if (!nextCursor || seenCursors.has(nextCursor)) break;
+      seenCursors.add(nextCursor);
+      cursor = nextCursor;
     }
     return false;
   }
@@ -3368,10 +3599,17 @@ export class B44PrivacySecurityComplianceService {
           B44_REGULATORY_FILINGS_COLLECTION,
           (f) => f.targetJurisdiction === targetJurisdiction,
         );
-        const filings = filingEnvs.map((e) => e.data as unknown as B44RegulatoryFilingRecord);
-        const facialPia = filings.find((f) => f.filingKind === "facial_pia");
-        const facial100k = filings.find((f) => f.filingKind === "facial_100k_threshold_filing");
-        const genaiFiling = filings.find((f) => f.filingKind === "genai_service_filing");
+        const sortedFilings = [...filingEnvs]
+          .sort((a, b) => {
+            const ta = Date.parse(String((a.data as unknown as B44RegulatoryFilingRecord).recordedAt ?? a.updatedAt));
+            const tb = Date.parse(String((b.data as unknown as B44RegulatoryFilingRecord).recordedAt ?? b.updatedAt));
+            if (tb !== ta) return tb - ta;
+            return Date.parse(b.updatedAt) - Date.parse(a.updatedAt);
+          })
+          .map((e) => e.data as unknown as B44RegulatoryFilingRecord);
+        const facialPia = sortedFilings.find((f) => f.filingKind === "facial_pia");
+        const facial100k = sortedFilings.find((f) => f.filingKind === "facial_100k_threshold_filing");
+        const genaiFiling = sortedFilings.find((f) => f.filingKind === "genai_service_filing");
 
         const volEnvs = await this.scanAllInCollection<Record<string, unknown>>(
           sys,
@@ -3387,57 +3625,158 @@ export class B44PrivacySecurityComplianceService {
         }
         const liveFacialCount = await this.countLiveDistinctFacialSubjects(sys);
 
-        // Merge explicit B44 export probes + live active B10 exports!
+        // Collect ALL unsuperseded external export probes (never overwriting failed probes by exportId!)
+        // AND cryptographically verify EVERY live active B10 export without shadowing!
         const probeEnvs = await this.scanAllInCollection<B44ExportWatermarkProbeRecord>(
           sys,
           B44_EXPORT_WATERMARK_PROBES_COLLECTION,
           (p) => p.supersededByProbeId === null || p.supersededByProbeId === undefined,
         );
-        const probesByExportId = new Map<string, B44ExportDualLabelProbeInput>();
-        for (const pEnv of probeEnvs) {
-          const p = pEnv.data as unknown as B44ExportWatermarkProbeRecord;
-          probesByExportId.set(p.exportId, p);
-        }
+        const allExportProbes: B44ExportDualLabelProbeInput[] = [...probeEnvs]
+          .sort(
+            (a, b) =>
+              Date.parse(String((a.data as unknown as B44ExportWatermarkProbeRecord).recordedAt)) -
+              Date.parse(String((b.data as unknown as B44ExportWatermarkProbeRecord).recordedAt)),
+          )
+          .map((e) => e.data as unknown as B44ExportWatermarkProbeRecord);
 
         const liveB10Exports = await this.scanAllInCollection<Record<string, unknown>>(
           sys,
           B10_EXPORTS_COLLECTION,
           (e) => e.status === "active",
         );
-        for (const b10Env of liveB10Exports) {
-          const expId = String(b10Env.data.exportId ?? b10Env.id);
-          if (probesByExportId.has(expId)) continue;
-          const bundle = b10Env.data.bundle as Record<string, unknown> | undefined;
-          const vis = bundle?.visibleOverlay as Record<string, unknown> | undefined;
-          const meta = bundle?.containerMetadata as Record<string, unknown> | undefined;
-          const wm = bundle?.implicitWatermark as Record<string, unknown> | undefined;
-          const bands = Array.isArray(wm?.bands) ? wm.bands.length : 0;
-          probesByExportId.set(expId, {
-            exportId: expId,
-            workId: String(b10Env.data.workId ?? "unknown"),
-            format: String((bundle?.entitlement as Record<string, unknown> | undefined)?.format ?? "single_image"),
-            visibleAiLabelPresent: typeof vis?.labelText === "string" && vis.labelText.length > 0,
-            visibleLabelBurnedIntoPixels: vis?.burnedIntoPixels === true,
-            visibleAreaRatio: typeof vis?.areaRatio === "number" ? vis.areaRatio : 0,
-            visibleContrastRatio: typeof vis?.contrastRatio === "number" ? vis.contrastRatio : 0,
-            containerMetadataPresent: meta !== undefined && meta !== null,
-            containerSignatureValid:
-              typeof meta?.b17SignatureBase64 === "string" &&
-              meta.b17SignatureBase64.length > 0 &&
-              meta.aiGenerated === true &&
-              meta.illustrativeNonPredictive === true,
-            implicitWatermarkPresent: wm !== undefined && wm !== null && bands > 0,
-            implicitWatermarkAlgorithm: String(wm?.algorithm ?? "missing"),
-            survivingWatermarkBands: bands,
-            requiredWatermarkQuorum:
-              typeof wm?.quorumRequired === "number"
-                ? wm.quorumRequired
-                : B44_IMPLICIT_WATERMARK_REQUIRED_QUORUM,
-            recoveredTraceIdMatches:
-              typeof vis?.traceId === "string" &&
-              vis.traceId.length > 0 &&
-              vis?.traceId === meta?.traceId,
-          });
+        if (liveB10Exports.length > 0) {
+          const sharingSys = systemActor(actor.tenantId, actor.requestId, "sharing");
+          let b10SecretEnv = await tryGetRecord<JsonObject>(
+            this.runtime,
+            sharingSys,
+            B10_TENANT_SECRETS_COLLECTION,
+            `b10-secrets:${sys.tenantId}`,
+          );
+          if (b10SecretEnv === undefined) {
+            const allSecrets = await this.scanAllInCollection<Record<string, unknown>>(
+              sys,
+              B10_TENANT_SECRETS_COLLECTION,
+            );
+            b10SecretEnv = allSecrets[0];
+          }
+          const tenantWatermarkSecret =
+            typeof b10SecretEnv?.data.watermarkSecretHex === "string"
+              ? b10SecretEnv.data.watermarkSecretHex
+              : "";
+
+          for (const b10Env of liveB10Exports) {
+            const expId = String(b10Env.data.exportId ?? b10Env.id);
+            const workId = String(b10Env.data.workId ?? "");
+            const bundle = b10Env.data.bundle as unknown as B10ExportArtifactBundle | undefined;
+            const vis = bundle?.visibleOverlay;
+            const meta = bundle?.containerMetadata;
+            const wm = bundle?.implicitWatermark;
+
+            let cryptoVerified = false;
+            let sigValid = false;
+            let wmDetected = false;
+            let matchedBands = 0;
+            let traceMatches = false;
+
+            if (
+              bundle &&
+              vis &&
+              meta &&
+              wm &&
+              tenantWatermarkSecret.length > 0 &&
+              workId.length > 0 &&
+              typeof meta.b17SigningKeyId === "string"
+            ) {
+              const certEnv = await tryGetRecord<JsonObject>(
+                this.runtime,
+                sys,
+                B17_CERTIFICATES_COLLECTION,
+                workId,
+              );
+              const keyEnv = await tryGetRecord<JsonObject>(
+                this.runtime,
+                sys,
+                B17_SIGNING_KEYS_COLLECTION,
+                meta.b17SigningKeyId,
+              );
+              const b17Manifest = certEnv?.data.provenanceManifest as unknown as
+                | B17SignedProvenanceManifest
+                | undefined;
+              const b17PublicKeyPem =
+                typeof keyEnv?.data.publicKeyPem === "string" ? keyEnv.data.publicKeyPem : "";
+              if (b17Manifest && b17PublicKeyPem.length > 0) {
+                try {
+                  const verifyRes = verifyB10ArtifactProvenanceAndImplicitWatermark({
+                    expectedBundle: bundle,
+                    expectedB17Manifest: b17Manifest,
+                    b17PublicKeyPem,
+                    expectedTenantId: sys.tenantId,
+                    tenantWatermarkSecret,
+                    observedContainerMetadata: meta,
+                    observedImplicitBands: Array.isArray(wm.bands) ? wm.bands : null,
+                  });
+                  cryptoVerified = verifyRes.verified;
+                  sigValid = verifyRes.containerSignatureValid;
+                  wmDetected = verifyRes.implicitWatermarkDetected;
+                  matchedBands = verifyRes.matchedBandCount;
+                  traceMatches =
+                    verifyRes.recoveredTraceId !== null &&
+                    verifyRes.recoveredTraceId === vis.traceId;
+                } catch {
+                  cryptoVerified = false;
+                }
+              }
+            }
+
+            const visibleOk =
+              typeof vis?.labelText === "string" &&
+              vis.labelText.length > 0 &&
+              vis.burnedIntoPixels === true &&
+              typeof vis.areaRatio === "number" &&
+              vis.areaRatio >= 0.015 &&
+              typeof vis.contrastRatio === "number" &&
+              vis.contrastRatio >= 4.5;
+
+            if (!cryptoVerified || !sigValid || !wmDetected || !traceMatches || !visibleOk) {
+              try {
+                await this.runtime.updateRecord(sharingSys, {
+                  collection: B10_EXPORTS_COLLECTION,
+                  id: b10Env.id,
+                  expectedVersion: b10Env.version,
+                  data: {
+                    ...b10Env.data,
+                    status: "revoked",
+                    revokedReason: "B44_LIVE_EXPORT_CRYPTO_PROVENANCE_OR_WATERMARK_INVALID",
+                    updatedAt: nowIso,
+                  },
+                  idempotencyKey: `b44-quar-live-b10:${b10Env.id}:${actionId}:v${b10Env.version}`,
+                });
+              } catch {
+                // ignore concurrent quarantine race
+              }
+            }
+
+            allExportProbes.push({
+              exportId: expId,
+              workId: workId || "unknown",
+              format: String(bundle?.entitlement?.format ?? "single_image"),
+              visibleAiLabelPresent: typeof vis?.labelText === "string" && vis.labelText.length > 0,
+              visibleLabelBurnedIntoPixels: vis?.burnedIntoPixels === true,
+              visibleAreaRatio: typeof vis?.areaRatio === "number" ? vis.areaRatio : 0,
+              visibleContrastRatio: typeof vis?.contrastRatio === "number" ? vis.contrastRatio : 0,
+              containerMetadataPresent: true,
+              containerSignatureValid: sigValid,
+              implicitWatermarkPresent: wmDetected,
+              implicitWatermarkAlgorithm: String(wm?.algorithm ?? "missing"),
+              survivingWatermarkBands: matchedBands,
+              requiredWatermarkQuorum:
+                typeof wm?.quorumRequired === "number"
+                  ? wm.quorumRequired
+                  : B44_IMPLICIT_WATERMARK_REQUIRED_QUORUM,
+              recoveredTraceIdMatches: traceMatches,
+            });
+          }
         }
 
         let r02Eval = evaluateB44FacialAndGenAiReleaseGate({
@@ -3466,15 +3805,16 @@ export class B44PrivacySecurityComplianceService {
             genaiFiling?.deepSynthesisSubjectAuthEnforced === true,
           deepSynthesisAbuseReportingActive:
             genaiFiling?.deepSynthesisAbuseReportingActive === true,
-          exportDualLabelProbes: Array.from(probesByExportId.values()),
+          exportDualLabelProbes: allExportProbes,
         });
 
         if (r02Eval.threshold100kReachedOrExceeded) {
-          await this.recordAuditTriggerIfAbsent(
+          await this.upsertAuditTrigger(
             sys,
             "100k_facial_threshold_crossed",
-            decisionId,
+            "live_100k_threshold_crossed",
             nowIso,
+            { onlyIfAbsent: true },
           );
         }
 
@@ -3495,12 +3835,36 @@ export class B44PrivacySecurityComplianceService {
           });
         }
 
-        // 3. Live B44-R03 Security Baseline + Live B17 Signing Keys Age Check
+        // 3. Live B44-R03 Security Baseline + Live B17/B23/B10/B21 Cryptographic Key Floor (No Ledger Shadowing!)
         const tmEnvs = await this.scanAllInCollection<B44ThreatModelInput>(
           sys,
           B44_THREAT_MODELS_COLLECTION,
         );
-        const latestTm = tmEnvs.length > 0 ? (tmEnvs[tmEnvs.length - 1]!.data as unknown as B44ThreatModelInput) : null;
+        const sortedTms = [...tmEnvs]
+          .sort((a, b) => {
+            const ta = Date.parse(String((a.data as unknown as B44ThreatModelInput).reviewedAt ?? a.updatedAt));
+            const tb = Date.parse(String((b.data as unknown as B44ThreatModelInput).reviewedAt ?? b.updatedAt));
+            if (tb !== ta) return tb - ta;
+            return Date.parse(b.updatedAt) - Date.parse(a.updatedAt);
+          })
+          .map((e) => e.data as unknown as B44ThreatModelInput);
+        let latestTm: B44ThreatModelInput | null = sortedTms.length > 0 ? sortedTms[0]! : null;
+        if (latestTm !== null) {
+          let maxCrit = latestTm.unmitigatedCriticalCount;
+          let maxHigh = latestTm.unmitigatedHighCount;
+          for (const tm of sortedTms) {
+            if (tm.status !== "expired") {
+              if (tm.unmitigatedCriticalCount > maxCrit) maxCrit = tm.unmitigatedCriticalCount;
+              if (tm.unmitigatedHighCount > maxHigh) maxHigh = tm.unmitigatedHighCount;
+            }
+          }
+          latestTm = Object.freeze({
+            ...latestTm,
+            unmitigatedCriticalCount: maxCrit,
+            unmitigatedHighCount: maxHigh,
+          });
+        }
+
         const scanEnvs = await this.scanAllInCollection<B44SecurityScanEntryInput>(
           sys,
           B44_SECURITY_SCANS_COLLECTION,
@@ -3509,26 +3873,63 @@ export class B44PrivacySecurityComplianceService {
           sys,
           B44_SBOM_ATTESTATIONS_COLLECTION,
         );
-        const latestSbom =
-          sbomEnvs.length > 0
-            ? (sbomEnvs[sbomEnvs.length - 1]!.data as unknown as B44SbomAttestationRecord)
-            : null;
+        const sortedSboms = [...sbomEnvs]
+          .sort((a, b) => {
+            const ta = Date.parse(String((a.data as unknown as B44SbomAttestationRecord).recordedAt ?? a.updatedAt));
+            const tb = Date.parse(String((b.data as unknown as B44SbomAttestationRecord).recordedAt ?? b.updatedAt));
+            if (tb !== ta) return tb - ta;
+            return Date.parse(b.updatedAt) - Date.parse(a.updatedAt);
+          })
+          .map((e) => e.data as unknown as B44SbomAttestationRecord);
+        const latestSbom = sortedSboms.length > 0 ? sortedSboms[0]! : null;
+
+        const keysById = new Map<string, B44KeyRotationEntryInput>();
         const keyEnvs = await this.scanAllInCollection<B44KeyRotationEntryInput>(
           sys,
           B44_KEY_ROTATIONS_COLLECTION,
         );
-        const keyRotations: B44KeyRotationEntryInput[] = keyEnvs.map(
-          (e) => e.data as unknown as B44KeyRotationEntryInput,
-        );
+        for (const e of keyEnvs) {
+          const kr = e.data as unknown as B44KeyRotationEntryInput;
+          keysById.set(kr.keyId, kr);
+        }
 
-        // Also inspect live B17 signing keys if present
+        const mergeLiveKey = (liveEntry: B44KeyRotationEntryInput): void => {
+          const existing = keysById.get(liveEntry.keyId);
+          if (!existing) {
+            keysById.set(liveEntry.keyId, liveEntry);
+            return;
+          }
+          const mergedStatus: "active" | "compromised" | "retired" =
+            liveEntry.status === "compromised" || existing.status === "compromised"
+              ? "compromised"
+              : liveEntry.status === "active"
+                ? "active"
+                : existing.status;
+          const liveMs = Date.parse(liveEntry.rotatedAt);
+          const existMs = Date.parse(existing.rotatedAt);
+          const olderRotatedAt =
+            Number.isFinite(liveMs) && Number.isFinite(existMs)
+              ? liveMs <= existMs
+                ? liveEntry.rotatedAt
+                : existing.rotatedAt
+              : Number.isFinite(liveMs)
+                ? liveEntry.rotatedAt
+                : existing.rotatedAt;
+          keysById.set(liveEntry.keyId, {
+            keyId: liveEntry.keyId,
+            keyPurpose: liveEntry.keyPurpose,
+            status: mergedStatus,
+            rotatedAt: olderRotatedAt,
+            maxRotationDays: Math.min(liveEntry.maxRotationDays, existing.maxRotationDays),
+          });
+        };
+
         const b17KeyEnvs = await this.scanAllInCollection<Record<string, unknown>>(
           sys,
           B17_SIGNING_KEYS_COLLECTION,
         );
         for (const bk of b17KeyEnvs) {
           const kid = String(bk.data.keyId ?? bk.id);
-          if (keyRotations.some((k) => k.keyId === kid)) continue;
           const statusRaw = String(bk.data.status ?? "active");
           const st: "active" | "compromised" | "retired" =
             statusRaw === "revoked" || statusRaw === "compromised"
@@ -3536,7 +3937,7 @@ export class B44PrivacySecurityComplianceService {
               : statusRaw === "retired"
                 ? "retired"
                 : "active";
-          keyRotations.push({
+          mergeLiveKey({
             keyId: kid,
             keyPurpose: "provenance_signing",
             status: st,
@@ -3549,6 +3950,57 @@ export class B44PrivacySecurityComplianceService {
             maxRotationDays: 90,
           });
         }
+
+        const b23KeyEnvs = await this.scanAllInCollection<Record<string, unknown>>(
+          sys,
+          B23_KEYRING_COLLECTION,
+        );
+        for (const dk of b23KeyEnvs) {
+          const kid = `b23kr:${String(dk.data.keyId ?? dk.id)}`;
+          const statusRaw = String(dk.data.status ?? "active");
+          const st: "active" | "compromised" | "retired" =
+            statusRaw === "compromised"
+              ? "compromised"
+              : statusRaw === "destroyed" || statusRaw === "retired"
+                ? "retired"
+                : "active";
+          mergeLiveKey({
+            keyId: kid,
+            keyPurpose: "dialogue_envelope_encryption",
+            status: st,
+            rotatedAt:
+              typeof dk.data.rotatedAt === "string"
+                ? dk.data.rotatedAt
+                : typeof dk.data.updatedAt === "string"
+                  ? dk.data.updatedAt
+                  : dk.createdAt,
+            maxRotationDays: 90,
+          });
+        }
+
+        for (const [secCol, prefix] of [
+          [B10_TENANT_SECRETS_COLLECTION, "b10sec"],
+          [B21_TENANT_SECRETS_COLLECTION, "b21sec"],
+          [B23_TENANT_SECRETS_COLLECTION, "b23sec"],
+        ] as const) {
+          const secEnvs = await this.scanAllInCollection<Record<string, unknown>>(sys, secCol);
+          for (const sEnv of secEnvs) {
+            mergeLiveKey({
+              keyId: `${prefix}:${sEnv.id}`,
+              keyPurpose: "token_hmac",
+              status: "active",
+              rotatedAt:
+                typeof sEnv.data.rotatedAt === "string"
+                  ? sEnv.data.rotatedAt
+                  : typeof sEnv.data.createdAt === "string"
+                    ? sEnv.data.createdAt
+                    : sEnv.createdAt,
+              maxRotationDays: 90,
+            });
+          }
+        }
+
+        const keyRotations = Array.from(keysById.values());
 
         const vulnEnvs = await this.scanAllInCollection<B44OpenVulnerabilityInput>(
           sys,
@@ -3617,7 +4069,12 @@ export class B44PrivacySecurityComplianceService {
           }
         }
 
-        // Live B21 open child escalations & latest red-team run
+        // Live B21 minor projects, open child escalations & latest red-team run (reading evaluation.allPassed sorted by executedAt!)
+        const activeB21Projects = await this.scanAllInCollection<Record<string, unknown>>(
+          sys,
+          B21_PROJECTS_COLLECTION,
+          (p) => p.status !== "purged_by_guardian",
+        );
         const openB21Escalations = await this.scanAllInCollection<Record<string, unknown>>(
           sys,
           B21_ESCALATIONS_COLLECTION,
@@ -3627,28 +4084,73 @@ export class B44PrivacySecurityComplianceService {
           sys,
           B21_REDTEAM_RUNS_COLLECTION,
         );
-        const latestB21RedTeamPassed =
-          b21RedTeamRuns.length === 0
-            ? minorPia?.piaApproved === true
-            : b21RedTeamRuns[b21RedTeamRuns.length - 1]!.data.allPassed === true;
+        let latestB21RedTeamPassed = false;
+        if (b21RedTeamRuns.length === 0) {
+          latestB21RedTeamPassed = activeB21Projects.length === 0 && minorPia?.piaApproved === true;
+        } else {
+          const sortedRuns = [...b21RedTeamRuns].sort((a, b) => {
+            const ta = Date.parse(String(a.data.executedAt ?? a.createdAt));
+            const tb = Date.parse(String(b.data.executedAt ?? b.createdAt));
+            return tb - ta;
+          });
+          const latestRun = sortedRuns[0]!.data;
+          const evalObj = latestRun.evaluation as Record<string, unknown> | undefined;
+          latestB21RedTeamPassed =
+            evalObj !== null && evalObj !== undefined && typeof evalObj.allPassed === "boolean"
+              ? evalObj.allPassed === true
+              : latestRun.allPassed === true;
+        }
 
-        // Live B23 crisis classifier health & minor freeform guard
+        // Live B23 crisis classifier health (status + lastHeartbeatAt freshness), open crisis escalations & minor open_ended guard
+        const activeB23Sessions = await this.scanAllInCollection<Record<string, unknown>>(
+          sys,
+          B23_SESSIONS_COLLECTION,
+          (s) => s.status !== "purged_by_owner",
+        );
+        const openB23CrisisEscalations = await this.scanAllInCollection<Record<string, unknown>>(
+          sys,
+          B23_CRISIS_ESCALATIONS_COLLECTION,
+          (e) => e.status === "open_human_review" || e.status === "open",
+        );
         const b23HealthEnvs = await this.scanAllInCollection<Record<string, unknown>>(
           sys,
           B23_CLASSIFIER_HEALTH_COLLECTION,
         );
-        const liveB23Healthy =
-          b23HealthEnvs.length === 0
-            ? dlgPia?.piaApproved === true
-            : b23HealthEnvs.every((h) => h.data.state === "healthy");
-        const b23MinorUnapprovedFreeform = await this.scanAllInCollection<Record<string, unknown>>(
-          sys,
-          B23_SESSIONS_COLLECTION,
-          (s) =>
-            s.containsMinor === true &&
-            s.interactionFormat === "freeform_chat" &&
-            (!s.pilotTemplateId || !s.pilotIndependentReviewId),
-        );
+        let liveB23Healthy = false;
+        if (openB23CrisisEscalations.length > 0) {
+          liveB23Healthy = false;
+        } else if (b23HealthEnvs.length === 0) {
+          liveB23Healthy = activeB23Sessions.length === 0 && dlgPia?.piaApproved === true;
+        } else {
+          liveB23Healthy = b23HealthEnvs.every((h) => {
+            const st = h.data.status ?? h.data.state;
+            if (st !== "healthy") return false;
+            if (typeof h.data.lastHeartbeatAt === "string") {
+              const hbMs = Date.parse(h.data.lastHeartbeatAt);
+              const maxAgeMs =
+                typeof h.data.maxHeartbeatAgeMs === "number" && h.data.maxHeartbeatAgeMs > 0
+                  ? h.data.maxHeartbeatAgeMs
+                  : 15 * 60_000;
+              if (!Number.isFinite(hbMs) || nowMs - hbMs > maxAgeMs || hbMs > nowMs + 60_000) {
+                return false;
+              }
+            }
+            return true;
+          });
+        }
+        const b23MinorUnapprovedFreeform = activeB23Sessions.filter((env) => {
+          const s = env.data;
+          const isMinorOrUncertain =
+            s.containsMinor === true ||
+            (typeof s.subjectAgeBand === "string" && s.subjectAgeBand !== "adult_18_plus");
+          if (!isMinorOrUncertain) return false;
+          return (
+            s.interactionFormat === "open_ended" ||
+            s.interactionFormat === "freeform_chat" ||
+            !s.pilotTemplateId ||
+            !s.pilotIndependentReviewId
+          );
+        });
 
         const r04Eval = evaluateB44SpecializedAssessmentsGate({
           nowIso,
@@ -3688,16 +4190,24 @@ export class B44PrivacySecurityComplianceService {
           },
         });
 
-        // 5. Live B44-R05 Audits, Triggers, Pentest/Red-Team, Policies, Training & Licensed Counsel
+        // 5. Live B44-R05 Audits, Triggers (with timestamps), Multi-Party SoD, Pentest/Red-Team, Policies, Training & Licensed Counsel
         const triggerEnvs = await this.scanAllInCollection<B44AuditTriggerRecord>(
           sys,
           B44_AUDIT_TRIGGERS_COLLECTION,
         );
-        const activeTriggers = Array.from(
-          new Set(
-            triggerEnvs.map((e) => (e.data as unknown as B44AuditTriggerRecord).triggerKind),
-          ),
-        );
+        const triggerTimestampsMap: Partial<Record<B44AuditTriggerKind, string>> = {};
+        for (const e of triggerEnvs) {
+          const trg = e.data as unknown as B44AuditTriggerRecord;
+          const prevTs = triggerTimestampsMap[trg.triggerKind];
+          if (
+            prevTs === undefined ||
+            Date.parse(trg.triggeredAt) > Date.parse(prevTs)
+          ) {
+            triggerTimestampsMap[trg.triggerKind] = trg.triggeredAt;
+          }
+        }
+        const activeTriggers = Object.keys(triggerTimestampsMap) as B44AuditTriggerKind[];
+        const controlAuthors = await this.collectControlAuthorActorIds(sys);
         const piAuditEnvs = await this.scanAllInCollection<B44PiComplianceAuditInput>(
           sys,
           B44_PI_AUDITS_COLLECTION,
@@ -3726,6 +4236,9 @@ export class B44PrivacySecurityComplianceService {
           targetJurisdiction,
           expectedPolicyVersion: policyVersion,
           activeAuditTriggers: activeTriggers,
+          activeAuditTriggerTimestamps: triggerTimestampsMap,
+          controlAuthorActorIds: Array.from(controlAuthors),
+          evaluatingGateActorId: actor.actorId,
           piAudits: piAuditEnvs.map((e) => e.data as unknown as B44PiComplianceAuditInput),
           pentestAndRedTeamReports: asmtEnvs.map(
             (e) => e.data as unknown as B44PentestOrRedTeamInput,

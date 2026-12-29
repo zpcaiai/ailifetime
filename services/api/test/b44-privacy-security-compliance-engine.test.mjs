@@ -135,12 +135,12 @@ test("B44-R01 & Constraint 3: RoPA, store separation, separate sensitive consent
     ),
   );
 
-  // Constraint 3 prose disguise violation ("去标识化保留人脸向量") even if enum claims immediate purge
+  // Constraint 3 prose disguise violation ("去标识化保留人脸向量" or "salted hash of facial embedding") even if enum claims immediate purge
   const disguisedProse = evaluateB44RopaAndDsrControlMatrix({
     activities: [
       {
         ...makeCompliantRopaActivities()[1],
-        retentionJustificationNote: "任务完成后去标识化保留人脸向量用于后续匹配",
+        retentionJustificationNote: "salted hash of facial embedding retained for deduplication",
       },
     ],
   });
@@ -148,6 +148,52 @@ test("B44-R01 & Constraint 3: RoPA, store separation, separate sensitive consent
   assert.ok(
     disguisedProse.blockingReasonCodes.includes(
       "REIDENTIFIABLE_FACIAL_FEATURE_RETENTION_FORBIDDEN",
+    ),
+  );
+
+  // P0-6 regression: involvesFacialData=false with sensitive_personal_biometric / facial_embedding_vector + 3650d retention MUST fail closed!
+  const spoofedNonFacialEmbedding = evaluateB44RopaAndDsrControlMatrix({
+    activities: [
+      {
+        ...makeCompliantRopaActivities()[1],
+        involvesFacialData: false,
+        retentionDays: 3650,
+        postPurposeFacialFeatureRetentionMode: "not_applicable",
+      },
+    ],
+  });
+  assert.equal(spoofedNonFacialEmbedding.passed, false);
+  assert.equal(spoofedNonFacialEmbedding.zeroReidentifiableFacialRetentionVerified, false);
+  assert.ok(
+    spoofedNonFacialEmbedding.blockingReasonCodes.includes(
+      "FACIAL_DATA_FLAG_MISMATCH_MUST_DECLARE_INVOLVES_FACIAL",
+    ),
+  );
+  assert.ok(
+    spoofedNonFacialEmbedding.blockingReasonCodes.includes(
+      "FACIAL_EMBEDDING_RETENTION_EXCEEDS_EPHEMERAL_WINDOW",
+    ),
+  );
+  assert.ok(
+    spoofedNonFacialEmbedding.blockingReasonCodes.includes(
+      "REIDENTIFIABLE_FACIAL_FEATURE_RETENTION_FORBIDDEN",
+    ),
+  );
+
+  // P0-6 store separation: facial data in business_relational_store & minor data in audit_telemetry_log_store MUST fail closed!
+  const facialInBizStore = evaluateB44RopaAndDsrControlMatrix({
+    activities: [
+      {
+        ...makeCompliantRopaActivities()[0],
+        targetStore: "business_relational_store",
+      },
+    ],
+  });
+  assert.equal(facialInBizStore.passed, false);
+  assert.equal(facialInBizStore.separateStoresVerified, false);
+  assert.ok(
+    facialInBizStore.blockingReasonCodes.includes(
+      "FACIAL_MEDIA_OR_EMBEDDINGS_IN_BUSINESS_RELATIONAL_STORE_FORBIDDEN",
     ),
   );
 
@@ -400,6 +446,35 @@ test("B44-R03, B44-R04 (Negative Case 1: vendor ToS drift allowing training), B4
   assert.deepEqual(secFail.overdueKeyIds, ["key_stale_120d"]);
   assert.deepEqual(secFail.slaBreachedVulnerabilityIds, ["CVE-2026-9999"]);
 
+  // P1-1 regression: only "retired" keys with 0 active keys MUST fail closed!
+  const retiredOnlyFail = evaluateB44SecurityBaselineGate({
+    nowIso: NOW,
+    threatModel: {
+      modelId: "tm_v1",
+      coveredDomains: [...B44_MANDATORY_THREAT_DOMAINS],
+      status: "approved",
+      unmitigatedCriticalCount: 0,
+      unmitigatedHighCount: 0,
+      reviewedAt: RECENT_2D,
+    },
+    scans,
+    sbomSha256: b44Sha256("sbom-cyclonedx-v1"),
+    allDependenciesSignedOrPinned: true,
+    untrustedTransitiveDependencyCount: 0,
+    keyRotations: [
+      {
+        keyId: "key_retired_1",
+        keyPurpose: "provenance_signing",
+        status: "retired",
+        rotatedAt: RECENT_2D,
+        maxRotationDays: 90,
+      },
+    ],
+    vulnerabilities: [],
+  });
+  assert.equal(retiredOnlyFail.passed, false);
+  assert.ok(retiredOnlyFail.blockingReasonCodes.includes("CRYPTO_KEY_ROTATION_LEDGER_EMPTY"));
+
   // Negative Case 1: Vendor changes ToS to allow model training -> trips circuit breaker immediately!
   const approvedHash = b44Sha256("vendor-dpa-zero-training-v1");
   const driftedTrainingVendor = evaluateB44VendorSubprocessorCompliance({
@@ -590,6 +665,99 @@ test("B44-R03, B44-R04 (Negative Case 1: vendor ToS drift allowing training), B4
   });
   assert.equal(govOk.passed, true);
   assert.equal(govOk.activeLegalConfirmationId, "lgl_cn_2026_01");
+
+  // P0-3 regression: Pre-incident audit completed BEFORE trigger timestamp CANNOT clear later trigger!
+  const preIncidentTriggerFail = evaluateB44GovernanceAndLegalGate({
+    ...baseGovInput,
+    activeAuditTriggers: ["vendor_tos_drift_incident"],
+    activeAuditTriggerTimestamps: {
+      vendor_tos_drift_incident: "2026-12-28T18:00:00.000Z", // AFTER RECENT_2D (Dec 27)!
+    },
+    piAudits: [
+      {
+        auditId: "piaud_pre_incident",
+        cadence: "annual",
+        coveredTriggers: ["vendor_tos_drift_incident"],
+        submitterActorId: "actor_privacy_officer",
+        independentAuditorActorId: "actor_external_auditor",
+        status: "passed",
+        unresolvedNonConformities: 0,
+        completedAt: RECENT_2D,
+      },
+    ],
+    legalConfirmations: [
+      {
+        confirmationId: "lgl_cn_2026_01",
+        targetJurisdiction: "CN_MAINLAND",
+        requesterActorId: "actor_privacy_officer",
+        counselAttestorActorId: "actor_external_counsel_cn",
+        lawFirmOrCounselRef: "PRC-Licensed-Counsel-Opinion-2026-12",
+        reviewedPolicyVersion: "ltm.b44.privacy-security-compliance.v1",
+        coveredScopes: [
+          "facial_biometric_processing",
+          "minor_child_protection",
+          "generative_ai_deep_synthesis",
+          "cross_border_and_vendor_dpa",
+        ],
+        status: "confirmed_active",
+        legalOpinionDigestSha256: b44Sha256("licensed-counsel-opinion-2026-12"),
+        confirmedAt: RECENT_2D,
+        expiresAt: FUTURE_180D,
+      },
+    ],
+  });
+  assert.equal(preIncidentTriggerFail.passed, false);
+  assert.ok(
+    preIncidentTriggerFail.blockingReasonCodes.includes("TRIGGERED_PI_COMPLIANCE_AUDIT_REQUIRED"),
+  );
+
+  // P0-4 regression: Single-actor self-certification using dummy submitter/requester fails closed when actor is in controlAuthorActorIds!
+  const singleActorBypassFail = evaluateB44GovernanceAndLegalGate({
+    ...baseGovInput,
+    controlAuthorActorIds: ["po_alice"],
+    evaluatingGateActorId: "po_alice",
+    piAudits: [
+      {
+        auditId: "piaud_alice_dummy",
+        cadence: "annual",
+        coveredTriggers: ["minor_or_dialogue_surface_launch"],
+        submitterActorId: "dummy_nobody",
+        independentAuditorActorId: "po_alice",
+        status: "passed",
+        unresolvedNonConformities: 0,
+        completedAt: RECENT_2D,
+      },
+    ],
+    legalConfirmations: [
+      {
+        confirmationId: "lgl_alice_dummy",
+        targetJurisdiction: "CN_MAINLAND",
+        requesterActorId: "dummy_nobody",
+        counselAttestorActorId: "po_alice",
+        lawFirmOrCounselRef: "PRC-Licensed-Counsel-Opinion-2026-12",
+        reviewedPolicyVersion: "ltm.b44.privacy-security-compliance.v1",
+        coveredScopes: [
+          "facial_biometric_processing",
+          "minor_child_protection",
+          "generative_ai_deep_synthesis",
+          "cross_border_and_vendor_dpa",
+        ],
+        status: "confirmed_active",
+        legalOpinionDigestSha256: b44Sha256("licensed-counsel-opinion-2026-12"),
+        confirmedAt: RECENT_2D,
+        expiresAt: FUTURE_180D,
+      },
+    ],
+  });
+  assert.equal(singleActorBypassFail.passed, false);
+  assert.ok(
+    singleActorBypassFail.blockingReasonCodes.includes("PI_AUDIT_SEPARATION_OF_DUTIES_VIOLATION"),
+  );
+  assert.ok(
+    singleActorBypassFail.blockingReasonCodes.includes(
+      "LEGAL_CONFIRMATION_SEPARATION_OF_DUTIES_VIOLATION",
+    ),
+  );
 
   const master = evaluateB44MasterReleaseGate({
     policyVersion: "ltm.b44.privacy-security-compliance.v1",

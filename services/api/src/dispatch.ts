@@ -46,6 +46,9 @@ const SERVER_MANAGED_MUTATION_COLLECTIONS = new Set<string>([
   ...EXTERNAL_EVENT_REDUCER_TARGET_COLLECTIONS,
   "media.quality-decisions",
   "media.safety-certificates",
+  "security.baselines",
+  "operations.recovery-drills",
+  "release.promotions",
   RIGHTS_REQUEST_COLLECTION,
   CONSENT_JOURNEY_RECEIPTS_COLLECTION,
 ]);

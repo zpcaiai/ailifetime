@@ -1678,7 +1678,7 @@ async function handleRequest(
 
     if (path === "/v1/compliance/b44" || path.startsWith("/v1/compliance/b44/")) {
       const b44Context = await authenticate(options, request, requestId, "compliance_audit");
-      const b44IdempotencyKey = method === "POST" ? requireIdempotencyKey(request) : undefined;
+      const b44IdempotencyKey = headerValue(request, "idempotency-key")?.trim();
       const handledB44 = await handleB44PrivacySecurityComplianceRequest({
         method,
         path,
