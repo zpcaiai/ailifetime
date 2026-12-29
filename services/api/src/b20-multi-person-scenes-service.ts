@@ -78,6 +78,7 @@ export const B20_WITHDRAWALS_COLLECTION = "family-scenes.b20-withdrawals";
 export const B20_ACTIONS_COLLECTION = "family-scenes.b20-actions";
 
 const MEDIA_DELETION_RECEIPTS_COLLECTION = "media.deletion-receipts";
+const MEDIA_INTAKE_RESULTS_COLLECTION = "media.intake-results";
 
 export const B20_MANAGED_COLLECTIONS: ReadonlySet<string> = new Set([
   B20_TEMPLATES_COLLECTION,
@@ -376,6 +377,24 @@ function assertAuthenticatedB20Actor(
   }
 }
 
+function isValidStepUpSession(actor: ActorContext, now: Date): boolean {
+  if (actor.stepUp !== true) return false;
+  if (actor.stepUpExpiresAt !== undefined) {
+    const expMs = Date.parse(actor.stepUpExpiresAt);
+    if (!Number.isFinite(expMs) || expMs <= now.getTime()) return false;
+  }
+  return true;
+}
+
+function assertValidAdminStepUp(actor: ActorContext, now: Date, operationLabel: string): void {
+  if (!isValidStepUpSession(actor, now)) {
+    throw new DomainError(
+      "AUTH_FORBIDDEN",
+      `Valid non-expired step-up authentication is required for ${operationLabel}`,
+    );
+  }
+}
+
 async function tryGetRecord<T extends JsonObject>(
   runtime: LifeTimeMachineRuntimePort,
   actor: ActorContext,
@@ -434,7 +453,10 @@ export class B20MultiPersonScenesService {
     this.b19Service = new B19FamilyGraphService(runtime, options);
   }
 
-  getPolicyDescriptor(): JsonObject {
+  getPolicyDescriptor(actor?: ActorContext): JsonObject {
+    if (actor !== undefined) {
+      assertAuthenticatedB20Actor(actor, "read");
+    }
     const desc = {
       batchId: "B20",
       supportedPolicyVersions: [...B20_SUPPORTED_POLICY_VERSIONS],
@@ -977,7 +999,6 @@ export class B20MultiPersonScenesService {
                 reasonCode: "PARTICIPANT_RIGHTS_REQUEST_ACTIVE",
                 participantId: p.participantId,
                 purpose: req.requestedProcessingPurpose,
-                rightsRequestId: req.requestId,
               },
             },
           );
@@ -1094,7 +1115,8 @@ export class B20MultiPersonScenesService {
       const delReceipts = await this.scanAllInCollection<Record<string, unknown>>(
         sys,
         MEDIA_DELETION_RECEIPTS_COLLECTION,
-        (d) => typeof d.assetId === "string" && assetSet.has(d.assetId),
+        (d, env) =>
+          (typeof d.assetId === "string" && assetSet.has(d.assetId)) || assetSet.has(env.id),
       );
       if (delReceipts.length > 0) {
         throw new DomainError(
@@ -1108,7 +1130,7 @@ export class B20MultiPersonScenesService {
     const openCircuits = await this.scanAllInCollection<Record<string, unknown>>(
       sys,
       B17_RISK_CIRCUITS_COLLECTION,
-      (d) => d.status === "open",
+      (d) => typeof d.status !== "string" || d.status !== "closed",
     );
     if (openCircuits.length > 0) {
       throw new DomainError(
@@ -1122,14 +1144,194 @@ export class B20MultiPersonScenesService {
       const certEnvs = await this.scanAllInCollection<Record<string, unknown>>(
         sys,
         B17_CERTIFICATES_COLLECTION,
-        (d) => d.workId === workId,
+        (d, env) => d.workId === workId || env.id === workId,
       );
       for (const cEnv of certEnvs) {
-        if (cEnv.data.status === "revoked" || cEnv.data.status === "quarantined") {
+        const ls = cEnv.data.lifecycleStatus;
+        const st = cEnv.data.status;
+        const takenDownByLifecycle = typeof ls === "string" && ls !== "certified_active";
+        const takenDownByStatus =
+          typeof st === "string" && st !== "certified_active" && st !== "active";
+        if (takenDownByLifecycle || takenDownByStatus) {
           throw new DomainError(
             "PROCESSING_RESTRICTED",
-            `Upstream B17 work provenance certificate for '${workId}' is ${String(cEnv.data.status)}`,
+            `Upstream B17 work provenance certificate for '${workId}' is not active (${String(ls ?? st)})`,
             { httpStatus: 422, details: { reasonCode: "B17_CERTIFICATE_REVOKED_OR_QUARANTINED" } },
+          );
+        }
+      }
+    }
+  }
+
+  private recordAffiliatedWithAuthorizedSet(
+    rec: Record<string, unknown>,
+    authorizedActorIds: ReadonlySet<string>,
+    authorizedParticipantIds: ReadonlySet<string>,
+    env?: RecordEnvelope<JsonObject>,
+  ): boolean {
+    if (typeof rec.ownerActorId === "string" && authorizedActorIds.has(rec.ownerActorId)) {
+      return true;
+    }
+    if (
+      env !== undefined &&
+      typeof env.ownerActorId === "string" &&
+      authorizedActorIds.has(env.ownerActorId)
+    ) {
+      return true;
+    }
+    if (
+      typeof rec.createdByGuardianActorId === "string" &&
+      authorizedActorIds.has(rec.createdByGuardianActorId)
+    ) {
+      return true;
+    }
+    if (
+      typeof rec.issuedByGuardianActorId === "string" &&
+      authorizedActorIds.has(rec.issuedByGuardianActorId)
+    ) {
+      return true;
+    }
+    if (typeof rec.participantId === "string" && authorizedParticipantIds.has(rec.participantId)) {
+      return true;
+    }
+    if (
+      Array.isArray(rec.participantIds) &&
+      rec.participantIds.length > 0 &&
+      rec.participantIds.every(
+        (pid) => typeof pid === "string" && authorizedParticipantIds.has(pid),
+      )
+    ) {
+      return true;
+    }
+    if (
+      env !== undefined &&
+      Array.isArray(env.participantIds) &&
+      env.participantIds.length > 0 &&
+      env.participantIds.every(
+        (pid) => typeof pid === "string" && authorizedParticipantIds.has(pid),
+      )
+    ) {
+      return true;
+    }
+    return false;
+  }
+
+  private collectAuthorizedSceneActors(
+    sceneOwnerActorId: string,
+    graph: B19FamilyGraphRecord,
+    sceneParticipantIds: ReadonlySet<string>,
+  ): ReadonlySet<string> {
+    const actors = new Set<string>([sceneOwnerActorId, graph.createdByActorId]);
+    for (const p of graph.participants) {
+      if (p.actorId !== null && p.status === "active" && sceneParticipantIds.has(p.participantId)) {
+        actors.add(p.actorId);
+      }
+    }
+    return actors;
+  }
+
+  private async verifyWorkAndSourceAssetOwnership(params: {
+    readonly sys: ActorContext;
+    readonly sceneOwnerActorId: string;
+    readonly graph: B19FamilyGraphRecord;
+    readonly sceneParticipantIds: readonly string[];
+    readonly sourceAssetIds: readonly string[];
+    readonly workId: string;
+  }): Promise<void> {
+    const pidSet = new Set(params.sceneParticipantIds);
+    const actorSet = this.collectAuthorizedSceneActors(
+      params.sceneOwnerActorId,
+      params.graph,
+      pidSet,
+    );
+
+    const existingScenesWithWork = await this.scanAllInCollection<B20MultiPersonSceneRecord>(
+      params.sys,
+      B20_SCENES_COLLECTION,
+      (s) => s.workId === params.workId,
+    );
+    if (existingScenesWithWork.length > 0) {
+      const other = existingScenesWithWork[0]!.data as unknown as B20MultiPersonSceneRecord;
+      if (!actorSet.has(other.ownerActorId)) {
+        throw new DomainError(
+          "AUTH_FORBIDDEN",
+          `workId '${params.workId}' belongs to another user's B20 scene`,
+          { details: { reasonCode: "CROSS_USER_WORK_ID_HIJACK_FORBIDDEN" } },
+        );
+      }
+      throw new DomainError(
+        "VERSION_CONFLICT",
+        `workId '${params.workId}' is already bound to B20 scene '${other.sceneId}'`,
+      );
+    }
+
+    for (const [col, matcher] of [
+      [
+        B17_CERTIFICATES_COLLECTION,
+        (d: Record<string, unknown>, env: RecordEnvelope<JsonObject>) =>
+          d.workId === params.workId || env.id === params.workId,
+      ],
+      [
+        B10_EXPORTS_COLLECTION,
+        (d: Record<string, unknown>) => d.workId === params.workId,
+      ],
+      [
+        B10_SHARES_COLLECTION,
+        (d: Record<string, unknown>) => d.workId === params.workId,
+      ],
+      [
+        B21_PROJECTS_COLLECTION,
+        (d: Record<string, unknown>) =>
+          Array.isArray(d.generatedWorks) &&
+          d.generatedWorks.some(
+            (w) =>
+              w !== null &&
+              typeof w === "object" &&
+              (w as Record<string, unknown>).workId === params.workId,
+          ),
+      ],
+      [
+        B21_SHARES_COLLECTION,
+        (d: Record<string, unknown>) =>
+          Array.isArray(d.workIds) && d.workIds.includes(params.workId),
+      ],
+    ] as const) {
+      const matches = await this.scanAllInCollection<Record<string, unknown>>(
+        params.sys,
+        col,
+        matcher,
+      );
+      for (const mEnv of matches) {
+        if (!this.recordAffiliatedWithAuthorizedSet(mEnv.data, actorSet, pidSet, mEnv)) {
+          throw new DomainError(
+            "AUTH_FORBIDDEN",
+            `workId '${params.workId}' is already owned by an unrelated principal in '${col}'`,
+            { details: { reasonCode: "CROSS_USER_WORK_ID_HIJACK_FORBIDDEN" } },
+          );
+        }
+      }
+    }
+
+    if (params.sourceAssetIds.length > 0) {
+      const assetSet = new Set(params.sourceAssetIds);
+      const intakes = await this.scanAllInCollection<Record<string, unknown>>(
+        params.sys,
+        MEDIA_INTAKE_RESULTS_COLLECTION,
+        (d, env) =>
+          (typeof d.assetId === "string" && assetSet.has(d.assetId)) || assetSet.has(env.id),
+      );
+      for (const iEnv of intakes) {
+        const intakeOwner =
+          typeof iEnv.data.ownerActorId === "string"
+            ? iEnv.data.ownerActorId
+            : typeof iEnv.ownerActorId === "string"
+              ? iEnv.ownerActorId
+              : null;
+        if (intakeOwner !== null && !actorSet.has(intakeOwner)) {
+          throw new DomainError(
+            "AUTH_FORBIDDEN",
+            "One or more sourceAssetIds belong to an unrelated principal",
+            { details: { reasonCode: "CROSS_USER_SOURCE_ASSET_FORBIDDEN" } },
           );
         }
       }
@@ -1158,20 +1360,46 @@ export class B20MultiPersonScenesService {
     return false;
   }
 
+  private async loadGraphOrThrow(
+    sys: ActorContext,
+    familyGraphId: string,
+  ): Promise<B19FamilyGraphRecord> {
+    const gEnv = await tryGetRecord<JsonObject>(
+      this.runtime,
+      sys,
+      B19_GRAPHS_COLLECTION,
+      familyGraphId,
+    );
+    if (gEnv === undefined) {
+      throw new DomainError(
+        "RESOURCE_NOT_FOUND",
+        `Upstream B19 family graph '${familyGraphId}' not found`,
+      );
+    }
+    return gEnv.data as unknown as B19FamilyGraphRecord;
+  }
+
   private async verifyActorCanAccessScene(
     sys: ActorContext,
     actor: ActorContext,
     scene: B20MultiPersonSceneRecord,
     graph: B19FamilyGraphRecord,
+    accessMode: "read" | "mutate" = "read",
   ): Promise<void> {
-    if (actor.roles.some((r) => B20_PRIVILEGED_AUDIT_READ_ROLES.has(r)) && actor.stepUp === true) {
+    const now = this.clock();
+    if (
+      accessMode === "read" &&
+      actor.roles.some((r) => B20_PRIVILEGED_AUDIT_READ_ROLES.has(r)) &&
+      isValidStepUpSession(actor, now)
+    ) {
       return;
     }
     if (scene.ownerActorId === actor.actorId || graph.createdByActorId === actor.actorId) {
       return;
     }
+    const scenePidSet = new Set(scene.participantIds);
     for (const p of graph.participants) {
-      if (p.actorId === actor.actorId && p.status === "active") {
+      if (p.actorId === actor.actorId && p.status === "active" && scenePidSet.has(p.participantId)) {
         return;
       }
     }
@@ -1574,11 +1802,8 @@ export class B20MultiPersonScenesService {
         "Only studio_operator, partner_admin, or step-up platform_admin can register B20 channel templates",
       );
     }
-    if (actor.roles.includes("platform_admin") && actor.stepUp !== true) {
-      throw new DomainError(
-        "AUTH_FORBIDDEN",
-        "platform_admin requires stepUp=true to register B20 channel templates",
-      );
+    if (actor.roles.includes("platform_admin")) {
+      assertValidAdminStepUp(actor, this.clock(), "registerChannelTemplate");
     }
 
     const obj = assertB20ClosedObjectKeys(
@@ -1725,7 +1950,18 @@ export class B20MultiPersonScenesService {
           ownerActorId: actor.actorId,
           participantIds: [],
           data: record as unknown as JsonObject,
-          idempotencyKey: `b20-tpl-create:${templateId}`,
+          idempotencyKey: `b20-tpl-create:${templateId}:${_actionId}`,
+        });
+        await this.runtime.appendAudit(sys, {
+          action: "family-scenes.b20.template_registered",
+          resourceType: B20_TEMPLATES_COLLECTION,
+          resourceId: templateId,
+          details: {
+            actorId: actor.actorId,
+            channelId,
+            lockComposition,
+            lockBrandWatermark,
+          },
         });
 
         return {
@@ -1852,6 +2088,8 @@ export class B20MultiPersonScenesService {
           throw new DomainError("RESOURCE_NOT_FOUND", "Stored B20 scene not found");
         }
         const scene = sEnv.data as unknown as B20MultiPersonSceneRecord;
+        const graphPre = await this.loadGraphOrThrow(sys, scene.familyGraphId);
+        await this.verifyActorCanAccessScene(sys, actor, scene, graphPre, "mutate");
         const withdrawn = await this.collectLineageWithdrawnSet(sys, scene.rootSceneId);
         if (withdrawn.size > 0 || scene.status === "member_withdrawn_halted") {
           throw new DomainError(
@@ -1860,7 +2098,7 @@ export class B20MultiPersonScenesService {
             { details: { reasonCode: "SCENE_MEMBER_WITHDRAWN_FROZEN" } },
           );
         }
-        const ctx = await this.loadAndVerifyLiveSceneContext({
+        await this.loadAndVerifyLiveSceneContext({
           sys,
           actor,
           familyGraphId: scene.familyGraphId,
@@ -1870,11 +2108,10 @@ export class B20MultiPersonScenesService {
           requiredB04Purposes: ["family_scene", "age_transformation"],
           nowIso,
         });
-        await this.verifyActorCanAccessScene(sys, actor, scene, ctx.graph);
         await this.verifyUpstreamSourceAssetsAndWork(sys, scene.sourceAssetIds, scene.workId);
         return scene;
       },
-      onExecute: async (_actionId, nowIso) => {
+      onExecute: async (actionId, nowIso) => {
         if (requestedAutoPublicShowcase && channelTemplateId === null) {
           throw new DomainError(
             "AUTH_FORBIDDEN",
@@ -1885,6 +2122,7 @@ export class B20MultiPersonScenesService {
 
         let effectiveCompositionPresetId = requestedCompositionPresetId ?? "family_standard_v1";
         let effectiveBrandWatermarkId: string | null = requestedBrandWatermarkId;
+        let loadedTpl: B20ChannelTemplateRecord | null = null;
 
         if (channelTemplateId !== null) {
           const tplEnv = await tryGetRecord<JsonObject>(
@@ -1917,6 +2155,31 @@ export class B20MultiPersonScenesService {
           });
           effectiveCompositionPresetId = resolvedTpl.effectiveCompositionPresetId;
           effectiveBrandWatermarkId = resolvedTpl.effectiveBrandWatermarkId;
+          loadedTpl = tpl;
+        }
+
+        // Pre-authorize caller against B19 family graph or owned studio template BEFORE running participant DSR/freeze checks
+        const graphPre = await this.loadGraphOrThrow(sys, familyGraphId);
+        const slotPidSetPre = new Set(normalizedSlots.map((s) => s.participantId));
+        const callerIsGraphMember =
+          graphPre.createdByActorId === actor.actorId ||
+          graphPre.participants.some(
+            (p) =>
+              p.actorId === actor.actorId &&
+              p.status === "active" &&
+              slotPidSetPre.has(p.participantId),
+          );
+        const callerIsStudioWithOwnTemplate =
+          loadedTpl !== null &&
+          loadedTpl.createdByActorId === actor.actorId &&
+          (actor.roles.includes("studio_operator") ||
+            actor.roles.includes("partner_employee") ||
+            actor.roles.includes("partner_admin"));
+        if (!callerIsGraphMember && !callerIsStudioWithOwnTemplate) {
+          throw new DomainError(
+            "AUTH_FORBIDDEN",
+            "Caller must be an active scene member/creator of the B19 family graph (or the studio operator owning the registered channel template)",
+          );
         }
 
         const liveCtx = await this.loadAndVerifyLiveSceneContext({
@@ -1929,22 +2192,6 @@ export class B20MultiPersonScenesService {
           requiredB04Purposes: ["family_scene", "age_transformation"],
           nowIso,
         });
-
-        // Verify caller is authorized in the B19 family graph (creator, active member, or studio operator with consented slots)
-        const callerIsGraphMember =
-          liveCtx.graph.createdByActorId === actor.actorId ||
-          liveCtx.graph.participants.some(
-            (p) => p.actorId === actor.actorId && p.status === "active",
-          );
-        const callerIsStudioWithTemplate =
-          channelTemplateId !== null &&
-          (actor.roles.includes("studio_operator") || actor.roles.includes("partner_employee") || actor.roles.includes("partner_admin"));
-        if (!callerIsGraphMember && !callerIsStudioWithTemplate) {
-          throw new DomainError(
-            "AUTH_FORBIDDEN",
-            "Caller must be an active member/creator of the B19 family graph (or an authorized studio operator using a registered channel template)",
-          );
-        }
 
         const b19EdgeHints: B20AuthoritativeB19EdgeHint[] = liveCtx.graph.edges.map((e) => ({
           fromParticipantId: e.fromParticipantId,
@@ -1987,6 +2234,15 @@ export class B20MultiPersonScenesService {
             ? `b20wrk_${b20Sha256(`${actor.tenantId}:${sceneId}:r1`).slice(0, 24)}`
             : requireB20Identifier(obj.workId, "workId", 128);
 
+        const participantIds = liveCtx.enrichedSlots.map((s) => s.participantId);
+        await this.verifyWorkAndSourceAssetOwnership({
+          sys,
+          sceneOwnerActorId: actor.actorId,
+          graph: liveCtx.graph,
+          sceneParticipantIds: participantIds,
+          sourceAssetIds,
+          workId,
+        });
         await this.verifyUpstreamSourceAssetsAndWork(sys, sourceAssetIds, workId);
 
         const illustrativeLabel = buildB20IllustrativeArtisticLabel({
@@ -1996,7 +2252,6 @@ export class B20MultiPersonScenesService {
           slots: liveCtx.enrichedSlots,
         });
 
-        const participantIds = liveCtx.enrichedSlots.map((s) => s.participantId);
         const containsMinor = liveCtx.enrichedSlots.some((s) => s.isMinor);
 
         const sceneRecord: B20MultiPersonSceneRecord = Object.freeze({
@@ -2039,7 +2294,19 @@ export class B20MultiPersonScenesService {
           ownerActorId: actor.actorId,
           participantIds: [],
           data: sceneRecord as unknown as JsonObject,
-          idempotencyKey: `b20-scn-create:${sceneId}`,
+          idempotencyKey: `b20-scn-create:${sceneId}:${actionId}`,
+        });
+        await this.runtime.appendAudit(sys, {
+          action: "family-scenes.b20.scene_created",
+          resourceType: B20_SCENES_COLLECTION,
+          resourceId: sceneId,
+          details: {
+            actorId: actor.actorId,
+            familyGraphId,
+            archetype,
+            participantCount: participantIds.length,
+            containsMinor,
+          },
         });
 
         return {
@@ -2081,7 +2348,7 @@ export class B20MultiPersonScenesService {
     }
     const graph = gEnv.data as unknown as B19FamilyGraphRecord;
 
-    await this.verifyActorCanAccessScene(sys, actor, scene, graph);
+    await this.verifyActorCanAccessScene(sys, actor, scene, graph, "read");
     return scene;
   }
 
@@ -2102,6 +2369,21 @@ export class B20MultiPersonScenesService {
     readonly replayed: boolean;
   }> {
     assertAuthenticatedB20Actor(actor, "mutate");
+    if (
+      !actor.roles.some((r) => B20_CREATOR_SUBJECT_ROLES.has(r)) &&
+      !actor.roles.some((r) => B20_PRODUCTION_OPERATOR_ROLES.has(r))
+    ) {
+      throw new DomainError(
+        "AUTH_FORBIDDEN",
+        "Caller role is not authorized to evaluate B20 multi-person scene quality",
+      );
+    }
+    if (
+      actor.roles.includes("platform_admin") &&
+      !actor.roles.some((r) => B20_CREATOR_SUBJECT_ROLES.has(r))
+    ) {
+      assertValidAdminStepUp(actor, this.clock(), "evaluateMultiPersonSceneQuality");
+    }
     const sceneId = requireB20Identifier(sceneIdRaw, "sceneId", 96);
 
     const obj = assertB20ClosedObjectKeys(
@@ -2228,12 +2510,28 @@ export class B20MultiPersonScenesService {
       return n;
     };
 
+    const requireStrictBoolean = (raw: unknown, label: string): boolean => {
+      if (typeof raw !== "boolean") {
+        throw new DomainError("VALIDATION_FAILED", `${label} must be an explicit boolean`);
+      }
+      return raw;
+    };
+
     const handInteractionScore = parseUnitScore(obj.handInteractionScore, "handInteractionScore");
-    const anatomicalHandFusionDetected = obj.anatomicalHandFusionDetected === true;
+    const anatomicalHandFusionDetected = requireStrictBoolean(
+      obj.anatomicalHandFusionDetected,
+      "anatomicalHandFusionDetected",
+    );
     const heightProportionScore = parseUnitScore(obj.heightProportionScore, "heightProportionScore");
-    const relativeHeightOrderConsistent = obj.relativeHeightOrderConsistent !== false;
+    const relativeHeightOrderConsistent = requireStrictBoolean(
+      obj.relativeHeightOrderConsistent,
+      "relativeHeightOrderConsistent",
+    );
     const relationshipPoseScore = parseUnitScore(obj.relationshipPoseScore, "relationshipPoseScore");
-    const poseMatchesDeclaredRelationship = obj.poseMatchesDeclaredRelationship !== false;
+    const poseMatchesDeclaredRelationship = requireStrictBoolean(
+      obj.poseMatchesDeclaredRelationship,
+      "poseMatchesDeclaredRelationship",
+    );
     const b15ClarityScore = parseUnitScore(obj.b15ClarityScore, "b15ClarityScore");
     const b15ArtifactsScore = parseUnitScore(obj.b15ArtifactsScore, "b15ArtifactsScore");
     const b15AestheticScore = parseUnitScore(obj.b15AestheticScore, "b15AestheticScore");
@@ -2271,11 +2569,13 @@ export class B20MultiPersonScenesService {
           throw new DomainError("RESOURCE_NOT_FOUND", "Stored B20 quality report or scene not found");
         }
         const scene = sEnv.data as unknown as B20MultiPersonSceneRecord;
+        const graphPre = await this.loadGraphOrThrow(sys, scene.familyGraphId);
+        await this.verifyActorCanAccessScene(sys, actor, scene, graphPre, "mutate");
         const withdrawn = await this.collectLineageWithdrawnSet(sys, scene.rootSceneId);
         if (withdrawn.size > 0 || scene.status === "member_withdrawn_halted") {
           throw new DomainError("CONSENT_WITHDRAWN", "Scene halted by member withdrawal");
         }
-        const ctx = await this.loadAndVerifyLiveSceneContext({
+        await this.loadAndVerifyLiveSceneContext({
           sys,
           actor,
           familyGraphId: scene.familyGraphId,
@@ -2285,13 +2585,13 @@ export class B20MultiPersonScenesService {
           requiredB04Purposes: ["family_scene", "age_transformation"],
           nowIso,
         });
-        await this.verifyActorCanAccessScene(sys, actor, scene, ctx.graph);
+        await this.verifyUpstreamSourceAssetsAndWork(sys, scene.sourceAssetIds, scene.workId);
         return Object.freeze({
           report: rEnv.data as unknown as B20QualityReportRecord,
           scene,
         });
       },
-      onExecute: async (_actionId, nowIso) => {
+      onExecute: async (actionId, nowIso) => {
         for (let cas = 0; cas < MAX_CAS_RETRIES; cas += 1) {
           const sEnv = await tryGetRecord<JsonObject>(
             this.runtime,
@@ -2303,6 +2603,8 @@ export class B20MultiPersonScenesService {
             throw new DomainError("RESOURCE_NOT_FOUND", `B20 scene '${sceneId}' not found`);
           }
           const scene = sEnv.data as unknown as B20MultiPersonSceneRecord;
+          const graphPre = await this.loadGraphOrThrow(sys, scene.familyGraphId);
+          await this.verifyActorCanAccessScene(sys, actor, scene, graphPre, "mutate");
           const withdrawn = await this.collectLineageWithdrawnSet(sys, scene.rootSceneId);
           if (withdrawn.size > 0 || scene.status === "member_withdrawn_halted") {
             throw new DomainError(
@@ -2312,7 +2614,7 @@ export class B20MultiPersonScenesService {
             );
           }
 
-          const liveCtx = await this.loadAndVerifyLiveSceneContext({
+          await this.loadAndVerifyLiveSceneContext({
             sys,
             actor,
             familyGraphId: scene.familyGraphId,
@@ -2322,7 +2624,6 @@ export class B20MultiPersonScenesService {
             requiredB04Purposes: ["family_scene", "age_transformation"],
             nowIso,
           });
-          await this.verifyActorCanAccessScene(sys, actor, scene, liveCtx.graph);
           await this.verifyUpstreamSourceAssetsAndWork(sys, scene.sourceAssetIds, scene.workId);
 
           const evaluation = evaluateB20MultiPersonQualityGate({
@@ -2369,7 +2670,7 @@ export class B20MultiPersonScenesService {
               ownerActorId: scene.ownerActorId,
               participantIds: [],
               data: report as unknown as JsonObject,
-              idempotencyKey: `b20-qr-create:${reportId}`,
+              idempotencyKey: `b20-qr-create:${reportId}:${actionId}`,
             });
             await this.runtime.updateRecord(sys, {
               collection: B20_SCENES_COLLECTION,
@@ -2377,6 +2678,17 @@ export class B20MultiPersonScenesService {
               expectedVersion: sEnv.version,
               data: updatedScene as unknown as JsonObject,
               idempotencyKey: `b20-scn-qr:${sceneId}:v${sEnv.version}`,
+            });
+            await this.runtime.appendAudit(sys, {
+              action: "family-scenes.b20.quality_evaluated",
+              resourceType: B20_SCENES_COLLECTION,
+              resourceId: sceneId,
+              details: {
+                actorId: actor.actorId,
+                reportId,
+                decision: evaluation.decision,
+                primaryReasonCode: evaluation.primaryReasonCode,
+              },
             });
             return {
               result: Object.freeze({ report, scene: updatedScene }),
@@ -2474,11 +2786,13 @@ export class B20MultiPersonScenesService {
           throw new DomainError("RESOURCE_NOT_FOUND", "Stored derived B20 scene revision not found");
         }
         const derived = sEnv.data as unknown as B20MultiPersonSceneRecord;
+        const graphPre = await this.loadGraphOrThrow(sys, derived.familyGraphId);
+        await this.verifyActorCanAccessScene(sys, actor, derived, graphPre, "mutate");
         const withdrawn = await this.collectLineageWithdrawnSet(sys, derived.rootSceneId);
         if (withdrawn.size > 0 || derived.status === "member_withdrawn_halted") {
           throw new DomainError("CONSENT_WITHDRAWN", "Derived scene halted by participant withdrawal");
         }
-        const ctx = await this.loadAndVerifyLiveSceneContext({
+        await this.loadAndVerifyLiveSceneContext({
           sys,
           actor,
           familyGraphId: derived.familyGraphId,
@@ -2488,10 +2802,10 @@ export class B20MultiPersonScenesService {
           requiredB04Purposes: ["family_scene", "age_transformation"],
           nowIso,
         });
-        await this.verifyActorCanAccessScene(sys, actor, derived, ctx.graph);
+        await this.verifyUpstreamSourceAssetsAndWork(sys, derived.sourceAssetIds, derived.workId);
         return derived;
       },
-      onExecute: async (_actionId, nowIso) => {
+      onExecute: async (actionId, nowIso) => {
         const pEnv = await tryGetRecord<JsonObject>(
           this.runtime,
           sys,
@@ -2502,8 +2816,18 @@ export class B20MultiPersonScenesService {
           throw new DomainError("RESOURCE_NOT_FOUND", `Parent B20 scene '${parentSceneId}' not found`);
         }
         const parent = pEnv.data as unknown as B20MultiPersonSceneRecord;
+        const graphPre = await this.loadGraphOrThrow(sys, parent.familyGraphId);
+        await this.verifyActorCanAccessScene(sys, actor, parent, graphPre, "mutate");
 
         const withdrawnSet = await this.collectLineageWithdrawnSet(sys, parent.rootSceneId);
+        if (withdrawnSet.size > 0 || parent.status === "member_withdrawn_halted") {
+          throw new DomainError(
+            "CONSENT_WITHDRAWN",
+            "B20-R04 & Constraint 3: Scene lineage has been halted by participant withdrawal; derived local redo is prohibited",
+            { details: { reasonCode: "SCENE_MEMBER_WITHDRAWN_FROZEN" } },
+          );
+        }
+
         const liveCtx = await this.loadAndVerifyLiveSceneContext({
           sys,
           actor,
@@ -2514,11 +2838,10 @@ export class B20MultiPersonScenesService {
           requiredB04Purposes: ["family_scene", "age_transformation"],
           nowIso,
         });
-        await this.verifyActorCanAccessScene(sys, actor, parent, liveCtx.graph);
         await this.verifyUpstreamSourceAssetsAndWork(sys, parent.sourceAssetIds, parent.workId);
 
         const redoResult = buildAndVerifyB20SingleSlotLocalRedo({
-          parentSlots: parent.participantSlots,
+          parentSlots: liveCtx.enrichedSlots,
           targetSlotId,
           updatedTargetAges,
           updatedPoseTag,
@@ -2547,12 +2870,30 @@ export class B20MultiPersonScenesService {
           obj.newSceneId === undefined
             ? `b20scn_${randomUUID().replace(/-/g, "").slice(0, 20)}`
             : requireB20Identifier(obj.newSceneId, "newSceneId", 96);
+        const existingNewScene = await tryGetRecord<JsonObject>(
+          this.runtime,
+          sys,
+          B20_SCENES_COLLECTION,
+          newSceneId,
+        );
+        if (existingNewScene !== undefined) {
+          throw new DomainError("VERSION_CONFLICT", `B20 scene '${newSceneId}' already exists`);
+        }
+
         const nextRevisionNumber = parent.revisionNumber + 1;
         const workId =
           obj.workId === undefined || obj.workId === null
             ? `b20wrk_${b20Sha256(`${actor.tenantId}:${newSceneId}:r${nextRevisionNumber}`).slice(0, 24)}`
             : requireB20Identifier(obj.workId, "workId", 128);
 
+        await this.verifyWorkAndSourceAssetOwnership({
+          sys,
+          sceneOwnerActorId: parent.ownerActorId,
+          graph: liveCtx.graph,
+          sceneParticipantIds: parent.participantIds,
+          sourceAssetIds: parent.sourceAssetIds,
+          workId,
+        });
         await this.verifyUpstreamSourceAssetsAndWork(sys, parent.sourceAssetIds, workId);
 
         const illustrativeLabel = buildB20IllustrativeArtisticLabel({
@@ -2574,6 +2915,7 @@ export class B20MultiPersonScenesService {
           revisionNumber: nextRevisionNumber,
           redoneSlotId: targetSlotId,
           untouchedSlotIds: Object.freeze(untouchedSlotIds),
+          containsMinor: redoResult.nextSlots.some((s) => s.isMinor),
           participantSlots: redoResult.nextSlots,
           workId,
           illustrativeLabel,
@@ -2592,7 +2934,19 @@ export class B20MultiPersonScenesService {
           ownerActorId: parent.ownerActorId,
           participantIds: [],
           data: derivedScene as unknown as JsonObject,
-          idempotencyKey: `b20-scn-redo:${newSceneId}`,
+          idempotencyKey: `b20-scn-redo:${newSceneId}:${actionId}`,
+        });
+        await this.runtime.appendAudit(sys, {
+          action: "family-scenes.b20.slot_redone",
+          resourceType: B20_SCENES_COLLECTION,
+          resourceId: newSceneId,
+          details: {
+            actorId: actor.actorId,
+            parentSceneId: parent.sceneId,
+            rootSceneId: parent.rootSceneId,
+            redoneSlotId: targetSlotId,
+            revisionNumber: nextRevisionNumber,
+          },
         });
 
         return {
@@ -2659,6 +3013,8 @@ export class B20MultiPersonScenesService {
         }
         const share = shEnv.data as unknown as B20SceneShareRecord;
         const scene = scEnv.data as unknown as B20MultiPersonSceneRecord;
+        const graphPre = await this.loadGraphOrThrow(sys, scene.familyGraphId);
+        await this.verifyActorCanAccessScene(sys, actor, scene, graphPre, "mutate");
         const withdrawn = await this.collectLineageWithdrawnSet(sys, scene.rootSceneId);
         if (
           withdrawn.size > 0 ||
@@ -2667,26 +3023,49 @@ export class B20MultiPersonScenesService {
         ) {
           throw new DomainError("CONSENT_WITHDRAWN", "Share has been revoked due to member withdrawal");
         }
-        const ctx = await this.loadAndVerifyLiveSceneContext({
+        if (Date.parse(share.expiresAt) <= Date.parse(nowIso)) {
+          throw new DomainError("CONSENT_WITHDRAWN", "B20 scene share has expired", {
+            details: { reasonCode: "SHARE_EXPIRED" },
+          });
+        }
+        const baseCtx = await this.loadAndVerifyLiveSceneContext({
           sys,
           actor,
           familyGraphId: scene.familyGraphId,
           b19ProjectId: scene.b19ProjectId,
           slots: scene.participantSlots,
-          requiredB19Stage: visibility === "public_link" ? "public_sharing" : "generation",
-          requiredB04Purposes:
-            visibility === "public_link" ? ["sharing"] : ["family_scene", "sharing"],
+          requiredB19Stage: "generation",
+          requiredB04Purposes: ["family_scene", "age_transformation", "sharing"],
           nowIso,
         });
-        await this.verifyActorCanAccessScene(sys, actor, scene, ctx.graph);
+        if (visibility === "public_link") {
+          if (baseCtx.enrichedSlots.some((s) => s.isMinor)) {
+            throw new DomainError("AUTH_FORBIDDEN", "Minor scene public_link share forbidden", {
+              details: { reasonCode: "MINOR_PUBLIC_SHARE_FORBIDDEN" },
+            });
+          }
+          await this.loadAndVerifyLiveSceneContext({
+            sys,
+            actor,
+            familyGraphId: scene.familyGraphId,
+            b19ProjectId: scene.b19ProjectId,
+            slots: baseCtx.enrichedSlots,
+            requiredB19Stage: "public_sharing",
+            requiredB04Purposes: ["sharing"],
+            nowIso,
+          });
+        }
+        await this.verifyUpstreamSourceAssetsAndWork(sys, scene.sourceAssetIds, scene.workId);
         return share;
       },
-      onExecute: async (_actionId, nowIso) => {
+      onExecute: async (actionId, nowIso) => {
         const scEnv = await tryGetRecord<JsonObject>(this.runtime, sys, B20_SCENES_COLLECTION, sceneId);
         if (scEnv === undefined) {
           throw new DomainError("RESOURCE_NOT_FOUND", `B20 scene '${sceneId}' not found`);
         }
         const scene = scEnv.data as unknown as B20MultiPersonSceneRecord;
+        const graphPre = await this.loadGraphOrThrow(sys, scene.familyGraphId);
+        await this.verifyActorCanAccessScene(sys, actor, scene, graphPre, "mutate");
 
         const withdrawn = await this.collectLineageWithdrawnSet(sys, scene.rootSceneId);
         if (withdrawn.size > 0 || scene.status === "member_withdrawn_halted") {
@@ -2714,7 +3093,6 @@ export class B20MultiPersonScenesService {
           requiredB04Purposes: ["family_scene", "age_transformation", "sharing"],
           nowIso,
         });
-        await this.verifyActorCanAccessScene(sys, actor, scene, baseCtx.graph);
         await this.verifyUpstreamSourceAssetsAndWork(sys, scene.sourceAssetIds, scene.workId);
 
         const anyMinor = baseCtx.enrichedSlots.some((s) => s.isMinor);
@@ -2743,6 +3121,16 @@ export class B20MultiPersonScenesService {
           obj.shareId === undefined
             ? `b20shr_${randomUUID().replace(/-/g, "").slice(0, 20)}`
             : requireB20Identifier(obj.shareId, "shareId", 96);
+        const existingShare = await tryGetRecord<JsonObject>(
+          this.runtime,
+          sys,
+          B20_SHARES_COLLECTION,
+          shareId,
+        );
+        if (existingShare !== undefined) {
+          throw new DomainError("VERSION_CONFLICT", `B20 scene share '${shareId}' already exists`);
+        }
+
         const expiresAt = new Date(Date.parse(nowIso) + ttlSeconds * 1000).toISOString();
 
         const record: B20SceneShareRecord = Object.freeze({
@@ -2770,7 +3158,18 @@ export class B20MultiPersonScenesService {
           ownerActorId: actor.actorId,
           participantIds: [],
           data: record as unknown as JsonObject,
-          idempotencyKey: `b20-shr-create:${shareId}`,
+          idempotencyKey: `b20-shr-create:${shareId}:${actionId}`,
+        });
+        await this.runtime.appendAudit(sys, {
+          action: "family-scenes.b20.share_created",
+          resourceType: B20_SHARES_COLLECTION,
+          resourceId: shareId,
+          details: {
+            actorId: actor.actorId,
+            sceneId,
+            visibility,
+            containsMinor: anyMinor,
+          },
         });
 
         return {
@@ -2825,6 +3224,8 @@ export class B20MultiPersonScenesService {
         }
         const order = oEnv.data as unknown as B20PrintProductionOrderRecord;
         const scene = scEnv.data as unknown as B20MultiPersonSceneRecord;
+        const graphPre = await this.loadGraphOrThrow(sys, scene.familyGraphId);
+        await this.verifyActorCanAccessScene(sys, actor, scene, graphPre, "mutate");
         const withdrawn = await this.collectLineageWithdrawnSet(sys, scene.rootSceneId);
         if (
           withdrawn.size > 0 ||
@@ -2836,7 +3237,7 @@ export class B20MultiPersonScenesService {
             "Print order has been cancelled or quarantined due to participant withdrawal",
           );
         }
-        const ctx = await this.loadAndVerifyLiveSceneContext({
+        await this.loadAndVerifyLiveSceneContext({
           sys,
           actor,
           familyGraphId: scene.familyGraphId,
@@ -2846,15 +3247,17 @@ export class B20MultiPersonScenesService {
           requiredB04Purposes: ["family_scene", "age_transformation", "product_operation"],
           nowIso,
         });
-        await this.verifyActorCanAccessScene(sys, actor, scene, ctx.graph);
+        await this.verifyUpstreamSourceAssetsAndWork(sys, scene.sourceAssetIds, scene.workId);
         return order;
       },
-      onExecute: async (_actionId, nowIso) => {
+      onExecute: async (actionId, nowIso) => {
         const scEnv = await tryGetRecord<JsonObject>(this.runtime, sys, B20_SCENES_COLLECTION, sceneId);
         if (scEnv === undefined) {
           throw new DomainError("RESOURCE_NOT_FOUND", `B20 scene '${sceneId}' not found`);
         }
         const scene = scEnv.data as unknown as B20MultiPersonSceneRecord;
+        const graphPre = await this.loadGraphOrThrow(sys, scene.familyGraphId);
+        await this.verifyActorCanAccessScene(sys, actor, scene, graphPre, "mutate");
 
         const withdrawn = await this.collectLineageWithdrawnSet(sys, scene.rootSceneId);
         if (withdrawn.size > 0 || scene.status === "member_withdrawn_halted") {
@@ -2872,7 +3275,7 @@ export class B20MultiPersonScenesService {
           );
         }
 
-        const liveCtx = await this.loadAndVerifyLiveSceneContext({
+        await this.loadAndVerifyLiveSceneContext({
           sys,
           actor,
           familyGraphId: scene.familyGraphId,
@@ -2882,13 +3285,21 @@ export class B20MultiPersonScenesService {
           requiredB04Purposes: ["family_scene", "age_transformation", "product_operation"],
           nowIso,
         });
-        await this.verifyActorCanAccessScene(sys, actor, scene, liveCtx.graph);
         await this.verifyUpstreamSourceAssetsAndWork(sys, scene.sourceAssetIds, scene.workId);
 
         const orderId =
           obj.orderId === undefined
             ? `b20prt_${randomUUID().replace(/-/g, "").slice(0, 20)}`
             : requireB20Identifier(obj.orderId, "orderId", 96);
+        const existingOrder = await tryGetRecord<JsonObject>(
+          this.runtime,
+          sys,
+          B20_PRODUCTION_ORDERS_COLLECTION,
+          orderId,
+        );
+        if (existingOrder !== undefined) {
+          throw new DomainError("VERSION_CONFLICT", `B20 print order '${orderId}' already exists`);
+        }
 
         const order: B20PrintProductionOrderRecord = Object.freeze({
           orderId,
@@ -2919,7 +3330,18 @@ export class B20MultiPersonScenesService {
           ownerActorId: actor.actorId,
           participantIds: [],
           data: order as unknown as JsonObject,
-          idempotencyKey: `b20-prt-create:${orderId}`,
+          idempotencyKey: `b20-prt-create:${orderId}:${actionId}`,
+        });
+        await this.runtime.appendAudit(sys, {
+          action: "family-scenes.b20.print_order_submitted",
+          resourceType: B20_PRODUCTION_ORDERS_COLLECTION,
+          resourceId: orderId,
+          details: {
+            actorId: actor.actorId,
+            sceneId,
+            skuCode,
+            quantity,
+          },
         });
 
         return {
@@ -2929,6 +3351,103 @@ export class B20MultiPersonScenesService {
         };
       },
     });
+  }
+
+  private async verifyPrintOperatorAuthorityForScene(
+    sys: ActorContext,
+    actor: ActorContext,
+    scene: B20MultiPersonSceneRecord,
+    operationLabel: string,
+  ): Promise<void> {
+    const now = this.clock();
+    const isAdminOnly =
+      actor.roles.includes("platform_admin") &&
+      !actor.roles.some((r) => r !== "platform_admin" && B20_PRODUCTION_OPERATOR_ROLES.has(r));
+    if (isAdminOnly) {
+      assertValidAdminStepUp(actor, now, operationLabel);
+      return;
+    }
+    if (actor.roles.includes("platform_admin") && isValidStepUpSession(actor, now)) {
+      return;
+    }
+    if (scene.channelTemplateId !== null) {
+      const tplEnv = await tryGetRecord<JsonObject>(
+        this.runtime,
+        sys,
+        B20_TEMPLATES_COLLECTION,
+        scene.channelTemplateId,
+      );
+      if (tplEnv !== undefined) {
+        const tpl = tplEnv.data as unknown as B20ChannelTemplateRecord;
+        if (tpl.createdByActorId !== actor.actorId) {
+          throw new DomainError(
+            "AUTH_FORBIDDEN",
+            `Print fulfillment operator '${actor.actorId}' does not own channel template '${tpl.templateId}'`,
+            { details: { reasonCode: "CHANNEL_TEMPLATE_OPERATOR_MISMATCH" } },
+          );
+        }
+      }
+    }
+  }
+
+  private async durablyQuarantineOrCancelPrintOrder(
+    sys: ActorContext,
+    actorId: string,
+    orderId: string,
+    nowIso: string,
+  ): Promise<B20PrintProductionOrderRecord | null> {
+    for (let cas = 0; cas < MAX_CAS_RETRIES; cas += 1) {
+      const cur = await tryGetRecord<JsonObject>(
+        this.runtime,
+        sys,
+        B20_PRODUCTION_ORDERS_COLLECTION,
+        orderId,
+      );
+      if (cur === undefined) return null;
+      const ord = cur.data as unknown as B20PrintProductionOrderRecord;
+      if (ord.status !== "queued" && ord.status !== "in_physical_production") {
+        return ord;
+      }
+      const wasInProd = ord.status === "in_physical_production";
+      const updatedOrder: B20PrintProductionOrderRecord = Object.freeze({
+        ...ord,
+        status: wasInProd ? "production_intercept_quarantined" : "cancelled_member_withdrawn",
+        shipmentBlocked: true,
+        reprintBlocked: true,
+        destructionRequired: wasInProd,
+        interceptReasonCode: wasInProd
+          ? "MEMBER_WITHDRAWN_DURING_PHYSICAL_PRODUCTION"
+          : "MEMBER_WITHDRAWN_BEFORE_PRODUCTION",
+        interceptedAt: nowIso,
+        updatedAt: nowIso,
+      });
+      try {
+        await this.runtime.updateRecord(sys, {
+          collection: B20_PRODUCTION_ORDERS_COLLECTION,
+          id: orderId,
+          expectedVersion: cur.version,
+          data: updatedOrder as unknown as JsonObject,
+          idempotencyKey: `b20-prt-autoquar:${orderId}:v${cur.version}`,
+        });
+        await this.runtime.appendAudit(sys, {
+          action: wasInProd
+            ? "family-scenes.b20.print_order_quarantined"
+            : "family-scenes.b20.print_order_cancelled",
+          resourceType: B20_PRODUCTION_ORDERS_COLLECTION,
+          resourceId: orderId,
+          details: {
+            actorId,
+            status: updatedOrder.status,
+            destructionRequired: updatedOrder.destructionRequired,
+          },
+        });
+        return updatedOrder;
+      } catch (err) {
+        if (err instanceof DomainError && err.code === "VERSION_CONFLICT") continue;
+        throw err;
+      }
+    }
+    return null;
   }
 
   async markPrintOrderEnteredProduction(
@@ -2952,7 +3471,7 @@ export class B20MultiPersonScenesService {
       actionName: "b20.mark_print_entered_production",
       idempotencyKeyRaw,
       fingerprintPayload: { orderId },
-      onReplay: async () => {
+      onReplay: async (_stored, nowIso) => {
         const oEnv = await tryGetRecord<JsonObject>(
           this.runtime,
           sys,
@@ -2963,7 +3482,26 @@ export class B20MultiPersonScenesService {
           throw new DomainError("RESOURCE_NOT_FOUND", `Print order '${orderId}' not found`);
         }
         const order = oEnv.data as unknown as B20PrintProductionOrderRecord;
+        const scEnv = await tryGetRecord<JsonObject>(
+          this.runtime,
+          sys,
+          B20_SCENES_COLLECTION,
+          order.sceneId,
+        );
+        if (scEnv === undefined) {
+          throw new DomainError("RESOURCE_NOT_FOUND", `B20 scene '${order.sceneId}' not found`);
+        }
+        const scene = scEnv.data as unknown as B20MultiPersonSceneRecord;
+        await this.verifyPrintOperatorAuthorityForScene(
+          sys,
+          actor,
+          scene,
+          "markPrintOrderEnteredProduction",
+        );
+        const withdrawn = await this.collectLineageWithdrawnSet(sys, order.rootSceneId);
         if (
+          withdrawn.size > 0 ||
+          scene.status === "member_withdrawn_halted" ||
           order.status === "cancelled_member_withdrawn" ||
           order.status === "production_intercept_quarantined"
         ) {
@@ -2972,6 +3510,17 @@ export class B20MultiPersonScenesService {
             "Print order was cancelled or quarantined due to member withdrawal",
           );
         }
+        await this.loadAndVerifyLiveSceneContext({
+          sys,
+          actor: { ...sys, purpose: "family_scene" },
+          familyGraphId: scene.familyGraphId,
+          b19ProjectId: scene.b19ProjectId,
+          slots: scene.participantSlots,
+          requiredB19Stage: "print_fulfillment",
+          requiredB04Purposes: ["family_scene", "age_transformation", "product_operation"],
+          nowIso,
+        });
+        await this.verifyUpstreamSourceAssetsAndWork(sys, scene.sourceAssetIds, scene.workId);
         return order;
       },
       onExecute: async (_actionId, nowIso) => {
@@ -2996,6 +3545,12 @@ export class B20MultiPersonScenesService {
             throw new DomainError("RESOURCE_NOT_FOUND", `B20 scene '${order.sceneId}' not found`);
           }
           const scene = scEnv.data as unknown as B20MultiPersonSceneRecord;
+          await this.verifyPrintOperatorAuthorityForScene(
+            sys,
+            actor,
+            scene,
+            "markPrintOrderEnteredProduction",
+          );
 
           const withdrawn = await this.collectLineageWithdrawnSet(sys, order.rootSceneId);
           if (
@@ -3004,6 +3559,9 @@ export class B20MultiPersonScenesService {
             order.status === "cancelled_member_withdrawn" ||
             order.status === "production_intercept_quarantined"
           ) {
+            if (order.status === "queued") {
+              await this.durablyQuarantineOrCancelPrintOrder(sys, actor.actorId, orderId, nowIso);
+            }
             throw new DomainError(
               "CONSENT_WITHDRAWN",
               "B20 Constraint 3: Print order cannot enter production because a participant withdrew authorization",
@@ -3017,19 +3575,32 @@ export class B20MultiPersonScenesService {
             );
           }
 
-          await this.loadAndVerifyLiveSceneContext({
-            sys,
-            actor: {
-              ...sys,
-              purpose: "family_scene",
-            },
-            familyGraphId: scene.familyGraphId,
-            b19ProjectId: scene.b19ProjectId,
-            slots: scene.participantSlots,
-            requiredB19Stage: "print_fulfillment",
-            requiredB04Purposes: ["family_scene", "age_transformation", "product_operation"],
-            nowIso,
-          });
+          try {
+            await this.loadAndVerifyLiveSceneContext({
+              sys,
+              actor: {
+                ...sys,
+                purpose: "family_scene",
+              },
+              familyGraphId: scene.familyGraphId,
+              b19ProjectId: scene.b19ProjectId,
+              slots: scene.participantSlots,
+              requiredB19Stage: "print_fulfillment",
+              requiredB04Purposes: ["family_scene", "age_transformation", "product_operation"],
+              nowIso,
+            });
+            await this.verifyUpstreamSourceAssetsAndWork(sys, scene.sourceAssetIds, scene.workId);
+          } catch (liveErr) {
+            if (
+              liveErr instanceof DomainError &&
+              (liveErr.code === "CONSENT_WITHDRAWN" ||
+                liveErr.code === "CONSENT_REQUIRED" ||
+                liveErr.code === "PROCESSING_RESTRICTED")
+            ) {
+              await this.durablyQuarantineOrCancelPrintOrder(sys, actor.actorId, orderId, nowIso);
+            }
+            throw liveErr;
+          }
 
           const updated: B20PrintProductionOrderRecord = Object.freeze({
             ...order,
@@ -3045,6 +3616,15 @@ export class B20MultiPersonScenesService {
               expectedVersion: oEnv.version,
               data: updated as unknown as JsonObject,
               idempotencyKey: `b20-prt-prod:${orderId}:v${oEnv.version}`,
+            });
+            await this.runtime.appendAudit(sys, {
+              action: "family-scenes.b20.print_order_entered_production",
+              resourceType: B20_PRODUCTION_ORDERS_COLLECTION,
+              resourceId: orderId,
+              details: {
+                actorId: actor.actorId,
+                sceneId: scene.sceneId,
+              },
             });
             return {
               result: updated,
@@ -3084,7 +3664,7 @@ export class B20MultiPersonScenesService {
       actionName: "b20.ship_print_order",
       idempotencyKeyRaw,
       fingerprintPayload: { orderId },
-      onReplay: async () => {
+      onReplay: async (_stored, nowIso) => {
         const oEnv = await tryGetRecord<JsonObject>(
           this.runtime,
           sys,
@@ -3095,12 +3675,40 @@ export class B20MultiPersonScenesService {
           throw new DomainError("RESOURCE_NOT_FOUND", `Print order '${orderId}' not found`);
         }
         const order = oEnv.data as unknown as B20PrintProductionOrderRecord;
-        if (order.shipmentBlocked || order.status !== "shipped") {
+        const scEnv = await tryGetRecord<JsonObject>(
+          this.runtime,
+          sys,
+          B20_SCENES_COLLECTION,
+          order.sceneId,
+        );
+        if (scEnv === undefined) {
+          throw new DomainError("RESOURCE_NOT_FOUND", `B20 scene '${order.sceneId}' not found`);
+        }
+        const scene = scEnv.data as unknown as B20MultiPersonSceneRecord;
+        await this.verifyPrintOperatorAuthorityForScene(
+          sys,
+          actor,
+          scene,
+          "shipPrintProductionOrder",
+        );
+        const withdrawn = await this.collectLineageWithdrawnSet(sys, order.rootSceneId);
+        if (withdrawn.size > 0 || order.shipmentBlocked || order.status !== "shipped") {
           throw new DomainError(
             "CONSENT_WITHDRAWN",
             "Print order shipment is blocked due to participant withdrawal",
           );
         }
+        await this.loadAndVerifyLiveSceneContext({
+          sys,
+          actor: { ...sys, purpose: "family_scene" },
+          familyGraphId: scene.familyGraphId,
+          b19ProjectId: scene.b19ProjectId,
+          slots: scene.participantSlots,
+          requiredB19Stage: "print_fulfillment",
+          requiredB04Purposes: ["family_scene", "age_transformation", "product_operation"],
+          nowIso,
+        });
+        await this.verifyUpstreamSourceAssetsAndWork(sys, scene.sourceAssetIds, scene.workId);
         return order;
       },
       onExecute: async (_actionId, nowIso) => {
@@ -3125,6 +3733,12 @@ export class B20MultiPersonScenesService {
             throw new DomainError("RESOURCE_NOT_FOUND", `B20 scene '${order.sceneId}' not found`);
           }
           const scene = scEnv.data as unknown as B20MultiPersonSceneRecord;
+          await this.verifyPrintOperatorAuthorityForScene(
+            sys,
+            actor,
+            scene,
+            "shipPrintProductionOrder",
+          );
 
           const withdrawn = await this.collectLineageWithdrawnSet(sys, order.rootSceneId);
           if (
@@ -3133,6 +3747,15 @@ export class B20MultiPersonScenesService {
             order.status === "production_intercept_quarantined" ||
             order.status === "cancelled_member_withdrawn"
           ) {
+            const quar =
+              order.status === "in_physical_production" || order.status === "queued"
+                ? await this.durablyQuarantineOrCancelPrintOrder(
+                    sys,
+                    actor.actorId,
+                    orderId,
+                    nowIso,
+                  )
+                : order;
             throw new DomainError(
               "CONSENT_WITHDRAWN",
               "B20 Negative Case 3: Print order entered physical production before member withdrawal and is quarantined; outbound shipment and reprint are strictly blocked",
@@ -3140,8 +3763,8 @@ export class B20MultiPersonScenesService {
                 details: {
                   reasonCode: "PRINT_PRODUCTION_INTERCEPTED_SHIPMENT_BLOCKED",
                   orderId,
-                  status: order.status,
-                  destructionRequired: order.destructionRequired,
+                  status: quar?.status ?? order.status,
+                  destructionRequired: quar?.destructionRequired ?? order.destructionRequired,
                 },
               },
             );
@@ -3154,16 +3777,46 @@ export class B20MultiPersonScenesService {
             );
           }
 
-          await this.loadAndVerifyLiveSceneContext({
-            sys,
-            actor: { ...sys, purpose: "family_scene" },
-            familyGraphId: scene.familyGraphId,
-            b19ProjectId: scene.b19ProjectId,
-            slots: scene.participantSlots,
-            requiredB19Stage: "print_fulfillment",
-            requiredB04Purposes: ["family_scene", "age_transformation", "product_operation"],
-            nowIso,
-          });
+          try {
+            await this.loadAndVerifyLiveSceneContext({
+              sys,
+              actor: { ...sys, purpose: "family_scene" },
+              familyGraphId: scene.familyGraphId,
+              b19ProjectId: scene.b19ProjectId,
+              slots: scene.participantSlots,
+              requiredB19Stage: "print_fulfillment",
+              requiredB04Purposes: ["family_scene", "age_transformation", "product_operation"],
+              nowIso,
+            });
+            await this.verifyUpstreamSourceAssetsAndWork(sys, scene.sourceAssetIds, scene.workId);
+          } catch (liveErr) {
+            if (
+              liveErr instanceof DomainError &&
+              (liveErr.code === "CONSENT_WITHDRAWN" ||
+                liveErr.code === "CONSENT_REQUIRED" ||
+                liveErr.code === "PROCESSING_RESTRICTED")
+            ) {
+              const quar = await this.durablyQuarantineOrCancelPrintOrder(
+                sys,
+                actor.actorId,
+                orderId,
+                nowIso,
+              );
+              throw new DomainError(
+                "CONSENT_WITHDRAWN",
+                "B20 Negative Case 3: Upstream authorization withdrawn or work taken down while print order was in physical production; order is quarantined and outbound shipment is blocked",
+                {
+                  details: {
+                    reasonCode: "PRINT_PRODUCTION_INTERCEPTED_SHIPMENT_BLOCKED",
+                    orderId,
+                    status: quar?.status ?? "production_intercept_quarantined",
+                    destructionRequired: quar?.destructionRequired ?? true,
+                  },
+                },
+              );
+            }
+            throw liveErr;
+          }
 
           const updated: B20PrintProductionOrderRecord = Object.freeze({
             ...order,
@@ -3179,6 +3832,15 @@ export class B20MultiPersonScenesService {
               expectedVersion: oEnv.version,
               data: updated as unknown as JsonObject,
               idempotencyKey: `b20-prt-ship:${orderId}:v${oEnv.version}`,
+            });
+            await this.runtime.appendAudit(sys, {
+              action: "family-scenes.b20.print_order_shipped",
+              resourceType: B20_PRODUCTION_ORDERS_COLLECTION,
+              resourceId: orderId,
+              details: {
+                actorId: actor.actorId,
+                sceneId: scene.sceneId,
+              },
             });
             return {
               result: updated,
@@ -3250,34 +3912,50 @@ export class B20MultiPersonScenesService {
           B20_SHOWCASE_CONSENTS_COLLECTION,
           String(stored.refId),
         );
-        if (cEnv === undefined) {
+        const scEnv = await tryGetRecord<JsonObject>(this.runtime, sys, B20_SCENES_COLLECTION, sceneId);
+        if (cEnv === undefined || scEnv === undefined) {
           throw new DomainError("RESOURCE_NOT_FOUND", "Stored B20 showcase consent not found");
         }
         const rec = cEnv.data as unknown as B20ParticipantShowcaseConsentRecord;
-        if (rec.status !== "active") {
-          throw new DomainError("CONSENT_WITHDRAWN", "Showcase consent has been withdrawn");
-        }
+        const scene = scEnv.data as unknown as B20MultiPersonSceneRecord;
         const ownsSelf = await this.probeLiveB04AdultSelfOwnership(sys, participantId, actor.actorId);
         if (!ownsSelf) {
           throw new DomainError("AUTH_FORBIDDEN", "Caller is not the adult owner of participantId");
         }
+        if (rec.status !== "active" || rec.withdrawnAt !== null) {
+          throw new DomainError("CONSENT_WITHDRAWN", "Showcase consent has been withdrawn");
+        }
+        if (rec.expiresAt !== null && Date.parse(rec.expiresAt) <= Date.parse(nowIso)) {
+          throw new DomainError("CONSENT_WITHDRAWN", "Showcase consent has expired");
+        }
+        const withdrawn = await this.collectLineageWithdrawnSet(sys, scene.rootSceneId);
+        if (withdrawn.size > 0 || scene.status === "member_withdrawn_halted") {
+          throw new DomainError("CONSENT_WITHDRAWN", "Scene halted due to member withdrawal");
+        }
+        await this.verifyUpstreamSourceAssetsAndWork(sys, scene.sourceAssetIds, scene.workId);
         await this.verifyParticipantActiveB04Consent({
           sys,
           participantId,
           isMinor: false,
-          familyGraphId: "",
+          familyGraphId: scene.familyGraphId,
           acceptedPurposes: ["marketing", "sharing"],
           nowIso,
           customResourceMatcher: (c) =>
             c.id === upstreamB04ConsentId &&
-            (c.purpose === "marketing" ||
-              c.scope?.resource === `public-showcase:${participantId}` ||
+            (c.purpose === "marketing" || c.purpose === "sharing") &&
+            (c.scope?.resource === `public-showcase:${participantId}` ||
               c.scope?.resource === `public-showcase:${rec.rootSceneId}` ||
               c.scope?.resource === `public-showcase:${sceneId}`),
         });
         return rec;
       },
-      onExecute: async (_actionId, nowIso) => {
+      onExecute: async (actionId, nowIso) => {
+        if (expiresAt !== null && Date.parse(expiresAt) <= Date.parse(nowIso)) {
+          throw new DomainError(
+            "VALIDATION_FAILED",
+            "expiresAt for B20 showcase consent must be in the future",
+          );
+        }
         const scEnv = await tryGetRecord<JsonObject>(this.runtime, sys, B20_SCENES_COLLECTION, sceneId);
         if (scEnv === undefined) {
           throw new DomainError("RESOURCE_NOT_FOUND", `B20 scene '${sceneId}' not found`);
@@ -3310,6 +3988,40 @@ export class B20MultiPersonScenesService {
           );
         }
 
+        const withdrawn = await this.collectLineageWithdrawnSet(sys, scene.rootSceneId);
+        if (withdrawn.size > 0 || scene.status === "member_withdrawn_halted") {
+          throw new DomainError(
+            "CONSENT_WITHDRAWN",
+            "Scene lineage has been halted by member withdrawal; showcase consent cannot be granted",
+            { details: { reasonCode: "SCENE_MEMBER_WITHDRAWN_FROZEN" } },
+          );
+        }
+
+        if (scene.channelTemplateId !== null) {
+          const tplEnv = await tryGetRecord<JsonObject>(
+            this.runtime,
+            sys,
+            B20_TEMPLATES_COLLECTION,
+            scene.channelTemplateId,
+          );
+          if (tplEnv !== undefined) {
+            const tpl = tplEnv.data as unknown as B20ChannelTemplateRecord;
+            if (tpl.channelId !== channelId) {
+              throw new DomainError(
+                "VALIDATION_FAILED",
+                `channelId '${channelId}' does not match scene channel template channelId '${tpl.channelId}'`,
+              );
+            }
+          }
+        }
+
+        await this.verifyUpstreamSourceAssetsAndWork(sys, scene.sourceAssetIds, scene.workId);
+        await this.assertNoBlockingB04RightsRequestsForParticipants(
+          sys,
+          [{ participantId, isMinor: false }],
+          ["marketing", "sharing", "family_scene"],
+        );
+
         await this.verifyParticipantActiveB04Consent({
           sys,
           participantId,
@@ -3319,8 +4031,8 @@ export class B20MultiPersonScenesService {
           nowIso,
           customResourceMatcher: (c) =>
             c.id === upstreamB04ConsentId &&
-            (c.purpose === "marketing" ||
-              c.scope?.resource === `public-showcase:${participantId}` ||
+            (c.purpose === "marketing" || c.purpose === "sharing") &&
+            (c.scope?.resource === `public-showcase:${participantId}` ||
               c.scope?.resource === `public-showcase:${scene.rootSceneId}` ||
               c.scope?.resource === `public-showcase:${sceneId}`),
         });
@@ -3356,7 +4068,7 @@ export class B20MultiPersonScenesService {
             ownerActorId: actor.actorId,
             participantIds: [],
             data: record as unknown as JsonObject,
-            idempotencyKey: `b20-shc-create:${showcaseConsentId}`,
+            idempotencyKey: `b20-shc-create:${showcaseConsentId}:${actionId}`,
           });
         } else {
           await this.runtime.updateRecord(sys, {
@@ -3367,6 +4079,17 @@ export class B20MultiPersonScenesService {
             idempotencyKey: `b20-shc-upd:${showcaseConsentId}:v${prevEnv.version}`,
           });
         }
+        await this.runtime.appendAudit(sys, {
+          action: "family-scenes.b20.showcase_consent_granted",
+          resourceType: B20_SHOWCASE_CONSENTS_COLLECTION,
+          resourceId: showcaseConsentId,
+          details: {
+            actorId: actor.actorId,
+            sceneId,
+            participantId,
+            channelId,
+          },
+        });
 
         return {
           result: record,
@@ -3422,6 +4145,22 @@ export class B20MultiPersonScenesService {
         }
         const sample = smEnv.data as unknown as B20ChannelShowcaseSampleRecord;
         const scene = scEnv.data as unknown as B20MultiPersonSceneRecord;
+        const tplEnv = await tryGetRecord<JsonObject>(
+          this.runtime,
+          sys,
+          B20_TEMPLATES_COLLECTION,
+          sample.templateId,
+        );
+        if (tplEnv === undefined) {
+          throw new DomainError("RESOURCE_NOT_FOUND", `Channel template '${sample.templateId}' not found`);
+        }
+        const tpl = tplEnv.data as unknown as B20ChannelTemplateRecord;
+        this.assertTemplateOperatorAuthority(actor, tpl, "publishChannelShowcaseSample");
+        if (tpl.status !== "active") {
+          throw new DomainError("PROCESSING_RESTRICTED", "Channel template is retired", {
+            httpStatus: 422,
+          });
+        }
         const withdrawn = await this.collectLineageWithdrawnSet(sys, scene.rootSceneId);
         if (withdrawn.size > 0 || sample.status !== "published") {
           throw new DomainError("CONSENT_WITHDRAWN", "Showcase sample revoked due to member withdrawal");
@@ -3429,24 +4168,26 @@ export class B20MultiPersonScenesService {
         await this.verifyLiveShowcaseEligibilityForAllParticipants(sys, actor, scene, sample.channelId, nowIso);
         return sample;
       },
-      onExecute: async (_actionId, nowIso) => {
+      onExecute: async (actionId, nowIso) => {
         const scEnv = await tryGetRecord<JsonObject>(this.runtime, sys, B20_SCENES_COLLECTION, sceneId);
         if (scEnv === undefined) {
           throw new DomainError("RESOURCE_NOT_FOUND", `B20 scene '${sceneId}' not found`);
         }
         const scene = scEnv.data as unknown as B20MultiPersonSceneRecord;
 
+        if (scene.channelTemplateId === null) {
+          throw new DomainError(
+            "AUTH_FORBIDDEN",
+            "B20-R05: Private consumer scenes created without a channel template cannot be published as channel showcase samples",
+            { details: { reasonCode: "PRIVATE_SCENE_SHOWCASE_FORBIDDEN" } },
+          );
+        }
+
         const templateId =
           obj.templateId !== undefined && obj.templateId !== null
             ? requireB20Identifier(obj.templateId, "templateId", 96)
             : scene.channelTemplateId;
-        if (!templateId) {
-          throw new DomainError(
-            "VALIDATION_FAILED",
-            "templateId is required to publish a channel showcase sample",
-          );
-        }
-        if (scene.channelTemplateId !== null && scene.channelTemplateId !== templateId) {
+        if (scene.channelTemplateId !== templateId) {
           throw new DomainError(
             "VALIDATION_FAILED",
             `Scene belongs to channelTemplateId '${scene.channelTemplateId}', not '${templateId}'`,
@@ -3463,6 +4204,14 @@ export class B20MultiPersonScenesService {
           throw new DomainError("RESOURCE_NOT_FOUND", `Channel template '${templateId}' not found`);
         }
         const tpl = tplEnv.data as unknown as B20ChannelTemplateRecord;
+        this.assertTemplateOperatorAuthority(actor, tpl, "publishChannelShowcaseSample");
+        if (tpl.status !== "active") {
+          throw new DomainError(
+            "PROCESSING_RESTRICTED",
+            `B20 channel template '${templateId}' is retired`,
+            { httpStatus: 422 },
+          );
+        }
 
         await this.verifyLiveShowcaseEligibilityForAllParticipants(
           sys,
@@ -3476,6 +4225,15 @@ export class B20MultiPersonScenesService {
           obj.sampleId === undefined
             ? `b20smp_${randomUUID().replace(/-/g, "").slice(0, 20)}`
             : requireB20Identifier(obj.sampleId, "sampleId", 96);
+        const existingSample = await tryGetRecord<JsonObject>(
+          this.runtime,
+          sys,
+          B20_SHOWCASE_SAMPLES_COLLECTION,
+          sampleId,
+        );
+        if (existingSample !== undefined) {
+          throw new DomainError("VERSION_CONFLICT", `B20 showcase sample '${sampleId}' already exists`);
+        }
 
         const sample: B20ChannelShowcaseSampleRecord = Object.freeze({
           sampleId,
@@ -3500,7 +4258,18 @@ export class B20MultiPersonScenesService {
           ownerActorId: actor.actorId,
           participantIds: [],
           data: sample as unknown as JsonObject,
-          idempotencyKey: `b20-smp-create:${sampleId}`,
+          idempotencyKey: `b20-smp-create:${sampleId}:${actionId}`,
+        });
+        await this.runtime.appendAudit(sys, {
+          action: "family-scenes.b20.showcase_sample_published",
+          resourceType: B20_SHOWCASE_SAMPLES_COLLECTION,
+          resourceId: sampleId,
+          details: {
+            actorId: actor.actorId,
+            sceneId: scene.sceneId,
+            templateId,
+            channelId: tpl.channelId,
+          },
         });
 
         return {
@@ -3510,6 +4279,24 @@ export class B20MultiPersonScenesService {
         };
       },
     });
+  }
+
+  private assertTemplateOperatorAuthority(
+    actor: ActorContext,
+    tpl: B20ChannelTemplateRecord,
+    operationLabel: string,
+  ): void {
+    const now = this.clock();
+    if (tpl.createdByActorId === actor.actorId) return;
+    if (actor.roles.includes("platform_admin")) {
+      assertValidAdminStepUp(actor, now, operationLabel);
+      return;
+    }
+    throw new DomainError(
+      "AUTH_FORBIDDEN",
+      `Caller '${actor.actorId}' does not own B20 channel template '${tpl.templateId}'`,
+      { details: { reasonCode: "CHANNEL_TEMPLATE_OPERATOR_MISMATCH" } },
+    );
   }
 
   private async verifyLiveShowcaseEligibilityForAllParticipants(
@@ -3563,8 +4350,8 @@ export class B20MultiPersonScenesService {
           nowIso,
           customResourceMatcher: (c) =>
             c.id === shc.upstreamB04ConsentId &&
-            (c.purpose === "marketing" ||
-              c.scope?.resource === `public-showcase:${slot.participantId}` ||
+            (c.purpose === "marketing" || c.purpose === "sharing") &&
+            (c.scope?.resource === `public-showcase:${slot.participantId}` ||
               c.scope?.resource === `public-showcase:${scene.rootSceneId}` ||
               c.scope?.resource === `public-showcase:${scene.sceneId}`),
         });
@@ -3801,16 +4588,33 @@ export class B20MultiPersonScenesService {
           }
         }
 
-        // 5. Cascade-revoke linked B10 shares/exports and B21 restricted shares for any workId in lineage
+        // 5. Cascade-revoke linked B10 shares/exports and B21 restricted shares for any workId in lineage (scoped strictly to authorized scene owners/participants)
         const revokedB10ShareIds: string[] = [];
         const revokedB10ExportIds: string[] = [];
         const revokedB21RestrictedShareIds: string[] = [];
 
         if (lineageWorkIds.size > 0) {
+          const graphForCascade = await this.loadGraphOrThrow(sys, targetScene.familyGraphId);
+          const scenePidSetForCascade = new Set(targetScene.participantIds);
+          const authorizedCascadeActors = this.collectAuthorizedSceneActors(
+            targetScene.ownerActorId,
+            graphForCascade,
+            scenePidSetForCascade,
+          );
+
           const b10ShareEnvs = await this.scanAllInCollection<Record<string, unknown>>(
             sys,
             B10_SHARES_COLLECTION,
-            (s) => typeof s.workId === "string" && lineageWorkIds.has(s.workId) && s.status !== "revoked",
+            (s, env) =>
+              typeof s.workId === "string" &&
+              lineageWorkIds.has(s.workId) &&
+              s.status !== "revoked" &&
+              this.recordAffiliatedWithAuthorizedSet(
+                s,
+                authorizedCascadeActors,
+                scenePidSetForCascade,
+                env,
+              ),
           );
           for (const b10Env of b10ShareEnvs) {
             for (let cas = 0; cas < MAX_CAS_RETRIES; cas += 1) {
@@ -3846,7 +4650,16 @@ export class B20MultiPersonScenesService {
           const b10ExportEnvs = await this.scanAllInCollection<Record<string, unknown>>(
             sys,
             B10_EXPORTS_COLLECTION,
-            (e) => typeof e.workId === "string" && lineageWorkIds.has(e.workId) && e.status !== "revoked",
+            (e, env) =>
+              typeof e.workId === "string" &&
+              lineageWorkIds.has(e.workId) &&
+              e.status !== "revoked" &&
+              this.recordAffiliatedWithAuthorizedSet(
+                e,
+                authorizedCascadeActors,
+                scenePidSetForCascade,
+                env,
+              ),
           );
           for (const expEnv of b10ExportEnvs) {
             for (let cas = 0; cas < MAX_CAS_RETRIES; cas += 1) {
@@ -3881,10 +4694,16 @@ export class B20MultiPersonScenesService {
           const b21ShareEnvs = await this.scanAllInCollection<Record<string, unknown>>(
             sys,
             B21_SHARES_COLLECTION,
-            (s) =>
+            (s, env) =>
               s.status === "active" &&
               Array.isArray(s.workIds) &&
-              s.workIds.some((wid) => typeof wid === "string" && lineageWorkIds.has(wid)),
+              s.workIds.some((wid) => typeof wid === "string" && lineageWorkIds.has(wid)) &&
+              this.recordAffiliatedWithAuthorizedSet(
+                s,
+                authorizedCascadeActors,
+                scenePidSetForCascade,
+                env,
+              ),
           );
           for (const b21Env of b21ShareEnvs) {
             for (let cas = 0; cas < MAX_CAS_RETRIES; cas += 1) {
@@ -4005,7 +4824,19 @@ export class B20MultiPersonScenesService {
           ownerActorId: actor.actorId,
           participantIds: [],
           data: receipt as unknown as JsonObject,
-          idempotencyKey: `b20-wdr-create:${withdrawalId}`,
+          idempotencyKey: `b20-wdr-create:${withdrawalId}:${_actionId}`,
+        });
+        await this.runtime.appendAudit(sys, {
+          action: "family-scenes.b20.participant_withdrawn",
+          resourceType: B20_WITHDRAWALS_COLLECTION,
+          resourceId: withdrawalId,
+          details: {
+            actorId: actor.actorId,
+            rootSceneId: targetScene.rootSceneId,
+            withdrawnParticipantId: participantId,
+            haltedRevisionsCount: haltedSceneRevisionIds.length,
+            interceptedInProductionOrdersCount: interceptedInProductionPrintOrderIds.length,
+          },
         });
 
         return {
@@ -4025,7 +4856,7 @@ export class B20MultiPersonScenesService {
   ): Promise<void> {
     if (
       (actor.roles.includes("privacy_officer") || actor.roles.includes("platform_admin")) &&
-      actor.stepUp === true
+      isValidStepUpSession(actor, this.clock())
     ) {
       return;
     }

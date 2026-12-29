@@ -452,3 +452,278 @@ test("B20-R03 + Negative Cases 1 & 2 + B20-R04 + B20-R05: 6-axis multi-person qu
     showcaseConsentedParticipantIds: new Set(["part_grandpa", "part_dad", "part_son"]),
   });
 });
+
+test("B20 Pass-1 adversarial regression (P0-3 & P0-4): cross-layer 2D overlap, explicit intimacy on spouse pairs, co-participant wardrobe minor bypass, empty crossAnchorSimilarities, unbound targetAgeYears, duplicate slotId, and NaN fail closed", () => {
+  // P0-4.3: Cross-depth-layer excessive 2D overlap (>0.50 IoU) fails closed
+  assert.throws(
+    () =>
+      validateAndNormalizeB20ParticipantSlots(
+        [
+          {
+            slotId: "s1",
+            participantId: "p1",
+            identityAnchorId: "anc_1",
+            identityAnchorDigestSha256: makeDigest("emb-1"),
+            sourceAgeYears: 30,
+            targetAges: [60],
+            outputSlotBox: { x: 0.1, y: 0.1, width: 0.6, height: 0.8, depthLayer: 0 },
+          },
+          {
+            slotId: "s2",
+            participantId: "p2",
+            identityAnchorId: "anc_2",
+            identityAnchorDigestSha256: makeDigest("emb-2"),
+            sourceAgeYears: 32,
+            targetAges: [62],
+            outputSlotBox: { x: 0.185, y: 0.1, width: 0.6, height: 0.8, depthLayer: 1 },
+          },
+        ],
+        "aging_together",
+      ),
+    (err) =>
+      err instanceof DomainError &&
+      err.details?.reasonCode === "OUTPUT_SLOT_FACE_FUSION_OVERLAP_FORBIDDEN",
+  );
+
+  // P0-4.1: Adult co-participant wardrobeOrStylingNote cannot smuggle sexualized/career/bridal content in a minor scene
+  const familyWithMinor = validateAndNormalizeB20ParticipantSlots(
+    [
+      {
+        slotId: "s_dad",
+        participantId: "p_dad",
+        identityAnchorId: "a_dad",
+        identityAnchorDigestSha256: makeDigest("dad"),
+        sourceAgeYears: 38,
+        targetAges: [60],
+        wardrobeOrStylingNote: "性感比基尼夜店成人妆",
+        outputSlotBox: { x: 0.1, y: 0.1, width: 0.3, height: 0.7, depthLayer: 0 },
+      },
+      {
+        slotId: "s_kid",
+        participantId: "p_kid",
+        identityAnchorId: "a_kid",
+        identityAnchorDigestSha256: makeDigest("kid"),
+        isMinor: true,
+        sourceAgeYears: 8,
+        targetAges: [16],
+        wardrobeOrStylingNote: "校园运动衫",
+        outputSlotBox: { x: 0.55, y: 0.2, width: 0.25, height: 0.6, depthLayer: 0 },
+      },
+    ],
+    "aging_together",
+  );
+  assert.throws(
+    () =>
+      validateB20RelationshipAndMinorSafetyBoundaries({
+        archetype: "aging_together",
+        sceneTitle: "父子合影",
+        sceneNarrativeNote: "家庭纪念",
+        slots: familyWithMinor,
+        declaredRelationshipsRaw: [
+          { participantAId: "p_dad", participantBId: "p_kid", relationship: "parent_child" },
+        ],
+      }),
+    (err) =>
+      err instanceof DomainError &&
+      err.details?.reasonCode === "MINOR_SEXUALIZATION_OR_ADULTIFICATION_FORBIDDEN",
+  );
+
+  // P0-4.2: Explicit erotic/nudity text is blocked even on adult couple spouse_partner scenes, and romantic kissing on Grandpa slot in 3-adult family is blocked
+  const coupleAdult = validateAndNormalizeB20ParticipantSlots(
+    [
+      {
+        slotId: "s_h",
+        participantId: "p_h",
+        identityAnchorId: "a_h",
+        identityAnchorDigestSha256: makeDigest("h"),
+        sourceAgeYears: 32,
+        targetAges: [70],
+        wardrobeOrStylingNote: "同床裸露挑逗造型",
+        outputSlotBox: { x: 0.1, y: 0.1, width: 0.3, height: 0.7, depthLayer: 0 },
+      },
+      {
+        slotId: "s_w",
+        participantId: "p_w",
+        identityAnchorId: "a_w",
+        identityAnchorDigestSha256: makeDigest("w"),
+        sourceAgeYears: 30,
+        targetAges: [68],
+        outputSlotBox: { x: 0.55, y: 0.1, width: 0.3, height: 0.7, depthLayer: 0 },
+      },
+    ],
+    "aging_together",
+  );
+  assert.throws(
+    () =>
+      validateB20RelationshipAndMinorSafetyBoundaries({
+        archetype: "aging_together",
+        sceneTitle: "夫妻纪念",
+        sceneNarrativeNote: "白头偕老",
+        slots: coupleAdult,
+        declaredRelationshipsRaw: [
+          { participantAId: "p_h", participantBId: "p_w", relationship: "spouse_partner" },
+        ],
+      }),
+    (err) =>
+      err instanceof DomainError &&
+      err.details?.reasonCode === "INAPPROPRIATE_INTIMATE_RELATIONSHIP_FORBIDDEN",
+  );
+
+  const threeAdultsWithCoupleAndGrandpa = validateAndNormalizeB20ParticipantSlots(
+    [
+      {
+        slotId: "s_gp",
+        participantId: "p_gp",
+        identityAnchorId: "a_gp",
+        identityAnchorDigestSha256: makeDigest("gp"),
+        sourceAgeYears: 70,
+        targetAges: [70],
+        generationalRole: "grandparent_generation",
+        wardrobeOrStylingNote: "亲吻情侣拥抱浪漫亲密",
+        outputSlotBox: { x: 0.05, y: 0.1, width: 0.25, height: 0.7, depthLayer: 0 },
+      },
+      {
+        slotId: "s_m",
+        participantId: "p_m",
+        identityAnchorId: "a_m",
+        identityAnchorDigestSha256: makeDigest("m"),
+        sourceAgeYears: 42,
+        targetAges: [42],
+        generationalRole: "parent_generation",
+        outputSlotBox: { x: 0.37, y: 0.1, width: 0.25, height: 0.7, depthLayer: 0 },
+      },
+      {
+        slotId: "s_d",
+        participantId: "p_d",
+        identityAnchorId: "a_d",
+        identityAnchorDigestSha256: makeDigest("d"),
+        sourceAgeYears: 44,
+        targetAges: [44],
+        generationalRole: "parent_generation",
+        outputSlotBox: { x: 0.69, y: 0.1, width: 0.25, height: 0.7, depthLayer: 0 },
+      },
+    ],
+    "cross_time_reunion_portrait",
+  );
+  assert.throws(
+    () =>
+      validateB20RelationshipAndMinorSafetyBoundaries({
+        archetype: "cross_time_reunion_portrait",
+        sceneTitle: "家庭聚会",
+        sceneNarrativeNote: "合影",
+        slots: threeAdultsWithCoupleAndGrandpa,
+        declaredRelationshipsRaw: [
+          { participantAId: "p_gp", participantBId: "p_m", relationship: "parent_child" },
+          { participantAId: "p_m", participantBId: "p_d", relationship: "spouse_partner" },
+        ],
+      }),
+    (err) =>
+      err instanceof DomainError &&
+      err.details?.reasonCode === "INAPPROPRIATE_INTIMATE_RELATIONSHIP_FORBIDDEN",
+  );
+
+  // P0-3: Empty crossAnchorSimilarities, unbound targetAgeYears, duplicate slotId, and NaN all fail closed!
+  const cleanTwo = validateAndNormalizeB20ParticipantSlots(
+    [
+      {
+        slotId: "s1",
+        participantId: "p1",
+        identityAnchorId: "a1",
+        identityAnchorDigestSha256: makeDigest("1"),
+        sourceAgeYears: 30,
+        targetAges: [70],
+        outputSlotBox: { x: 0.1, y: 0.1, width: 0.3, height: 0.7, depthLayer: 0 },
+      },
+      {
+        slotId: "s2",
+        participantId: "p2",
+        identityAnchorId: "a2",
+        identityAnchorDigestSha256: makeDigest("2"),
+        sourceAgeYears: 30,
+        targetAges: [70],
+        outputSlotBox: { x: 0.55, y: 0.1, width: 0.3, height: 0.7, depthLayer: 0 },
+      },
+    ],
+    "aging_together",
+  );
+
+  const emptyCross = evaluateB20MultiPersonQualityGate({
+    expectedSlots: cleanTwo,
+    archetype: "aging_together",
+    detectedPersonCount: 2,
+    slotMeasurements: [
+      {
+        slotId: "s1",
+        selfAnchorSimilarity: 0.92,
+        crossAnchorSimilarities: {},
+        faceBlendRatio: 0.04,
+        targetAgeYears: 70,
+        estimatedAgeYears: 70,
+        faceOcclusionRatio: 0.03,
+        bodyOcclusionRatio: 0.1,
+      },
+      {
+        slotId: "s2",
+        selfAnchorSimilarity: 0.92,
+        crossAnchorSimilarities: {},
+        faceBlendRatio: 0.04,
+        targetAgeYears: 70,
+        estimatedAgeYears: 70,
+        faceOcclusionRatio: 0.03,
+        bodyOcclusionRatio: 0.1,
+      },
+    ],
+    handInteractionScore: 0.9,
+    anatomicalHandFusionDetected: false,
+    heightProportionScore: 0.9,
+    relativeHeightOrderConsistent: true,
+    relationshipPoseScore: 0.9,
+    poseMatchesDeclaredRelationship: true,
+    b15ClarityScore: 0.9,
+    b15ArtifactsScore: 0.9,
+    b15AestheticScore: 0.9,
+  });
+  assert.equal(emptyCross.passed, false);
+  assert.ok(emptyCross.failedChecks.includes("MISSING_CROSS_IDENTITY_SIMILARITY"));
+
+  const unboundAgeAndDupSlot = evaluateB20MultiPersonQualityGate({
+    expectedSlots: cleanTwo,
+    archetype: "aging_together",
+    detectedPersonCount: 2,
+    slotMeasurements: [
+      {
+        slotId: "s1",
+        selfAnchorSimilarity: 0.92,
+        crossAnchorSimilarities: { p2: 0.4 },
+        faceBlendRatio: 0.04,
+        targetAgeYears: 18, // not in [70]!
+        estimatedAgeYears: 18,
+        faceOcclusionRatio: 0.03,
+        bodyOcclusionRatio: 0.1,
+      },
+      {
+        slotId: "s1", // duplicate slotId!
+        selfAnchorSimilarity: 0.92,
+        crossAnchorSimilarities: { p2: 0.4 },
+        faceBlendRatio: 0.04,
+        targetAgeYears: 70,
+        estimatedAgeYears: 70,
+        faceOcclusionRatio: 0.03,
+        bodyOcclusionRatio: 0.1,
+      },
+    ],
+    handInteractionScore: Number.NaN,
+    anatomicalHandFusionDetected: false,
+    heightProportionScore: 0.9,
+    relativeHeightOrderConsistent: true,
+    relationshipPoseScore: 0.9,
+    poseMatchesDeclaredRelationship: true,
+    b15ClarityScore: 0.9,
+    b15ArtifactsScore: 0.9,
+    b15AestheticScore: 0.9,
+  });
+  assert.equal(unboundAgeAndDupSlot.passed, false);
+  assert.ok(unboundAgeAndDupSlot.failedChecks.includes("INVALID_OR_DUPLICATE_SLOT_MEASUREMENT"));
+  assert.ok(unboundAgeAndDupSlot.failedChecks.includes("SLOT_TARGET_AGE_DRIFT_EXCEEDED"));
+  assert.ok(unboundAgeAndDupSlot.failedChecks.includes("INVALID_QUALITY_METRIC_INPUT"));
+});

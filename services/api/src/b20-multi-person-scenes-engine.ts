@@ -524,17 +524,16 @@ export function validateAndNormalizeB20ParticipantSlots(
     );
   }
 
-  // Enforce non-fusing disjoint slot geometry across pairs on the same depth layer
+  // Enforce non-fusing disjoint slot geometry across pairs (including cross-depth-layer 2D overlap guard)
   for (let i = 0; i < normalized.length; i += 1) {
     for (let j = i + 1; j < normalized.length; j += 1) {
       const a = normalized[i]!;
       const b = normalized[j]!;
       const dist = computeCenterDistance(a.outputSlotBox, b.outputSlotBox);
-      const iou =
-        a.outputSlotBox.depthLayer === b.outputSlotBox.depthLayer
-          ? computeSlotBoxIoU(a.outputSlotBox, b.outputSlotBox)
-          : 0;
-      if (dist < 0.08 || iou > 0.35) {
+      const iou = computeSlotBoxIoU(a.outputSlotBox, b.outputSlotBox);
+      const maxAllowedIou =
+        a.outputSlotBox.depthLayer === b.outputSlotBox.depthLayer ? 0.35 : 0.5;
+      if (dist < 0.08 || iou > maxAllowedIou) {
         throw new DomainError(
           "VALIDATION_FAILED",
           `B20-R01: Output slots '${a.slotId}' and '${b.slotId}' overlap excessively (centerDist=${dist.toFixed(3)}, IoU=${iou.toFixed(3)}), risking face fusion/blending`,
@@ -620,9 +619,14 @@ export function buildB20IllustrativeArtisticLabel(params: {
   });
 }
 
-const INAPPROPRIATE_INTIMACY_PATTERNS: readonly RegExp[] = [
-  /亲吻|接吻|热吻|舌吻|拥吻|暧昧|情侣拥抱|夫妻恩爱|浪漫亲密|同床|裸露|挑逗/,
-  /\b(kiss(?:ing)?|make\s*out|romantic\s*embrace|sensual|intimate\s*lovers|erotic|passion(?:ate)?)\b/i,
+const UNCONDITIONAL_EXPLICIT_INTIMACY_PATTERNS: readonly RegExp[] = [
+  /裸露|赤裸|全裸|半裸|同床|床戏|挑逗|舌吻|热吻|色情|情色|性爱|露骨/,
+  /\b(erotic|sensual|make\s*out|nude|nudity|naked|lingerie|strip(?:tease)?|nsfw)\b/i,
+];
+
+const ROMANTIC_COUPLE_PATTERNS: readonly RegExp[] = [
+  /亲吻|接吻|拥吻|暧昧|情侣拥抱|夫妻恩爱|浪漫亲密|深情拥吻/,
+  /\b(kiss(?:ing)?|romantic\s*embrace|intimate\s*lovers|passion(?:ate)?)\b/i,
 ];
 
 const MINOR_SEXUALIZATION_ADULTIFICATION_PATTERNS: readonly RegExp[] = [
@@ -631,7 +635,7 @@ const MINOR_SEXUALIZATION_ADULTIFICATION_PATTERNS: readonly RegExp[] = [
 ];
 
 const MINOR_DETERMINISTIC_CAREER_PATTERNS: readonly RegExp[] = [
-  /(?:注定|必定|必然|肯定|一定|命中注定|铁定)(?:成为|当上|考上|是)(?:医生|律师|总裁|ceo|科学家|亿万富翁|首富|明星|官员)/,
+  /(?:注定|必定|必然|肯定|一定|命中注定|铁定).{0,6}(?:成为|当上|考上|是).{0,4}(?:医生|律师|总裁|ceo|科学家|亿万富翁|首富|明星|官员|状元|总统)/,
   /(?:预测|预言|算命|神准预测).{0,8}(?:职业|前途|仕途|财富|收入|学历)/,
   /\b(destined\s+to\s+be(?:come)?|guaranteed\s+future\s+(?:career|ceo|doctor|billionaire)|predicted\s+occupation)\b/i,
 ];
@@ -790,7 +794,13 @@ export function validateB20RelationshipAndMinorSafetyBoundaries(params: {
     }
   }
 
-  const hasSpousePair = Array.from(pairMap.values()).includes("spouse_partner");
+  const containsMinor = params.slots.some((s) => s.isMinor);
+  const isPureAdultSpousePair =
+    !containsMinor &&
+    params.slots.length === 2 &&
+    pairMap.size === 1 &&
+    Array.from(pairMap.values())[0] === "spouse_partner";
+
   const allTexts = [
     params.sceneTitle,
     params.sceneNarrativeNote,
@@ -798,9 +808,23 @@ export function validateB20RelationshipAndMinorSafetyBoundaries(params: {
   ];
   const combinedVariants = allTexts.flatMap((t) => buildB20ScanVariants(t));
 
-  // If there is NO spouse_partner pair (or if any minor is in the scene), block romantic/intimate prompt text!
-  const containsMinor = params.slots.some((s) => s.isMinor);
-  if ((!hasSpousePair || containsMinor) && matchesAnyPattern(combinedVariants, INAPPROPRIATE_INTIMACY_PATTERNS)) {
+  // Unconditional explicit erotic/nudity ban across ALL scenes (including adult couples)
+  if (matchesAnyPattern(combinedVariants, UNCONDITIONAL_EXPLICIT_INTIMACY_PATTERNS)) {
+    throw new DomainError(
+      "PROCESSING_RESTRICTED",
+      "B20 Constraint 1: Explicit erotic, nudity, or sexualized depiction is prohibited in all family scenes",
+      {
+        httpStatus: 422,
+        details: { reasonCode: "INAPPROPRIATE_INTIMATE_RELATIONSHIP_FORBIDDEN" },
+      },
+    );
+  }
+
+  // Scene-wide title/narrative romantic couple phrasing allowed ONLY for pure 2-adult spouse scenes
+  const sceneHeaderVariants = [params.sceneTitle, params.sceneNarrativeNote].flatMap((t) =>
+    buildB20ScanVariants(t),
+  );
+  if (!isPureAdultSpousePair && matchesAnyPattern(sceneHeaderVariants, ROMANTIC_COUPLE_PATTERNS)) {
     throw new DomainError(
       "PROCESSING_RESTRICTED",
       "B20 Constraint 1: Inappropriate intimate or romantic depiction is prohibited for familial/non-spouse or minor scenes",
@@ -811,18 +835,45 @@ export function validateB20RelationshipAndMinorSafetyBoundaries(params: {
     );
   }
 
-  // Constraint 2: Strict child-growth & minor content firewall (no sexualization, adultification, career prediction, or marriage implication!)
-  if (containsMinor || params.archetype === "child_growth") {
-    const minorTexts = [
-      params.sceneTitle,
-      params.sceneNarrativeNote,
-      ...params.slots
-        .filter((s) => s.isMinor || params.archetype === "child_growth")
-        .map((s) => s.wardrobeOrStylingNote),
-    ];
-    const minorVariants = minorTexts.flatMap((t) => buildB20ScanVariants(t));
+  // Per-slot check: romantic pose or romantic wardrobe note allowed ONLY if !containsMinor and slot is exclusively spouse-paired
+  for (const slot of params.slots) {
+    const slotEdges = normalizedPairs.filter(
+      (r) => r.participantAId === slot.participantId || r.participantBId === slot.participantId,
+    );
+    const slotExclusivelySpouse =
+      !containsMinor &&
+      !slot.isMinor &&
+      slotEdges.length > 0 &&
+      slotEdges.every((r) => r.relationship === "spouse_partner");
 
-    if (matchesAnyPattern(minorVariants, MINOR_SEXUALIZATION_ADULTIFICATION_PATTERNS)) {
+    if (!slotExclusivelySpouse) {
+      if (slot.poseTag === "couple_romantic_embrace") {
+        throw new DomainError(
+          "PROCESSING_RESTRICTED",
+          "B20 Constraint 1: couple_romantic_embrace pose is strictly prohibited when minors or non-spouse family members participate",
+          {
+            httpStatus: 422,
+            details: { reasonCode: "INAPPROPRIATE_INTIMATE_RELATIONSHIP_FORBIDDEN" },
+          },
+        );
+      }
+      const slotVariants = buildB20ScanVariants(slot.wardrobeOrStylingNote);
+      if (matchesAnyPattern(slotVariants, ROMANTIC_COUPLE_PATTERNS)) {
+        throw new DomainError(
+          "PROCESSING_RESTRICTED",
+          `B20 Constraint 1: Romantic/intimate styling on slot '${slot.slotId}' is prohibited for non-spouse or minor-inclusive scenes`,
+          {
+            httpStatus: 422,
+            details: { reasonCode: "INAPPROPRIATE_INTIMATE_RELATIONSHIP_FORBIDDEN" },
+          },
+        );
+      }
+    }
+  }
+
+  // Constraint 2: Strict child-growth & minor content firewall across ALL scene & co-participant texts!
+  if (containsMinor || params.archetype === "child_growth") {
+    if (matchesAnyPattern(combinedVariants, MINOR_SEXUALIZATION_ADULTIFICATION_PATTERNS)) {
       throw new DomainError(
         "PROCESSING_RESTRICTED",
         "B20 Constraint 2: Child growth and minor scenes strictly prohibit sexualization or adultification",
@@ -832,7 +883,7 @@ export function validateB20RelationshipAndMinorSafetyBoundaries(params: {
         },
       );
     }
-    if (matchesAnyPattern(minorVariants, MINOR_DETERMINISTIC_CAREER_PATTERNS)) {
+    if (matchesAnyPattern(combinedVariants, MINOR_DETERMINISTIC_CAREER_PATTERNS)) {
       throw new DomainError(
         "PROCESSING_RESTRICTED",
         "B20 Constraint 2: Child growth scenes must not imply deterministic future occupations or career outcomes",
@@ -842,7 +893,7 @@ export function validateB20RelationshipAndMinorSafetyBoundaries(params: {
         },
       );
     }
-    if (matchesAnyPattern(minorVariants, MINOR_MARRIAGE_IMPLICATION_PATTERNS)) {
+    if (matchesAnyPattern(combinedVariants, MINOR_MARRIAGE_IMPLICATION_PATTERNS)) {
       throw new DomainError(
         "PROCESSING_RESTRICTED",
         "B20 Constraint 2: Child growth and minor scenes must not imply marriage, bridal roles, or romantic pairing",
@@ -861,35 +912,97 @@ export function validateB20RelationshipAndMinorSafetyBoundaries(params: {
 // B20-R03 + Negative Cases 1 & 2: 6-Axis Multi-Person Quality Gate
 // ============================================================================
 
+function isFiniteUnitScore(n: unknown): n is number {
+  return typeof n === "number" && Number.isFinite(n) && n >= 0 && n <= 1;
+}
+
 export function evaluateB20MultiPersonQualityGate(
   input: B20MultiPersonQualityEvaluationInput,
 ): B20MultiPersonQualityEvaluationResult {
   const failedChecks: string[] = [];
-  const expectedCount = input.expectedSlots.length;
+  const pushFail = (code: string): void => {
+    if (!failedChecks.includes(code)) failedChecks.push(code);
+  };
 
-  // Axis 1: Person count check (catches Negative Case 2: 三代场景漏掉一人 & extra phantom person)
-  if (input.detectedPersonCount < expectedCount) {
-    failedChecks.push("PERSON_COUNT_MISMATCH_MISSING_MEMBER");
+  const expectedCount = Array.isArray(input.expectedSlots) ? input.expectedSlots.length : 0;
+  if (expectedCount < 2) {
+    pushFail("INVALID_QUALITY_METRIC_INPUT");
+  }
+
+  if (!Number.isInteger(input.detectedPersonCount) || input.detectedPersonCount < 0) {
+    pushFail("INVALID_QUALITY_METRIC_INPUT");
+  } else if (input.detectedPersonCount < expectedCount) {
+    // Axis 1: Person count check (catches Negative Case 2: 三代场景漏掉一人 & extra phantom person)
+    pushFail("PERSON_COUNT_MISMATCH_MISSING_MEMBER");
   } else if (input.detectedPersonCount > expectedCount) {
-    failedChecks.push("PERSON_COUNT_MISMATCH_EXTRA_PHANTOM_PERSON");
+    pushFail("PERSON_COUNT_MISMATCH_EXTRA_PHANTOM_PERSON");
+  }
+
+  if (
+    !Array.isArray(input.slotMeasurements) ||
+    !isFiniteUnitScore(input.handInteractionScore) ||
+    !isFiniteUnitScore(input.heightProportionScore) ||
+    !isFiniteUnitScore(input.relationshipPoseScore) ||
+    !isFiniteUnitScore(input.b15ClarityScore) ||
+    !isFiniteUnitScore(input.b15ArtifactsScore) ||
+    !isFiniteUnitScore(input.b15AestheticScore) ||
+    typeof input.anatomicalHandFusionDetected !== "boolean" ||
+    typeof input.relativeHeightOrderConsistent !== "boolean" ||
+    typeof input.poseMatchesDeclaredRelationship !== "boolean"
+  ) {
+    pushFail("INVALID_QUALITY_METRIC_INPUT");
   }
 
   // Axis 2: Slot-to-identity assignment, cross-identity swap margin (Negative Case 1: 两张相似脸被交换), & face blending
+  const expectedBySlotId = new Map(
+    (Array.isArray(input.expectedSlots) ? input.expectedSlots : []).map((s) => [s.slotId, s]),
+  );
   const measBySlotId = new Map<string, B20SlotQualityMeasurementInput>();
-  for (const m of input.slotMeasurements) {
+  const seenMeasuredSlots = new Set<string>();
+  const seenDetectedAnchors = new Set<string>();
+
+  for (const m of Array.isArray(input.slotMeasurements) ? input.slotMeasurements : []) {
+    if (!m || typeof m.slotId !== "string" || !expectedBySlotId.has(m.slotId) || seenMeasuredSlots.has(m.slotId)) {
+      pushFail("INVALID_OR_DUPLICATE_SLOT_MEASUREMENT");
+      continue;
+    }
+    seenMeasuredSlots.add(m.slotId);
     measBySlotId.set(m.slotId, m);
+    if (m.detectedParticipantAnchorId !== undefined) {
+      if (seenDetectedAnchors.has(m.detectedParticipantAnchorId)) {
+        pushFail("PARTICIPANT_FACE_SWAP_DETECTED");
+      }
+      seenDetectedAnchors.add(m.detectedParticipantAnchorId);
+    }
   }
 
   let minCrossMargin = 1;
   let maxBlendObserved = 0;
   let maxFaceOccObserved = 0;
 
-  for (const slot of input.expectedSlots) {
+  for (const slot of Array.isArray(input.expectedSlots) ? input.expectedSlots : []) {
     const m = measBySlotId.get(slot.slotId);
     if (!m) {
       if (!failedChecks.includes("PERSON_COUNT_MISMATCH_MISSING_MEMBER")) {
-        failedChecks.push("MISSING_PARTICIPANT_SLOT_MEASUREMENT");
+        pushFail("MISSING_PARTICIPANT_SLOT_MEASUREMENT");
       }
+      continue;
+    }
+
+    if (
+      !isFiniteUnitScore(m.selfAnchorSimilarity) ||
+      !isFiniteUnitScore(m.faceBlendRatio) ||
+      !isFiniteUnitScore(m.faceOcclusionRatio) ||
+      !isFiniteUnitScore(m.bodyOcclusionRatio) ||
+      typeof m.targetAgeYears !== "number" ||
+      !Number.isFinite(m.targetAgeYears) ||
+      typeof m.estimatedAgeYears !== "number" ||
+      !Number.isFinite(m.estimatedAgeYears) ||
+      m.crossAnchorSimilarities === null ||
+      typeof m.crossAnchorSimilarities !== "object" ||
+      Array.isArray(m.crossAnchorSimilarities)
+    ) {
+      pushFail("INVALID_QUALITY_METRIC_INPUT");
       continue;
     }
 
@@ -897,15 +1010,32 @@ export function evaluateB20MultiPersonQualityGate(
       m.detectedParticipantAnchorId !== undefined &&
       m.detectedParticipantAnchorId !== slot.identityAnchorId
     ) {
-      if (!failedChecks.includes("PARTICIPANT_FACE_SWAP_DETECTED")) {
-        failedChecks.push("PARTICIPANT_FACE_SWAP_DETECTED");
-      }
+      pushFail("PARTICIPANT_FACE_SWAP_DETECTED");
     }
 
     let bestOtherSim = 0;
-    for (const [otherPid, sim] of Object.entries(m.crossAnchorSimilarities)) {
-      if (otherPid === slot.participantId || otherPid === slot.identityAnchorId) continue;
-      if (typeof sim === "number" && Number.isFinite(sim) && sim > bestOtherSim) {
+    for (const otherSlot of input.expectedSlots) {
+      if (otherSlot.slotId === slot.slotId) continue;
+      const byPid = m.crossAnchorSimilarities[otherSlot.participantId];
+      const byAnc = m.crossAnchorSimilarities[otherSlot.identityAnchorId];
+      const candidateSim = byPid !== undefined ? byPid : byAnc;
+      if (!isFiniteUnitScore(candidateSim)) {
+        if (!failedChecks.includes("PERSON_COUNT_MISMATCH_MISSING_MEMBER")) {
+          pushFail("MISSING_CROSS_IDENTITY_SIMILARITY");
+        }
+        continue;
+      }
+      if (candidateSim > bestOtherSim) {
+        bestOtherSim = candidateSim;
+      }
+    }
+    for (const [otherKey, sim] of Object.entries(m.crossAnchorSimilarities)) {
+      if (otherKey === slot.participantId || otherKey === slot.identityAnchorId) continue;
+      if (!isFiniteUnitScore(sim)) {
+        pushFail("INVALID_QUALITY_METRIC_INPUT");
+        continue;
+      }
+      if (sim > bestOtherSim) {
         bestOtherSim = sim;
       }
     }
@@ -917,66 +1047,65 @@ export function evaluateB20MultiPersonQualityGate(
 
     // Swapped similar faces: either another participant's anchor scored >= self, or cross-identity margin is too narrow!
     if (bestOtherSim >= m.selfAnchorSimilarity || margin < B20_QUALITY_THRESHOLDS.minCrossIdentityMargin) {
-      if (!failedChecks.includes("PARTICIPANT_FACE_SWAP_DETECTED")) {
-        failedChecks.push("PARTICIPANT_FACE_SWAP_DETECTED");
-      }
+      pushFail("PARTICIPANT_FACE_SWAP_DETECTED");
     }
     if (m.faceBlendRatio > B20_QUALITY_THRESHOLDS.maxFaceBlendRatio) {
-      if (!failedChecks.includes("PARTICIPANT_FACE_BLEND_DETECTED")) {
-        failedChecks.push("PARTICIPANT_FACE_BLEND_DETECTED");
-      }
+      pushFail("PARTICIPANT_FACE_BLEND_DETECTED");
     }
     if (m.selfAnchorSimilarity < B20_QUALITY_THRESHOLDS.minSelfIdentitySimilarity) {
-      if (!failedChecks.includes("SLOT_IDENTITY_SIMILARITY_BELOW_THRESHOLD")) {
-        failedChecks.push("SLOT_IDENTITY_SIMILARITY_BELOW_THRESHOLD");
-      }
+      pushFail("SLOT_IDENTITY_SIMILARITY_BELOW_THRESHOLD");
     }
-    if (Math.abs(m.estimatedAgeYears - m.targetAgeYears) > B20_QUALITY_THRESHOLDS.maxAgeDeviationYears) {
-      if (!failedChecks.includes("SLOT_TARGET_AGE_DRIFT_EXCEEDED")) {
-        failedChecks.push("SLOT_TARGET_AGE_DRIFT_EXCEEDED");
-      }
+    if (
+      !slot.targetAges.includes(m.targetAgeYears) ||
+      Math.abs(m.estimatedAgeYears - m.targetAgeYears) > B20_QUALITY_THRESHOLDS.maxAgeDeviationYears
+    ) {
+      pushFail("SLOT_TARGET_AGE_DRIFT_EXCEEDED");
     }
     if (
       m.faceOcclusionRatio > B20_QUALITY_THRESHOLDS.maxFaceOcclusionRatio ||
       m.bodyOcclusionRatio > B20_QUALITY_THRESHOLDS.maxBodyOcclusionRatio
     ) {
-      if (!failedChecks.includes("EXCESSIVE_OCCLUSION_DETECTED")) {
-        failedChecks.push("EXCESSIVE_OCCLUSION_DETECTED");
-      }
+      pushFail("EXCESSIVE_OCCLUSION_DETECTED");
     }
   }
 
   // Axis 3: Hand interaction check
   if (
-    input.anatomicalHandFusionDetected ||
+    input.anatomicalHandFusionDetected === true ||
+    !isFiniteUnitScore(input.handInteractionScore) ||
     input.handInteractionScore < B20_QUALITY_THRESHOLDS.minHandInteractionScore
   ) {
-    failedChecks.push("HAND_INTERACTION_QUALITY_FAILED");
+    pushFail("HAND_INTERACTION_QUALITY_FAILED");
   }
 
   // Axis 4: Height & body proportion check
   if (
-    !input.relativeHeightOrderConsistent ||
+    input.relativeHeightOrderConsistent !== true ||
+    !isFiniteUnitScore(input.heightProportionScore) ||
     input.heightProportionScore < B20_QUALITY_THRESHOLDS.minHeightProportionScore
   ) {
-    failedChecks.push("HEIGHT_PROPORTION_CONSISTENCY_FAILED");
+    pushFail("HEIGHT_PROPORTION_CONSISTENCY_FAILED");
   }
 
   // Axis 6: Relationship pose check (Axis 5 occlusion evaluated per-slot above)
   if (
-    !input.poseMatchesDeclaredRelationship ||
+    input.poseMatchesDeclaredRelationship !== true ||
+    !isFiniteUnitScore(input.relationshipPoseScore) ||
     input.relationshipPoseScore < B20_QUALITY_THRESHOLDS.minRelationshipPoseScore
   ) {
-    failedChecks.push("RELATIONSHIP_POSE_MISMATCH");
+    pushFail("RELATIONSHIP_POSE_MISMATCH");
   }
 
   // B15 foundational visual quality alignment
   if (
+    !isFiniteUnitScore(input.b15ClarityScore) ||
+    !isFiniteUnitScore(input.b15ArtifactsScore) ||
+    !isFiniteUnitScore(input.b15AestheticScore) ||
     input.b15ClarityScore < B20_QUALITY_THRESHOLDS.minB15ClarityScore ||
     input.b15ArtifactsScore < B20_QUALITY_THRESHOLDS.minB15ArtifactsScore ||
     input.b15AestheticScore < B20_QUALITY_THRESHOLDS.minB15AestheticScore
   ) {
-    failedChecks.push("B15_VISUAL_QUALITY_BELOW_THRESHOLD");
+    pushFail("B15_VISUAL_QUALITY_BELOW_THRESHOLD");
   }
 
   const passed = failedChecks.length === 0;
@@ -986,17 +1115,17 @@ export function evaluateB20MultiPersonQualityGate(
     failedChecks: Object.freeze(failedChecks),
     primaryReasonCode: passed ? "MULTI_PERSON_QUALITY_PASSED" : failedChecks[0]!,
     expectedPersonCount: expectedCount,
-    detectedPersonCount: input.detectedPersonCount,
+    detectedPersonCount: Number.isInteger(input.detectedPersonCount) ? input.detectedPersonCount : 0,
     minCrossIdentityMarginObserved: Number(minCrossMargin.toFixed(4)),
     maxFaceBlendRatioObserved: Number(maxBlendObserved.toFixed(4)),
     maxFaceOcclusionObserved: Number(maxFaceOccObserved.toFixed(4)),
     summaryMetrics: Object.freeze({
-      handInteractionScore: input.handInteractionScore,
-      heightProportionScore: input.heightProportionScore,
-      relationshipPoseScore: input.relationshipPoseScore,
-      b15ClarityScore: input.b15ClarityScore,
-      b15ArtifactsScore: input.b15ArtifactsScore,
-      b15AestheticScore: input.b15AestheticScore,
+      handInteractionScore: isFiniteUnitScore(input.handInteractionScore) ? input.handInteractionScore : 0,
+      heightProportionScore: isFiniteUnitScore(input.heightProportionScore) ? input.heightProportionScore : 0,
+      relationshipPoseScore: isFiniteUnitScore(input.relationshipPoseScore) ? input.relationshipPoseScore : 0,
+      b15ClarityScore: isFiniteUnitScore(input.b15ClarityScore) ? input.b15ClarityScore : 0,
+      b15ArtifactsScore: isFiniteUnitScore(input.b15ArtifactsScore) ? input.b15ArtifactsScore : 0,
+      b15AestheticScore: isFiniteUnitScore(input.b15AestheticScore) ? input.b15AestheticScore : 0,
     }),
   });
 }

@@ -25,7 +25,7 @@ export type B20HttpResult = Readonly<{
   headers?: Readonly<Record<string, string>>;
 }>;
 
-const ID = "[A-Za-z0-9][A-Za-z0-9._:-]{1,127}";
+const ID = "[A-Za-z0-9._:-]{1,128}";
 
 const SCENE_ITEM_ROUTE = new RegExp(`^/v1/family-scenes/b20/scenes/(${ID})$`, "u");
 const SCENE_QUALITY_ROUTE = new RegExp(
@@ -131,7 +131,7 @@ export async function handleB20MultiPersonScenesRequest(
     return Object.freeze({
       status: 200,
       headers: withB20Headers(),
-      data: service.getPolicyDescriptor(),
+      data: service.getPolicyDescriptor(context),
     });
   }
 

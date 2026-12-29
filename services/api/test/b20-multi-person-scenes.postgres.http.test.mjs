@@ -11,7 +11,12 @@ import {
   signExternalEvidence,
 } from "@ltm/core";
 import { B10_EXPORTS_COLLECTION, B10_SHARES_COLLECTION } from "../dist/b10-export-share-service.js";
+import {
+  B17_CERTIFICATES_COLLECTION,
+  B17_RISK_CIRCUITS_COLLECTION,
+} from "../dist/b17-safety-provenance-service.js";
 import { B19FamilyGraphService } from "../dist/b19-family-graph-service.js";
+import { B20_PRODUCTION_ORDERS_COLLECTION } from "../dist/b20-multi-person-scenes-service.js";
 import { StaticTokenAuthenticator, createApiServer } from "../dist/index.js";
 
 const connectionString = process.env.LTM_TEST_POSTGRES_URL;
@@ -1357,6 +1362,22 @@ test(
     );
     assert.equal(redoBlockedByAgeRr.status, 422);
     assert.equal(redoBlockedByAgeRr.json.error.code, "PROCESSING_RESTRICTED");
+    // P0-5: rightsRequestId of spouse B MUST NOT leak to spouse A!
+    assert.equal(redoBlockedByAgeRr.json.error.details?.rightsRequestId, undefined);
+
+    // P0-5: Unrelated stranger (parentMom) probing couple scene gets 403 AUTH_FORBIDDEN (no DSR/state oracle leak!)
+    const strangerProbeCouple = await callAuth(
+      "POST",
+      "/v1/family-scenes/b20/scenes/scn_pg_couple_1/redo-slot",
+      {
+        token: TOKENS.parentMom,
+        idem: "idem_pg_stranger_probe_couple",
+        body: { targetSlotId: "slot_sa", updatedTargetAges: [35, 80] },
+      },
+    );
+    assert.equal(strangerProbeCouple.status, 403);
+    assert.equal(strangerProbeCouple.json.error.code, "AUTH_FORBIDDEN");
+    assert.equal(strangerProbeCouple.json.error.details?.rightsRequestId, undefined);
 
     await runtime.submitRightsRequest(
       {
@@ -1390,7 +1411,307 @@ test(
     assert.equal(redoBlockedByRr.json.error.code, "CONSENT_WITHDRAWN");
 
     // -------------------------------------------------------------------------
-    // 6. Legacy POST /v1/capabilities/B20 Compatibility + Pool Restart Durability
+    // 6. Pass-1 Adversarial Audit Regressions (P0-1, P0-2, P0-3, P0-5, P1-1)
+    // -------------------------------------------------------------------------
+    // Seed a fresh 2-adult scene (mom + grandma) to test P0-1 B17 open_tripped & lifecycleStatus takedown,
+    // P0-2 cross-user workId hijacking protection, P0-5 && showcase scope + non-template private showcase block,
+    // and P1-1 durable quarantine on direct B04 consent withdrawal + tamper-evident audit chain!
+    await runtime.createRecord(
+      { ...svcSeeder, purpose: "sharing" },
+      {
+        collection: B10_SHARES_COLLECTION,
+        id: "shr_victim_spouse_a_1",
+        processingPurpose: "sharing",
+        ownerActorId: SPOUSE_A_ID,
+        participantIds: [],
+        data: {
+          shareId: "shr_victim_spouse_a_1",
+          ownerActorId: SPOUSE_A_ID,
+          participantIds: ["p_pg_spouse_a"],
+          workId: "wrk_victim_protected_01",
+          status: "active",
+        },
+        idempotencyKey: "seed-victim-b10-shr",
+      },
+    );
+
+    // P0-2: Mom attempting to hijack Spouse A's workId 'wrk_victim_protected_01' is blocked with 403 AUTH_FORBIDDEN!
+    const hijackWorkFail = await callAuth("POST", "/v1/family-scenes/b20/scenes", {
+      idem: "idem_pg_hijack_work_fail",
+      body: {
+        familyGraphId: "fg_pg_3gen",
+        archetype: "parents_rejuvenated",
+        title: "尝试劫持他人作品ID",
+        workId: "wrk_victim_protected_01",
+        participantSlots: make3GenSlots().slice(0, 2),
+        declaredRelationships: [valid3GenRels[0]],
+      },
+    });
+    assert.equal(hijackWorkFail.status, 403);
+    assert.equal(hijackWorkFail.json.error.details.reasonCode, "CROSS_USER_WORK_ID_HIJACK_FORBIDDEN");
+
+    // Create private (non-template) adult mother-daughter scene
+    const privAdultScn = await callAuth("POST", "/v1/family-scenes/b20/scenes", {
+      idem: "idem_pg_priv_adult_scn",
+      body: {
+        sceneId: "scn_pg_priv_adults",
+        familyGraphId: "fg_pg_3gen",
+        archetype: "parents_rejuvenated",
+        title: "母女青春合影私密作品",
+        workId: "wrk_pg_priv_adults_1",
+        participantSlots: make3GenSlots().slice(0, 2),
+        declaredRelationships: [valid3GenRels[0]],
+      },
+    });
+    assert.equal(privAdultScn.status, 201);
+
+    // P0-3: Omitting required boolean flag on quality-evaluate fails closed (422)
+    const omitBoolFail = await callAuth(
+      "POST",
+      "/v1/family-scenes/b20/scenes/scn_pg_priv_adults/quality-evaluate",
+      {
+        idem: "idem_pg_qr_omit_bool",
+        body: {
+          detectedPersonCount: 2,
+          slotMeasurements: [
+            {
+              slotId: "slot_gm",
+              selfAnchorSimilarity: 0.93,
+              crossAnchorSimilarities: { p_pg_mom: 0.45 },
+              faceBlendRatio: 0.04,
+              targetAgeYears: 70,
+              estimatedAgeYears: 70,
+              faceOcclusionRatio: 0.03,
+              bodyOcclusionRatio: 0.1,
+            },
+            {
+              slotId: "slot_mom",
+              selfAnchorSimilarity: 0.94,
+              crossAnchorSimilarities: { p_pg_grandma: 0.44 },
+              faceBlendRatio: 0.04,
+              targetAgeYears: 60,
+              estimatedAgeYears: 60,
+              faceOcclusionRatio: 0.03,
+              bodyOcclusionRatio: 0.1,
+            },
+          ],
+          handInteractionScore: 0.92,
+          anatomicalHandFusionDetected: false,
+          heightProportionScore: 0.91,
+          // relativeHeightOrderConsistent omitted!
+          relationshipPoseScore: 0.93,
+          poseMatchesDeclaredRelationship: true,
+          b15ClarityScore: 0.91,
+          b15ArtifactsScore: 0.92,
+          b15AestheticScore: 0.9,
+        },
+      },
+    );
+    assert.equal(omitBoolFail.status, 422);
+
+    const privQrPass = await callAuth(
+      "POST",
+      "/v1/family-scenes/b20/scenes/scn_pg_priv_adults/quality-evaluate",
+      {
+        idem: "idem_pg_priv_qr_pass",
+        body: {
+          detectedPersonCount: 2,
+          slotMeasurements: [
+            {
+              slotId: "slot_gm",
+              detectedParticipantAnchorId: "anc_pg_gm",
+              selfAnchorSimilarity: 0.93,
+              crossAnchorSimilarities: { p_pg_mom: 0.45 },
+              faceBlendRatio: 0.04,
+              targetAgeYears: 70,
+              estimatedAgeYears: 70,
+              faceOcclusionRatio: 0.03,
+              bodyOcclusionRatio: 0.1,
+            },
+            {
+              slotId: "slot_mom",
+              detectedParticipantAnchorId: "anc_pg_mom",
+              selfAnchorSimilarity: 0.94,
+              crossAnchorSimilarities: { p_pg_grandma: 0.44 },
+              faceBlendRatio: 0.04,
+              targetAgeYears: 60,
+              estimatedAgeYears: 60,
+              faceOcclusionRatio: 0.03,
+              bodyOcclusionRatio: 0.1,
+            },
+          ],
+          handInteractionScore: 0.92,
+          anatomicalHandFusionDetected: false,
+          heightProportionScore: 0.91,
+          relativeHeightOrderConsistent: true,
+          relationshipPoseScore: 0.93,
+          poseMatchesDeclaredRelationship: true,
+          b15ClarityScore: 0.91,
+          b15ArtifactsScore: 0.92,
+          b15AestheticScore: 0.9,
+        },
+      },
+    );
+    assert.equal(privQrPass.status, 200);
+    assert.equal(privQrPass.json.data.report.evaluation.passed, true);
+
+    // P0-5.2: Generic newsletter marketing consent (without public-showcase:* scope) MUST fail closed!
+    const genericNewsletterConsent = await runtime.grantConsent(
+      {
+        actorId: MOM_ID,
+        tenantId: tenantA,
+        identityKind: "consumer",
+        roles: ["consumer"],
+        guardianVerified: false,
+        permissions: ["consent:grant", "consent:grant:self"],
+        purpose: "marketing",
+        requestId: "req-mom-newsletter",
+      },
+      {
+        participantId: "p_pg_mom",
+        purpose: "marketing",
+        scope: { resource: "newsletter:email", actions: ["process"] },
+        policyVersion: "2026-12",
+        grantorCapacity: "self",
+        evidenceHash: sha256Of("mom-newsletter"),
+        expiresAt: consentExp,
+        idempotencyKey: "pg_mom_newsletter",
+      },
+    );
+    const genericMktFail = await callAuth(
+      "POST",
+      "/v1/family-scenes/b20/scenes/scn_pg_priv_adults/showcase-consents",
+      {
+        purpose: "marketing",
+        idem: "idem_pg_generic_mkt_fail",
+        body: {
+          participantId: "p_pg_mom",
+          channelId: "ch_pg_flagship",
+          upstreamB04ConsentId: genericNewsletterConsent.value.id,
+        },
+      },
+    );
+    assert.equal(genericMktFail.status, 403);
+
+    // P0-5.3: Studio operator attempting to publish private non-template scene as channel showcase fails closed!
+    const hijackPrivateShowcase = await callAuth(
+      "POST",
+      "/v1/family-scenes/b20/scenes/scn_pg_priv_adults/showcase-samples",
+      {
+        token: TOKENS.studioOp,
+        purpose: "marketing",
+        idem: "idem_pg_hijack_priv_showcase",
+        body: { templateId: "tpl_pg_3gen_corridor" },
+      },
+    );
+    assert.equal(hijackPrivateShowcase.status, 403);
+    assert.equal(
+      hijackPrivateShowcase.json.error.details.reasonCode,
+      "PRIVATE_SCENE_SHOWCASE_FORBIDDEN",
+    );
+
+    // P0-1 & P1-1: Submit print order, enter physical production, then trip B17 certificate takedown (lifecycleStatus: temporarily_taken_down)
+    // and verify shipPrintProductionOrder durably quarantines the print order in PostgreSQL!
+    const privPrt = await callAuth(
+      "POST",
+      "/v1/family-scenes/b20/scenes/scn_pg_priv_adults/print-orders",
+      {
+        idem: "idem_pg_priv_prt_1",
+        body: { orderId: "prt_pg_b17_quar_1", skuCode: "FRAME_PRIV_ADULT", quantity: 1 },
+      },
+    );
+    assert.equal(privPrt.status, 201);
+    const privEnter = await callAuth(
+      "POST",
+      "/v1/family-scenes/b20/print-orders/prt_pg_b17_quar_1/enter-production",
+      { token: TOKENS.studioOp, idem: "idem_pg_priv_enter_1" },
+    );
+    assert.equal(privEnter.status, 200);
+
+    // P0-1.1: Tripped B17 risk circuit (`status: "open_tripped"`) blocks scene operations with 503
+    await runtime.createRecord(
+      { ...svcSeeder, purpose: "safety_moderation" },
+      {
+        collection: B17_RISK_CIRCUITS_COLLECTION,
+        id: "model:v1_test_circuit",
+        processingPurpose: "safety_moderation",
+        ownerActorId: null,
+        participantIds: [],
+        data: { circuitId: "model:v1_test_circuit", status: "open_tripped" },
+        idempotencyKey: "seed-b17-tripped-circuit",
+      },
+    );
+    const circuitBlockedShare = await callAuth(
+      "POST",
+      "/v1/family-scenes/b20/scenes/scn_pg_priv_adults/shares",
+      {
+        idem: "idem_pg_circuit_block_shr",
+        body: { visibility: "public_link" },
+      },
+    );
+    assert.equal(circuitBlockedShare.status, 503);
+    assert.equal(circuitBlockedShare.json.error.details.reasonCode, "B17_RISK_CIRCUIT_OPEN");
+
+    // Close circuit, then mark B17 certificate lifecycleStatus = "temporarily_taken_down" (P0-1.2 + P1-1.1)
+    await runtime.updateRecord(
+      { ...svcSeeder, purpose: "safety_moderation" },
+      {
+        collection: B17_RISK_CIRCUITS_COLLECTION,
+        id: "model:v1_test_circuit",
+        expectedVersion: 1,
+        data: { circuitId: "model:v1_test_circuit", status: "closed" },
+        idempotencyKey: "close-b17-tripped-circuit",
+      },
+    );
+    await runtime.createRecord(
+      { ...svcSeeder, purpose: "safety_moderation" },
+      {
+        collection: B17_CERTIFICATES_COLLECTION,
+        id: "wrk_pg_priv_adults_1",
+        processingPurpose: "safety_moderation",
+        ownerActorId: MOM_ID,
+        participantIds: [],
+        data: {
+          workId: "wrk_pg_priv_adults_1",
+          ownerActorId: MOM_ID,
+          lifecycleStatus: "temporarily_taken_down",
+        },
+        idempotencyKey: "seed-b17-takedown-cert",
+      },
+    );
+
+    const shipQuarantinedOnTakedown = await callAuth(
+      "POST",
+      "/v1/family-scenes/b20/print-orders/prt_pg_b17_quar_1/ship",
+      { token: TOKENS.studioOp, idem: "idem_pg_priv_ship_b17_takedown" },
+    );
+    assert.equal(shipQuarantinedOnTakedown.status, 409);
+    assert.equal(
+      shipQuarantinedOnTakedown.json.error.details.reasonCode,
+      "PRINT_PRODUCTION_INTERCEPTED_SHIPMENT_BLOCKED",
+    );
+
+    // Confirm order is durably persisted as production_intercept_quarantined in PostgreSQL!
+    const storedQuarOrder = await runtime.getRecord(
+      svcSeeder,
+      B20_PRODUCTION_ORDERS_COLLECTION,
+      "prt_pg_b17_quar_1",
+    );
+    assert.equal(storedQuarOrder.data.status, "production_intercept_quarantined");
+    assert.equal(storedQuarOrder.data.shipmentBlocked, true);
+    assert.equal(storedQuarOrder.data.destructionRequired, true);
+
+    // P1-1.2: Verify tamper-evident audit chain contains B20 write events and passes hash-chain verification!
+    const auditChain = await runtime.verifyAuditChain(svcSeeder);
+    assert.equal(auditChain.valid, true);
+    const auditEntries = await runtime.listAudit(svcSeeder, 200);
+    assert.equal(
+      auditEntries.some((a) => String(a.action).startsWith("family-scenes.b20.")),
+      true,
+    );
+
+    // -------------------------------------------------------------------------
+    // 7. Legacy POST /v1/capabilities/B20 Compatibility + Pool Restart Durability
     // -------------------------------------------------------------------------
     for (const [aid, pid] of [
       [MOM_ID, "p_pg_mom"],
