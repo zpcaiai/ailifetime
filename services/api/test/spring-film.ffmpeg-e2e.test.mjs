@@ -28,8 +28,11 @@ import {
   createApiServer,
 } from "../dist/index.js";
 
+const cjkProbe = spawnSync("fc-list", [":lang=zh"], { encoding: "utf8" });
 const hasFfmpeg = spawnSync("ffmpeg", ["-version"], { stdio: "ignore" }).status === 0 &&
-  spawnSync("ffprobe", ["-version"], { stdio: "ignore" }).status === 0;
+  spawnSync("ffprobe", ["-version"], { stdio: "ignore" }).status === 0 &&
+  cjkProbe.status === 0 &&
+  Boolean(cjkProbe.stdout && cjkProbe.stdout.trim().length > 0);
 
 function crc32(buf) {
   let c = 0xffffffff;

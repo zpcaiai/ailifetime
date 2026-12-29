@@ -7,7 +7,7 @@
   "functions": {
     "api/native-album.mjs": {
       "maxDuration": 30,
-      "includeFiles": "{tools/native-album-api.mjs,tools/native-album-serverless.mjs,services/api/dist/**,services/api/test/timeline-fixtures.mjs,packages/*/dist/**,apps/wechat-mini/miniprogram/policies/*.js}"
+      "includeFiles": "{tools/native-album-api.mjs,tools/native-album-serverless.mjs,services/api/dist/**,services/experience-platform/dist/**,services/api/test/timeline-fixtures.mjs,packages/*/dist/**,apps/wechat-mini/miniprogram/policies/*.js,apps/wechat-mini/miniprogram/pages/spring-film/storyboard.js}"
     }
   },
   "rewrites": [
