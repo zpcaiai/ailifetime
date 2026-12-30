@@ -80,12 +80,14 @@ import {
 } from "./b10-export-share-api.js";
 import { handleB11FamilyLibraryRequest } from "./b11-family-library-api.js";
 import { handleB19FamilyGraphRequest } from "./b19-family-graph-api.js";
+import { handleB20MultiPersonScenesRequest } from "./b20-multi-person-scenes-api.js";
 import {
   handleB21ChildSafeguardsRequest,
   handleB21PublicChildShareRequest,
 } from "./b21-child-safeguards-api.js";
 import { handleB22FutureSelfNarrativeRequest } from "./b22-future-self-narrative-api.js";
 import { handleB23FutureSelfDialogueRequest } from "./b23-future-self-dialogue-api.js";
+import { handleB44PrivacySecurityComplianceRequest } from "./b44-privacy-security-compliance-api.js";
 import { handleB87DoubleEntryLedgerRequest } from "./b87-double-entry-ledger-api.js";
 import { TimelineDeliveryService } from "./timeline-delivery.js";
 import type { TimelinePhotoQualityService } from "./timeline-photo-quality.js";
@@ -1642,6 +1644,33 @@ async function handleRequest(
       }
     }
 
+    if (path === "/v1/family-scenes/b20" || path.startsWith("/v1/family-scenes/b20/")) {
+      const b20Context = await authenticate(options, request, requestId, "family_scene");
+      const b20IdempotencyKey = method === "POST" ? requireIdempotencyKey(request) : undefined;
+      const handledB20 = await handleB20MultiPersonScenesRequest({
+        method,
+        path,
+        url,
+        context: b20Context,
+        ...(b20IdempotencyKey === undefined ? {} : { idempotencyKey: b20IdempotencyKey }),
+        readBody: () => readJsonBody(request, bodyLimit),
+        runtime: options.runtime,
+        ...(options.clock === undefined ? {} : { now: options.clock }),
+      });
+      if (handledB20 !== undefined) {
+        sendJsonWithHeaders(
+          response,
+          handledB20.status,
+          { data: handledB20.data, meta: { requestId } },
+          {
+            "cache-control": "private, no-store, must-revalidate",
+            ...(handledB20.headers ?? {}),
+          },
+        );
+        return;
+      }
+    }
+
     if (path === "/v1/future-dialogue/b23" || path.startsWith("/v1/future-dialogue/b23/")) {
       const b23Context = await authenticate(options, request, requestId, "future_self_dialogue");
       const b23IdempotencyKey = method === "POST" ? requireIdempotencyKey(request) : undefined;
@@ -1663,6 +1692,33 @@ async function handleRequest(
           {
             "cache-control": "private, no-store, must-revalidate",
             ...(handledB23.headers ?? {}),
+          },
+        );
+        return;
+      }
+    }
+
+    if (path === "/v1/compliance/b44" || path.startsWith("/v1/compliance/b44/")) {
+      const b44Context = await authenticate(options, request, requestId, "compliance_audit");
+      const b44IdempotencyKey = headerValue(request, "idempotency-key")?.trim();
+      const handledB44 = await handleB44PrivacySecurityComplianceRequest({
+        method,
+        path,
+        url,
+        context: b44Context,
+        ...(b44IdempotencyKey === undefined ? {} : { idempotencyKey: b44IdempotencyKey }),
+        readBody: () => readJsonBody(request, bodyLimit),
+        runtime: options.runtime,
+        ...(options.clock === undefined ? {} : { now: options.clock }),
+      });
+      if (handledB44 !== undefined) {
+        sendJsonWithHeaders(
+          response,
+          handledB44.status,
+          { data: handledB44.data, meta: { requestId } },
+          {
+            "cache-control": "private, no-store, must-revalidate",
+            ...(handledB44.headers ?? {}),
           },
         );
         return;
