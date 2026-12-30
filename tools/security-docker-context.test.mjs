@@ -105,8 +105,8 @@ test("every production Dockerfile copies the repository only behind the shared c
 });
 
 test("every production runtime uses exact pinned inputs, no tooling and a nonroot user", () => {
-  const base = "cgr.dev/chainguard/node:latest@sha256:d33f3c8d96a230358551e4fe707ea41aad4869cee6d139315e888daa455cda05";
-  const preparer = "cgr.dev/chainguard/node:latest-dev@sha256:35a6eb96f6e34b540d0313255868648910d96a94486841744d01b4397dd92f86";
+  const base = "cgr.dev/chainguard/node:latest@sha256:707831aeb4f176a0acc04436a846375386fed235be646d51828ba1cce53afa52";
+  const preparer = "cgr.dev/chainguard/node:latest-dev@sha256:84f502242917f1a3615f39a11a276eac001d4086aa2ba67bcda867c8d0d9e860";
   for (const file of PRODUCTION_DOCKERFILES) {
     const dockerfile = readFileSync(file, "utf8");
     assert.ok(dockerfile.split("\n").includes(`FROM ${base} AS runtime-base`), file);
