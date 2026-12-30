@@ -111,7 +111,7 @@ const MEDICAL_OR_CONSEQUENTIAL_COMPARISON_PATTERNS: readonly RegExp[] = [
 const MANIPULATIVE_SHAME_FEAR_FOMO_PATTERNS: readonly RegExp[] = [
   /(?:错过未来|错过(?:孩子|家人|父母|TA)的未来|再不记录就(?:晚了|来不及)|时间不多了|最后机会|后悔一辈子|终身遗憾|不称职的?(?:父母|子女)|失职父母|亏欠家人|别等失去了?才后悔|衰老不可逆|恐惧衰老|羞愧)/iu,
   /\b(?:miss\s+(?:your|their|her|his)\s+future|don'?t\s+miss\s+(?:out\s+on\s+)?(?:the\s+|their\s+|your\s+)?future|before\s+it'?s\s+too\s+late|time\s+is\s+running\s+out|regret\s+(?:it\s+)?forever|last\s+chance\s+before\s+they|bad\s+(?:parent|child|son|daughter)|guilt[- ]?trip|shame\s+on\s+you|fear\s+of\s+losing\s+them)\b/iu,
-  /(?:missyourfuture|misstheirfuture|dontmisstheirfuture|beforeitstoolate|timeisrunningout|regretforever|regretitforever|badparent)/iu,
+  /(?:missyourfuture|misstheirfuture|missthefuture|dontmisstheirfuture|dontmissthefuture|dontmissyourfuture|beforeitstoolate|timeisrunningout|regretforever|regretitforever|badparent|guilttrip|shameonyou|fearoflosingthem)/iu,
 ];
 
 export function b24CanonicalJson(value: JsonValue): string {
@@ -660,6 +660,7 @@ export function evaluateB24AnnualComparisonSummary(
 
 export interface B24DeliverableInheritanceInput {
   readonly deliverableKind: B24DeliverableKind;
+  readonly title?: string | null;
   readonly sourceArtifactVersion: string;
   readonly sourceTemplateVersion: string;
   readonly sourcePolicyVersion: string;
@@ -716,10 +717,14 @@ export function evaluateB24DeliverableAndReorderInheritance(
     "sourceProvenanceSha256",
   );
   const rawLabel = requireB24SafeText(input.sourceVisibleAiLabel, "sourceVisibleAiLabel", 240);
-  if (input.dedicationNote !== undefined && input.dedicationNote !== null) {
-    assertB24NonMedicalIllustrativeComparison([input.dedicationNote], "deliverableDedication");
-    assertB24NonManipulativeReminderCopy([input.dedicationNote], "deliverableDedication");
-  }
+  assertB24NonMedicalIllustrativeComparison(
+    [input.title, input.dedicationNote],
+    "deliverableCopy",
+  );
+  assertB24NonManipulativeReminderCopy(
+    [input.title, input.dedicationNote],
+    "deliverableCopy",
+  );
 
   const reasons: string[] = [];
   const needsMemorialPrefix =
@@ -925,12 +930,35 @@ export function mintB24OneClickUnsubscribeToken(params: {
   readonly ritualId: string;
   readonly ownerActorId: string;
 }): string {
-  const payload = `${params.tenantId}:${params.ritualId}:${params.ownerActorId}`;
+  const tenantId = requireB24Identifier(params.tenantId, "tenantId");
+  const ritualId = requireB24Identifier(params.ritualId, "ritualId");
+  const ownerActorId = requireB24Identifier(params.ownerActorId, "ownerActorId");
+  const payload = `${tenantId}\n${ritualId}\n${ownerActorId}`;
   const payloadB64 = Buffer.from(payload, "utf8").toString("base64url");
   const macHex = createHmac("sha256", params.tenantSecretHex)
-    .update(`ltm.b24.unsub.v1|${payload}`, "utf8")
+    .update(`ltm.b24.unsub.v2|${payload}`, "utf8")
     .digest("hex");
   return `b24unsub.${payloadB64}.${macHex}`;
+}
+
+export function extractB24UnsubscribeTokenTenantId(token: unknown): string | null {
+  if (typeof token !== "string" || !token.startsWith("b24unsub.")) {
+    return null;
+  }
+  const parts = token.split(".");
+  if (parts.length !== 3 || !parts[1]) {
+    return null;
+  }
+  try {
+    const decoded = Buffer.from(parts[1], "base64url").toString("utf8");
+    const nlParts = decoded.split("\n");
+    if (nlParts.length === 3 && nlParts[0] && IDENTIFIER_PATTERN.test(nlParts[0])) {
+      return nlParts[0];
+    }
+  } catch {
+    return null;
+  }
+  return null;
 }
 
 export function verifyB24OneClickUnsubscribeToken(params: {
@@ -959,12 +987,19 @@ export function verifyB24OneClickUnsubscribeToken(params: {
   } catch {
     return { valid: false, tenantId: null, ritualId: null, ownerActorId: null };
   }
-  const fields = decoded.split(":");
+  const fields = decoded.split("\n");
   if (fields.length !== 3) {
     return { valid: false, tenantId: null, ritualId: null, ownerActorId: null };
   }
   const [tenantId, ritualId, ownerActorId] = fields;
-  if (!tenantId || !ritualId || !ownerActorId) {
+  if (
+    !tenantId ||
+    !ritualId ||
+    !ownerActorId ||
+    !IDENTIFIER_PATTERN.test(tenantId) ||
+    !IDENTIFIER_PATTERN.test(ritualId) ||
+    !IDENTIFIER_PATTERN.test(ownerActorId)
+  ) {
     return { valid: false, tenantId: null, ritualId: null, ownerActorId: null };
   }
   const secretHex = params.resolveTenantSecretHex(tenantId);
@@ -972,7 +1007,7 @@ export function verifyB24OneClickUnsubscribeToken(params: {
     return { valid: false, tenantId: null, ritualId: null, ownerActorId: null };
   }
   const expectedMacHex = createHmac("sha256", secretHex)
-    .update(`ltm.b24.unsub.v1|${decoded}`, "utf8")
+    .update(`ltm.b24.unsub.v2|${decoded}`, "utf8")
     .digest("hex");
   const a = Buffer.from(providedMacHex, "hex");
   const b = Buffer.from(expectedMacHex, "hex");

@@ -187,25 +187,71 @@ test("B24-R02, B24-R03, Negative Cases 1..3 & Constraints 1..2: non-medical comp
   assert.equal(quietBlocked.dispatchAllowed, false);
   assert.ok(quietBlocked.suppressionReasons.includes("QUIET_HOURS_ACTIVE"));
 
-  // 1-Click HMAC unsubscribe token mint + tamper rejection
+  // 1-Click HMAC unsubscribe token mint (including colon-containing OIDC/ritual IDs) + tamper rejection
   const secretHex = b24Sha256("tenant-b24-secret");
   const tok = mintB24OneClickUnsubscribeToken({
     tenantSecretHex: secretHex,
-    tenantId: "t_1",
-    ritualId: "rit_99",
-    ownerActorId: "usr_1",
+    tenantId: "tenant:prod:1",
+    ritualId: "ritual:anniv:99",
+    ownerActorId: "oidc:usr:1",
   });
   const verOk = verifyB24OneClickUnsubscribeToken({
     token: tok,
-    resolveTenantSecretHex: (tid) => (tid === "t_1" ? secretHex : null),
+    resolveTenantSecretHex: (tid) => (tid === "tenant:prod:1" ? secretHex : null),
   });
   assert.equal(verOk.valid, true);
-  assert.equal(verOk.ritualId, "rit_99");
+  assert.equal(verOk.tenantId, "tenant:prod:1");
+  assert.equal(verOk.ritualId, "ritual:anniv:99");
+  assert.equal(verOk.ownerActorId, "oidc:usr:1");
   const verTampered = verifyB24OneClickUnsubscribeToken({
     token: `${tok.slice(0, -2)}aa`,
     resolveTenantSecretHex: () => secretHex,
   });
   assert.equal(verTampered.valid, false);
+
+  // Deliverable title firewall rejects medical diagnosis & compact "d.o.n.t m.i.s.s t.h.e f.u.t.u.r.e" (P1-5)
+  assert.throws(
+    () =>
+      evaluateB24DeliverableAndReorderInheritance({
+        deliverableKind: "family_yearbook",
+        title: "2027 生理年龄医学诊断报告",
+        sourceArtifactVersion: "v2.1",
+        sourceTemplateVersion: "tpl_2026",
+        sourcePolicyVersion: "ltm.b24.annual-archive-rituals.v1",
+        sourceProvenanceSha256: b24Sha256("prov-1"),
+        sourceVisibleAiLabel: "AI 生成合成",
+        containsMemorialDeceasedSubject: false,
+        requiredParticipantIds: ["p_dad"],
+        activeAuthorizedParticipantIds: ["p_dad"],
+        withdrawnOrDeletedAssetIds: [],
+        unconfirmedCameOfAgeParticipantIds: [],
+        paidPermanentEntitlement: true,
+      }),
+    (err) =>
+      err.code === "PROCESSING_RESTRICTED" &&
+      err.details?.reasonCode === "MEDICAL_OR_PREDICTIVE_AGING_INTERPRETATION_FORBIDDEN",
+  );
+  assert.throws(
+    () =>
+      evaluateB24DeliverableAndReorderInheritance({
+        deliverableKind: "family_yearbook",
+        title: "d.o.n.t m.i.s.s t.h.e f.u.t.u.r.e yearbook",
+        sourceArtifactVersion: "v2.1",
+        sourceTemplateVersion: "tpl_2026",
+        sourcePolicyVersion: "ltm.b24.annual-archive-rituals.v1",
+        sourceProvenanceSha256: b24Sha256("prov-1"),
+        sourceVisibleAiLabel: "AI 生成合成",
+        containsMemorialDeceasedSubject: false,
+        requiredParticipantIds: ["p_dad"],
+        activeAuthorizedParticipantIds: ["p_dad"],
+        withdrawnOrDeletedAssetIds: [],
+        unconfirmedCameOfAgeParticipantIds: [],
+        paidPermanentEntitlement: true,
+      }),
+    (err) =>
+      err.code === "PROCESSING_RESTRICTED" &&
+      err.details?.reasonCode === "MANIPULATIVE_SHAME_FEAR_OR_FOMO_COPY_FORBIDDEN",
+  );
 
   // B24-R03 + Constraint 2: Memorial video deliverable requires 'AI 重构' & blocks unconfirmed came-of-age minor
   const delivBlocked = evaluateB24DeliverableAndReorderInheritance({
