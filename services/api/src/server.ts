@@ -80,12 +80,19 @@ import {
 } from "./b10-export-share-api.js";
 import { handleB11FamilyLibraryRequest } from "./b11-family-library-api.js";
 import { handleB19FamilyGraphRequest } from "./b19-family-graph-api.js";
+import { handleB20MultiPersonScenesRequest } from "./b20-multi-person-scenes-api.js";
 import {
   handleB21ChildSafeguardsRequest,
   handleB21PublicChildShareRequest,
 } from "./b21-child-safeguards-api.js";
 import { handleB22FutureSelfNarrativeRequest } from "./b22-future-self-narrative-api.js";
 import { handleB23FutureSelfDialogueRequest } from "./b23-future-self-dialogue-api.js";
+import {
+  handleB24AnnualArchiveRitualsRequest,
+  handleB24PublicUnsubscribeRequest,
+} from "./b24-annual-archive-rituals-api.js";
+import { handleB44PrivacySecurityComplianceRequest } from "./b44-privacy-security-compliance-api.js";
+import { handleB45ObservabilitySloCostRequest } from "./b45-observability-slo-cost-api.js";
 import { handleB87DoubleEntryLedgerRequest } from "./b87-double-entry-ledger-api.js";
 import { TimelineDeliveryService } from "./timeline-delivery.js";
 import type { TimelinePhotoQualityService } from "./timeline-photo-quality.js";
@@ -1642,6 +1649,33 @@ async function handleRequest(
       }
     }
 
+    if (path === "/v1/family-scenes/b20" || path.startsWith("/v1/family-scenes/b20/")) {
+      const b20Context = await authenticate(options, request, requestId, "family_scene");
+      const b20IdempotencyKey = method === "POST" ? requireIdempotencyKey(request) : undefined;
+      const handledB20 = await handleB20MultiPersonScenesRequest({
+        method,
+        path,
+        url,
+        context: b20Context,
+        ...(b20IdempotencyKey === undefined ? {} : { idempotencyKey: b20IdempotencyKey }),
+        readBody: () => readJsonBody(request, bodyLimit),
+        runtime: options.runtime,
+        ...(options.clock === undefined ? {} : { now: options.clock }),
+      });
+      if (handledB20 !== undefined) {
+        sendJsonWithHeaders(
+          response,
+          handledB20.status,
+          { data: handledB20.data, meta: { requestId } },
+          {
+            "cache-control": "private, no-store, must-revalidate",
+            ...(handledB20.headers ?? {}),
+          },
+        );
+        return;
+      }
+    }
+
     if (path === "/v1/future-dialogue/b23" || path.startsWith("/v1/future-dialogue/b23/")) {
       const b23Context = await authenticate(options, request, requestId, "future_self_dialogue");
       const b23IdempotencyKey = method === "POST" ? requireIdempotencyKey(request) : undefined;
@@ -1663,6 +1697,112 @@ async function handleRequest(
           {
             "cache-control": "private, no-store, must-revalidate",
             ...(handledB23.headers ?? {}),
+          },
+        );
+        return;
+      }
+    }
+
+    if (path === "/v1/public/rituals/b24/unsubscribe") {
+      assertServerResolvedContext(request);
+      response.setHeader("cache-control", "private, no-store, must-revalidate");
+      response.setHeader("x-robots-tag", "noindex, nofollow, noarchive, nosnippet");
+      const viewerKey = `ip:${request.socket.remoteAddress ?? "loopback"}`;
+      const handledPubB24 = await handleB24PublicUnsubscribeRequest({
+        method,
+        path,
+        url,
+        viewerKey,
+        readBody: () => readJsonBody(request, bodyLimit),
+        runtime: options.runtime,
+        ...(options.clock === undefined ? {} : { now: options.clock }),
+      });
+      if (handledPubB24 !== undefined) {
+        sendJsonWithHeaders(
+          response,
+          handledPubB24.status,
+          { data: handledPubB24.data, meta: { requestId } },
+          handledPubB24.headers,
+        );
+        return;
+      }
+    }
+
+    if (path === "/v1/rituals/b24" || path.startsWith("/v1/rituals/b24/")) {
+      const b24Context = await authenticate(options, request, requestId, "annual_archive");
+      const b24IdempotencyKey = headerValue(request, "idempotency-key")?.trim();
+      const handledB24 = await handleB24AnnualArchiveRitualsRequest({
+        method,
+        path,
+        url,
+        context: b24Context,
+        ...(b24IdempotencyKey === undefined ? {} : { idempotencyKey: b24IdempotencyKey }),
+        readBody: () => readJsonBody(request, bodyLimit),
+        runtime: options.runtime,
+        ...(options.clock === undefined ? {} : { now: options.clock }),
+      });
+      if (handledB24 !== undefined) {
+        sendJsonWithHeaders(
+          response,
+          handledB24.status,
+          { data: handledB24.data, meta: { requestId } },
+          {
+            "cache-control": "private, no-store, must-revalidate",
+            ...(handledB24.headers ?? {}),
+          },
+        );
+        return;
+      }
+    }
+
+    if (path === "/v1/compliance/b44" || path.startsWith("/v1/compliance/b44/")) {
+      const b44Context = await authenticate(options, request, requestId, "compliance_audit");
+      const b44IdempotencyKey = headerValue(request, "idempotency-key")?.trim();
+      const handledB44 = await handleB44PrivacySecurityComplianceRequest({
+        method,
+        path,
+        url,
+        context: b44Context,
+        ...(b44IdempotencyKey === undefined ? {} : { idempotencyKey: b44IdempotencyKey }),
+        readBody: () => readJsonBody(request, bodyLimit),
+        runtime: options.runtime,
+        ...(options.clock === undefined ? {} : { now: options.clock }),
+      });
+      if (handledB44 !== undefined) {
+        sendJsonWithHeaders(
+          response,
+          handledB44.status,
+          { data: handledB44.data, meta: { requestId } },
+          {
+            "cache-control": "private, no-store, must-revalidate",
+            ...(handledB44.headers ?? {}),
+          },
+        );
+        return;
+      }
+    }
+
+    if (path === "/v1/observability/b45" || path.startsWith("/v1/observability/b45/")) {
+      const b45Context = await authenticate(options, request, requestId, "product_operation");
+      const b45IdempotencyKey = headerValue(request, "idempotency-key")?.trim();
+      const handledB45 = await handleB45ObservabilitySloCostRequest({
+        method,
+        path,
+        url,
+        context: b45Context,
+        ...(b45IdempotencyKey === undefined ? {} : { idempotencyKey: b45IdempotencyKey }),
+        readBody: () => readJsonBody(request, bodyLimit),
+        runtime: options.runtime,
+        ...(options.clock === undefined ? {} : { now: options.clock }),
+      });
+      if (handledB45 !== undefined) {
+        sendJsonWithHeaders(
+          response,
+          handledB45.status,
+          { data: handledB45.data, meta: { requestId } },
+          {
+            "cache-control": "private, no-store, must-revalidate",
+            ...(handledB45.headers ?? {}),
           },
         );
         return;
