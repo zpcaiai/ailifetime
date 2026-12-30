@@ -93,6 +93,7 @@ import {
 } from "./b24-annual-archive-rituals-api.js";
 import { handleB44PrivacySecurityComplianceRequest } from "./b44-privacy-security-compliance-api.js";
 import { handleB45ObservabilitySloCostRequest } from "./b45-observability-slo-cost-api.js";
+import { handleB28OrdersDigitalDeliveryRequest } from "./b28-orders-digital-delivery-api.js";
 import { handleB87DoubleEntryLedgerRequest } from "./b87-double-entry-ledger-api.js";
 import { TimelineDeliveryService } from "./timeline-delivery.js";
 import type { TimelinePhotoQualityService } from "./timeline-photo-quality.js";
@@ -1115,6 +1116,45 @@ async function handleRequest(
         bodyLimit,
       );
       if (handledMedia) return;
+    }
+
+    if (path === "/v1/commerce/b28" || path.startsWith("/v1/commerce/b28/")) {
+      const b28Context = await authenticate(options, request, requestId, "commerce");
+      const b28IdempotencyKey = headerValue(request, "idempotency-key")?.trim();
+      const b28CommerceRepo = resolveCommerceRepository(
+        options,
+        fallbackCommerceRepository,
+        b28Context.tenantId,
+      );
+      const handledB28 = await handleB28OrdersDigitalDeliveryRequest({
+        method,
+        path,
+        url,
+        context: b28Context,
+        ...(b28IdempotencyKey === undefined ? {} : { idempotencyKey: b28IdempotencyKey }),
+        readBody: () => readJsonBody(request, bodyLimit),
+        runtime: options.runtime,
+        commerceRepository: b28CommerceRepo,
+        ...(options.paymentWebhookSecret === undefined
+          ? {}
+          : { giftPepperSecret: options.paymentWebhookSecret }),
+        ...(options.appEnvironment === undefined
+          ? {}
+          : { appEnvironment: options.appEnvironment }),
+        ...(options.clock === undefined ? {} : { now: options.clock }),
+      });
+      if (handledB28 !== undefined) {
+        sendJsonWithHeaders(
+          response,
+          handledB28.status,
+          { data: handledB28.data, meta: { requestId } },
+          {
+            "cache-control": "private, no-store, must-revalidate",
+            ...(handledB28.headers ?? {}),
+          },
+        );
+        return;
+      }
     }
 
     if (path.startsWith("/v1/commerce/")) {
