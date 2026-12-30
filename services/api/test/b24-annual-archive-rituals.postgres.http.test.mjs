@@ -11,10 +11,12 @@ import {
   signExternalEvidence,
 } from "@ltm/core";
 import { B11_ASSETS_COLLECTION } from "../dist/b11-family-library-service.js";
+import { B19_FREEZES_COLLECTION } from "../dist/b19-family-graph-service.js";
 import {
   B20_SCENES_COLLECTION,
   B20_WITHDRAWALS_COLLECTION,
 } from "../dist/b20-multi-person-scenes-service.js";
+import { B21_ESCALATIONS_COLLECTION } from "../dist/b21-child-safeguards-service.js";
 import { B22_NARRATIVES_COLLECTION } from "../dist/b22-future-self-narrative-service.js";
 import {
   B23_SESSIONS_COLLECTION,
@@ -567,6 +569,42 @@ test(
       "Concurrent annual refresh in same cycle must charge credits at most once",
     );
 
+    // P1-2: Replay of the deduplicated HTTP request preserves chargedCredits === 0
+    const dedupWasFirst =
+      refresh1.json.data.billingStatus === "deduplicated_zero_additional_charge";
+    const replayDedupRes = await callHttp(
+      "POST",
+      "/v1/rituals/b24/subscriptions/rit_pg_family_main/refresh-jobs",
+      {
+        idem: dedupWasFirst ? "idem_pg_b24_ref_conc_1" : "idem_pg_b24_ref_conc_2",
+        body: dedupWasFirst
+          ? {
+              cycleYear: 2027,
+              previousAssetId: "pg_asset_2026_valid",
+              currentAssetId: "pg_asset_2027_valid",
+              previousArtisticWorkId: "pg_work_2026_art",
+              userReflectionNote: "2027 全家毕业旅行合影与去年艺术时间轴的温暖回顾",
+              observedVisualHighlights: ["孩子身高长高了许多"],
+              unitCostCredits: 20,
+            }
+          : {
+              cycleYear: 2027,
+              previousAssetId: "pg_asset_2026_valid",
+              currentAssetId: "pg_asset_2027_valid",
+              previousArtisticWorkId: "pg_work_2026_art",
+              userReflectionNote: "并发重试同年度生成",
+              unitCostCredits: 20,
+            },
+      },
+    );
+    assert.equal(replayDedupRes.status, 200);
+    assert.equal(replayDedupRes.headers.get("x-idempotency-replayed"), "true");
+    assert.equal(replayDedupRes.json.data.chargedCredits, 0);
+    assert.equal(
+      replayDedupRes.json.data.billingStatus,
+      "deduplicated_zero_additional_charge",
+    );
+
     // Seed withdrawn media deletion receipt -> refresh referencing it fails closed (403/422)
     await runtime.createRecord(svcSeeder, {
       collection: "media.deletion-receipts",
@@ -783,6 +821,21 @@ test(
     assert.equal(evalAfterBereavement.json.data.dispatched, false);
     assert.equal(evalAfterBereavement.json.data.decision.harmfulAnniversaryPushBlocked, true);
 
+    // P1-1: Attempting to re-enable reminderOptIn or unpause while bereavement cutoff is active fails closed (422)
+    const reenableDuringBereavement = await callHttp(
+      "POST",
+      "/v1/rituals/b24/subscriptions/rit_pg_family_main/reminder-controls",
+      {
+        idem: "idem_pg_b24_reenable_bereaved_rej",
+        body: { paused: false, reminderOptIn: true },
+      },
+    );
+    assert.equal(reenableDuringBereavement.status, 422);
+    assert.equal(
+      reenableDuringBereavement.json.error.details?.reasonCode,
+      "SENSITIVE_MEMBER_REMINDER_CUTOFF_ACTIVE",
+    );
+
     // Create solo ritual and unsubscribe via unauthenticated public 1-click token endpoint
     const soloRit = await callHttp("POST", "/v1/rituals/b24/subscriptions", {
       idem: "idem_pg_b24_solo_rit",
@@ -907,6 +960,368 @@ test(
     assert.equal(adultReconfOk.status, 200);
     assert.equal(adultReconfOk.json.data.status, "adult_self_reconfirmed");
 
+    // P0-1: Unrelated actor cannot call majority-transitions, pure adult is rejected, and re-freezing post-reconfirmation fails (409)
+    const unrelatedMajRej = await callHttp("POST", "/v1/rituals/b24/majority-transitions", {
+      token: TOKENS.legacySteward,
+      idem: "idem_pg_b24_unrel_maj_rej",
+      body: { participantId: "p_pg_child", reachedMajorityAt: clock().toISOString() },
+    });
+    assert.equal(unrelatedMajRej.status, 403);
+    assert.equal(
+      unrelatedMajRej.json.error.details?.reasonCode,
+      "UNAUTHORIZED_MAJORITY_TRANSITION_ACTOR",
+    );
+
+    const pureAdultMajRej = await callHttp("POST", "/v1/rituals/b24/majority-transitions", {
+      idem: "idem_pg_b24_pure_adult_maj_rej",
+      body: { participantId: "p_pg_owner", reachedMajorityAt: clock().toISOString() },
+    });
+    assert.equal(pureAdultMajRej.status, 422);
+    assert.equal(
+      pureAdultMajRej.json.error.details?.reasonCode,
+      "PARTICIPANT_NOT_ELIGIBLE_FOR_MAJORITY_TRANSITION",
+    );
+
+    const refreezeRej = await callHttp("POST", "/v1/rituals/b24/majority-transitions", {
+      token: TOKENS.childTurned18,
+      idem: "idem_pg_b24_refreeze_rej",
+      body: { participantId: "p_pg_child", reachedMajorityAt: clock().toISOString() },
+    });
+    assert.equal(refreezeRej.status, 409);
+    assert.equal(
+      refreezeRej.json.error.details?.reasonCode,
+      "ADULT_MAJORITY_ALREADY_RECONFIRMED",
+    );
+
+    // P0-3 & P1-3: Direct B04 minor->adult promotion without prior majority-transitions call + colon-containing ritualId 1-click unsubscribe
+    await seedMinor("p_pg_child_auto", OWNER_ID, "auth_pg_child_auto_1");
+    const colonRitRes = await callHttp("POST", "/v1/rituals/b24/subscriptions", {
+      idem: "idem_pg_b24_colon_rit",
+      body: {
+        ritualId: "ritual:pg:colon:1",
+        title: "冒号标识符成长仪式",
+        theme: "birthday",
+        scheduleSource: "user_selected",
+        selectedMonth: 4,
+        selectedDay: 12,
+        participantIds: ["p_pg_owner", "p_pg_child_auto"],
+        reminderChannels: ["email"],
+        longTermArchiveOptIn: true,
+        reminderOptIn: true,
+      },
+    });
+    assert.equal(colonRitRes.status, 201);
+    const colonUnsubToken = colonRitRes.json.data.oneClickUnsubscribeToken;
+
+    const autoPromMut = {
+      operation: "participant.register",
+      tenantId: tenantA,
+      participantId: "p_pg_child_auto",
+      ownerActorId: CHILD18_ID,
+      minorStatus: "adult",
+      expiresAt: consentExp,
+      expectedVersion: 1,
+    };
+    const autoPromEv = await registerEvidence(autoPromMut, "prom_child_auto");
+    await runtime.registerParticipant(
+      { ...svcSeeder, purpose: "age_transformation", operationId: `op-${autoPromEv}` },
+      { ...autoPromMut, evidenceId: autoPromEv, idempotencyKey: "prom_pg_child_auto" },
+    );
+
+    const autoBlockedRefresh = await callHttp(
+      "POST",
+      "/v1/rituals/b24/subscriptions/ritual:pg:colon:1/refresh-jobs",
+      {
+        idem: "idem_pg_b24_auto_maj_block",
+        body: {
+          cycleYear: 2027,
+          previousAssetId: "pg_auto_2026",
+          currentAssetId: "pg_auto_2027",
+          userReflectionNote: "温馨家庭回顾",
+        },
+      },
+    );
+    assert.equal(autoBlockedRefresh.status, 403);
+    assert.equal(
+      autoBlockedRefresh.json.error.details?.reasonCode,
+      "ADULT_MAJORITY_RECONFIRMATION_REQUIRED",
+    );
+
+    await runtime.grantConsent(
+      {
+        actorId: CHILD18_ID,
+        tenantId: tenantA,
+        identityKind: "consumer",
+        roles: ["consumer"],
+        guardianVerified: false,
+        permissions: ["consent:grant", "consent:grant:self"],
+        purpose: "annual_archive",
+        requestId: "req-c-adult-child-auto",
+      },
+      {
+        participantId: "p_pg_child_auto",
+        grantorCapacity: "self",
+        purpose: "annual_archive",
+        scope: { resource: "privacy.subject:p_pg_child_auto", actions: ["process", "share"] },
+        policyVersion: "2026-12",
+        evidenceHash: sha256Of("adult-self-pg-child-auto"),
+        expiresAt: consentExp,
+        idempotencyKey: "c_adult_self_pg_child_auto",
+      },
+    );
+    const directAutoReconf = await callHttp(
+      "POST",
+      "/v1/rituals/b24/majority-transitions/reconfirm",
+      {
+        token: TOKENS.childTurned18,
+        idem: "idem_pg_b24_auto_reconf_ok",
+        body: { participantId: "p_pg_child_auto", reconfirmDataAndWorks: true },
+      },
+    );
+    assert.equal(directAutoReconf.status, 200);
+    assert.equal(directAutoReconf.json.data.status, "adult_self_reconfirmed");
+
+    const colonUnsubOk = await callHttp(
+      "GET",
+      `/v1/public/rituals/b24/unsubscribe?token=${encodeURIComponent(colonUnsubToken)}`,
+      { omitAuth: true },
+    );
+    assert.equal(colonUnsubOk.status, 200);
+    assert.equal(colonUnsubOk.json.data.ritualId, "ritual:pg:colon:1");
+
+    // P0-2, P1-5 & P2-2: Cross-actor private B22/B11 hijack, group-photo consent smuggling, and manipulative deliverable title
+    await runtime.createRecord(
+      { ...svcSeeder, purpose: "future_self_narrative" },
+      {
+        collection: B22_NARRATIVES_COLLECTION,
+        id: "pg_b22_spouse_private",
+        processingPurpose: "future_self_narrative",
+        ownerActorId: SPOUSE_ID,
+        participantIds: [],
+        data: {
+          narrativeId: "pg_b22_spouse_private",
+          ownerActorId: SPOUSE_ID,
+          participantId: "p_pg_spouse",
+          visibility: "private_owner_only",
+          status: "active",
+        },
+        idempotencyKey: "seed_pg_b22_spouse_priv",
+      },
+    );
+    const hijackB22Res = await callHttp(
+      "POST",
+      "/v1/rituals/b24/subscriptions/rit_pg_solo_unsub/deliverables",
+      {
+        idem: "idem_pg_b24_hijack_b22",
+        body: {
+          deliverableKind: "retirement_letter",
+          title: "引用配偶私密叙事",
+          referencedB22NarrativeId: "pg_b22_spouse_private",
+        },
+      },
+    );
+    assert.equal(hijackB22Res.status, 403);
+    assert.equal(
+      hijackB22Res.json.error.details?.reasonCode,
+      "CROSS_USER_PRIVATE_B22_NARRATIVE_FORBIDDEN",
+    );
+
+    await runtime.createRecord(
+      { ...svcSeeder, purpose: "family_library" },
+      {
+        collection: B11_ASSETS_COLLECTION,
+        id: "pg_b11_spouse_only",
+        processingPurpose: "family_library",
+        ownerActorId: SPOUSE_ID,
+        participantIds: [],
+        data: {
+          ownerActorId: SPOUSE_ID,
+          participantIds: ["p_pg_spouse"],
+          lifecycleState: "active",
+        },
+        idempotencyKey: "seed_pg_b11_spouse_only",
+      },
+    );
+    const hijackB11Res = await callHttp(
+      "POST",
+      "/v1/rituals/b24/subscriptions/rit_pg_solo_unsub/refresh-jobs",
+      {
+        idem: "idem_pg_b24_hijack_b11",
+        body: {
+          cycleYear: 2027,
+          previousAssetId: "pg_b11_spouse_only",
+          currentAssetId: "pg_own_2027",
+          userReflectionNote: "跨账号引用照片",
+        },
+      },
+    );
+    assert.equal(hijackB11Res.status, 403);
+    assert.equal(
+      hijackB11Res.json.error.details?.reasonCode,
+      "CROSS_ACTOR_RESOURCE_REFERENCE_FORBIDDEN",
+    );
+
+    await runtime.createRecord(
+      { ...svcSeeder, purpose: "family_library" },
+      {
+        collection: B11_ASSETS_COLLECTION,
+        id: "pg_b11_group_with_unconsented",
+        processingPurpose: "family_library",
+        ownerActorId: OWNER_ID,
+        participantIds: [],
+        data: {
+          ownerActorId: OWNER_ID,
+          participantIds: ["p_pg_owner", "p_pg_unconsented_friend"],
+          lifecycleState: "active",
+        },
+        idempotencyKey: "seed_pg_b11_group_unconsented",
+      },
+    );
+    const groupSmuggleRes = await callHttp(
+      "POST",
+      "/v1/rituals/b24/subscriptions/rit_pg_solo_unsub/refresh-jobs",
+      {
+        idem: "idem_pg_b24_group_smuggle",
+        body: {
+          cycleYear: 2027,
+          previousAssetId: "pg_b11_group_with_unconsented",
+          currentAssetId: "pg_own_2027",
+          userReflectionNote: "尝试夹带未授权合影朋友",
+        },
+      },
+    );
+    assert.equal(groupSmuggleRes.status, 403);
+
+    const badTitleDeliv = await callHttp(
+      "POST",
+      "/v1/rituals/b24/subscriptions/rit_pg_solo_unsub/deliverables",
+      {
+        idem: "idem_pg_b24_bad_deliv_title",
+        body: {
+          deliverableKind: "family_yearbook",
+          title: "Don't miss the future Family Yearbook",
+        },
+      },
+    );
+    assert.equal(badTitleDeliv.status, 422);
+
+    // P2-3 & P1-1: Archive-only ritual, snooze, member shield, frequency cap, and subject-initiated estranged cutoff across tenant
+    const archiveOnlyRit = await callHttp("POST", "/v1/rituals/b24/subscriptions", {
+      idem: "idem_pg_b24_archive_only_rit",
+      body: {
+        ritualId: "rit_pg_archive_only",
+        title: "仅长期归档无提醒仪式",
+        theme: "annual_review",
+        scheduleSource: "user_selected",
+        selectedMonth: 12,
+        selectedDay: 31,
+        participantIds: ["p_pg_owner"],
+        reminderChannels: [],
+        longTermArchiveOptIn: true,
+        reminderOptIn: false,
+      },
+    });
+    assert.equal(archiveOnlyRit.status, 201);
+    const evalArchiveOnly = await callHttp(
+      "POST",
+      "/v1/rituals/b24/subscriptions/rit_pg_archive_only/evaluate-reminder",
+      { idem: "idem_pg_b24_eval_arch_only", body: {} },
+    );
+    assert.equal(evalArchiveOnly.json.data.dispatched, false);
+
+    await seedAdult("p_pg_friend_ctrl", SPOUSE_ID);
+    await callHttp("POST", "/v1/rituals/b24/subscriptions", {
+      idem: "idem_pg_b24_ctrl_matrix_rit",
+      body: {
+        ritualId: "rit_pg_ctrl_matrix",
+        title: "提醒控制矩阵仪式",
+        theme: "anniversary",
+        scheduleSource: "user_selected",
+        selectedMonth: 9,
+        selectedDay: 9,
+        utcOffsetMinutes: 480,
+        participantIds: ["p_pg_owner", "p_pg_friend_ctrl"],
+        reminderChannels: ["in_app"],
+        longTermArchiveOptIn: true,
+        reminderOptIn: true,
+        frequency: "annual_once",
+      },
+    });
+    await callHttp(
+      "POST",
+      "/v1/rituals/b24/subscriptions/rit_pg_ctrl_matrix/reminder-controls",
+      {
+        idem: "idem_pg_b24_ctrl_snooze",
+        body: { pausedUntilIso: new Date(clock().getTime() + 5 * 86_400_000).toISOString() },
+      },
+    );
+    const pgSnoozeEval = await callHttp(
+      "POST",
+      "/v1/rituals/b24/subscriptions/rit_pg_ctrl_matrix/evaluate-reminder",
+      { idem: "idem_pg_b24_eval_snooze", body: {} },
+    );
+    assert.ok(
+      pgSnoozeEval.json.data.decision.suppressionReasons.includes(
+        "REMINDER_SNOOZED_UNTIL_FUTURE_TIMESTAMP",
+      ),
+    );
+
+    await callHttp(
+      "POST",
+      "/v1/rituals/b24/subscriptions/rit_pg_ctrl_matrix/reminder-controls",
+      {
+        idem: "idem_pg_b24_ctrl_shield",
+        body: { pausedUntilIso: null, mutedParticipantIds: ["p_pg_friend_ctrl"] },
+      },
+    );
+    const pgShieldEval = await callHttp(
+      "POST",
+      "/v1/rituals/b24/subscriptions/rit_pg_ctrl_matrix/evaluate-reminder",
+      { idem: "idem_pg_b24_eval_shield", body: {} },
+    );
+    assert.ok(
+      pgShieldEval.json.data.decision.suppressionReasons.includes("MEMBER_LEVEL_SHIELD_ACTIVE"),
+    );
+
+    await callHttp(
+      "POST",
+      "/v1/rituals/b24/subscriptions/rit_pg_ctrl_matrix/reminder-controls",
+      {
+        idem: "idem_pg_b24_ctrl_unshield",
+        body: { mutedParticipantIds: [] },
+      },
+    );
+    const pgFirstDisp = await callHttp(
+      "POST",
+      "/v1/rituals/b24/subscriptions/rit_pg_ctrl_matrix/evaluate-reminder",
+      { idem: "idem_pg_b24_eval_disp_ok", body: {} },
+    );
+    assert.equal(pgFirstDisp.json.data.dispatched, true);
+    currentMs += 60_000;
+    const pgFreqCap = await callHttp(
+      "POST",
+      "/v1/rituals/b24/subscriptions/rit_pg_ctrl_matrix/evaluate-reminder",
+      { idem: "idem_pg_b24_eval_freq_cap", body: {} },
+    );
+    assert.ok(
+      pgFreqCap.json.data.decision.suppressionReasons.includes(
+        "REMINDER_FREQUENCY_CAP_NOT_ELAPSED",
+      ),
+    );
+
+    // Subject (SPOUSE_ID owning p_pg_friend_ctrl) sets estranged_immediate_cutoff -> halts OWNER_ID's ritual!
+    const subjCutoffRes = await callHttp("POST", "/v1/rituals/b24/member-sensitivity", {
+      token: TOKENS.spouseAdult,
+      idem: "idem_pg_b24_subj_cutoff",
+      body: {
+        participantId: "p_pg_friend_ctrl",
+        sensitivityMode: "estranged_immediate_cutoff",
+      },
+    });
+    assert.equal(subjCutoffRes.status, 200);
+    assert.equal(subjCutoffRes.json.data.subjectScopedPropagation, true);
+    assert.ok(subjCutoffRes.json.data.affectedRitualIds.includes("rit_pg_ctrl_matrix"));
+
     // 8. Constraint 3 & B24-R05: Subscription expiry retains 100% of paid permanent works + Open-format archive export
     await runtime.createRecord(
       { ...svcSeeder, purpose: "family_library" },
@@ -925,6 +1340,25 @@ test(
           contentSha256: sha256Of("pg-b11-paid-book"),
         },
         idempotencyKey: "seed_pg_b11_paid",
+      },
+    );
+    await runtime.createRecord(
+      { ...svcSeeder, purpose: "family_library" },
+      {
+        collection: B11_ASSETS_COLLECTION,
+        id: "pg_b11_paid_frozen_conflict",
+        processingPurpose: "family_library",
+        ownerActorId: OWNER_ID,
+        participantIds: [],
+        data: {
+          ownerActorId: OWNER_ID,
+          participantIds: ["p_pg_owner"],
+          displayTitle: "存在删除冲突冻结的已购作品",
+          paidOrderStatus: "paid",
+          lifecycleState: "deletion_conflict_frozen",
+          contentSha256: sha256Of("pg-b11-paid-frozen"),
+        },
+        idempotencyKey: "seed_pg_b11_paid_frozen",
       },
     );
     await runtime.createRecord(
@@ -1020,6 +1454,88 @@ test(
     const archiveRaw = JSON.stringify(ownerArchive.json.data);
     assert.ok(!archiveRaw.includes("NEVER_LEAK_B23_SESSION"));
     assert.ok(!archiveRaw.includes("NEVER_LEAK_B23_TURN"));
+    assert.ok(
+      ownerArchive.json.data.archivePackage.excludedRevokedOrUnconfirmedItemIds.includes(
+        "pg_b11_paid_frozen_conflict",
+      ),
+    );
+    assert.ok(
+      !ownerArchive.json.data.archivePackage.includedItems.some(
+        (i) => i.itemId === "pg_b11_paid_frozen_conflict",
+      ),
+    );
+
+    // P1-4: Upstream B21 open safety escalation / B19 dispute freeze blocks B24 annual refresh (422)
+    await runtime.createRecord(
+      { ...svcSeeder, purpose: "child_safeguarding" },
+      {
+        collection: B21_ESCALATIONS_COLLECTION,
+        id: "pg_b21_esc_open_1",
+        processingPurpose: "child_safeguarding",
+        ownerActorId: OWNER_ID,
+        participantIds: [],
+        data: {
+          escalationId: "pg_b21_esc_open_1",
+          participantId: "p_pg_child_auto",
+          status: "open",
+        },
+        idempotencyKey: "seed_pg_b21_esc_open",
+      },
+    );
+    const b21FrozenRefresh = await callHttp(
+      "POST",
+      "/v1/rituals/b24/subscriptions/ritual:pg:colon:1/refresh-jobs",
+      {
+        idem: "idem_pg_b24_b21_frozen_ref",
+        body: {
+          cycleYear: 2028,
+          previousAssetId: "pg_auto_2027",
+          currentAssetId: "pg_auto_2028",
+          userReflectionNote: "温馨家庭回顾",
+        },
+      },
+    );
+    assert.equal(b21FrozenRefresh.status, 422);
+    assert.equal(
+      b21FrozenRefresh.json.error.details?.reasonCode,
+      "UPSTREAM_B21_OR_B19_SAFETY_FREEZE_ACTIVE",
+    );
+
+    await runtime.createRecord(
+      { ...svcSeeder, purpose: "family_graph" },
+      {
+        collection: B19_FREEZES_COLLECTION,
+        id: "pg_b19_freeze_open_1",
+        processingPurpose: "family_graph",
+        ownerActorId: OWNER_ID,
+        participantIds: [],
+        data: {
+          freezeId: "pg_b19_freeze_open_1",
+          targetParticipantId: "p_pg_friend_ctrl",
+          status: "active_frozen",
+          resolution: null,
+        },
+        idempotencyKey: "seed_pg_b19_freeze_open",
+      },
+    );
+    const b19FrozenRefresh = await callHttp(
+      "POST",
+      "/v1/rituals/b24/subscriptions/rit_pg_ctrl_matrix/refresh-jobs",
+      {
+        idem: "idem_pg_b24_b19_frozen_ref",
+        body: {
+          cycleYear: 2028,
+          previousAssetId: "pg_ctrl_2027",
+          currentAssetId: "pg_ctrl_2028",
+          userReflectionNote: "温馨家庭回顾",
+        },
+      },
+    );
+    assert.equal(b19FrozenRefresh.status, 422);
+    assert.equal(
+      b19FrozenRefresh.json.error.details?.reasonCode,
+      "UPSTREAM_B21_OR_B19_SAFETY_FREEZE_ACTIVE",
+    );
 
     const stewardArchive = await callHttp("POST", "/v1/rituals/b24/archive-exports", {
       token: TOKENS.legacySteward,
