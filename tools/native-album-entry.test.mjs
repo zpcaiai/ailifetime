@@ -75,14 +75,13 @@ test('development entry uses actual HTTP test principal/session verification and
     }
     const httpsPreview=join(parent,'https-preview');
     prepareNativeAlbumPreview({sourceRoot:fileURLToPath(new URL('../apps/wechat-mini',import.meta.url)),output:httpsPreview,apiBaseUrl:'https://album-test.holiness.uk'});
-    assert.deepEqual(JSON.parse(JSON.stringify(createRequire(join(httpsPreview,'miniprogram/services/api.js'))('./native-album-ext.js'))),JSON.parse(readFileSync(join(httpsPreview,'miniprogram/ext.json'))));
-    const phone=page(httpsPreview,{platform:'ios'});assert.equal(phone.p.data.enabled,true);assert.equal(phone.calls.length,0);
-    const missingPreview=join(parent,'missing-preview');
-    prepareNativeAlbumPreview({sourceRoot:fileURLToPath(new URL('../apps/wechat-mini',import.meta.url)),output:missingPreview,apiBaseUrl:'https://album-test.holiness.uk'});
-    const config=join(missingPreview,'miniprogram/services/native-album-ext.js');
+    // Probe the physical missing file before Node can cache the config module.
+    const config=join(httpsPreview,'miniprogram/services/native-album-ext.js');
     renameSync(config,config+'.unavailable');
     try {
-      const missing=page(missingPreview,{platform:'ios'});assert.equal(missing.p.data.enabled,false);assert.equal(missing.calls.length,0);
+      const missing=page(httpsPreview,{platform:'ios'});assert.equal(missing.p.data.enabled,false);assert.equal(missing.calls.length,0);
     } finally {renameSync(config+'.unavailable',config);}
+    assert.deepEqual(JSON.parse(JSON.stringify(createRequire(join(httpsPreview,'miniprogram/services/api.js'))('./native-album-ext.js'))),JSON.parse(readFileSync(join(httpsPreview,'miniprogram/ext.json'))));
+    const phone=page(httpsPreview,{platform:'ios'});assert.equal(phone.p.data.enabled,true);assert.equal(phone.calls.length,0);
   } finally {if(server)await server.close();rmSync(parent,{recursive:true,force:true});}
 });

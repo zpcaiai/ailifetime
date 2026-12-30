@@ -10,7 +10,10 @@ from datetime import datetime
 import hashlib
 import hmac
 import json
+from pathlib import Path
 import struct
+import subprocess
+from tempfile import TemporaryDirectory
 from typing import Any
 import uuid
 import zlib
@@ -23,13 +26,15 @@ from services.timecapsule.db_and_identity import (
     sha256_hex,
     utc_now_iso,
 )
-from services.timecapsule.deterministic_renderer import DeterministicRenderer
-from services.timecapsule.media_vault import MediaVaultService, PNG_SIGNATURE
+from services.timecapsule.deterministic_renderer import CANVAS_DIMENSIONS, DeterministicRenderer
+from services.timecapsule.media_vault import MAX_UPLOAD_BYTES, MediaVaultService, PNG_SIGNATURE
 from services.timecapsule.payments_entitlement import PaymentEntitlementService
 
 
 EXPLICIT_AI_LABEL_TEXT = "人工智能生成合成内容 · AI艺术示意"
 IMPLICIT_AIGC_CHUNK_KEYWORD = b"TimeCapsuleAIGCLabel"
+_WEBP_LABEL_MARKER = b"EXPLICIT_WATERMARK_EMBEDDED|"
+_MAX_WEBP_EDGE = max(max(dimensions) for dimensions in CANVAS_DIMENSIONS.values())
 
 
 class ExportLabelingService:
@@ -135,7 +140,7 @@ class ExportLabelingService:
                     "Paid HD or AI-synthesized export requires a verified server entitlement_id",
                     402,
                 )
-            self.payments.consume_entitlement_and_fulfill_order(
+            self.payments.require_active_entitlement(
                 actor_user_id=actor_user_id,
                 entitlement_id=entitlement_id,
             )
@@ -152,7 +157,6 @@ class ExportLabelingService:
             asset_digests=asset_digests,
             export_size=str(job_row["export_size"]),
             quality_tier=quality_tier,
-            qr_url=f"https://timecapsule.cn/s/{job_id}",
         )
 
         implicit_label = self._build_implicit_aigc_metadata(
@@ -173,8 +177,6 @@ class ExportLabelingService:
         else:
             labeled_bytes = self._transcode_png_to_labeled_webp(
                 rendered.png_bytes,
-                width_px=rendered.width_px,
-                height_px=rendered.height_px,
                 implicit_label=implicit_label,
             )
             media_type = "image/webp"
@@ -198,21 +200,35 @@ class ExportLabelingService:
                 500,
             )
 
-        stored_export = self.vault.store_derived_asset(
-            user_id=actor_user_id,
-            media_type=media_type,
-            payload_bytes=labeled_bytes,
-            width_px=rendered.width_px,
-            height_px=rendered.height_px,
-            prefix=f"export_{export_format}",
-            now=now,
-        )
-
         with self.db.transaction() as conn:
-            conn.execute(
+            current = conn.execute("SELECT state, consent_id FROM generation_job WHERE id = ?", (job_id,)).fetchone()
+            if current is None or current["state"] != "READY":
+                raise TimeCapsuleError("JOB_NOT_READY_FOR_EXPORT", f"Job {job_id} is no longer ready to export", 409)
+            self.identity.require_active_consent(
+                actor_user_id=actor_user_id,
+                consent_id=str(current["consent_id"]),
+                required_purpose="portrait_generation",
+            )
+            if requires_paid_entitlement:
+                assert entitlement_id is not None
+                self.payments.consume_entitlement_and_fulfill_order(
+                    actor_user_id=actor_user_id, entitlement_id=entitlement_id
+                )
+            stored_export = self.vault.store_derived_asset(
+                user_id=actor_user_id,
+                media_type=media_type,
+                payload_bytes=labeled_bytes,
+                width_px=rendered.width_px,
+                height_px=rendered.height_px,
+                prefix=f"export_{export_format}",
+                now=now,
+            )
+            updated = conn.execute(
                 "UPDATE work SET export_asset_id = ?, version = version + 1 WHERE job_id = ?",
                 (stored_export["asset_id"], job_id),
             )
+            if updated.rowcount != 1:
+                raise TimeCapsuleError("EXPORT_WORK_NOT_FOUND", f"Job {job_id} has no work to export", 409)
             conn.execute(
                 "INSERT INTO audit_log (id, actor_id, action, target_id, details_json, created_at) VALUES (?, ?, 'EXPORT_ARTIFACT_VERIFIED', ?, ?, ?)",
                 (
@@ -266,8 +282,6 @@ class ExportLabelingService:
                 meta = ver["implicit_metadata"]
                 return self._transcode_png_to_labeled_webp(
                     source_bytes,
-                    width_px=1080,
-                    height_px=1440,
                     implicit_label=meta,
                 )
         elif source_bytes[:4] == b"RIFF" and source_bytes[8:12] == b"WEBP":
@@ -311,14 +325,18 @@ class ExportLabelingService:
                 offset += 8 + length + 4
                 if ctype == b"IEND":
                     break
-        elif export_format == "webp" and len(exported_bytes) >= 30 and exported_bytes[:4] == b"RIFF":
-            if b"EXPLICIT_WATERMARK_EMBEDDED" in exported_bytes:
+        elif export_format == "webp":
+            label = self._read_webp_label(exported_bytes)
+            if label is not None and label.startswith(_WEBP_LABEL_MARKER):
                 has_explicit_marker = True
-            marker = b"AIGCMETA:"
-            idx = exported_bytes.find(marker)
-            if idx != -1:
-                raw_json = exported_bytes[idx + len(marker) :].decode("utf-8")
-                implicit_meta = json.loads(raw_json)
+                _, marker, raw_json = label.partition(b"|AIGCMETA:")
+                if marker:
+                    try:
+                        metadata = json.loads(raw_json.decode("utf-8"))
+                    except (UnicodeDecodeError, json.JSONDecodeError):
+                        metadata = None
+                    if isinstance(metadata, dict):
+                        implicit_meta = metadata
 
         if not require_ai_label and implicit_meta is not None:
             return {"verified": True, "has_explicit_label": True, "implicit_metadata": implicit_meta}
@@ -380,22 +398,58 @@ class ExportLabelingService:
         return png_bytes[:-12] + chunk + png_bytes[-12:]
 
     @staticmethod
-    def _transcode_png_to_labeled_webp(
-        png_bytes: bytes,
-        *,
-        width_px: int,
-        height_px: int,
-        implicit_label: dict[str, Any],
-    ) -> bytes:
-        w_minus_1 = (width_px - 1).to_bytes(3, "little")
-        h_minus_1 = (height_px - 1).to_bytes(3, "little")
-        vp8x_payload = b"\x10\x00\x00\x00" + w_minus_1 + h_minus_1
-        vp8x_chunk = b"VP8X" + struct.pack("<I", len(vp8x_payload)) + vp8x_payload
+    def _read_webp_label(data: bytes) -> bytes | None:
+        if len(data) < 12 or data[:4] != b"RIFF" or data[8:12] != b"WEBP":
+            return None
+        if struct.unpack_from("<I", data, 4)[0] != len(data) - 8:
+            return None
+        offset = 12
+        has_pixels = False
+        label = None
+        while offset + 8 <= len(data):
+            chunk_type, length = struct.unpack_from("<4sI", data, offset)
+            start = offset + 8
+            end = start + length
+            if end > len(data):
+                return None
+            if chunk_type in (b"VP8 ", b"VP8L") and length > 0:
+                has_pixels = True
+            elif chunk_type == b"XMP ":
+                label = data[start:end]
+            offset = end + (length & 1)
+        return label if has_pixels and offset == len(data) else None
+
+    @staticmethod
+    def _transcode_png_to_labeled_webp(png_bytes: bytes, *, implicit_label: dict[str, Any]) -> bytes:
+        if not 24 <= len(png_bytes) <= MAX_UPLOAD_BYTES or png_bytes[12:16] != b"IHDR":
+            raise TimeCapsuleError("INVALID_TRANSCODE_SOURCE", "Expected a supported PNG image", 400)
+        dimensions = struct.unpack_from(">II", png_bytes, 16)
+        if any(not 1 <= dimension <= _MAX_WEBP_EDGE for dimension in dimensions):
+            raise TimeCapsuleError("INVALID_TRANSCODE_SOURCE", "PNG dimensions exceed the export range", 400)
         meta_json = json.dumps(implicit_label, ensure_ascii=False, sort_keys=True).encode("utf-8")
-        xmp_payload = b"EXPLICIT_WATERMARK_EMBEDDED|" + sha256_hex(png_bytes).encode("ascii") + b"|AIGCMETA:" + meta_json
-        xmp_chunk = b"XMP " + struct.pack("<I", len(xmp_payload)) + xmp_payload
-        body = b"WEBP" + vp8x_chunk + xmp_chunk
-        return b"RIFF" + struct.pack("<I", len(body)) + body
+        label = _WEBP_LABEL_MARKER + sha256_hex(png_bytes).encode("ascii") + b"|AIGCMETA:" + meta_json
+        try:
+            with TemporaryDirectory(prefix="timecapsule-webp-") as directory:
+                root = Path(directory)
+                source = root / "card.png"
+                pixels = root / "pixels.webp"
+                xmp = root / "label.xmp"
+                output = root / "card.webp"
+                source.write_bytes(png_bytes)
+                xmp.write_bytes(label)
+                subprocess.run(
+                    ["cwebp", "-quiet", "-lossless", "-exact", "-metadata", "none", str(source), "-o", str(pixels)],
+                    check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10,
+                )
+                subprocess.run(
+                    ["webpmux", "-set", "xmp", str(xmp), str(pixels), "-o", str(output)],
+                    check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10,
+                )
+                return output.read_bytes()
+        except FileNotFoundError as exc:
+            raise TimeCapsuleError("WEBP_CODEC_UNAVAILABLE", "WebP export requires the libwebp tools", 503) from exc
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise TimeCapsuleError("WEBP_TRANSCODE_FAILED", "The WebP codec did not produce an export", 500) from exc
 
     def _audit_security_block(self, *, actor_user_id: str, job_id: str, reason: str, now_str: str) -> None:
         with self.db.transaction() as conn:

@@ -43,6 +43,23 @@ export function createWorkerHealthServer(options: WorkerHealthOptions, metrics =
   });
 }
 
+export async function closeWorkerHealthServer(server: Server, graceMs = 5_000): Promise<void> {
+  if (!server.listening) return;
+  const budgetMs = Number.isFinite(graceMs) && graceMs >= 1 ? Math.floor(graceMs) : 5_000;
+  await new Promise<void>((resolvePromise, rejectPromise) => {
+    const timer = setTimeout(() => {
+      server.closeAllConnections?.();
+    }, budgetMs);
+    timer.unref?.();
+    server.close((error) => {
+      clearTimeout(timer);
+      if (error !== undefined) rejectPromise(error);
+      else resolvePromise();
+    });
+    server.closeIdleConnections?.();
+  });
+}
+
 async function handleRequest(
   request: IncomingMessage,
   response: ServerResponse,

@@ -22,9 +22,11 @@ from __future__ import annotations
 import hashlib
 import json
 import sqlite3
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
-from typing import Any
+from threading import Lock
+from typing import Any, Iterator
 
 AI_LANDMARK_DISCLOSURE_TAG = "AI合成每刻·世界名胜实景旅拍艺术示意"
 
@@ -1198,14 +1200,34 @@ class WorldLandmarkCompositorEngine:
     """
 
     def __init__(self, db_path: str = ":memory:") -> None:
+        self._connection_lock = Lock()
         self._conn = sqlite3.connect(db_path, isolation_level=None, check_same_thread=False)
-        self._conn.row_factory = sqlite3.Row
-        self._init_schema()
-        self._seed_50_landmarks()
+        try:
+            self._conn.row_factory = sqlite3.Row
+            self._init_schema()
+            self._seed_50_landmarks()
+        except BaseException:
+            self._conn.close()
+            raise
+
+    def close(self) -> None:
+        with self._connection_lock:
+            self._conn.close()
+
+    @contextmanager
+    def _transaction(self) -> Iterator[None]:
+        with self._connection_lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                yield
+                self._conn.execute("COMMIT")
+            except BaseException:
+                if self._conn.in_transaction:
+                    self._conn.execute("ROLLBACK")
+                raise
 
     def _init_schema(self) -> None:
-        self._conn.execute("BEGIN IMMEDIATE")
-        try:
+        with self._transaction():
             self._conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS world_landmark_templates (
@@ -1234,17 +1256,11 @@ class WorldLandmarkCompositorEngine:
                 )
                 """
             )
-            self._conn.execute("COMMIT")
-        except Exception:
-            if self._conn.in_transaction:
-                self._conn.execute("ROLLBACK")
-            raise
 
     def _seed_50_landmarks(self) -> None:
         now_iso = datetime.now(timezone.utc).isoformat()
         specs = build_50_world_landmark_templates()
-        self._conn.execute("BEGIN IMMEDIATE")
-        try:
+        with self._transaction():
             for spec in specs:
                 self._conn.execute(
                     """
@@ -1261,32 +1277,29 @@ class WorldLandmarkCompositorEngine:
                         now_iso,
                     ),
                 )
-            self._conn.execute("COMMIT")
-        except Exception:
-            if self._conn.in_transaction:
-                self._conn.execute("ROLLBACK")
-            raise
 
     def list_regions(self) -> list[dict[str, str]]:
         return [dict(r) for r in LANDMARK_REGIONS]
 
     def list_landmarks(self, *, region_id: str | None = None) -> list[WorldLandmarkPhotoSpec]:
-        if region_id:
-            rows = self._conn.execute(
-                "SELECT spec_json FROM world_landmark_templates WHERE region_id = ? ORDER BY index_number ASC",
-                (region_id,),
-            ).fetchall()
-        else:
-            rows = self._conn.execute(
-                "SELECT spec_json FROM world_landmark_templates ORDER BY index_number ASC"
-            ).fetchall()
+        with self._connection_lock:
+            if region_id:
+                rows = self._conn.execute(
+                    "SELECT spec_json FROM world_landmark_templates WHERE region_id = ? ORDER BY index_number ASC",
+                    (region_id,),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT spec_json FROM world_landmark_templates ORDER BY index_number ASC"
+                ).fetchall()
         return [WorldLandmarkPhotoSpec(**json.loads(r["spec_json"])) for r in rows]
 
     def get_landmark(self, landmark_id: str) -> WorldLandmarkPhotoSpec:
-        row = self._conn.execute(
-            "SELECT spec_json FROM world_landmark_templates WHERE landmark_id = ?",
-            (landmark_id.strip(),),
-        ).fetchone()
+        with self._connection_lock:
+            row = self._conn.execute(
+                "SELECT spec_json FROM world_landmark_templates WHERE landmark_id = ?",
+                (landmark_id.strip(),),
+            ).fetchone()
         if row is None:
             raise LandmarkEngineError("LANDMARK_NOT_FOUND", f"Unknown landmark_id: {landmark_id}", 404)
         return WorldLandmarkPhotoSpec(**json.loads(row["spec_json"]))
@@ -1464,8 +1477,7 @@ class WorldLandmarkCompositorEngine:
             created_at=now_iso,
         )
 
-        self._conn.execute("BEGIN IMMEDIATE")
-        try:
+        with self._transaction():
             self._conn.execute(
                 """
                 INSERT INTO landmark_synthesis_runs (
@@ -1484,10 +1496,5 @@ class WorldLandmarkCompositorEngine:
                     record.created_at,
                 ),
             )
-            self._conn.execute("COMMIT")
-        except Exception:
-            if self._conn.in_transaction:
-                self._conn.execute("ROLLBACK")
-            raise
 
         return record

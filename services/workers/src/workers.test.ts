@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { generateKeyPairSync } from "node:crypto";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { connect } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -13,7 +14,7 @@ import {
   type OutboxEvent,
 } from "@ltm/core";
 import { loadWorkerConfiguration } from "./config.js";
-import { createWorkerHealthServer, WorkerMetrics } from "./health.js";
+import { closeWorkerHealthServer, createWorkerHealthServer, WorkerMetrics } from "./health.js";
 import { DurableOutboxWorker, ProductionExternalCommandPublisher, ProductionRoutePublisher, routeOutboxEvent } from "./index.js";
 
 const actor: ActorContext = {
@@ -633,6 +634,59 @@ test("worker health is public while metrics require a hashed bearer token", asyn
   const response = await fetch(`${base}/metrics`, { headers: { authorization: `Bearer ${token}` } });
   assert.equal(response.status, 200);
   assert.match(await response.text(), /ltm_worker_events_published_total 3/);
+});
+
+test("closeWorkerHealthServer terminates idle keep-alive and stalled partial-request sockets within grace budget", async (testContext) => {
+  const server = createWorkerHealthServer({
+    readiness: async () => ({
+      ready: true,
+      database: "ok",
+      auditChain: "ok",
+      evidenceTrust: "disabled",
+      consentPolicy: "legacy_test_only",
+    }),
+  });
+  await new Promise<void>((resolvePromise) => server.listen(0, "127.0.0.1", resolvePromise));
+  const address = server.address();
+  assert.notEqual(address, null);
+  assert.equal(typeof address, "object");
+  const port = typeof address === "object" && address !== null ? address.port : 0;
+
+  const idleKeepAlive = connect(port, "127.0.0.1");
+  let stalledClient: ReturnType<typeof connect> | undefined;
+  testContext.after(() => {
+    idleKeepAlive.destroy();
+    stalledClient?.destroy();
+    if (server.listening) server.close();
+  });
+
+  await new Promise<void>((resolvePromise, rejectPromise) => {
+    idleKeepAlive.once("error", rejectPromise);
+    idleKeepAlive.once("connect", () => {
+      idleKeepAlive.write("GET /health/live HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\n");
+    });
+    idleKeepAlive.once("data", () => resolvePromise());
+  });
+  idleKeepAlive.on("error", () => undefined);
+
+  await new Promise<void>((resolvePromise, rejectPromise) => {
+    const socket = connect(port, "127.0.0.1");
+    stalledClient = socket;
+    socket.once("error", rejectPromise);
+    socket.once("connect", () => {
+      socket.write("GET /health/ready HTTP/1.1\r\nHost: 127.0.0.1\r\n");
+      resolvePromise();
+    });
+  });
+  stalledClient?.on("error", () => undefined);
+
+  const startedAt = Date.now();
+  await closeWorkerHealthServer(server, 60);
+  const elapsedMs = Date.now() - startedAt;
+  assert.equal(server.listening, false);
+  assert.ok(elapsedMs < 1_500, `expected bounded health server shutdown, got ${elapsedMs}ms`);
+  // Idempotent second call on already-closed server must resolve immediately
+  await closeWorkerHealthServer(server, 60);
 });
 
 function productionConsentPolicyEnvironment(testContext: { after(callback: () => void): void }): NodeJS.ProcessEnv {

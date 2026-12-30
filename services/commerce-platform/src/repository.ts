@@ -1,6 +1,8 @@
-import { CommerceError } from "./common.js";
+import { CommerceError, sha256 } from "./common.js";
+import type { CatalogPricingDurableState } from "./catalog-pricing.js";
 import type { DeliveryAsset, Order, OrderRemedy } from "./orders-delivery.js";
 import type { JournalEntry, PaymentEffect, PaymentIntent, PaymentOutboxEvent, WebhookInboxEntry } from "./payments-ledger.js";
+import type { SubscriptionCreditGiftDurableState } from "./subscription-credit-gift.js";
 
 export interface CommerceFinanceState {
   readonly schemaVersion: 1;
@@ -16,6 +18,8 @@ export interface CommerceFinanceState {
   readonly orders: Record<string, Order>;
   readonly deliveryAssets: Record<string, DeliveryAsset>;
   readonly orderRemedies: OrderRemedy[];
+  catalogState?: CatalogPricingDurableState;
+  subscriptionCreditGiftState?: SubscriptionCreditGiftDurableState;
 }
 
 export interface CommerceFinanceRepository {
@@ -123,10 +127,11 @@ export class PostgresCommerceFinanceRepository implements CommerceFinanceReposit
 async function projectAppendOnlyRows(client: CommerceSqlClient, tenantId: string, before: CommerceFinanceState, after: CommerceFinanceState): Promise<void> {
   const newInbox = Object.values(after.webhookInbox).filter((entry) => before.webhookInbox[entry.eventId] === undefined);
   for (const entry of newInbox) {
-    await client.query("INSERT INTO ltm.inbox (tenant_id, source, source_event_id, event_type, payload, request_fingerprint, status, processed_at) VALUES ($1, 'commerce_payment', $2, $3, $4::jsonb, $5, 'processed', $6::timestamptz)", [tenantId, entry.eventId, entry.type, JSON.stringify(entry.payload), entry.fingerprint, entry.processedAt]);
+    const inboxId = sha256(`${tenantId}:commerce_payment:${entry.eventId}`);
+    await client.query("INSERT INTO ltm.inbox (tenant_id, id, source, source_event_id, event_type, payload, request_fingerprint, status, processed_at) VALUES ($1, $2, 'commerce_payment', $3, $4, $5::jsonb, $6, 'processed', $7::timestamptz)", [tenantId, inboxId, entry.eventId, entry.type, JSON.stringify(entry.payload), entry.fingerprint, entry.processedAt]);
   }
   for (const journal of after.journals.slice(before.journals.length)) {
-    await client.query("INSERT INTO ltm.ledger_transactions (tenant_id, id, source_type, source_id, description, occurred_at) VALUES ($1, $2, $3, $4, $5, $6::timestamptz)", [tenantId, journal.id, journal.sourceType, journal.sourceId, `commerce:${journal.sourceType}`, journal.occurredAt]);
+    await client.query("INSERT INTO ltm.ledger_transactions (tenant_id, id, source_type, source_id, description, request_fingerprint, occurred_at) VALUES ($1, $2, $3, $4, $5, $6, $7::timestamptz)", [tenantId, journal.id, journal.sourceType, journal.sourceId, `commerce:${journal.sourceType}`, journal.artifactSha256, journal.occurredAt]);
     let lineNo = 0;
     for (const line of journal.lines) {
       for (const [direction, amount] of [["debit", line.debitMinor], ["credit", line.creditMinor]] as const) {
@@ -138,6 +143,14 @@ async function projectAppendOnlyRows(client: CommerceSqlClient, tenantId: string
   }
   for (const event of after.outbox.slice(before.outbox.length)) {
     await client.query("INSERT INTO ltm.outbox (tenant_id, id, aggregate_type, aggregate_id, event_type, payload) VALUES ($1, $2, $3, $4, $5, $6::jsonb)", [tenantId, event.id, event.aggregateType, event.aggregateId, event.type, JSON.stringify(event.payload)]);
+  }
+  const beforeSubOutboxLen = before.subscriptionCreditGiftState?.outboxEvents.length ?? 0;
+  const afterSubOutbox = after.subscriptionCreditGiftState?.outboxEvents ?? [];
+  for (const event of afterSubOutbox.slice(beforeSubOutboxLen)) {
+    await client.query(
+      "INSERT INTO ltm.outbox (tenant_id, id, aggregate_type, aggregate_id, event_type, payload) VALUES ($1, $2, $3, $4, $5, $6::jsonb) ON CONFLICT (tenant_id, id) DO NOTHING",
+      [tenantId, event.id, event.aggregateType, event.aggregateId, event.type, JSON.stringify(event.payload)],
+    );
   }
 }
 

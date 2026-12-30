@@ -52,6 +52,10 @@ jobs:
         with:
           distribution: temurin
           java-version: "21"
+      - name: Install libwebp tools for card export verification
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends webp
       - run: pnpm install --frozen-lockfile
       - name: Verify WeChat and Xiaohongshu mini-program artifacts
         run: |

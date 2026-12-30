@@ -67,13 +67,15 @@ export function loadBrokerConfiguration(environment: NodeJS.ProcessEnv): BrokerC
   let parsedRedis: URL;
   try { parsedRedis = new URL(redisUrl); } catch { throw configuration("LTM_BROKER_REDIS_URL is invalid"); }
   if (deployed && parsedRedis.protocol !== "rediss:") throw configuration(`${appEnvironment} Redis must use TLS`);
-  if (appEnvironment === "staging" && (!parsedRedis.hostname || !parsedRedis.password)) {
-    throw configuration("staging Redis requires an authenticated endpoint");
+  if (deployed && (!parsedRedis.hostname || !parsedRedis.password)) {
+    throw configuration(`${appEnvironment} Redis requires an authenticated endpoint`);
   }
   const identityProviderUrl = required(environment.LTM_ENTERPRISE_IDP_URL, "LTM_ENTERPRISE_IDP_URL", 2_048);
   try {
-    if (new URL(identityProviderUrl).protocol !== "https:") throw new Error("not HTTPS");
-  } catch { throw configuration("LTM_ENTERPRISE_IDP_URL must be HTTPS"); }
+    const idp = new URL(identityProviderUrl);
+    if (idp.protocol !== "https:" || idp.username || idp.password || idp.search || idp.hash ||
+        !["", "/"].includes(idp.pathname)) throw new Error("invalid origin");
+  } catch { throw configuration("LTM_ENTERPRISE_IDP_URL must be a credential-free HTTPS origin"); }
   const mediaSafetyScannerUrl = optional(environment.LTM_MEDIA_SAFETY_SCANNER_URL, 2_048);
   const mediaSafetyScannerTokenFileValue = optional(environment.LTM_MEDIA_SAFETY_SCANNER_TOKEN_FILE, 4_096);
   if ((mediaSafetyScannerUrl === undefined) !== (mediaSafetyScannerTokenFileValue === undefined)) {

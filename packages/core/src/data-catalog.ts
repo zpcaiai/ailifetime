@@ -1,3 +1,4 @@
+import { DomainError } from "./errors.js";
 import { POSTGRES_TENANT_TABLES } from "./postgres-policy-contract.js";
 
 /** Schema-6/7 tenant and partner projections covered by the data contract. */
@@ -221,4 +222,477 @@ export function validateDataDictionary(
   }
   if (expected.size > 0) throw new Error(`Missing data table policies: ${[...expected].sort().join(",")}`);
   return Object.freeze({ tableCount: seen.size, fieldCount });
+}
+
+export const DOMAIN_AGGREGATE_TYPES = Object.freeze([
+  "user",
+  "participant",
+  "asset",
+  "consent",
+  "generation_job",
+  "work",
+  "share",
+  "family",
+  "order",
+  "product",
+  "partner",
+  "settlement",
+  "deletion_request",
+  "audit_record",
+] as const);
+
+export type DomainAggregateType = (typeof DOMAIN_AGGREGATE_TYPES)[number];
+
+export type AggregateBoundedContext =
+  | "identity_consent"
+  | "media_generation"
+  | "family_experience"
+  | "commerce_partner"
+  | "privacy_audit";
+
+export type AggregateDeletionSemantics =
+  | "soft_delete_then_purge"
+  | "hard_delete_with_receipt"
+  | "append_only_immutable";
+
+export interface DomainAggregateContract {
+  readonly aggregateType: DomainAggregateType;
+  readonly boundedContext: AggregateBoundedContext;
+  readonly storageTable: string;
+  readonly collectionNamespace: string;
+  readonly globalIdField: string;
+  readonly tenantScopeField: "tenant_id" | "partner_id";
+  readonly actorField: string;
+  readonly stateMachineVersionField: string;
+  readonly createdAtField: string;
+  readonly updatedAtField: string;
+  readonly deletionSemantics: AggregateDeletionSemantics;
+  readonly optimisticConcurrencyField: string | null;
+}
+
+function aggregateContract(contract: DomainAggregateContract): DomainAggregateContract {
+  return Object.freeze({ ...contract });
+}
+
+/**
+ * Closed B02-R01/B02-R02 canonical aggregate boundary and resource envelope catalog.
+ */
+export const DOMAIN_AGGREGATE_CONTRACTS: readonly DomainAggregateContract[] = Object.freeze([
+  aggregateContract({
+    aggregateType: "user",
+    boundedContext: "identity_consent",
+    storageTable: "records",
+    collectionNamespace: "identity.users",
+    globalIdField: "id",
+    tenantScopeField: "tenant_id",
+    actorField: "owner_actor_id",
+    stateMachineVersionField: "state_machine_version",
+    createdAtField: "created_at",
+    updatedAtField: "updated_at",
+    deletionSemantics: "soft_delete_then_purge",
+    optimisticConcurrencyField: "version",
+  }),
+  aggregateContract({
+    aggregateType: "participant",
+    boundedContext: "identity_consent",
+    storageTable: "participants",
+    collectionNamespace: "identity.participants",
+    globalIdField: "participant_id",
+    tenantScopeField: "tenant_id",
+    actorField: "owner_actor_id",
+    stateMachineVersionField: "status",
+    createdAtField: "registered_at",
+    updatedAtField: "revoked_at",
+    deletionSemantics: "soft_delete_then_purge",
+    optimisticConcurrencyField: "version",
+  }),
+  aggregateContract({
+    aggregateType: "asset",
+    boundedContext: "media_generation",
+    storageTable: "records",
+    collectionNamespace: "media.assets",
+    globalIdField: "id",
+    tenantScopeField: "tenant_id",
+    actorField: "owner_actor_id",
+    stateMachineVersionField: "state_machine_version",
+    createdAtField: "created_at",
+    updatedAtField: "updated_at",
+    deletionSemantics: "hard_delete_with_receipt",
+    optimisticConcurrencyField: "version",
+  }),
+  aggregateContract({
+    aggregateType: "consent",
+    boundedContext: "identity_consent",
+    storageTable: "consents",
+    collectionNamespace: "privacy.consents",
+    globalIdField: "id",
+    tenantScopeField: "tenant_id",
+    actorField: "grantor_actor_id",
+    stateMachineVersionField: "policy_version",
+    createdAtField: "granted_at",
+    updatedAtField: "withdrawn_at",
+    deletionSemantics: "soft_delete_then_purge",
+    optimisticConcurrencyField: "version",
+  }),
+  aggregateContract({
+    aggregateType: "generation_job",
+    boundedContext: "media_generation",
+    storageTable: "external_commands",
+    collectionNamespace: "generation.jobs",
+    globalIdField: "command_id",
+    tenantScopeField: "tenant_id",
+    actorField: "actor_id",
+    stateMachineVersionField: "state",
+    createdAtField: "created_at",
+    updatedAtField: "updated_at",
+    deletionSemantics: "soft_delete_then_purge",
+    optimisticConcurrencyField: "version",
+  }),
+  aggregateContract({
+    aggregateType: "work",
+    boundedContext: "media_generation",
+    storageTable: "records",
+    collectionNamespace: "consumer.works",
+    globalIdField: "id",
+    tenantScopeField: "tenant_id",
+    actorField: "owner_actor_id",
+    stateMachineVersionField: "state_machine_version",
+    createdAtField: "created_at",
+    updatedAtField: "updated_at",
+    deletionSemantics: "hard_delete_with_receipt",
+    optimisticConcurrencyField: "version",
+  }),
+  aggregateContract({
+    aggregateType: "share",
+    boundedContext: "media_generation",
+    storageTable: "records",
+    collectionNamespace: "consumer.share-grants",
+    globalIdField: "id",
+    tenantScopeField: "tenant_id",
+    actorField: "owner_actor_id",
+    stateMachineVersionField: "state_machine_version",
+    createdAtField: "created_at",
+    updatedAtField: "updated_at",
+    deletionSemantics: "soft_delete_then_purge",
+    optimisticConcurrencyField: "version",
+  }),
+  aggregateContract({
+    aggregateType: "family",
+    boundedContext: "family_experience",
+    storageTable: "records",
+    collectionNamespace: "family.spaces",
+    globalIdField: "id",
+    tenantScopeField: "tenant_id",
+    actorField: "owner_actor_id",
+    stateMachineVersionField: "state_machine_version",
+    createdAtField: "created_at",
+    updatedAtField: "updated_at",
+    deletionSemantics: "soft_delete_then_purge",
+    optimisticConcurrencyField: "version",
+  }),
+  aggregateContract({
+    aggregateType: "order",
+    boundedContext: "commerce_partner",
+    storageTable: "commerce_finance_state",
+    collectionNamespace: "commerce.orders",
+    globalIdField: "id",
+    tenantScopeField: "tenant_id",
+    actorField: "actor_id",
+    stateMachineVersionField: "state_machine_version",
+    createdAtField: "created_at",
+    updatedAtField: "updated_at",
+    deletionSemantics: "soft_delete_then_purge",
+    optimisticConcurrencyField: "version",
+  }),
+  aggregateContract({
+    aggregateType: "product",
+    boundedContext: "commerce_partner",
+    storageTable: "records",
+    collectionNamespace: "commerce.products",
+    globalIdField: "id",
+    tenantScopeField: "tenant_id",
+    actorField: "owner_actor_id",
+    stateMachineVersionField: "state_machine_version",
+    createdAtField: "created_at",
+    updatedAtField: "updated_at",
+    deletionSemantics: "soft_delete_then_purge",
+    optimisticConcurrencyField: "version",
+  }),
+  aggregateContract({
+    aggregateType: "partner",
+    boundedContext: "commerce_partner",
+    storageTable: "partner_rate_contracts",
+    collectionNamespace: "partner.accounts",
+    globalIdField: "contract_id",
+    tenantScopeField: "partner_id",
+    actorField: "actor_id",
+    stateMachineVersionField: "state_machine_version",
+    createdAtField: "created_at",
+    updatedAtField: "updated_at",
+    deletionSemantics: "soft_delete_then_purge",
+    optimisticConcurrencyField: "version",
+  }),
+  aggregateContract({
+    aggregateType: "settlement",
+    boundedContext: "commerce_partner",
+    storageTable: "partner_settlement_statements",
+    collectionNamespace: "partner.settlements",
+    globalIdField: "id",
+    tenantScopeField: "partner_id",
+    actorField: "actor_id",
+    stateMachineVersionField: "state_machine_version",
+    createdAtField: "created_at",
+    updatedAtField: "updated_at",
+    deletionSemantics: "soft_delete_then_purge",
+    optimisticConcurrencyField: "version",
+  }),
+  aggregateContract({
+    aggregateType: "deletion_request",
+    boundedContext: "privacy_audit",
+    storageTable: "records",
+    collectionNamespace: "privacy.rights-requests",
+    globalIdField: "id",
+    tenantScopeField: "tenant_id",
+    actorField: "owner_actor_id",
+    stateMachineVersionField: "state_machine_version",
+    createdAtField: "created_at",
+    updatedAtField: "updated_at",
+    deletionSemantics: "hard_delete_with_receipt",
+    optimisticConcurrencyField: "version",
+  }),
+  aggregateContract({
+    aggregateType: "audit_record",
+    boundedContext: "privacy_audit",
+    storageTable: "audit_log",
+    collectionNamespace: "audit.entries",
+    globalIdField: "id",
+    tenantScopeField: "tenant_id",
+    actorField: "actor_id",
+    stateMachineVersionField: "sequence",
+    createdAtField: "created_at",
+    updatedAtField: "created_at",
+    deletionSemantics: "append_only_immutable",
+    optimisticConcurrencyField: null,
+  }),
+]);
+
+export function validateDomainAggregateContracts(
+  contracts: readonly DomainAggregateContract[] = DOMAIN_AGGREGATE_CONTRACTS,
+  dictionary: readonly DataTablePolicy[] = DATA_DICTIONARY,
+): { readonly aggregateCount: number } {
+  const tableByName = new Map(dictionary.map((entry) => [entry.table, entry]));
+  const expected = new Set<string>(DOMAIN_AGGREGATE_TYPES);
+  const seen = new Set<string>();
+  const identifierPattern = /^[a-z][a-z0-9_]*$/;
+  const collectionPattern = /^[a-z][a-z0-9_.-]+$/;
+
+  for (const contract of contracts) {
+    if (!expected.delete(contract.aggregateType) || !seen.add(contract.aggregateType)) {
+      throw new Error(`Unknown or duplicate domain aggregate contract: ${contract.aggregateType}`);
+    }
+    const tablePolicy = tableByName.get(contract.storageTable);
+    if (tablePolicy === undefined || !tablePolicy.tenantScoped) {
+      throw new Error(`Aggregate ${contract.aggregateType} maps to unverified table: ${contract.storageTable}`);
+    }
+    const expectedScope = tablePolicy.scopeField ?? "tenant_id";
+    if (contract.tenantScopeField !== expectedScope) {
+      throw new Error(`Aggregate ${contract.aggregateType} tenantScopeField mismatch: ${contract.tenantScopeField} !== ${expectedScope}`);
+    }
+    if (!collectionPattern.test(contract.collectionNamespace)) {
+      throw new Error(`Invalid collectionNamespace for aggregate ${contract.aggregateType}`);
+    }
+    for (const fieldName of [
+      contract.globalIdField,
+      contract.actorField,
+      contract.stateMachineVersionField,
+      contract.createdAtField,
+      contract.updatedAtField,
+    ]) {
+      if (!identifierPattern.test(fieldName)) {
+        throw new Error(`Invalid envelope field ${fieldName} on aggregate ${contract.aggregateType}`);
+      }
+    }
+    if (contract.deletionSemantics === "append_only_immutable") {
+      if (tablePolicy.deletionSemantics !== "append_only" || contract.optimisticConcurrencyField !== null) {
+        throw new Error(`Append-only aggregate ${contract.aggregateType} must map to an append_only table without mutable version field`);
+      }
+    } else if (
+      contract.optimisticConcurrencyField === null ||
+      !identifierPattern.test(contract.optimisticConcurrencyField)
+    ) {
+      throw new Error(`Mutable aggregate ${contract.aggregateType} requires an optimisticConcurrencyField`);
+    }
+  }
+  if (expected.size > 0) {
+    throw new Error(`Missing domain aggregate contracts: ${[...expected].sort().join(",")}`);
+  }
+  return Object.freeze({ aggregateCount: seen.size });
+}
+
+export const SUPPORTED_EVENT_SCHEMA_VERSIONS = Object.freeze([
+  "ltm.event.v1",
+  "ltm.external-business-event.v1",
+  "ltm.mobile.telemetry.v1",
+  "v1",
+  "1.0.0",
+] as const);
+
+export const DEFAULT_EVENT_DEDUPLICATION_WINDOW_SECONDS = 7 * 24 * 60 * 60;
+export const MAX_EVENT_DEDUPLICATION_WINDOW_SECONDS = 90 * 24 * 60 * 60;
+
+export interface EventContractDefinition {
+  readonly eventFamily: string;
+  readonly schemaVersion: (typeof SUPPORTED_EVENT_SCHEMA_VERSIONS)[number];
+  readonly producerBoundedContext: AggregateBoundedContext;
+  readonly deduplicationKeyFields: readonly string[];
+  readonly deduplicationWindowSeconds: number;
+  readonly unknownVersionPolicy: "quarantine_rejected";
+  readonly prohibitedPayloadClasses: readonly ("raw_face_media" | "payment_credentials" | "unbounded_private_dialogue")[];
+}
+
+function eventContract(contract: EventContractDefinition): EventContractDefinition {
+  return Object.freeze({
+    ...contract,
+    deduplicationKeyFields: Object.freeze([...contract.deduplicationKeyFields]),
+    prohibitedPayloadClasses: Object.freeze([...contract.prohibitedPayloadClasses]),
+  });
+}
+
+export const EVENT_CONTRACT_CATALOG: readonly EventContractDefinition[] = Object.freeze([
+  eventContract({
+    eventFamily: "inbox.event.received",
+    schemaVersion: "ltm.event.v1",
+    producerBoundedContext: "privacy_audit",
+    deduplicationKeyFields: ["tenant_id", "source", "source_event_id"],
+    deduplicationWindowSeconds: DEFAULT_EVENT_DEDUPLICATION_WINDOW_SECONDS,
+    unknownVersionPolicy: "quarantine_rejected",
+    prohibitedPayloadClasses: ["raw_face_media", "payment_credentials", "unbounded_private_dialogue"],
+  }),
+  eventContract({
+    eventFamily: "consent.lifecycle",
+    schemaVersion: "ltm.event.v1",
+    producerBoundedContext: "identity_consent",
+    deduplicationKeyFields: ["tenant_id", "aggregate_id", "event_type"],
+    deduplicationWindowSeconds: DEFAULT_EVENT_DEDUPLICATION_WINDOW_SECONDS,
+    unknownVersionPolicy: "quarantine_rejected",
+    prohibitedPayloadClasses: ["raw_face_media", "payment_credentials", "unbounded_private_dialogue"],
+  }),
+  eventContract({
+    eventFamily: "participant.authority",
+    schemaVersion: "ltm.event.v1",
+    producerBoundedContext: "identity_consent",
+    deduplicationKeyFields: ["tenant_id", "aggregate_id", "event_type"],
+    deduplicationWindowSeconds: DEFAULT_EVENT_DEDUPLICATION_WINDOW_SECONDS,
+    unknownVersionPolicy: "quarantine_rejected",
+    prohibitedPayloadClasses: ["raw_face_media", "payment_credentials", "unbounded_private_dialogue"],
+  }),
+  eventContract({
+    eventFamily: "external_command.lifecycle",
+    schemaVersion: "ltm.external-business-event.v1",
+    producerBoundedContext: "media_generation",
+    deduplicationKeyFields: ["tenant_id", "provider", "event_id"],
+    deduplicationWindowSeconds: DEFAULT_EVENT_DEDUPLICATION_WINDOW_SECONDS,
+    unknownVersionPolicy: "quarantine_rejected",
+    prohibitedPayloadClasses: ["raw_face_media", "payment_credentials", "unbounded_private_dialogue"],
+  }),
+  eventContract({
+    eventFamily: "privacy.rights.lifecycle",
+    schemaVersion: "ltm.event.v1",
+    producerBoundedContext: "privacy_audit",
+    deduplicationKeyFields: ["tenant_id", "aggregate_id", "event_type"],
+    deduplicationWindowSeconds: DEFAULT_EVENT_DEDUPLICATION_WINDOW_SECONDS,
+    unknownVersionPolicy: "quarantine_rejected",
+    prohibitedPayloadClasses: ["raw_face_media", "payment_credentials", "unbounded_private_dialogue"],
+  }),
+  eventContract({
+    eventFamily: "ledger.transaction.posted",
+    schemaVersion: "ltm.event.v1",
+    producerBoundedContext: "commerce_partner",
+    deduplicationKeyFields: ["tenant_id", "source_type", "source_id"],
+    deduplicationWindowSeconds: MAX_EVENT_DEDUPLICATION_WINDOW_SECONDS,
+    unknownVersionPolicy: "quarantine_rejected",
+    prohibitedPayloadClasses: ["raw_face_media", "payment_credentials", "unbounded_private_dialogue"],
+  }),
+]);
+
+const PROHIBITED_EVENT_PAYLOAD_KEYS = new Set([
+  "rawfacebytes",
+  "rawfaceimage",
+  "originalfaceimage",
+  "rawimagebytes",
+  "rawimagebase64",
+  "rawportraitbytes",
+  "rawportraitbase64",
+  "biometricembedding",
+  "faceembedding",
+  "cardnumber",
+  "primaryaccountnumber",
+  "pan",
+  "cvv",
+  "cvc",
+  "cardsecuritycode",
+  "paymentsecret",
+  "bankaccountsecret",
+  "privatekeypem",
+]);
+
+const INLINE_MEDIA_DATA_URI = /^data:(?:image|video|audio)\/[a-z0-9.+-]+;base64,/i;
+
+export function assertSafeEventPayload(payload: unknown, label = "event payload"): void {
+  const visit = (node: unknown, depth: number): void => {
+    if (depth > 32) {
+      throw new DomainError("VALIDATION_FAILED", `${label} exceeds maximum contract nesting depth`);
+    }
+    if (typeof node === "string") {
+      if (INLINE_MEDIA_DATA_URI.test(node.trim())) {
+        throw new DomainError(
+          "VALIDATION_FAILED",
+          `${label} must not embed raw media data URIs`,
+        );
+      }
+      return;
+    }
+    if (Array.isArray(node)) {
+      for (const item of node) visit(item, depth + 1);
+      return;
+    }
+    if (node !== null && typeof node === "object") {
+      for (const [key, value] of Object.entries(node)) {
+        const normalizedKey = key.replace(/[^a-zA-Z0-9]/g, "").toLowerCase();
+        if (PROHIBITED_EVENT_PAYLOAD_KEYS.has(normalizedKey)) {
+          throw new DomainError(
+            "VALIDATION_FAILED",
+            `${label} contains prohibited sensitive field: ${key}`,
+            { details: { field: key } },
+          );
+        }
+        visit(value, depth + 1);
+      }
+    }
+  };
+  visit(payload, 0);
+}
+
+export function classifyEventSchemaVersion(
+  explicitVersion: string | undefined,
+  payload: Readonly<Record<string, unknown>>,
+): { readonly version: string; readonly supported: boolean } {
+  let candidate: unknown = explicitVersion;
+  if (candidate === undefined && Object.prototype.hasOwnProperty.call(payload, "schemaVersion")) {
+    candidate = payload.schemaVersion;
+  } else if (candidate === undefined && Object.prototype.hasOwnProperty.call(payload, "envelopeVersion")) {
+    candidate = payload.envelopeVersion;
+  }
+  if (candidate === undefined) {
+    return Object.freeze({ version: "ltm.event.v1", supported: true });
+  }
+  if (typeof candidate !== "string" || candidate.trim() === "" || candidate.length > 128 || /\s/.test(candidate)) {
+    throw new DomainError("VALIDATION_FAILED", "Event schemaVersion must be a non-empty token");
+  }
+  return Object.freeze({
+    version: candidate,
+    supported:
+      (SUPPORTED_EVENT_SCHEMA_VERSIONS as readonly string[]).includes(candidate) ||
+      /^ltm\.[a-z0-9-]+(?:\.[a-z0-9-]+)*\.v1$/.test(candidate),
+  });
 }

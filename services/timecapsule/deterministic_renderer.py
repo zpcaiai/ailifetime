@@ -8,7 +8,9 @@ from __future__ import annotations
 from dataclasses import dataclass
 import html
 import json
+from pathlib import Path
 import struct
+import subprocess
 from typing import Any
 from urllib.parse import urlparse
 import zlib
@@ -20,7 +22,11 @@ from services.timecapsule.db_and_identity import (
 )
 
 
-RENDERER_REVISION = "tc-renderer-1.0.0"
+LEGACY_RENDERER_REVISION = "tc-renderer-1.0.0"
+LEGACY_FULL_SIZE_RENDERER_REVISION = "tc-renderer-1.1.0"
+RENDERER_REVISION = "tc-renderer-1.2.0"
+_QR_ENCODER = Path(__file__).resolve().parents[2] / "packages/public-web-platform/src/encode-card-qr.mjs"
+_QR_QUIET_ZONE = 4
 
 CANVAS_DIMENSIONS: dict[str, tuple[int, int]] = {
     "3:4": (1080, 1440),
@@ -282,19 +288,48 @@ class DeterministicRenderer:
             return "rtl"
         return "ltr"
 
-    def generate_qr_matrix(self, url: str, size: int = 21) -> list[list[int]]:
-        """
-        Validates QR URL against the trusted business domain allowlist and constructs
-        a deterministic 21x21 QR-Version-1 matrix with standard finder/timing patterns
-        and SHA-256 payload encoding.
-        """
-        parsed = urlparse(url.strip())
+    @staticmethod
+    def _validated_qr_url(url: str) -> str:
+        normalized = url.strip()
+        parsed = urlparse(normalized)
         if parsed.scheme != "https" or not parsed.hostname or parsed.hostname.lower() not in TRUSTED_QR_HOSTS:
             raise TimeCapsuleError(
                 "UNTRUSTED_QR_URL",
                 f"QR URL '{url}' rejected; host must be HTTPS and in allowlist {sorted(TRUSTED_QR_HOSTS)}",
                 400,
             )
+        return normalized
+
+    def generate_qr_matrix(self, url: str, size: int | None = None) -> list[list[int]]:
+        """Encode the trusted URL as a QR symbol, selecting a version that fits by default."""
+        url = self._validated_qr_url(url)
+        if len(url.encode("utf-8")) > 512:
+            raise TimeCapsuleError("QR_PAYLOAD_TOO_LONG", "QR URL exceeds the supported size", 400)
+        if size is not None and (type(size) is not int or not 21 <= size <= 177 or (size - 21) % 4):
+            raise TimeCapsuleError("INVALID_QR_SIZE", "QR size must be a supported symbol width", 400)
+        version = None if size is None else (size - 17) // 4
+        try:
+            result = subprocess.run(
+                ["node", str(_QR_ENCODER)],
+                input=json.dumps({"url": url, "version": version}).encode("utf-8"),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                check=False,
+                timeout=5,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise TimeCapsuleError("QR_ENCODER_UNAVAILABLE", "QR encoder is unavailable", 503) from exc
+        if result.returncode == 2:
+            raise TimeCapsuleError("QR_PAYLOAD_UNENCODABLE", "QR URL does not fit the requested symbol width", 400)
+        if result.returncode != 0:
+            raise TimeCapsuleError("QR_ENCODER_UNAVAILABLE", "QR encoder is unavailable", 503)
+        response = json.loads(result.stdout)
+        width = response["size"]
+        data = response["data"]
+        return [data[offset : offset + width] for offset in range(0, len(data), width)]
+
+    def _generate_legacy_qr_matrix(self, url: str, size: int = 21) -> list[list[int]]:
+        url = self._validated_qr_url(url)
         matrix = [[0 for _ in range(size)] for _ in range(size)]
         reserved = [[False for _ in range(size)] for _ in range(size)]
 
@@ -321,7 +356,7 @@ class DeterministicRenderer:
             matrix[6][i] = 1 if i % 2 == 0 else 0
             matrix[i][6] = 1 if i % 2 == 0 else 0
 
-        digest_bits = bin(int(sha256_hex(url.strip()), 16))[2:].zfill(256)
+        digest_bits = bin(int(sha256_hex(url), 16))[2:].zfill(256)
         bit_idx = 0
         for r in range(size):
             for c in range(size):
@@ -341,6 +376,7 @@ class DeterministicRenderer:
         quality_tier: str = "hd",
         layout: dict[str, Any] | None = None,
         qr_url: str | None = None,
+        renderer_revision: str = RENDERER_REVISION,
     ) -> RenderedCardArtifact:
         """
         P04: Deterministically renders the card at offscreen pixel resolution, producing both
@@ -350,6 +386,8 @@ class DeterministicRenderer:
             raise TimeCapsuleError("UNSUPPORTED_EXPORT_SIZE", f"Unsupported export size '{export_size}'", 400)
         if quality_tier not in ("preview", "hd"):
             raise TimeCapsuleError("INVALID_QUALITY_TIER", f"Invalid quality tier '{quality_tier}'", 400)
+        if renderer_revision not in (RENDERER_REVISION, LEGACY_FULL_SIZE_RENDERER_REVISION, LEGACY_RENDERER_REVISION):
+            raise TimeCapsuleError("UNSUPPORTED_RENDERER_REVISION", "Recorded renderer revision is unavailable", 409)
 
         resolved_layout = layout or self.build_default_layout(canvas=export_size, include_qr=qr_url is not None)
         self.validate_layout(resolved_layout)
@@ -367,6 +405,7 @@ class DeterministicRenderer:
 
         typeset_blocks: dict[str, TypesetTextBlock] = {}
         qr_matrix: list[list[int]] | None = None
+        standard_qr = renderer_revision == RENDERER_REVISION
         ai_label_text: str | None = None
         if template_manifest.get("label_policy") == "ai_required" or template_manifest.get("ai_mode") != "none":
             ai_label_text = "AI生成合成内容 · 艺术示意"
@@ -392,7 +431,11 @@ class DeterministicRenderer:
                 )
             elif kind == "qr":
                 target_qr_url = qr_url or str(fields.get(el.get("field", "qr_url"), "https://timecapsule.cn/s/default"))
-                qr_matrix = self.generate_qr_matrix(target_qr_url)
+                qr_matrix = (
+                    self.generate_qr_matrix(target_qr_url)
+                    if standard_qr
+                    else self._generate_legacy_qr_matrix(target_qr_url)
+                )
             elif kind == "ai_label" and ai_label_text is None:
                 ai_label_text = "AI辅助排版 · 一生拾忆"
 
@@ -401,7 +444,7 @@ class DeterministicRenderer:
                 "template_id": template_manifest["id"],
                 "template_revision": template_manifest["version"],
                 "style_id": style_manifest["id"],
-                "renderer_revision": RENDERER_REVISION,
+                "renderer_revision": renderer_revision,
                 "export_size": export_size,
                 "quality_tier": quality_tier,
                 "fields": fields,
@@ -423,24 +466,27 @@ class DeterministicRenderer:
             layout=resolved_layout,
             typeset_blocks=typeset_blocks,
             qr_matrix=qr_matrix,
+            standard_qr=standard_qr,
             ai_label_text=ai_label_text,
             template_manifest=template_manifest,
         )
         png_bytes = self._render_raster_png(
             width_px=width_px,
             height_px=height_px,
+            compact_legacy_raster=renderer_revision == LEGACY_RENDERER_REVISION,
             canvas_hex=canvas_hex,
             text_hex=text_hex,
             accent_hex=accent_hex,
             layout=resolved_layout,
             typeset_blocks=typeset_blocks,
             qr_matrix=qr_matrix,
+            standard_qr=standard_qr,
             ai_label_text=ai_label_text,
             provenance_meta={
                 "template_id": template_manifest["id"],
                 "template_revision": template_manifest["version"],
                 "style_id": style_manifest["id"],
-                "renderer_revision": RENDERER_REVISION,
+                "renderer_revision": renderer_revision,
                 "input_digest": input_digest,
                 "ai_label": ai_label_text or "none",
                 "quality_tier": quality_tier,
@@ -452,7 +498,7 @@ class DeterministicRenderer:
             template_id=template_manifest["id"],
             template_revision=template_manifest["version"],
             style_id=style_manifest["id"],
-            renderer_revision=RENDERER_REVISION,
+            renderer_revision=renderer_revision,
             export_size=export_size,
             quality_tier=quality_tier,
             width_px=width_px,
@@ -477,6 +523,7 @@ class DeterministicRenderer:
         layout: dict[str, Any],
         typeset_blocks: dict[str, TypesetTextBlock],
         qr_matrix: list[list[int]] | None,
+        standard_qr: bool,
         ai_label_text: str | None,
         template_manifest: dict[str, Any],
     ) -> str:
@@ -507,13 +554,18 @@ class DeterministicRenderer:
                     )
             elif kind == "qr" and qr_matrix is not None:
                 n = len(qr_matrix)
-                cell = max(1, min(w, h) // n)
+                quiet = _QR_QUIET_ZONE if standard_qr else 0
+                cell = DeterministicRenderer._qr_cell_size(min(w, h), n, quiet)
+                color = "#000000" if standard_qr else text_hex
+                if standard_qr:
+                    side = (n + 2 * quiet) * cell
+                    parts.append(f'  <rect x="{x}" y="{y}" width="{side}" height="{side}" fill="#FFFFFF"/>')
                 for r_idx, row in enumerate(qr_matrix):
                     for c_idx, bit in enumerate(row):
                         if bit == 1:
-                            qx = x + c_idx * cell
-                            qy = y + r_idx * cell
-                            parts.append(f'  <rect x="{qx}" y="{qy}" width="{cell}" height="{cell}" fill="{text_hex}"/>')
+                            qx = x + (c_idx + quiet) * cell
+                            qy = y + (r_idx + quiet) * cell
+                            parts.append(f'  <rect x="{qx}" y="{qy}" width="{cell}" height="{cell}" fill="{color}"/>')
             elif kind == "ai_label" and ai_label_text:
                 parts.append(
                     f'  <g id="ai-synthesis-watermark">'
@@ -523,6 +575,13 @@ class DeterministicRenderer:
                 )
         parts.append("</svg>")
         return "\n".join(parts)
+
+    @staticmethod
+    def _qr_cell_size(available: int, width: int, quiet: int) -> int:
+        cell = available // (width + 2 * quiet)
+        if quiet and cell == 0:
+            raise TimeCapsuleError("QR_LAYOUT_TOO_SMALL", "QR symbol and quiet zone do not fit the card", 400)
+        return max(1, cell)
 
     @staticmethod
     def _hex_to_rgb(hex_color: str) -> tuple[int, int, int]:
@@ -537,22 +596,24 @@ class DeterministicRenderer:
         *,
         width_px: int,
         height_px: int,
+        compact_legacy_raster: bool,
         canvas_hex: str,
         text_hex: str,
         accent_hex: str,
         layout: dict[str, Any],
         typeset_blocks: dict[str, TypesetTextBlock],
         qr_matrix: list[list[int]] | None,
+        standard_qr: bool,
         ai_label_text: str | None,
         provenance_meta: dict[str, Any],
     ) -> bytes:
-        """
-        Renders a deterministic compact raster PNG (scaled 1/8th physical buffer with exact
-        header dimensions in metadata + valid PNG IHDR/iTXt/IDAT/IEND chunks) so tests can
-        verify pixel regions, QR modules, and embedded provenance chunks in sub-10ms.
-        """
-        raster_w = max(64, width_px // 8)
-        raster_h = max(64, height_px // 8)
+        """Rasterize the canvas at its declared size or replay the legacy compact image."""
+        if compact_legacy_raster:
+            raster_w = max(64, width_px // 8)
+            raster_h = max(64, height_px // 8)
+        else:
+            raster_w, raster_h = width_px, height_px
+        stroke_scale = 1 if compact_legacy_raster else 8
         bg_r, bg_g, bg_b = cls._hex_to_rgb(canvas_hex)
         fg_r, fg_g, fg_b = cls._hex_to_rgb(text_hex)
         ac_r, ac_g, ac_b = cls._hex_to_rgb(accent_hex)
@@ -586,15 +647,21 @@ class DeterministicRenderer:
                 for idx, line in enumerate(tb.lines):
                     if not line:
                         continue
-                    line_y = ry + idx * 3
-                    line_w = min(rw, max(2, len(line) * 2))
-                    fill_rect(rx, line_y, line_w, 2, (fg_r, fg_g, fg_b))
+                    line_y = ry + idx * 3 * stroke_scale
+                    line_w = min(rw, max(2, len(line) * 2 * stroke_scale))
+                    fill_rect(rx, line_y, line_w, 2 * stroke_scale, (fg_r, fg_g, fg_b))
             elif kind == "qr" and qr_matrix is not None:
                 n = len(qr_matrix)
+                quiet = _QR_QUIET_ZONE if standard_qr else 0
+                module = 1 if compact_legacy_raster else cls._qr_cell_size(min(rw, rh), n, quiet)
+                color = (0, 0, 0) if standard_qr else (fg_r, fg_g, fg_b)
+                if standard_qr:
+                    side = (n + 2 * quiet) * module
+                    fill_rect(rx, ry, side, side, (255, 255, 255))
                 for r_i, qrow in enumerate(qr_matrix):
                     for c_i, bit in enumerate(qrow):
                         if bit == 1:
-                            fill_rect(rx + c_i, ry + r_i, 1, 1, (fg_r, fg_g, fg_b))
+                            fill_rect(rx + (c_i + quiet) * module, ry + (r_i + quiet) * module, module, module, color)
             elif kind == "ai_label" and ai_label_text:
                 fill_rect(rx, ry, rw, rh, (200, 40, 40))
 

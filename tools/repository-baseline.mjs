@@ -4,17 +4,24 @@ import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   chmodSync,
+  closeSync,
   existsSync,
+  fstatSync,
   lstatSync,
   mkdirSync,
+  openSync,
+  readSync,
   readFileSync,
   readdirSync,
+  readlinkSync,
+  realpathSync,
   renameSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
-import { basename, dirname, extname, join, relative, resolve, sep } from "node:path";
+import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
+import { scanSourceSecrets } from "./secret-scan.mjs";
 
 const DEFAULT_COMMANDS = ["build", "lint", "typecheck", "test", "test:e2e"];
 const IGNORED_DIRECTORIES = new Set([
@@ -28,24 +35,24 @@ const LANGUAGE_BY_EXTENSION = new Map([
   [".yaml", "YAML"], [".yml", "YAML"], [".json", "JSON"],
   [".md", "Markdown"], [".wxml", "WXML"], [".wxss", "WXSS"],
 ]);
-const SECRET_PATTERNS = [
-  /-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----/,
-  /\bAKIA[0-9A-Z]{16}\b/,
-  /\bsk-(?:live|prod)-[A-Za-z0-9_-]{12,}\b/,
-];
-
 export function collectRepositoryBaseline(options = {}) {
-  const root = resolve(options.root ?? process.cwd());
+  const root = realpathSync(options.root ?? process.cwd());
   const outputDirectory = safeOutputDirectory(root, options.outputDirectory ?? ".artifacts/repository-baseline");
   const requestedCommands = normalizeRequestedCommands(options.commands ?? []);
   const packageManifest = readJson(join(root, "package.json"), "package manifest");
   const scripts = objectValue(packageManifest.scripts, "package scripts");
   const startedAt = new Date().toISOString();
-  const files = walk(root);
+  const files = walk(root, outputDirectory);
   const inventory = buildInventory(root, files, packageManifest);
-  const commandResults = evaluateCommands(root, scripts, requestedCommands);
   const dependencyPlan = buildDependencyPlan(root, files);
-  const risks = buildRiskRegister(root, files, commandResults);
+  const { findings } = scanSourceSecrets(root, files);
+  const executesScript = requestedCommands.some(name => typeof scripts[name] === "string" && scripts[name].trim() !== "");
+  const beforeSha256 = executesScript ? sourceDigest(root, outputDirectory, inventory.repository.git) : null;
+  const commandResults = evaluateCommands(root, scripts, requestedCommands);
+  const afterSha256 = executesScript ? sourceDigest(root, outputDirectory, gitInventory(root)) : null;
+  const sourceCheck = { status: executesScript ? (beforeSha256 === afterSha256 ? "UNCHANGED" : "CHANGED") : "NOT_RUN",
+    scope: inventory.repository.git.present ? "TRACKED_AND_UNIGNORED" : "INVENTORIED_FILES", beforeSha256, afterSha256 };
+  const risks = buildRiskRegister(findings.map(({ file }) => file), commandResults);
   const inventorySha256 = digestJson(inventory);
   const completedAt = new Date().toISOString();
   const report = {
@@ -56,13 +63,14 @@ export function collectRepositoryBaseline(options = {}) {
     inventorySha256,
     inventory,
     commands: commandResults,
+    sourceCheck,
     dependencyPlanSha256: digestJson(dependencyPlan),
     riskRegisterSha256: digestJson(risks),
-    status: commandResults.some((item) => item.status === "failed") ? "FAILED" : "OBSERVED",
+    status: sourceCheck.status === "CHANGED" || commandResults.some((item) => item.status === "failed") ? "FAILED" : "OBSERVED",
   };
 
-  writeArtifacts(outputDirectory, inventory, commandResults, dependencyPlan, risks, report);
-  return Object.freeze({ outputDirectory, report });
+  const bundle = writeArtifacts(outputDirectory, inventory, commandResults, dependencyPlan, risks, report, options.emitBundle === true);
+  return Object.freeze({ outputDirectory, report, ...(options.emitBundle === true ? { bundle } : {}) });
 }
 
 function buildInventory(root, files, packageManifest) {
@@ -72,9 +80,8 @@ function buildInventory(root, files, packageManifest) {
     if (language !== undefined) languageCounts[language] = (languageCounts[language] ?? 0) + 1;
   }
   const topLevel = readdirSync(root, { withFileTypes: true });
-  const workspacePackages = ["apps", "services", "packages"].flatMap((folder) =>
-    listChildDirectories(join(root, folder)).map((name) => `${folder}/${name}`),
-  );
+  const hasWorkspace = files.includes("pnpm-workspace.yaml");
+  const workspacePackages = hasWorkspace ? listWorkspacePackages(root) : [];
   const entrypoints = files.filter((path) => /(?:^|\/)(?:src\/main\.(?:ts|js|mjs)|Dockerfile)$/.test(path)).sort();
   const migrations = files.filter((path) => /^infra\/postgres\/migrations\/[^/]+\.(?:sql|json)$/.test(path)).sort();
   const deployment = files.filter((path) => /^(?:compose\.yaml|infra\/kubernetes\/|\.github\/workflows\/)/.test(path)).sort();
@@ -83,7 +90,7 @@ function buildInventory(root, files, packageManifest) {
   return {
     schemaVersion: "ltm.repository-inventory.v1",
     repository: {
-      kind: existsSync(join(root, "pnpm-workspace.yaml")) ? "monorepo" : "single_repo",
+      kind: hasWorkspace ? "monorepo" : "single_repo",
       git,
       packageManager: typeof packageManifest.packageManager === "string" ? packageManifest.packageManager : "unknown",
       nodeEngine: objectValue(packageManifest.engines ?? {}, "package engines").node ?? "unknown",
@@ -105,6 +112,32 @@ function buildInventory(root, files, packageManifest) {
     skillCount: listChildDirectories(join(root, "skills")).filter((name) => existsSync(join(root, "skills", name, "SKILL.md"))).length,
     sourceFileCount: files.length,
   };
+}
+
+function listWorkspacePackages(root) {
+  const result = spawnSync("pnpm", ["list", "--recursive", "--depth=-1", "--json"], {
+    cwd: root,
+    encoding: "utf8",
+    env: { ...process.env, COREPACK_ENABLE_NETWORK: "0", npm_config_offline: "true" },
+    timeout: 60_000,
+    maxBuffer: 1_024 * 1_024,
+  });
+  if (result.error !== undefined) throw new Error("Could not enumerate the PNPM workspace", { cause: result.error });
+  if (result.status !== 0) throw new Error(`PNPM workspace inventory failed (exit ${result.status})`);
+  const records = JSON.parse(result.stdout);
+  if (!Array.isArray(records)) throw new Error("PNPM workspace inventory must be an array");
+  const members = new Set();
+  for (const record of records) {
+    if (typeof record?.path !== "string" || !isAbsolute(record.path)) {
+      throw new Error("PNPM workspace inventory has an invalid package path");
+    }
+    const path = relative(root, realpathSync(record.path));
+    if (path === ".." || path.startsWith(`..${sep}`) || isAbsolute(path)) {
+      throw new Error("PNPM workspace inventory includes a package outside the repository");
+    }
+    if (path) members.add(path.split(sep).join("/"));
+  }
+  return [...members].sort();
 }
 
 function evaluateCommands(root, scripts, requestedCommands) {
@@ -172,13 +205,7 @@ function buildDependencyPlan(root, files) {
   };
 }
 
-function buildRiskRegister(root, files, commandResults) {
-  const secretFindings = [];
-  for (const path of files) {
-    if (!/\.(?:ts|tsx|js|mjs|java|py|sql|ya?ml|json)$/.test(path) || /(?:^|\/)(?:test|tests|fixtures)(?:\/|\.)/.test(path)) continue;
-    const value = readFileSync(join(root, path), "utf8");
-    for (const pattern of SECRET_PATTERNS) if (pattern.test(value)) secretFindings.push(path);
-  }
+function buildRiskRegister(secretFindings, commandResults) {
   const unrun = commandResults.filter((item) => item.status === "skipped" || item.status === "missing").map((item) => item.name);
   return {
     schemaVersion: "ltm.repository-risk-register.v1",
@@ -201,19 +228,30 @@ function buildRiskRegister(root, files, commandResults) {
   };
 }
 
-function writeArtifacts(outputDirectory, inventory, commands, dependencyPlan, risks, report) {
+function writeArtifacts(outputDirectory, inventory, commands, dependencyPlan, risks, report, emitBundle) {
   mkdirSync(outputDirectory, { recursive: true, mode: 0o700 });
   if (lstatSync(outputDirectory).isSymbolicLink() || !lstatSync(outputDirectory).isDirectory()) {
     throw new Error("baseline output must be a real directory");
   }
   chmodSync(outputDirectory, 0o700);
-  atomicWrite(join(outputDirectory, "inventory.json"), `${JSON.stringify(inventory, null, 2)}\n`);
-  atomicWrite(join(outputDirectory, "command-log.ndjson"), commands.map((item) => JSON.stringify(item)).join("\n") + "\n");
-  atomicWrite(join(outputDirectory, "dependency-plan.json"), `${JSON.stringify(dependencyPlan, null, 2)}\n`);
-  atomicWrite(join(outputDirectory, "risk-register.json"), `${JSON.stringify(risks, null, 2)}\n`);
-  atomicWrite(join(outputDirectory, "baseline-report.json"), `${JSON.stringify(report, null, 2)}\n`);
+  const artifacts = [];
+  let totalBytes = 0;
+  const write = (name, value) => {
+    const bytes = Buffer.from(value, "utf8");
+    if (emitBundle && totalBytes + bytes.length > 16 * 1024 * 1024) throw new Error("BASELINE_BUNDLE_TOO_LARGE");
+    atomicWrite(join(outputDirectory, name), value);
+    if (emitBundle) {
+      totalBytes += bytes.length;
+      artifacts.push({ path: name, bytes: bytes.length, sha256: digest(bytes), base64: bytes.toString("base64") });
+    }
+  };
+  write("inventory.json", `${JSON.stringify(inventory, null, 2)}\n`);
+  write("command-log.ndjson", commands.map((item) => JSON.stringify(item)).join("\n") + "\n");
+  write("dependency-plan.json", `${JSON.stringify(dependencyPlan, null, 2)}\n`);
+  write("risk-register.json", `${JSON.stringify(risks, null, 2)}\n`);
+  write("baseline-report.json", `${JSON.stringify(report, null, 2)}\n`);
   const counts = Object.fromEntries(["passed", "failed", "skipped", "missing"].map((state) => [state, commands.filter((item) => item.status === state).length]));
-  atomicWrite(join(outputDirectory, "baseline-report.md"), [
+  write("baseline-report.md", [
     "# Repository baseline",
     "",
     `- Status: \`${report.status}\``,
@@ -221,6 +259,7 @@ function writeArtifacts(outputDirectory, inventory, commands, dependencyPlan, ri
     `- Commit: \`${report.inventory.repository.git.head}\``,
     `- Inventory SHA-256: \`${report.inventorySha256}\``,
     `- Commands: passed=${counts.passed}, failed=${counts.failed}, skipped=${counts.skipped}, missing=${counts.missing}`,
+    `- Source check before and after commands: \`${report.sourceCheck.status}\``,
     `- Batch dependency decisions: ${dependencyPlan.batches.length}`,
     `- Secret-pattern findings: ${risks.secretScan.findings.length}`,
     "",
@@ -228,16 +267,33 @@ function writeArtifacts(outputDirectory, inventory, commands, dependencyPlan, ri
     "Production provider, legal, penetration-test, disaster-recovery, store, and rollout evidence is outside this local baseline.",
     "",
   ].join("\n"));
+  return emitBundle ? { schemaVersion: "ltm.repository-baseline-bundle.v1", scope: "LOCAL_ENGINEERING_ONLY",
+    sourceCommit: report.inventory.repository.git.head, totalBytes, artifacts } : undefined;
 }
 
 function atomicWrite(path, value) {
   const temporary = join(dirname(path), `.${basename(path)}.${process.pid}.tmp`);
+  const descriptor = openSync(temporary, "wx", 0o600);
+  let ownedIdentity;
   try {
-    writeFileSync(temporary, value, { encoding: "utf8", mode: 0o600, flag: "wx" });
+    ownedIdentity = fstatSync(descriptor);
+    writeFileSync(descriptor, value, { encoding: "utf8" });
+    const current = lstatSync(temporary, { throwIfNoEntry: false });
+    if (!current?.isFile() || current.dev !== ownedIdentity.dev || current.ino !== ownedIdentity.ino) {
+      throw new Error("BASELINE_TEMPORARY_REPLACED");
+    }
     renameSync(temporary, path);
+    ownedIdentity = undefined;
     chmodSync(path, 0o600);
   } finally {
-    if (existsSync(temporary)) rmSync(temporary);
+    try {
+      if (ownedIdentity) {
+        const current = lstatSync(temporary, { throwIfNoEntry: false });
+        if (current?.isFile() && current.dev === ownedIdentity.dev && current.ino === ownedIdentity.ino) rmSync(temporary);
+      }
+    } finally {
+      closeSync(descriptor);
+    }
   }
 }
 
@@ -261,12 +317,21 @@ function safeOutputDirectory(root, value) {
   return output;
 }
 
+function runGit(root, arguments_) {
+  return spawnSync("git", ["-c", "core.fsmonitor=false", ...arguments_], {
+    cwd: root, encoding: "utf8", shell: false, maxBuffer: 16 * 1024 * 1024,
+  });
+}
+
 function gitInventory(root) {
-  const run = (arguments_) => spawnSync("git", arguments_, { cwd: root, encoding: "utf8", shell: false });
-  const head = run(["rev-parse", "HEAD"]);
+  const top = runGit(root, ["rev-parse", "--show-toplevel"]);
+  if (top.status !== 0 || realpathSync(top.stdout.trim()) !== root) {
+    return { present: false, head: "NOT_AVAILABLE", branch: "NOT_AVAILABLE", dirty: null };
+  }
+  const head = runGit(root, ["rev-parse", "HEAD"]);
   if (head.status !== 0) return { present: false, head: "NOT_AVAILABLE", branch: "NOT_AVAILABLE", dirty: null };
-  const branch = run(["branch", "--show-current"]);
-  const status = run(["status", "--porcelain=v1", "--untracked-files=normal"]);
+  const branch = runGit(root, ["branch", "--show-current"]);
+  const status = runGit(root, ["status", "--porcelain=v1", "--untracked-files=normal"]);
   return {
     present: true,
     head: head.stdout.trim(),
@@ -275,12 +340,55 @@ function gitInventory(root) {
   };
 }
 
-function walk(root) {
+function gitSourceFiles(root, outputDirectory) {
+  const tracked = runGit(root, ["ls-files", "--cached", "-z"]);
+  const untracked = runGit(root, ["ls-files", "--others", "--exclude-standard", "-z"]);
+  if (tracked.status !== 0 || untracked.status !== 0) {
+    throw new Error("cannot enumerate Git inputs for the baseline source check");
+  }
+  const outsideOutput = (file) => {
+    const absolute = resolve(root, file);
+    return absolute !== outputDirectory && !absolute.startsWith(outputDirectory + sep);
+  };
+  return [...new Set([...tracked.stdout.split("\0"), ...untracked.stdout.split("\0").filter(outsideOutput)])]
+    .filter(Boolean);
+}
+
+function sourceDigest(root, outputDirectory, git) {
+  const files = git.present ? gitSourceFiles(root, outputDirectory) : walk(root, outputDirectory);
+  const digest = createHash("sha256");
+  digest.update(JSON.stringify(git));
+  const buffer = Buffer.alloc(64 * 1024);
+  for (const file of files.toSorted()) {
+    const absolute = join(root, file);
+    const entry = lstatSync(absolute, { throwIfNoEntry: false });
+    if (!entry?.isFile()) {
+      const identity = entry?.isSymbolicLink() ? readlinkSync(absolute) : null;
+      digest.update(JSON.stringify([file, entry?.mode ?? null, identity]));
+      continue;
+    }
+    const contents = createHash("sha256");
+    const descriptor = openSync(absolute, "r");
+    try {
+      let length;
+      while ((length = readSync(descriptor, buffer, 0, buffer.length, null)) > 0) {
+        contents.update(buffer.subarray(0, length));
+      }
+    } finally {
+      closeSync(descriptor);
+    }
+    digest.update(JSON.stringify([file, entry.mode, contents.digest("hex")]));
+  }
+  return digest.digest("hex");
+}
+
+function walk(root, outputDirectory) {
   const result = [];
   const visit = (directory) => {
     for (const entry of readdirSync(directory, { withFileTypes: true }).sort((left, right) => left.name.localeCompare(right.name))) {
       if (entry.isSymbolicLink() || (entry.isDirectory() && IGNORED_DIRECTORIES.has(entry.name))) continue;
       const absolute = join(directory, entry.name);
+      if (absolute === outputDirectory) continue;
       if (entry.isDirectory()) visit(absolute);
       else if (entry.isFile()) result.push(relative(root, absolute).split(sep).join("/"));
     }
@@ -327,10 +435,13 @@ function digestJson(value) {
 
 function parseArguments(arguments_) {
   let outputDirectory;
+  let emitBundle = false;
   const commands = [];
   for (let index = 0; index < arguments_.length; index += 1) {
     const argument = arguments_[index];
-    if (argument === "--output") {
+    if (argument === "--emit-bundle") {
+      emitBundle = true;
+    } else if (argument === "--output") {
       outputDirectory = arguments_[index + 1];
       if (outputDirectory === undefined) throw new Error("--output requires a path");
       index += 1;
@@ -343,7 +454,7 @@ function parseArguments(arguments_) {
       throw new Error(`unknown argument: ${argument}`);
     }
   }
-  return { outputDirectory, commands };
+  return { outputDirectory, commands, emitBundle };
 }
 
 if (process.argv[1] !== undefined && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
@@ -353,8 +464,10 @@ if (process.argv[1] !== undefined && resolve(process.argv[1]) === fileURLToPath(
       root: process.cwd(),
       ...(options.outputDirectory === undefined ? {} : { outputDirectory: options.outputDirectory }),
       commands: options.commands,
+      emitBundle: options.emitBundle,
     });
-    process.stdout.write(`${JSON.stringify({ status: result.report.status, outputDirectory: result.outputDirectory, inventorySha256: result.report.inventorySha256 })}\n`);
+    process.stdout.write(`${JSON.stringify({ status: result.report.status, outputDirectory: result.outputDirectory, inventorySha256: result.report.inventorySha256,
+      ...(options.emitBundle ? { bundle: result.bundle } : {}) })}\n`);
     if (result.report.status === "FAILED") process.exitCode = 1;
   } catch (error) {
     process.stderr.write(`REPOSITORY_BASELINE_FAILED: ${error instanceof Error ? error.message : "unknown error"}\n`);

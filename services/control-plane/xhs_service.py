@@ -22,12 +22,12 @@ import hmac
 import json
 import sqlite3
 import sys
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from threading import Lock
-from typing import Any
+from typing import Any, Iterator
 
 REPO_ROOT_DIR = Path(__file__).resolve().parents[2]
 MEDIA_WORKER_DIR = Path(__file__).resolve().parent.parent / "media-worker"
@@ -35,12 +35,12 @@ for _extra_dir in (REPO_ROOT_DIR, MEDIA_WORKER_DIR):
     if str(_extra_dir) not in sys.path:
         sys.path.insert(0, str(_extra_dir))
 
-from photobook_layout_engine import (  # noqa: E402
+from photobook_layout_engine import (
     PhotobookEngineError,
     PhotobookLayoutEngine,
     PhotobookLayoutManifest,
 )
-from portrait_template_engine import (  # noqa: E402
+from portrait_template_engine import (
     CompositionDraftRecord,
     CuratedGalleryRunRecord,
     CuratedGallerySelectionRecord,
@@ -50,14 +50,14 @@ from portrait_template_engine import (  # noqa: E402
     TemplateEngineError,
     TimelineGenerationPlan,
 )
-from world_landmark_engine import (  # noqa: E402
+from world_landmark_engine import (
     LandmarkEngineError,
     LandmarkSynthesisRunRecord,
     WorldLandmarkCompositorEngine,
     WorldLandmarkPhotoSpec,
 )
-from services.timecapsule.db_and_identity import TimeCapsuleError  # noqa: E402
-from services.timecapsule.http_server import TimeCapsuleApplication  # noqa: E402
+from services.timecapsule.db_and_identity import TimeCapsuleError, parse_iso_datetime, utc_now_iso
+from services.timecapsule.http_server import TimeCapsuleApplication
 
 
 AI_WATERMARK_BADGE = "AI生成·艺术示意非真实预测"
@@ -135,18 +135,27 @@ class XhsControlPlaneService:
     ) -> None:
         self._actor_pepper = actor_pepper.encode("utf-8")
         self._xhs_webhook_secret = xhs_webhook_secret.encode("utf-8")
-        self._payment_lock = Lock()
-        self._conn = sqlite3.connect(db_path, isolation_level=None, check_same_thread=False)
-        self._conn.row_factory = sqlite3.Row
-        self._init_schema()
-        self._template_engine = PortraitTemplateEngine(db_path=db_path)
-        self._photobook_engine = PhotobookLayoutEngine(conn=self._conn)
-        self._landmark_engine = WorldLandmarkCompositorEngine(db_path=db_path)
-        self._timecapsule_app = TimeCapsuleApplication(db_path=db_path)
+        self._connection_lock = Lock()
+        with ExitStack() as resources:
+            self._conn = sqlite3.connect(db_path, isolation_level=None, check_same_thread=False)
+            resources.callback(self._conn.close)
+            self._conn.row_factory = sqlite3.Row
+            self._init_schema()
+            self._template_engine = PortraitTemplateEngine(db_path=db_path)
+            resources.callback(self._template_engine.close)
+            self._photobook_engine = PhotobookLayoutEngine(conn=self._conn)
+            self._landmark_engine = WorldLandmarkCompositorEngine(db_path=db_path)
+            resources.callback(self._landmark_engine.close)
+            self._timecapsule_app = TimeCapsuleApplication(db_path=db_path)
+            resources.callback(self._timecapsule_app.close)
+            self._resources = resources.pop_all()
+
+    def close(self) -> None:
+        with self._connection_lock:
+            self._resources.close()
 
     def _init_schema(self) -> None:
-        self._conn.execute("BEGIN IMMEDIATE")
-        try:
+        with self._transaction():
             self._conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS cp_orders (
@@ -196,10 +205,6 @@ class XhsControlPlaneService:
                 )
                 """
             )
-            self._conn.execute("COMMIT")
-        except Exception:
-            self._conn.execute("ROLLBACK")
-            raise
 
     @property
     def template_engine(self) -> PortraitTemplateEngine:
@@ -232,9 +237,12 @@ class XhsControlPlaneService:
         fields: dict[str, Any],
         output_format: str = "png",
         quality_tier: str = "preview",
-        qr_url: str = "https://timecapsule.cn/s/demo",
+        qr_url: str | None = None,
     ) -> dict[str, Any]:
         """P04 & P08: Render deterministic card and attach mandatory explicit+implicit GB 45438-2025 AI synthesis labels."""
+        target_fmt = output_format.lower()
+        if target_fmt not in ("png", "webp"):
+            raise ControlPlaneError("UNSUPPORTED_EXPORT_FORMAT", "Card export requires PNG or WebP", 400)
         try:
             template = self._timecapsule_app.catalog.get_template_revision(template_id)
             style = self._timecapsule_app.catalog.get_style(style_id)
@@ -264,7 +272,6 @@ class XhsControlPlaneService:
                 rendered.png_bytes,
                 implicit_label,
             )
-            target_fmt = output_format.lower()
             if target_fmt == "webp":
                 final_bytes = self._timecapsule_app.exports.transcode_exported_bytes(
                     source_bytes=labeled_png,
@@ -277,6 +284,8 @@ class XhsControlPlaneService:
                 export_format=target_fmt,
                 require_ai_label=(template["label_policy"] == "ai_required"),
             )
+            if not verification["verified"]:
+                raise ControlPlaneError("EXPORT_LABEL_VERIFICATION_FAILED", "Card export failed label verification", 500)
             return {
                 "template_id": template["id"],
                 "template_revision": template["version"],
@@ -284,7 +293,7 @@ class XhsControlPlaneService:
                 "output_format": target_fmt,
                 "width": rendered.width_px,
                 "height": rendered.height_px,
-                "svg_sha256": rendered.input_digest,
+                "svg_sha256": hashlib.sha256(rendered.svg_document.encode("utf-8")).hexdigest(),
                 "media_bytes": final_bytes,
                 "ai_label_verification": verification,
             }
@@ -467,23 +476,14 @@ class XhsControlPlaneService:
         Pillar II: Compile a 20-page (10 layflat spreads) butterfly-bound hardcover photobook
         manifest from a saved gallery selection, enforcing pre-press preflight gates.
         """
-        gal_row = self._template_engine._conn.execute(
-            "SELECT tenant_id, project_id, template_id, run_json FROM curated_gallery_runs WHERE gallery_id = ?",
-            (gallery_id,),
-        ).fetchone()
-        if gal_row is None:
-            raise ControlPlaneError("GALLERY_NOT_FOUND", f"Unknown gallery_id: {gallery_id}", 404)
-        if gal_row["tenant_id"] != tenant_id:
-            raise ControlPlaneError("CROSS_TENANT_FORBIDDEN", "Gallery belongs to another tenant", 403)
-
-        sel_row = self._template_engine._conn.execute(
-            "SELECT tenant_id, selected_shot_ids_json, photobook_sku FROM curated_gallery_selections WHERE selection_id = ? AND gallery_id = ?",
-            (selection_id, gallery_id),
-        ).fetchone()
-        if sel_row is None:
-            raise ControlPlaneError("SELECTION_NOT_FOUND", f"Unknown selection_id: {selection_id}", 404)
-        if sel_row["tenant_id"] != tenant_id:
-            raise ControlPlaneError("CROSS_TENANT_FORBIDDEN", "Selection belongs to another tenant", 403)
+        try:
+            gal_row, sel_row = self._template_engine.read_photobook_source(
+                gallery_id=gallery_id,
+                selection_id=selection_id,
+                tenant_id=tenant_id,
+            )
+        except TemplateEngineError as exc:
+            raise ControlPlaneError(exc.code, exc.message, exc.status_code) from exc
 
         selected_shot_ids = set(json.loads(sel_row["selected_shot_ids_json"]))
         run_data = json.loads(gal_row["run_json"])
@@ -492,24 +492,25 @@ class XhsControlPlaneService:
         ]
 
         try:
-            return self._photobook_engine.compile_photobook_layout_manifest(
-                manifest_id=manifest_id,
-                tenant_id=tenant_id,
-                actor_id=actor_id,
-                project_id=gal_row["project_id"],
-                gallery_id=gallery_id,
-                selection_id=selection_id,
-                template_id=gal_row["template_id"],
-                selected_candidates=selected_candidates,
-                title=title,
-                subtitle=subtitle,
-                sku_code=sel_row["photobook_sku"] or "PHOTO_BOOK_HARDCOVER_0_100",
-                voice_qr_url=voice_qr_url,
-                audio_duration_seconds=audio_duration_seconds,
-                custom_face_bbox_override_mm=custom_face_bbox_override_mm,
-                custom_cmyk_tac_override=custom_cmyk_tac_override,
-                expected_version=expected_version,
-            )
+            with self._connection_lock:
+                return self._photobook_engine.compile_photobook_layout_manifest(
+                    manifest_id=manifest_id,
+                    tenant_id=tenant_id,
+                    actor_id=actor_id,
+                    project_id=gal_row["project_id"],
+                    gallery_id=gallery_id,
+                    selection_id=selection_id,
+                    template_id=gal_row["template_id"],
+                    selected_candidates=selected_candidates,
+                    title=title,
+                    subtitle=subtitle,
+                    sku_code=sel_row["photobook_sku"] or "PHOTO_BOOK_HARDCOVER_0_100",
+                    voice_qr_url=voice_qr_url,
+                    audio_duration_seconds=audio_duration_seconds,
+                    custom_face_bbox_override_mm=custom_face_bbox_override_mm,
+                    custom_cmyk_tac_override=custom_cmyk_tac_override,
+                    expected_version=expected_version,
+                )
         except PhotobookEngineError as exc:
             raise ControlPlaneError(exc.code, exc.message, exc.status_code) from exc
 
@@ -616,7 +617,7 @@ class XhsControlPlaneService:
         actor_pseudonym = f"act_{platform.replace('-', '_')}_{pseudonym_digest}"
         session_id = f"mps_{hashlib.sha256((idempotency_key + actor_pseudonym).encode('utf-8')).hexdigest()[:16]}"
         access_token = f"st_{hashlib.sha256((session_id + current_time.isoformat()).encode('utf-8')).hexdigest()[:32]}"
-        expires_at = (current_time + timedelta(hours=2)).isoformat()
+        expires_at = (parse_iso_datetime(utc_now_iso(current_time)) + timedelta(hours=2)).isoformat()
 
         return MiniProgramSessionRecord(
             session_id=session_id,
@@ -640,8 +641,8 @@ class XhsControlPlaneService:
             raise ControlPlaneError("CROSS_TENANT_FORBIDDEN", "Cross-tenant access denied", 403)
 
     @contextmanager
-    def _payment_transaction(self):
-        with self._payment_lock:
+    def _transaction(self) -> Iterator[None]:
+        with self._connection_lock:
             self._conn.execute("BEGIN IMMEDIATE")
             try:
                 yield
@@ -662,7 +663,7 @@ class XhsControlPlaneService:
         """B71-R02: Server-authoritative order creation in ACID SQLite."""
         if type(amount_minor) is not int or not 0 < amount_minor < 2**63 or currency != "CNY":
             raise ControlPlaneError("INVALID_ORDER_AMOUNT", "Order amount must be positive CNY", 400)
-        with self._payment_transaction():
+        with self._transaction():
             self._conn.execute(
                 """
                 INSERT INTO cp_orders (order_id, checkout_id, amount_minor, currency, state, version, xhs_trade_no)
@@ -725,7 +726,7 @@ class XhsControlPlaneService:
         if status not in {"PAID", "REFUNDED", "CLOSED", "CANCELLED"}:
             raise ControlPlaneError("INVALID_PAYMENT_STATUS", "Unsupported payment event state", 400)
 
-        with self._payment_transaction():
+        with self._transaction():
             cached = self._conn.execute(
                 "SELECT receipt_json FROM cp_webhook_events WHERE event_id = ?", (event_id,),
             ).fetchone()
@@ -804,8 +805,7 @@ class XhsControlPlaneService:
 
 
     def register_share_grant(self, grant: ShareGrantRecord) -> None:
-        self._conn.execute("BEGIN IMMEDIATE")
-        try:
+        with self._transaction():
             self._conn.execute(
                 """
                 INSERT INTO cp_shares (
@@ -828,34 +828,21 @@ class XhsControlPlaneService:
                     1 if grant.contains_minor else 0,
                 ),
             )
-            self._conn.execute("COMMIT")
-        except Exception:
-            if self._conn.in_transaction:
-                self._conn.execute("ROLLBACK")
-            raise
 
     def revoke_share_grant(self, share_id: str) -> ShareGrantRecord:
-        row = self._conn.execute(
-            "SELECT share_id, artifact_ids_json, participant_consent_refs_json, status, expires_at, contains_minor, version FROM cp_shares WHERE share_id = ?",
-            (share_id,),
-        ).fetchone()
-        if row is None:
-            raise ControlPlaneError("SHARE_NOT_FOUND", f"Unknown share: {share_id}", 404)
-
-        self._conn.execute("BEGIN IMMEDIATE")
-        try:
+        with self._transaction():
+            row = self._conn.execute(
+                "SELECT share_id, artifact_ids_json, participant_consent_refs_json, status, expires_at, contains_minor, version FROM cp_shares WHERE share_id = ?",
+                (share_id,),
+            ).fetchone()
+            if row is None:
+                raise ControlPlaneError("SHARE_NOT_FOUND", f"Unknown share: {share_id}", 404)
             cur = self._conn.execute(
                 "UPDATE cp_shares SET status = 'revoked', version = version + 1 WHERE share_id = ? AND version = ?",
                 (share_id, int(row["version"])),
             )
             if cur.rowcount == 0:
-                self._conn.execute("ROLLBACK")
                 raise ControlPlaneError("CONCURRENT_MODIFICATION", "Share grant version conflict", 409)
-            self._conn.execute("COMMIT")
-        except Exception:
-            if self._conn.in_transaction:
-                self._conn.execute("ROLLBACK")
-            raise
 
         return ShareGrantRecord(
             share_id=row["share_id"],
@@ -879,10 +866,11 @@ class XhsControlPlaneService:
     ) -> XhsNoteMountRecord:
         """B71-R03 & B21: Create Xiaohongshu note mount card with mandatory AI badge and minor protection."""
         self._validate_idempotency_key(idempotency_key)
-        row = self._conn.execute(
-            "SELECT share_id, artifact_ids_json, participant_consent_refs_json, status, expires_at, contains_minor FROM cp_shares WHERE share_id = ?",
-            (share_id,),
-        ).fetchone()
+        with self._connection_lock:
+            row = self._conn.execute(
+                "SELECT share_id, artifact_ids_json, participant_consent_refs_json, status, expires_at, contains_minor FROM cp_shares WHERE share_id = ?",
+                (share_id,),
+            ).fetchone()
         if row is None:
             raise ControlPlaneError("SHARE_NOT_FOUND", f"Share grant not found: {share_id}", 404)
         grant = ShareGrantRecord(
@@ -908,8 +896,11 @@ class XhsControlPlaneService:
                 403,
             )
 
-        current_time = now or datetime.now(timezone.utc)
-        if datetime.fromisoformat(grant.expires_at) <= current_time:
+        try:
+            expires_at = parse_iso_datetime(grant.expires_at)
+        except ValueError as exc:
+            raise ControlPlaneError("INVALID_SHARE_EXPIRY", "Share grant expiration is invalid", 409) from exc
+        if expires_at <= parse_iso_datetime(utc_now_iso(now)):
             raise ControlPlaneError("SHARE_EXPIRED", "Share grant has expired", 409)
 
         clean_title = title.strip()
@@ -935,9 +926,10 @@ class XhsControlPlaneService:
 
     @property
     def ledger_entries(self) -> list[LedgerEntry]:
-        rows = self._conn.execute(
-            "SELECT entry_id, event_id, order_id, debit_account, credit_account, amount_minor, currency, created_at FROM cp_ledger_entries ORDER BY rowid ASC"
-        ).fetchall()
+        with self._connection_lock:
+            rows = self._conn.execute(
+                "SELECT entry_id, event_id, order_id, debit_account, credit_account, amount_minor, currency, created_at FROM cp_ledger_entries ORDER BY rowid ASC"
+            ).fetchall()
         return [
             LedgerEntry(
                 entry_id=r["entry_id"],

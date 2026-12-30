@@ -8,8 +8,8 @@ Enforces Skill 10 (Independent Verification & Evidence):
   glyph/dual-label verification locally, while marking live external vendor status
   BLOCKED unless real merchant/GPU API keys are provisioned.
 - E5 executes real compiled Mini-Program bundle (<2MB budget) & WCAG 2.1 AA contrast
-  verification locally, while marking physical device status BLOCKED unless a signed
-  iOS/Android WeChat client device receipt is attached.
+ verification locally, while recording independent iOS/Android WeChat device
+ verification as an external requirement.
 """
 
 from __future__ import annotations
@@ -335,7 +335,7 @@ class IndependentEvidenceRunner:
             local_verification_payload=e5_report,
             overall_status=str(e5_report["overall_e5_status"]),
             blocker_reason=e5_report["blocker_reason"],
-            unlock_condition="Attach signed physical iOS/Android WeChat client device test receipt via TIMECAPSULE_E5_DEVICE_RECEIPT_PATH.",
+            unlock_condition="Run independent physical iOS/Android WeChat tests for this build and authenticate the signed receipt in the external release verifier.",
         )
 
         gates = [e0_record, e1_record, e2_record, e3_record, e4_record, e5_record]

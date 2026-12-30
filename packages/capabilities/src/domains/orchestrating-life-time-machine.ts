@@ -60,8 +60,38 @@ function transitionBatchOrchestration(input: JsonObject): JsonObject {
   const verifiedDependencyIds = stringList(input, "verifiedDependencyIds", { min: 0, unique: true });
   const evidenceIds = stringList(input, "evidenceIds", { min: 0, unique: true });
   if (!/^B(?:0[0-9]|[1-9][0-9]|1[01][0-9]|12[0-7])$/.test(batchId)) throw new DomainError("VALIDATION_FAILED", "batchId is invalid");
+  if (branch.trim() === "main" || branch.trim() === "master") {
+    throw new DomainError("VALIDATION_FAILED", "B50 batch execution requires an isolated non-main feature branch");
+  }
   if (!ORCHESTRATION_TRANSITIONS[fromState]?.includes(toState)) {
     throw new DomainError("VERSION_CONFLICT", `illegal orchestration transition ${fromState} -> ${toState}`);
+  }
+  if (input.uncoordinatedSharedContractConflict === true) {
+    throw new DomainError(
+      "VERSION_CONFLICT",
+      "uncoordinated shared OpenAPI, canonical contract, or migration sequence conflict must be serialized by a contract owner",
+    );
+  }
+  if (input.staleBaseDetected === true && ["review", "merged", "factory_attested"].includes(toState)) {
+    throw new DomainError(
+      "VERSION_CONFLICT",
+      "stale upstream dependency baseline detected after PR merge; rebase and re-verify before review or merge",
+    );
+  }
+  if (["blocked", "failed"].includes(toState) && input.preserveDirtyWorktreeOnFailure === false) {
+    throw new DomainError("VALIDATION_FAILED", "B50 must preserve worktree, logs, and uncommitted diff on failure for recovery");
+  }
+  const maxRepairAttempts = typeof input.maxRepairAttempts === "number" ? input.maxRepairAttempts : 3;
+  const maxRepairCostMinor = typeof input.maxRepairCostMinor === "number" ? input.maxRepairCostMinor : 1500;
+  if (
+    toState === "running" &&
+    ((typeof input.repairAttemptCount === "number" && input.repairAttemptCount > maxRepairAttempts) ||
+      (typeof input.repairCostMinor === "number" && input.repairCostMinor > maxRepairCostMinor))
+  ) {
+    throw new DomainError(
+      "PROCESSING_RESTRICTED",
+      "automatic repair loop exceeded attempt or cost cap; mark batch blocked and escalate root cause to human review",
+    );
   }
   if (["ready", "running", "review", "merged", "factory_attested"].includes(toState)) {
     const missing = dependencyBatchIds.filter((dependency) => !verifiedDependencyIds.includes(dependency));
@@ -77,7 +107,21 @@ function transitionBatchOrchestration(input: JsonObject): JsonObject {
     );
   }
   if (Date.parse(leaseExpiresAt) <= Date.now() && toState === "running") throw new DomainError("VERSION_CONFLICT", "cannot enter running with an expired lease");
-  return { orchestrationId, batchId, fromState, toState, branch, worktree, leaseExpiresAt, dependencyBatchIds, verifiedDependencyIds, evidenceIds };
+  return {
+    orchestrationId,
+    batchId,
+    fromState,
+    toState,
+    branch,
+    worktree,
+    leaseExpiresAt,
+    dependencyBatchIds,
+    verifiedDependencyIds,
+    evidenceIds,
+    preserveWorktreeOnFailure: true,
+    scope: "code_implementation_only",
+    productionCertification: "NOT_CERTIFIED",
+  };
 }
 
 const definitions: readonly DomainCapabilityDefinition[] = [

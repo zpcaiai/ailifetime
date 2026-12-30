@@ -10,6 +10,8 @@ Executable verification tests for Slice 6 (P10 & P11):
 from __future__ import annotations
 
 import unittest
+from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
 
 from services.timecapsule.ai_orchestrator import AIProviderRouter, GenerationJobService
 from services.timecapsule.catalog_service import CatalogService
@@ -90,7 +92,7 @@ class TestP10AndP11TimelineModeration(unittest.TestCase):
     def tearDown(self) -> None:
         self.db.close()
 
-    def test_p10_a11_share_revocation_a10_isolation_and_a12_historical_rerender(self) -> None:
+    def _create_work(self) -> dict:
         job, _ = self.jobs.create_job(
             actor_user_id=self.alice.user_id,
             idempotency_key="idem_timeline_job_1",
@@ -109,7 +111,10 @@ class TestP10AndP11TimelineModeration(unittest.TestCase):
 
         works = self.timeline.list_user_works(actor_user_id=self.alice.user_id)
         self.assertEqual(len(works), 1)
-        work = works[0]
+        return works[0]
+
+    def test_p10_a11_share_revocation_a10_isolation_and_a12_historical_rerender(self) -> None:
+        work = self._create_work()
 
         # A10: Bob cannot read Alice's private work
         with self.assertRaises(TimeCapsuleError) as ctx_bob:
@@ -165,6 +170,34 @@ class TestP10AndP11TimelineModeration(unittest.TestCase):
         self.assertEqual(rerendered["template_status"], "RETIRED")
         self.assertTrue(rerendered["reproducible"])
 
+    def test_share_deadline_counts_elapsed_time_across_dst(self) -> None:
+        work = self._create_work()
+        share = self.timeline.create_share_grant(
+            actor_user_id=self.alice.user_id,
+            work_id=work["id"],
+            share_consent_id=self.consent_share["id"],
+            now=datetime(2026, 3, 7, 12, tzinfo=ZoneInfo("America/New_York")),
+        )
+        self.assertEqual(share["expires_at"], "2026-03-08T17:00:00Z")
+        resolved = self.timeline.resolve_share_token(
+            share["token"], now=datetime(2026, 3, 8, 16, 59, 59, tzinfo=timezone.utc),
+        )
+        self.assertEqual(resolved["work_id"], work["id"])
+
+    def test_share_resolution_treats_naive_clock_as_utc(self) -> None:
+        work = self._create_work()
+        share = self.timeline.create_share_grant(
+            actor_user_id=self.alice.user_id,
+            work_id=work["id"],
+            share_consent_id=self.consent_share["id"],
+            now=datetime(2026, 3, 7, 17),
+        )
+        self.assertEqual(share["expires_at"], "2026-03-08T17:00:00Z")
+        with self.assertRaises(TimeCapsuleError) as expired:
+            self.timeline.resolve_share_token(share["token"], now=datetime(2026, 3, 8, 17))
+        self.assertEqual(expired.exception.code, "SHARE_EXPIRED")
+        self.assertEqual(expired.exception.status_code, 410)
+
     def test_p11_moderation_blocks_prompt_injection_and_forgery_and_handles_appeal_sla(self) -> None:
         # Prompt injection / official ID forgery must be blocked (422)
         with self.assertRaises(TimeCapsuleError) as ctx_block:
@@ -182,8 +215,11 @@ class TestP10AndP11TimelineModeration(unittest.TestCase):
             actor_user_id=self.alice.user_id,
             moderation_case_id=case_id,
             reason="这是家庭纪念相册误触发关键词，请人工复核",
+            now=datetime(2026, 10, 31, 12, tzinfo=ZoneInfo("America/New_York")),
         )
         self.assertEqual(ticket["status"], "OPEN")
+        self.assertEqual(ticket["created_at"], "2026-10-31T16:00:00Z")
+        self.assertEqual(ticket["sla_due_at"], "2026-11-01T16:00:00Z")
 
         resolved = self.moderation.resolve_appeal(
             reviewer_actor_id="reviewer_trust_safety_01",

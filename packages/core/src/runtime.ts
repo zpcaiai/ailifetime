@@ -20,6 +20,12 @@ import {
 } from "./evidence.js";
 import { DomainError } from "./errors.js";
 import {
+  assertSafeEventPayload,
+  classifyEventSchemaVersion,
+  DEFAULT_EVENT_DEDUPLICATION_WINDOW_SECONDS,
+  MAX_EVENT_DEDUPLICATION_WINDOW_SECONDS,
+} from "./data-catalog.js";
+import {
   assertExternalCommandTransition,
   assertExternalCommandRequestCorrelation,
   externalCommandRequestIdentity,
@@ -90,6 +96,7 @@ import type {
   LedgerTransaction,
   ListShareGrantCommandBindingsInput,
   ListRecordsInput,
+  RecordScanPage,
   OutboxEvent,
   OutboxPublisher,
   OutboxStatus,
@@ -1645,6 +1652,10 @@ export class LifeTimeMachineRuntime {
   }
 
   listRecords<T extends JsonObject>(context: ActorContext, input: ListRecordsInput): readonly RecordEnvelope<T>[] {
+    return this.scanRecordPage<T>(context, input).records;
+  }
+
+  scanRecordPage<T extends JsonObject>(context: ActorContext, input: ListRecordsInput): RecordScanPage<T> {
     const collection = token(input.collection, "collection", COLLECTION);
     this.#assertGenericRecordCollection(collection);
     const limit = positiveLimit(input.limit, 50, 200);
@@ -1666,7 +1677,7 @@ export class LifeTimeMachineRuntime {
     const rows = this.#database
       .prepare(`SELECT * FROM records WHERE ${conditions.join(" AND ")} ORDER BY id LIMIT ?`)
       .all(...parameters) as unknown as RecordRow[];
-    return rows
+    const records = rows
       .map((row) => recordFromRow<T>(row))
       .filter((record) => {
         this.#assertRecordProcessingPurpose(context, record, "list");
@@ -1677,6 +1688,8 @@ export class LifeTimeMachineRuntime {
           deriveRecordConsentRequirementScope(record.collection, record.id, record.data, "read"),
         );
       });
+    const nextCursor = rows.length === limit ? rows.at(-1)?.id : undefined;
+    return { records, ...(nextCursor === undefined ? {} : { nextCursor }) };
   }
 
   updateRecord<T extends JsonObject>(
@@ -3158,9 +3171,33 @@ export class LifeTimeMachineRuntime {
     const sourceEventId = token(input.sourceEventId, "source event ID");
     const eventType = token(input.eventType, "event type");
     const payload = jsonObject(input.payload, "event payload");
-    const requestFingerprint = fingerprint("inbox.receive", { source, sourceEventId, eventType, payload });
+    assertSafeEventPayload(payload, "inbox event payload");
+    const versionDecision = classifyEventSchemaVersion(input.schemaVersion, payload);
+    const deduplicationWindowSeconds =
+      input.deduplicationWindowSeconds ?? DEFAULT_EVENT_DEDUPLICATION_WINDOW_SECONDS;
+    if (
+      !Number.isSafeInteger(deduplicationWindowSeconds) ||
+      deduplicationWindowSeconds < 1 ||
+      deduplicationWindowSeconds > MAX_EVENT_DEDUPLICATION_WINDOW_SECONDS
+    ) {
+      throw new DomainError(
+        "VALIDATION_FAILED",
+        `deduplicationWindowSeconds must be between 1 and ${MAX_EVENT_DEDUPLICATION_WINDOW_SECONDS}`,
+      );
+    }
+    const requestFingerprint =
+      input.schemaVersion === undefined && versionDecision.version === "ltm.event.v1"
+        ? fingerprint("inbox.receive", { source, sourceEventId, eventType, payload })
+        : fingerprint("inbox.receive", {
+            source,
+            sourceEventId,
+            eventType,
+            schemaVersion: versionDecision.version,
+            payload,
+          });
 
     return this.#transaction(() => {
+      const receivedAt = this.#now();
       const existing = this.#database
         .prepare("SELECT * FROM inbox_events WHERE tenant_id = ? AND source = ? AND source_event_id = ?")
         .get(context.tenantId, source, sourceEventId) as InboxRow | undefined;
@@ -3168,10 +3205,45 @@ export class LifeTimeMachineRuntime {
         if (existing.request_fingerprint !== requestFingerprint) {
           throw new DomainError("EVENT_FINGERPRINT_CONFLICT", "Event ID was reused with a different payload");
         }
+        const ageMs = new Date(receivedAt).getTime() - new Date(existing.received_at).getTime();
+        if (ageMs > deduplicationWindowSeconds * 1_000) {
+          throw new DomainError(
+            "EVIDENCE_EXPIRED",
+            "Inbox event deduplication window has expired; use a fresh sourceEventId for replay",
+            { details: { source, sourceEventId, deduplicationWindowSeconds } },
+          );
+        }
         return { value: inboxFromRow(existing), replayed: true };
       }
       const id = randomUUID();
-      const receivedAt = this.#now();
+      if (!versionDecision.supported) {
+        this.#database
+          .prepare(
+            `INSERT INTO inbox_events(
+              tenant_id, id, source, source_event_id, event_type, request_fingerprint,
+              payload_json, status, received_at, processed_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, 'rejected', ?, ?)`,
+          )
+          .run(
+            context.tenantId,
+            id,
+            source,
+            sourceEventId,
+            eventType,
+            requestFingerprint,
+            canonicalJson(payload),
+            receivedAt,
+            receivedAt,
+          );
+        const quarantined = this.#requiredInbox(context.tenantId, id);
+        this.#appendAuditInternal(context, {
+          action: "inbox.quarantined_unknown_version",
+          resourceType: "inbox_event",
+          resourceId: id,
+          details: { source, sourceEventId, eventType, schemaVersion: versionDecision.version },
+        });
+        return { value: quarantined, replayed: false };
+      }
       this.#database
         .prepare(
           `INSERT INTO inbox_events(
@@ -3194,7 +3266,7 @@ export class LifeTimeMachineRuntime {
         action: "inbox.received",
         resourceType: "inbox_event",
         resourceId: id,
-        details: { source, sourceEventId, eventType },
+        details: { source, sourceEventId, eventType, schemaVersion: versionDecision.version },
       });
       this.#emitOutbox(context.tenantId, "inbox_event", id, "inbox.event.received", {
         inboxEventId: id,
@@ -3391,6 +3463,43 @@ export class LifeTimeMachineRuntime {
       }
     }
     return { published, failed };
+  }
+
+  replayDeadOutboxEvent(context: ActorContext, eventIdValue: string): OutboxEvent {
+    this.authorize(context, "outbox:publish", { tenantId: context.tenantId });
+    const eventId = token(eventIdValue, "outbox event ID");
+    return this.#transaction(() => {
+      const current = this.#requiredOutbox(context.tenantId, eventId);
+      if (current.eventType === "external_command.requested") {
+        throw new DomainError(
+          "VALIDATION_FAILED",
+          "External command requests must use external-command reconciliation rather than raw outbox replay",
+        );
+      }
+      if (current.status !== "dead") {
+        throw new DomainError("VERSION_CONFLICT", "Only dead-lettered outbox events can be replayed", {
+          details: { eventId, status: current.status },
+        });
+      }
+      const now = this.#now();
+      const updated = this.#database
+        .prepare(
+          `UPDATE outbox_events
+           SET status = 'pending', available_at = ?, lease_owner = NULL, lease_until = NULL
+           WHERE tenant_id = ? AND id = ? AND status = 'dead'`,
+        )
+        .run(now, context.tenantId, eventId);
+      if (updated.changes !== 1) {
+        throw new DomainError("VERSION_CONFLICT", "Outbox event is no longer in dead-letter state");
+      }
+      this.#appendAuditInternal(context, {
+        action: "outbox.replayed",
+        resourceType: "outbox_event",
+        resourceId: eventId,
+        details: { eventType: current.eventType, previousAttempts: current.attempts },
+      });
+      return this.#requiredOutbox(context.tenantId, eventId);
+    });
   }
 
   deadLetterExternalCommand(
@@ -6132,6 +6241,7 @@ export class LifeTimeMachineRuntime {
     eventType: string,
     payload: JsonObject,
   ): OutboxEvent {
+    assertSafeEventPayload(payload, "outbox event payload");
     const id = randomUUID();
     const now = this.#now();
     this.#database

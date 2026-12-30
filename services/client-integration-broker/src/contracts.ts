@@ -235,7 +235,7 @@ export interface MediaAssetDeletionAudit {
   readonly alert?: MediaDeletionAlert;
 }
 
-export type MediaClassification = "raw" | "intermediate" | "derived" | "share" | "print" | "backup";
+export type MediaClassification = "raw" | "intermediate" | "embedding" | "derived" | "share" | "print" | "backup";
 
 export interface MediaLifecycleTargetBinding {
   readonly targetId: string;
@@ -605,7 +605,7 @@ function assertMediaAssetRecord(asset: MediaAssetRecord): void {
 function validLifecycleBinding(value: MediaLifecycleBinding | undefined, createdAtValue: string): boolean {
   if (value === undefined || value.schemaVersion !== "ltm.media-lifecycle-binding.v1" ||
       !/^[a-f0-9]{64}$/.test(value.policySha256) || value.encrypted !== true ||
-      !["raw", "intermediate", "derived", "share", "print", "backup"].includes(value.classification) ||
+      !["raw", "intermediate", "embedding", "derived", "share", "print", "backup"].includes(value.classification) ||
       !["allowed", "required", "prohibited"].includes(value.legalHoldMode) ||
       !Number.isSafeInteger(value.retentionDays) || value.retentionDays < 0 || value.retentionDays > 36_500 ||
       !Array.isArray(value.deletionTargets) || value.deletionTargets.length < 1 || value.deletionTargets.length > 64 ||
@@ -649,14 +649,26 @@ function validDeletionOrchestration(asset: MediaAssetRecord): boolean {
         receipt.deletionRequestId !== deletion.deletionRequestId || receipt.tenantId !== asset.tenantId ||
         receipt.mediaReference !== asset.mediaReference || receipt.canonicalSha256 !== asset.canonicalSha256 ||
         receipt.policySha256 !== lifecycle.policySha256 || receipt.state !== "deleted" ||
-        !deletion.targetIds?.includes(receipt.targetId) || !/^[a-f0-9]{64}$/.test(receipt.evidenceSha256) ||
-        !Number.isFinite(Date.parse(receipt.completedAt))) || deletion.attempts.length > 1_024 ||
+        !lifecycle.deletionTargets.some((target) => target.targetId === receipt.targetId && target.kind === receipt.targetKind) ||
+        !/^[a-f0-9]{64}$/.test(receipt.evidenceSha256) ||
+        !Number.isFinite(Date.parse(receipt.completedAt)) || !validDeletionTargetProof(receipt)) || deletion.attempts.length > 1_024 ||
       deletion.attempts.some((attempt) => !deletion.targetIds?.includes(attempt.targetId) ||
         !Number.isSafeInteger(attempt.attempt) || attempt.attempt < 1 || !Number.isFinite(Date.parse(attempt.attemptedAt)))) return false;
   if (asset.state === "deleted" && deletion.targetReceipts.length !== deletion.targetIds.length) return false;
   if (deletion.nextRetryAt !== undefined && !Number.isFinite(Date.parse(deletion.nextRetryAt))) return false;
   return deletion.alert === undefined || (/^[a-f0-9]{64}$/.test(deletion.alert.detailSha256) &&
     deletion.targetIds.includes(deletion.alert.targetId) && Number.isFinite(Date.parse(deletion.alert.raisedAt)));
+}
+
+function validDeletionTargetProof(receipt: MediaDeletionTargetReceipt): boolean {
+  if (receipt.targetKind === "https") {
+    return receipt.deletedVersions === undefined && receipt.deletedMarkers === undefined &&
+      receipt.verifiedAbsent === undefined && identifier(receipt.providerReceiptId, "provider receiptId") !== "";
+  }
+  if (receipt.providerReceiptId !== undefined || receipt.verifiedAbsent !== true) return false;
+  safeInteger(receipt.deletedVersions, "deletedVersions", 0, 100_000);
+  safeInteger(receipt.deletedMarkers, "deletedMarkers", 0, 100_000);
+  return true;
 }
 
 function validLegalHold(hold: MediaLegalHold | undefined): boolean {

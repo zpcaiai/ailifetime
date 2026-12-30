@@ -13,7 +13,7 @@ import {
   preflightPartnerCommandAdapterCredentials,
 } from "@ltm/providers";
 import { loadWorkerConfiguration } from "./config.js";
-import { createWorkerHealthServer, WorkerMetrics } from "./health.js";
+import { closeWorkerHealthServer, createWorkerHealthServer, WorkerMetrics } from "./health.js";
 import { DurableOutboxWorker, ProductionRoutePublisher, type ExternalCommandSenders, type WorkerPublishers } from "./index.js";
 
 const PRODUCT_ROOT = fileURLToPath(new URL("../../..", import.meta.url));
@@ -67,6 +67,17 @@ async function run(): Promise<void> {
     configuration.workerOptions,
   );
   const controller = new AbortController();
+  let stopping = false;
+  const shutdown = (signal: string): void => {
+    if (stopping) return;
+    stopping = true;
+    log("info", "worker.stopping", { signal });
+    controller.abort();
+  };
+  const onSigInt = (): void => shutdown("SIGINT");
+  const onSigTerm = (): void => shutdown("SIGTERM");
+  process.on("SIGINT", onSigInt);
+  process.on("SIGTERM", onSigTerm);
   const metrics = new WorkerMetrics();
   const healthServer = createWorkerHealthServer({
     readiness: () => runtime?.readiness() ?? {
@@ -79,43 +90,50 @@ async function run(): Promise<void> {
     ...(configuration.metricsTokenSha256 === undefined ? {} : { metricsTokenSha256: configuration.metricsTokenSha256 }),
   }, metrics);
   healthServerForCleanup = healthServer;
-  await new Promise<void>((resolvePromise, rejectPromise) => {
-    healthServer.once("error", rejectPromise);
-    healthServer.listen(configuration.healthPort, configuration.healthHost, () => {
-      healthServer.off("error", rejectPromise);
-      resolvePromise();
+  try {
+    await new Promise<void>((resolvePromise, rejectPromise) => {
+      healthServer.once("error", rejectPromise);
+      healthServer.listen(configuration.healthPort, configuration.healthHost, () => {
+        healthServer.off("error", rejectPromise);
+        resolvePromise();
+      });
     });
-  });
-  const shutdown = (signal: string): void => {
-    log("info", "worker.stopping", { signal });
-    controller.abort();
-  };
-  process.once("SIGINT", () => shutdown("SIGINT"));
-  process.once("SIGTERM", () => shutdown("SIGTERM"));
-  log("info", "worker.started", {
-    environment: configuration.appEnvironment,
-    deploymentProfile: configuration.deploymentProfile,
-    runtimeBackend: runtime.backend,
-    workerId: configuration.workerOptions.workerId,
-    tenantId: actor.tenantId,
-    health: `http://${configuration.healthHost}:${configuration.healthPort}`,
-    routes: Object.keys(publishers).sort(),
-    externalCommandAdapters: Object.keys(externalCommandSenders).sort(),
-  });
-  await worker.runUntilAborted(controller.signal, (result) => metrics.record(result));
-  await new Promise<void>((resolvePromise, rejectPromise) => {
-    healthServer.close((error) => error === undefined ? resolvePromise() : rejectPromise(error));
-  });
-  healthServerForCleanup = undefined;
-  await Promise.resolve(runtime.close());
-  runtime = undefined;
+    log("info", "worker.started", {
+      environment: configuration.appEnvironment,
+      deploymentProfile: configuration.deploymentProfile,
+      runtimeBackend: runtime.backend,
+      workerId: configuration.workerOptions.workerId,
+      tenantId: actor.tenantId,
+      health: `http://${configuration.healthHost}:${configuration.healthPort}`,
+      routes: Object.keys(publishers).sort(),
+      externalCommandAdapters: Object.keys(externalCommandSenders).sort(),
+    });
+    if (!controller.signal.aborted) {
+      await worker.runUntilAborted(controller.signal, (result) => metrics.record(result));
+    }
+  } finally {
+    process.off("SIGINT", onSigInt);
+    process.off("SIGTERM", onSigTerm);
+    const serverToClose = healthServerForCleanup;
+    healthServerForCleanup = undefined;
+    const runtimeToClose = runtime;
+    runtime = undefined;
+    try {
+      if (serverToClose !== undefined) await closeWorkerHealthServer(serverToClose);
+    } finally {
+      if (runtimeToClose !== undefined) await Promise.resolve(runtimeToClose.close());
+    }
+  }
   log("info", "worker.stopped");
 }
 
 void run().catch(async (error: unknown) => {
-  healthServerForCleanup?.closeAllConnections();
-  healthServerForCleanup?.close();
-  if (runtime !== undefined) await Promise.resolve(runtime.close()).catch(() => undefined);
+  const serverToClose = healthServerForCleanup;
+  healthServerForCleanup = undefined;
+  if (serverToClose !== undefined) await closeWorkerHealthServer(serverToClose, 250).catch(() => undefined);
+  const runtimeToClose = runtime;
+  runtime = undefined;
+  if (runtimeToClose !== undefined) await Promise.resolve(runtimeToClose.close()).catch(() => undefined);
   log("error", "worker.start_failed", {
     error: isDomainError(error) ? error.code : error instanceof Error ? error.name : "UnknownError",
   });

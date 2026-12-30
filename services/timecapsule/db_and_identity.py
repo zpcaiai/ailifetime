@@ -15,8 +15,10 @@ import json
 from pathlib import Path
 import re
 import sqlite3
+from threading import RLock
 from typing import Any, Iterator
 import uuid
+from weakref import finalize
 
 
 SPEC_ROOT = Path(__file__).resolve().parents[2] / "spec" / "timecapsule"
@@ -255,43 +257,52 @@ class TimeCapsuleDatabase:
 
     def __init__(self, db_path: str | Path = ":memory:") -> None:
         self.db_path = str(db_path)
+        self._connection_lock = RLock()
         self._conn = sqlite3.connect(self.db_path, isolation_level=None, check_same_thread=False)
-        self._conn.row_factory = sqlite3.Row
-        self._conn.execute("PRAGMA foreign_keys = ON")
-        self._conn.execute("PRAGMA busy_timeout = 5000")
-        self.migrate()
+        try:
+            self._conn.row_factory = sqlite3.Row
+            self._conn.execute("PRAGMA foreign_keys = ON")
+            self._conn.execute("PRAGMA busy_timeout = 5000")
+            self.migrate()
+        except BaseException:
+            self._conn.close()
+            raise
+        self._close_connection = finalize(self, self._conn.close)
 
     @contextmanager
     def transaction(self) -> Iterator[sqlite3.Connection]:
         """Executes an atomic ACID SQL transaction using BEGIN IMMEDIATE / COMMIT / ROLLBACK."""
-        if self._conn.in_transaction:
-            yield self._conn
-            return
-        self._conn.execute("BEGIN IMMEDIATE")
-        try:
-            yield self._conn
+        with self._connection_lock:
+            # Only nested calls on the same thread may join this transaction.
             if self._conn.in_transaction:
-                self._conn.execute("COMMIT")
-        except Exception:
-            if self._conn.in_transaction:
-                self._conn.execute("ROLLBACK")
-            raise
+                yield self._conn
+                return
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                yield self._conn
+                if self._conn.in_transaction:
+                    self._conn.execute("COMMIT")
+            except BaseException:
+                if self._conn.in_transaction:
+                    self._conn.execute("ROLLBACK")
+                raise
 
     def query_one(self, sql: str, params: tuple[Any, ...] = ()) -> sqlite3.Row | None:
-        cur = self._conn.execute(sql, params)
-        return cur.fetchone()
+        with self._connection_lock:
+            return self._conn.execute(sql, params).fetchone()
 
     def query_all(self, sql: str, params: tuple[Any, ...] = ()) -> list[sqlite3.Row]:
-        cur = self._conn.execute(sql, params)
-        return cur.fetchall()
+        with self._connection_lock:
+            return self._conn.execute(sql, params).fetchall()
 
     def close(self) -> None:
-        self._conn.close()
+        with self._connection_lock:
+            self._close_connection()
 
     def migrate(self) -> None:
-        with self.transaction() as conn:
-            conn.executescript(
-                """
+        schema = """
+                BEGIN IMMEDIATE;
+
                 CREATE TABLE IF NOT EXISTS app_user (
                     id TEXT PRIMARY KEY,
                     pseudonym TEXT NOT NULL UNIQUE,
@@ -536,8 +547,19 @@ class TimeCapsuleDatabase:
                     details_json TEXT NOT NULL,
                     created_at TEXT NOT NULL
                 );
-                """
-            )
+
+                COMMIT;
+        """
+        # sqlite3.executescript can commit a pending transaction before running the script.
+        with self._connection_lock:
+            if self._conn.in_transaction:
+                raise sqlite3.ProgrammingError("Cannot migrate during an active transaction")
+            try:
+                self._conn.executescript(schema)
+            except BaseException:
+                if self._conn.in_transaction:
+                    self._conn.execute("ROLLBACK")
+                raise
 
 
 @dataclass(frozen=True)
@@ -577,9 +599,8 @@ class IdentityConsentService:
         """
         if not wechat_code or len(wechat_code.strip()) < 4:
             raise TimeCapsuleError("INVALID_WECHAT_CODE", "WeChat login code must be at least 4 characters", 400)
-        current_dt = now or datetime.now(timezone.utc)
-        now_str = utc_now_iso(current_dt)
-        expires_str = utc_now_iso(current_dt + timedelta(seconds=ttl_seconds))
+        now_str = utc_now_iso(now)
+        expires_str = utc_now_iso(parse_iso_datetime(now_str) + timedelta(seconds=ttl_seconds))
 
         pseudonym_hash = hmac.new(
             self._pepper, wechat_code.strip().encode("utf-8"), hashlib.sha256
@@ -714,7 +735,7 @@ class IdentityConsentService:
         )
         if row is None or int(row["revoked"]) == 1 or str(row["status"]) != "ACTIVE":
             raise TimeCapsuleError("UNAUTHORIZED", "Session is invalid or revoked", 401)
-        current_dt = now or datetime.now(timezone.utc)
+        current_dt = parse_iso_datetime(utc_now_iso(now))
         if parse_iso_datetime(str(row["expires_at"])) <= current_dt:
             raise TimeCapsuleError("SESSION_EXPIRED", "Session has expired; refresh required", 401)
         return AuthenticatedSession(
@@ -938,7 +959,7 @@ class IdentityConsentService:
         P01: Executes privacy deletion cascade:
         1. Revokes all user consents and active share links
         2. Cancels in-flight jobs
-        3. Marks all user media assets DELETING -> DELETED
+        3. Marks user media assets DELETED and removes their local vault objects
         4. Enqueues transactional outbox event for storage/provider tombstone cleanup
         5. Produces a cryptographic deletion proof receipt
         """
@@ -969,7 +990,7 @@ class IdentityConsentService:
                 (now_str, actor_user_id),
             )
             assets = conn.execute(
-                "SELECT id, storage_key FROM media_asset WHERE user_id = ? AND state != 'DELETED'",
+                "SELECT id FROM media_asset WHERE user_id = ? AND state != 'DELETED'",
                 (actor_user_id,),
             ).fetchall()
             deleted_asset_ids = [str(a["id"]) for a in assets]
@@ -977,6 +998,12 @@ class IdentityConsentService:
                 "UPDATE media_asset SET state = 'DELETED', version = version + 1 WHERE user_id = ? AND state != 'DELETED'",
                 (actor_user_id,),
             )
+            # Identity can run without an initialized local media vault.
+            if conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'storage_object'").fetchone():
+                conn.execute(
+                    "DELETE FROM storage_object WHERE storage_key IN (SELECT storage_key FROM media_asset WHERE user_id = ?)",
+                    (actor_user_id,),
+                )
             conn.execute("DELETE FROM editor_draft WHERE user_id = ?", (actor_user_id,))
             conn.execute(
                 "UPDATE user_session SET revoked = 1, version = version + 1 WHERE user_id = ?",

@@ -8,8 +8,8 @@ function aspectForFormat(formatIdx) {
 }
 
 function isSafeRemoteHttpsUrl(urlText) {
-  if (typeof urlText !== "string" || !urlText.startsWith("https://")) return false;
-  const rest = urlText.slice("https://".length).split("/")[0].toLowerCase();
+  if (typeof urlText !== "string" || !/^https:\/\//.test(urlText)) return false;
+  const rest = urlText.slice(8).split("/")[0].toLowerCase();
   const host = rest.split(":")[0];
   if (!host || host === "localhost" || host === "127.0.0.1" || host.endsWith(".local")) return false;
   return true;

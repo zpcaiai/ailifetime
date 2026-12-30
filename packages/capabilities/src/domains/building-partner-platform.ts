@@ -26,7 +26,43 @@ function configurePartnerTenant(input: JsonObject, invocation: CapabilityInvocat
   if (!invocation.actor.roles.some((role) => role === "partner_admin" || role === "platform_admin" || role === "service_account")) {
     throw new DomainError("AUTH_FORBIDDEN", "partner tenant configuration requires an administrative actor");
   }
-  return { partnerId, partnerTenantId, region, isolationMode, permittedPurposes, status };
+  const whiteLabel =
+    input.whiteLabel !== null && typeof input.whiteLabel === "object" && !Array.isArray(input.whiteLabel)
+      ? (input.whiteLabel as Record<string, unknown>)
+      : undefined;
+  if (
+    input.hideStatutoryAiDisclosure === true ||
+    input.hidePrivacyDisclosure === true ||
+    input.hideVendorDisclosure === true ||
+    whiteLabel?.hideAiDisclosure === true ||
+    whiteLabel?.hidePrivacyNotice === true ||
+    whiteLabel?.hideVendorDisclosure === true
+  ) {
+    throw new DomainError("AUTH_FORBIDDEN", "white-label partner configuration cannot hide statutory AI, privacy, or vendor disclosures");
+  }
+  if (input.allowCrossPartnerSearch === true || input.allowPlatformSettlementRead === true) {
+    throw new DomainError("AUTH_FORBIDDEN", "partner tenant cannot enable cross-partner customer search or platform settlement access");
+  }
+  if (typeof input.cacheKeyPrefix === "string" && !input.cacheKeyPrefix.startsWith(`tenant:${partnerTenantId}:`)) {
+    throw new DomainError("VALIDATION_FAILED", "cacheKeyPrefix must carry canonical tenant:<partnerTenantId>: namespace");
+  }
+  if (typeof input.objectKeyPrefix === "string" && !input.objectKeyPrefix.startsWith(`tenant/${partnerTenantId}/`)) {
+    throw new DomainError("VALIDATION_FAILED", "objectKeyPrefix must carry canonical tenant/<partnerTenantId>/ namespace");
+  }
+  const analyticsMinCohortK =
+    input.analyticsMinCohortK === undefined
+      ? 10
+      : requireInteger(requiredNumber(input, "analyticsMinCohortK", 5), "analyticsMinCohortK", 5);
+  return {
+    partnerId,
+    partnerTenantId,
+    region,
+    isolationMode,
+    permittedPurposes,
+    status,
+    statutoryDisclosuresLocked: true,
+    analyticsMinCohortK,
+  };
 }
 
 function onboardPartner(input: JsonObject): JsonObject {

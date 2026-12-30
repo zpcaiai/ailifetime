@@ -2,6 +2,8 @@ import { createHash, randomUUID } from "node:crypto";
 import { OrchestrationError } from "./provider-control-plane.js";
 import { type WorkflowDefinition, type WorkflowInstance, type WorkflowRepository, workflowStateSha256 } from "./durable-workflow.js";
 
+const INBOX_WATERMARK_DEFINITION_ID = "ltm-inbox-revision-watermark";
+
 export const ORCHESTRATION_SCHEMA_VERIFY_SQL = `
 WITH required(name) AS (
   VALUES ('workflow_instances'),('outbox'),('inbox'),('dead_letters'),
@@ -124,6 +126,10 @@ export interface DurableEnvelope {
   readonly payloadSha256: string;
   readonly consentArtifactSha256: string;
   readonly resourceRevision: number;
+  /** Optional logical aggregate stream key for out-of-order / causal revision protection. */
+  readonly aggregateId?: string;
+  /** When true, revisions must apply strictly sequentially (1, 2, 3...) without gaps. */
+  readonly requiresSequentialRevision?: boolean;
   readonly partnerId?: string;
   readonly providerId?: string;
   readonly createdAt: string;
@@ -157,6 +163,10 @@ export interface MessageJournalStore {
   markInbox(tenantId: string, messageId: string, payloadSha256: string, processedAt: string): Promise<void>;
   putDeadLetter(value: DeadLetter): Promise<void>;
   getDeadLetter(id: string): Promise<DeadLetter | undefined>;
+  /** Returns the highest applied resourceRevision for an aggregate stream, if any. */
+  aggregateRevision?(tenantId: string, aggregateId: string): Promise<number | undefined>;
+  /** Monotonically advances the aggregate stream high-water resourceRevision. */
+  advanceAggregateRevision?(tenantId: string, aggregateId: string, revision: number, updatedAt: string): Promise<void>;
   /** Atomically leases due rows. Production stores must implement this method. */
   claimDue?(now: string, limit: number, leaseUntil: string): Promise<readonly OutboxRecord[]>;
   /** Fenced completion of a previously claimed row. */
@@ -167,6 +177,7 @@ export class InMemoryMessageJournalStore implements MessageJournalStore {
   readonly #outbox = new Map<string, OutboxRecord>();
   readonly #inbox = new Map<string, string>();
   readonly #dead = new Map<string, DeadLetter>();
+  readonly #revisions = new Map<string, number>();
   async findOutboxByIdempotency(tenantId: string, key: string): Promise<OutboxRecord | undefined> { return clone(this.#outbox.get(`${tenantId}:${key}`)); }
   async putOutbox(record: OutboxRecord): Promise<void> { this.#outbox.set(`${record.envelope.tenantId}:${record.envelope.idempotencyKey}`, structuredClone(record)); }
   async listDue(now: string, limit: number): Promise<readonly OutboxRecord[]> { return [...this.#outbox.values()].filter((value) => ["pending", "delivering"].includes(value.state) && value.nextAttemptAt <= now).sort((left, right) => left.nextAttemptAt.localeCompare(right.nextAttemptAt)).slice(0, limit).map((value) => structuredClone(value)); }
@@ -189,6 +200,16 @@ export class InMemoryMessageJournalStore implements MessageJournalStore {
   async markInbox(tenantId: string, messageId: string, payloadSha256: string): Promise<void> { const key = `${tenantId}:${messageId}`; const prior = this.#inbox.get(key); if (prior !== undefined && prior !== payloadSha256) throw new OrchestrationError("CONFLICT", "inbox message id was reused with a different payload"); this.#inbox.set(key, payloadSha256); }
   async putDeadLetter(value: DeadLetter): Promise<void> { this.#dead.set(value.id, structuredClone(value)); }
   async getDeadLetter(id: string): Promise<DeadLetter | undefined> { return clone(this.#dead.get(id)); }
+  async aggregateRevision(tenantId: string, aggregateId: string): Promise<number | undefined> {
+    return this.#revisions.get(`${tenantId}:${aggregateId}`);
+  }
+  async advanceAggregateRevision(tenantId: string, aggregateId: string, revision: number): Promise<void> {
+    const key = `${tenantId}:${aggregateId}`;
+    const current = this.#revisions.get(key);
+    if (current === undefined || revision > current) {
+      this.#revisions.set(key, revision);
+    }
+  }
 }
 
 interface OutboxSqlRow extends Record<string, unknown> {
@@ -248,6 +269,54 @@ export class PostgresMessageJournalStore implements MessageJournalStore {
   async markInbox(_tenantId: string, messageId: string, payloadSha256: string, processedAt: string): Promise<void> { await this.#tenant(async (client) => { try { await client.query("INSERT INTO orchestration.inbox (tenant_id,message_id,payload_sha256,processed_at) VALUES ($1,$2,$3,$4::timestamptz)", [this.tenantId, messageId, payloadSha256, processedAt]); } catch (error) { if (postgresCode(error) !== "23505") throw error; const prior = await client.query<{ payload_sha256: string }>("SELECT payload_sha256 FROM orchestration.inbox WHERE tenant_id=$1 AND message_id=$2", [this.tenantId, messageId]); if (prior.rows[0]?.payload_sha256 !== payloadSha256) throw new OrchestrationError("CONFLICT", "inbox message id was reused with a different payload"); } }); }
   async putDeadLetter(value: DeadLetter): Promise<void> { if (value.envelope.tenantId !== this.tenantId) throw new OrchestrationError("AUTHORIZATION_FAILED", "cross-tenant dead-letter persistence is forbidden"); await this.#tenant(async (client) => { await client.query("INSERT INTO orchestration.dead_letters (id,tenant_id,envelope,reason_code,replay_count,quarantined_at,replayed_at) VALUES ($1,$2,$3::jsonb,$4,$5,$6::timestamptz,$7::timestamptz) ON CONFLICT (id) DO UPDATE SET replay_count=EXCLUDED.replay_count,replayed_at=EXCLUDED.replayed_at", [value.id, this.tenantId, JSON.stringify(value.envelope), value.reasonCode, value.replayCount, value.quarantinedAt, value.replayedAt ?? null]); }); }
   async getDeadLetter(id: string): Promise<DeadLetter | undefined> { return this.#tenant(async (client) => { const result = await client.query<DeadLetterSqlRow>("SELECT id,envelope,reason_code,replay_count,quarantined_at,replayed_at FROM orchestration.dead_letters WHERE tenant_id=$1 AND id=$2", [this.tenantId, id]); const row = result.rows[0]; if (row === undefined) return undefined; return { id, envelope: parseEnvelope(row.envelope), reasonCode: String(row.reason_code), replayCount: Number(row.replay_count), quarantinedAt: iso(row.quarantined_at), ...(row.replayed_at == null ? {} : { replayedAt: iso(row.replayed_at) }) }; }); }
+  async aggregateRevision(_tenantId: string, aggregateId: string): Promise<number | undefined> {
+    const watermarkRowId = `wm:${hash(`${this.tenantId}:${aggregateId}`)}`;
+    return this.#tenant(async (client) => {
+      const result = await client.query<{ state: unknown }>(
+        "SELECT state FROM orchestration.workflow_instances WHERE tenant_id=$1 AND definition_id=$2 AND id=$3",
+        [this.tenantId, INBOX_WATERMARK_DEFINITION_ID, watermarkRowId],
+      );
+      const raw = result.rows[0]?.state;
+      if (raw === undefined) return undefined;
+      const parsed = typeof raw === "string" ? (JSON.parse(raw) as { highWaterRevision?: number }) : (raw as { highWaterRevision?: number });
+      return typeof parsed.highWaterRevision === "number" ? parsed.highWaterRevision : undefined;
+    });
+  }
+  async advanceAggregateRevision(_tenantId: string, aggregateId: string, revision: number, updatedAt: string): Promise<void> {
+    if (!Number.isSafeInteger(revision) || revision < 0) {
+      throw new OrchestrationError("VALIDATION_FAILED", "aggregate revision watermark must be a non-negative integer");
+    }
+    const watermarkRowId = `wm:${hash(`${this.tenantId}:${aggregateId}`)}`;
+    const stateObj = { aggregateId, highWaterRevision: revision, updatedAt };
+    const stateJson = stableJson(stateObj);
+    const stateSha = hash(stateJson);
+    const positiveVersion = Math.max(1, revision);
+    await this.#tenant(async (client) => {
+      await client.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 5))", [watermarkRowId]);
+      const existing = await client.query<{ state: unknown }>(
+        "SELECT state FROM orchestration.workflow_instances WHERE tenant_id=$1 AND definition_id=$2 AND id=$3 FOR UPDATE",
+        [this.tenantId, INBOX_WATERMARK_DEFINITION_ID, watermarkRowId],
+      );
+      if (existing.rows[0] !== undefined) {
+        const parsed =
+          typeof existing.rows[0].state === "string"
+            ? (JSON.parse(existing.rows[0].state) as { highWaterRevision?: number })
+            : (existing.rows[0].state as { highWaterRevision?: number });
+        if (typeof parsed.highWaterRevision === "number" && parsed.highWaterRevision >= revision) {
+          return;
+        }
+        await client.query(
+          "UPDATE orchestration.workflow_instances SET definition_version=$4, state=$5::jsonb, state_sha256=$6, updated_at=$7::timestamptz WHERE tenant_id=$1 AND definition_id=$2 AND id=$3",
+          [this.tenantId, INBOX_WATERMARK_DEFINITION_ID, watermarkRowId, positiveVersion, stateJson, stateSha, updatedAt],
+        );
+      } else {
+        await client.query(
+          "INSERT INTO orchestration.workflow_instances (id,tenant_id,definition_id,definition_version,idempotency_key,state,state_sha256,updated_at) VALUES ($1,$2,$3,$4,$5,$6::jsonb,$7,$8::timestamptz)",
+          [watermarkRowId, this.tenantId, INBOX_WATERMARK_DEFINITION_ID, positiveVersion, aggregateId, stateJson, stateSha, updatedAt],
+        );
+      }
+    });
+  }
   async #tenant<T>(operation: (client: SqlClient) => Promise<T>): Promise<T> { return this.sql.transaction(async (client) => { await client.query("SELECT set_config('app.tenant_id',$1,true)", [this.tenantId]); return operation(client); }); }
 }
 
@@ -257,6 +326,30 @@ function iso(value: string | Date): string { const result = value instanceof Dat
 
 export interface CurrentReplayGuard {
   authorize(envelope: DurableEnvelope): Promise<{ allowed: boolean; reasonCode?: string }>;
+}
+
+export interface LiveResourceStateSnapshot {
+  readonly consentActive: boolean;
+  readonly orderActive: boolean;
+  readonly assetAvailable: boolean;
+}
+
+/**
+ * B13 deterministic dead-letter & inbox guard enforcing that consent, order,
+ * and asset states are all live before executing or replaying a message.
+ */
+export function createResourceConsentReplayGuard(
+  inspect: (envelope: DurableEnvelope) => Promise<LiveResourceStateSnapshot> | LiveResourceStateSnapshot,
+): CurrentReplayGuard {
+  return {
+    async authorize(envelope: DurableEnvelope): Promise<{ allowed: boolean; reasonCode?: string }> {
+      const state = await inspect(envelope);
+      if (!state.consentActive) return { allowed: false, reasonCode: "CONSENT_REVOKED" };
+      if (!state.orderActive) return { allowed: false, reasonCode: "ORDER_CANCELLED_OR_REFUNDED" };
+      if (!state.assetAvailable) return { allowed: false, reasonCode: "ASSET_DELETED" };
+      return { allowed: true };
+    },
+  };
 }
 
 export class ScopedRateLimiter {
@@ -286,7 +379,23 @@ export class OutboxInboxRuntime {
       return prior;
     }
     const createdAt = this.now().toISOString();
-    const envelope: DurableEnvelope = Object.freeze({ id: hash(`${input.tenantId}:${input.idempotencyKey}`), tenantId: input.tenantId, kind: input.kind, idempotencyKey: input.idempotencyKey, requestSha256, payloadSha256: input.payloadSha256, consentArtifactSha256: input.consentArtifactSha256, resourceRevision: input.resourceRevision, ...(input.partnerId === undefined ? {} : { partnerId: input.partnerId }), ...(input.providerId === undefined ? {} : { providerId: input.providerId }), createdAt });
+    const envelope: DurableEnvelope = Object.freeze({
+      id: hash(`${input.tenantId}:${input.idempotencyKey}`),
+      tenantId: input.tenantId,
+      kind: input.kind,
+      idempotencyKey: input.idempotencyKey,
+      requestSha256,
+      payloadSha256: input.payloadSha256,
+      consentArtifactSha256: input.consentArtifactSha256,
+      resourceRevision: input.resourceRevision,
+      ...(input.aggregateId === undefined ? {} : { aggregateId: input.aggregateId }),
+      ...(input.requiresSequentialRevision === undefined
+        ? {}
+        : { requiresSequentialRevision: input.requiresSequentialRevision }),
+      ...(input.partnerId === undefined ? {} : { partnerId: input.partnerId }),
+      ...(input.providerId === undefined ? {} : { providerId: input.providerId }),
+      createdAt,
+    });
     const record: OutboxRecord = Object.freeze({ envelope, state: "pending", attempt: 0, nextAttemptAt: createdAt });
     await this.store.putOutbox(record);
     return record;
@@ -323,11 +432,29 @@ export class OutboxInboxRuntime {
     return Object.freeze(results);
   }
 
-  async consume(envelope: DurableEnvelope, guard: CurrentReplayGuard, handler: (envelope: DurableEnvelope) => Promise<{ succeeded: boolean; retryable: boolean; reasonCode?: string }>): Promise<"PROCESSED" | "DUPLICATE" | "DEAD_LETTER"> {
+  async consume(
+    envelope: DurableEnvelope,
+    guard: CurrentReplayGuard,
+    handler: (envelope: DurableEnvelope) => Promise<{ succeeded: boolean; retryable: boolean; reasonCode?: string }>,
+  ): Promise<"PROCESSED" | "DUPLICATE" | "STALE_OUT_OF_ORDER" | "DEAD_LETTER"> {
     const prior = await this.store.inboxPayload(envelope.tenantId, envelope.id);
     if (prior !== undefined) {
       if (prior !== envelope.payloadSha256) throw new OrchestrationError("CONFLICT", "inbox message id was reused with a different payload");
       return "DUPLICATE";
+    }
+    if (envelope.aggregateId !== undefined && this.store.aggregateRevision !== undefined) {
+      const highWater = await this.store.aggregateRevision(envelope.tenantId, envelope.aggregateId);
+      if (highWater !== undefined && envelope.resourceRevision <= highWater) {
+        await this.store.markInbox(envelope.tenantId, envelope.id, envelope.payloadSha256, this.now().toISOString());
+        return "STALE_OUT_OF_ORDER";
+      }
+      if (envelope.requiresSequentialRevision === true) {
+        const expectedRevision = (highWater ?? 0) + 1;
+        if (envelope.resourceRevision > expectedRevision) {
+          await this.#deadLetter(envelope, "OUT_OF_ORDER_SEQUENCE_GAP");
+          return "DEAD_LETTER";
+        }
+      }
     }
     const authorization = await guard.authorize(envelope);
     if (!authorization.allowed) {
@@ -336,7 +463,16 @@ export class OutboxInboxRuntime {
     }
     const result = await handler(envelope);
     if (result.succeeded) {
-      await this.store.markInbox(envelope.tenantId, envelope.id, envelope.payloadSha256, this.now().toISOString());
+      const processedAt = this.now().toISOString();
+      await this.store.markInbox(envelope.tenantId, envelope.id, envelope.payloadSha256, processedAt);
+      if (envelope.aggregateId !== undefined && this.store.advanceAggregateRevision !== undefined) {
+        await this.store.advanceAggregateRevision(
+          envelope.tenantId,
+          envelope.aggregateId,
+          envelope.resourceRevision,
+          processedAt,
+        );
+      }
       return "PROCESSED";
     }
     await this.#deadLetter(envelope, result.reasonCode ?? (result.retryable ? "RETRY_EXHAUSTED" : "PERMANENT_HANDLER_FAILURE"));
@@ -349,7 +485,12 @@ export class OutboxInboxRuntime {
     if (dead === undefined) throw new OrchestrationError("CONFLICT", "dead letter does not exist");
     const decision = await guard.authorize(dead.envelope);
     if (!decision.allowed) throw new OrchestrationError("AUTHORIZATION_FAILED", `dead-letter replay denied by current state: ${decision.reasonCode ?? "UNKNOWN"}`);
-    const replayedEnvelope = Object.freeze({ ...dead.envelope, idempotencyKey: `${dead.envelope.idempotencyKey}:replay:${dead.replayCount + 1}` });
+    const replayIdempotencyKey = `${dead.envelope.idempotencyKey}:replay:${dead.replayCount + 1}`;
+    const replayedEnvelope = Object.freeze({
+      ...dead.envelope,
+      id: hash(`${dead.envelope.tenantId}:${replayIdempotencyKey}`),
+      idempotencyKey: replayIdempotencyKey,
+    });
     const record: OutboxRecord = Object.freeze({ envelope: replayedEnvelope, state: "pending", attempt: 0, nextAttemptAt: this.now().toISOString(), reasonCode: `MANUAL_REPLAY:${input.ticketId}:${input.actorId}` });
     await this.store.putOutbox(record);
     await this.store.putDeadLetter({ ...dead, replayCount: dead.replayCount + 1, replayedAt: this.now().toISOString() });
@@ -404,6 +545,57 @@ export interface WorkflowHistoryEvent {
   readonly eventSha256: string;
 }
 
+export function verifyWorkflowDeterministicReplay(
+  definition: WorkflowDefinition,
+  instance: WorkflowInstance,
+  history: readonly WorkflowHistoryEvent[],
+): Readonly<{ verified: true; eventCount: number; lastEventSha256: string }> {
+  if (instance.definitionId !== definition.id || instance.definitionVersion !== definition.version) {
+    throw new OrchestrationError("CONFLICT", "workflow definition id or version does not match the persisted in-flight instance");
+  }
+  if (
+    instance.activities.length !== definition.activities.length ||
+    instance.activities.some((act, idx) => act.id !== definition.activities[idx]?.id)
+  ) {
+    throw new OrchestrationError(
+      "CONFLICT",
+      "non-deterministic workflow replay divergence detected: activity topology changed under the same definitionVersion",
+    );
+  }
+  if (history.length === 0) {
+    throw new OrchestrationError("VALIDATION_FAILED", "workflow replay verification requires at least one history event");
+  }
+  let expectedPrevious = "0".repeat(64);
+  for (let idx = 0; idx < history.length; idx += 1) {
+    const event = history[idx]!;
+    if (
+      event.sequence !== idx + 1 ||
+      event.workflowId !== instance.id ||
+      event.definitionVersion !== instance.definitionVersion ||
+      event.previousEventSha256 !== expectedPrevious
+    ) {
+      throw new OrchestrationError("CONFLICT", "workflow history sequence, version, or hash chain is broken");
+    }
+    if (event.type.startsWith("history-checkpoint:")) {
+      const checkpointDigest = event.type.slice("history-checkpoint:".length);
+      if (!digest(checkpointDigest) || !digest(event.eventSha256)) {
+        throw new OrchestrationError("CONFLICT", "workflow compacted checkpoint digest is malformed");
+      }
+    } else {
+      const { eventSha256, ...unsigned } = event;
+      if (hash(stableJson(unsigned)) !== eventSha256) {
+        throw new OrchestrationError("CONFLICT", "workflow history event hash tamper or replay divergence detected");
+      }
+    }
+    expectedPrevious = event.eventSha256;
+  }
+  return Object.freeze({
+    verified: true,
+    eventCount: history.length,
+    lastEventSha256: expectedPrevious,
+  });
+}
+
 export class WorkflowHistoryLedger {
   readonly #events = new Map<string, WorkflowHistoryEvent[]>();
   readonly #supportedVersions = new Map<string, Set<number>>();
@@ -428,21 +620,60 @@ export class WorkflowHistoryLedger {
     const retained = events.slice(throughSequence);
     const checkpointSha256 = hash(stableJson(removed));
     const checkpoint: WorkflowHistoryEvent = Object.freeze({ ...retained[0] as WorkflowHistoryEvent, sequence: 1, type: `history-checkpoint:${checkpointSha256}`, previousEventSha256: "0".repeat(64), eventSha256: hash(`${checkpointSha256}:${(retained[0] as WorkflowHistoryEvent).eventSha256}`) });
-    this.#events.set(workflowId, [checkpoint, ...retained.slice(1).map((event, index) => Object.freeze({ ...event, sequence: index + 2 }))]);
+    let prevSha = checkpoint.eventSha256;
+    const rechained = retained.slice(1).map((event, index) => {
+      const unsigned = {
+        sequence: index + 2,
+        workflowId: event.workflowId,
+        definitionVersion: event.definitionVersion,
+        codeVersion: event.codeVersion,
+        traceId: event.traceId,
+        occurredAt: event.occurredAt,
+        type: event.type,
+        stateSha256: event.stateSha256,
+        previousEventSha256: prevSha,
+      };
+      const nextEvent: WorkflowHistoryEvent = Object.freeze({ ...unsigned, eventSha256: hash(stableJson(unsigned)) });
+      prevSha = nextEvent.eventSha256;
+      return nextEvent;
+    });
+    this.#events.set(workflowId, [checkpoint, ...rechained]);
     return Object.freeze({ checkpointSha256, retained: retained.length });
   }
-  visualize(instance: WorkflowInstance): Readonly<{ nodes: readonly Readonly<{ id: string; state: string; attempts: number }>[]; traceId: string; state: string }> { return Object.freeze({ nodes: Object.freeze(instance.activities.map((item) => Object.freeze({ id: item.id, state: item.state, attempts: item.attempts }))), traceId: instance.traceId, state: instance.state }); }
+  verifyReplay(definition: WorkflowDefinition, instance: WorkflowInstance): Readonly<{ verified: true; eventCount: number; lastEventSha256: string }> {
+    this.assertCompatible(instance);
+    return verifyWorkflowDeterministicReplay(definition, instance, this.history(instance.id));
+  }
+  visualize(instance: WorkflowInstance): Readonly<{ nodes: readonly Readonly<{ id: string; state: string; attempts: number }>[]; traceId: string; state: string; definitionVersion: number; codeVersion: string }> {
+    return Object.freeze({
+      nodes: Object.freeze(instance.activities.map((item) => Object.freeze({ id: item.id, state: item.state, attempts: item.attempts }))),
+      traceId: instance.traceId,
+      state: instance.state,
+      definitionVersion: instance.definitionVersion,
+      codeVersion: instance.codeVersion,
+    });
+  }
 }
 
 /** PostgreSQL history ledger; event sequence and hash chaining are protected
  * by a per-workflow advisory lock so two workers cannot fork a history. */
 export class PostgresWorkflowHistoryLedger {
+  readonly #supportedVersions = new Map<string, Set<number>>();
   constructor(readonly sql: SqlTransactionExecutor, readonly tenantId: string) {
     if (tenantId.trim() === "") throw new OrchestrationError("VALIDATION_FAILED", "history tenant is required");
   }
-  async support(_definitionId: string, _versions: readonly number[]): Promise<void> { return undefined; }
+  async support(definitionId: string, versions: readonly number[]): Promise<void> {
+    this.#supportedVersions.set(definitionId, new Set(versions));
+  }
+  assertCompatible(instance: WorkflowInstance): void {
+    const supported = this.#supportedVersions.get(instance.definitionId);
+    if (supported !== undefined && !supported.has(instance.definitionVersion)) {
+      throw new OrchestrationError("CONFLICT", "in-flight workflow definition version is not supported by this worker");
+    }
+  }
   async append(instance: WorkflowInstance, type: string): Promise<WorkflowHistoryEvent> {
     if (instance.tenantId !== this.tenantId || type.trim() === "") throw new OrchestrationError("AUTHORIZATION_FAILED", "history event tenant or type is invalid");
+    this.assertCompatible(instance);
     return this.#tenant(async (client) => {
       await client.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 3))", [instance.id]);
       const prior = await client.query<{ sequence: number | string; event_sha256: string }>("SELECT sequence,event_sha256 FROM orchestration.workflow_history WHERE tenant_id=$1 AND workflow_id=$2 ORDER BY sequence DESC LIMIT 1", [this.tenantId, instance.id]);
@@ -454,6 +685,78 @@ export class PostgresWorkflowHistoryLedger {
     });
   }
   async history(workflowId: string): Promise<readonly WorkflowHistoryEvent[]> { return this.#tenant(async (client) => { const result = await client.query<{ event: unknown }>("SELECT event FROM orchestration.workflow_history WHERE tenant_id=$1 AND workflow_id=$2 ORDER BY sequence", [this.tenantId, workflowId]); return Object.freeze(result.rows.map((row) => typeof row.event === "string" ? JSON.parse(row.event) as WorkflowHistoryEvent : structuredClone(row.event as WorkflowHistoryEvent))); }); }
+  async compact(workflowId: string, throughSequence: number): Promise<Readonly<{ checkpointSha256: string; retained: number }>> {
+    return this.#tenant(async (client) => {
+      await client.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 3))", [workflowId]);
+      const result = await client.query<{ event: unknown }>(
+        "SELECT event FROM orchestration.workflow_history WHERE tenant_id=$1 AND workflow_id=$2 ORDER BY sequence",
+        [this.tenantId, workflowId],
+      );
+      const events = result.rows.map((row) =>
+        typeof row.event === "string" ? (JSON.parse(row.event) as WorkflowHistoryEvent) : structuredClone(row.event as WorkflowHistoryEvent),
+      );
+      if (throughSequence < 1 || throughSequence >= events.length) {
+        throw new OrchestrationError("VALIDATION_FAILED", "history compaction must retain at least one event");
+      }
+      const removed = events.slice(0, throughSequence);
+      const retained = events.slice(throughSequence);
+      const checkpointSha256 = hash(stableJson(removed));
+      const checkpoint: WorkflowHistoryEvent = Object.freeze({
+        ...(retained[0] as WorkflowHistoryEvent),
+        sequence: 1,
+        type: `history-checkpoint:${checkpointSha256}`,
+        previousEventSha256: "0".repeat(64),
+        eventSha256: hash(`${checkpointSha256}:${(retained[0] as WorkflowHistoryEvent).eventSha256}`),
+      });
+      let prevSha = checkpoint.eventSha256;
+      const rechained: WorkflowHistoryEvent[] = [checkpoint];
+      for (let i = 1; i < retained.length; i += 1) {
+        const ev = retained[i]!;
+        const unsigned = {
+          sequence: i + 1,
+          workflowId: ev.workflowId,
+          definitionVersion: ev.definitionVersion,
+          codeVersion: ev.codeVersion,
+          traceId: ev.traceId,
+          occurredAt: ev.occurredAt,
+          type: ev.type,
+          stateSha256: ev.stateSha256,
+          previousEventSha256: prevSha,
+        };
+        const nextEv: WorkflowHistoryEvent = Object.freeze({ ...unsigned, eventSha256: hash(stableJson(unsigned)) });
+        prevSha = nextEv.eventSha256;
+        rechained.push(nextEv);
+      }
+      await client.query("DELETE FROM orchestration.workflow_history WHERE tenant_id=$1 AND workflow_id=$2", [
+        this.tenantId,
+        workflowId,
+      ]);
+      for (const ev of rechained) {
+        await client.query(
+          "INSERT INTO orchestration.workflow_history (workflow_id,sequence,tenant_id,event,event_sha256) VALUES ($1,$2,$3,$4::jsonb,$5)",
+          [workflowId, ev.sequence, this.tenantId, JSON.stringify(ev), ev.eventSha256],
+        );
+      }
+      return Object.freeze({ checkpointSha256, retained: retained.length });
+    });
+  }
+  async verifyReplay(
+    definition: WorkflowDefinition,
+    instance: WorkflowInstance,
+  ): Promise<Readonly<{ verified: true; eventCount: number; lastEventSha256: string }>> {
+    this.assertCompatible(instance);
+    const events = await this.history(instance.id);
+    return verifyWorkflowDeterministicReplay(definition, instance, events);
+  }
+  visualize(instance: WorkflowInstance): Readonly<{ nodes: readonly Readonly<{ id: string; state: string; attempts: number }>[]; traceId: string; state: string; definitionVersion: number; codeVersion: string }> {
+    return Object.freeze({
+      nodes: Object.freeze(instance.activities.map((item) => Object.freeze({ id: item.id, state: item.state, attempts: item.attempts }))),
+      traceId: instance.traceId,
+      state: instance.state,
+      definitionVersion: instance.definitionVersion,
+      codeVersion: instance.codeVersion,
+    });
+  }
   async #tenant<T>(operation: (client: SqlClient) => Promise<T>): Promise<T> { return this.sql.transaction(async (client) => { await client.query("SELECT set_config('app.tenant_id',$1,true)", [this.tenantId]); return operation(client); }); }
 }
 

@@ -7,7 +7,7 @@ TimeCapsule Domain Package — P10 & P11:
 """
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta
 import json
 import re
 from typing import Any
@@ -18,7 +18,7 @@ from services.timecapsule.db_and_identity import (
     IdentityConsentService,
     TimeCapsuleDatabase,
     TimeCapsuleError,
-     parse_iso_datetime,
+    parse_iso_datetime,
     sha256_hex,
     utc_now_iso,
 )
@@ -120,6 +120,7 @@ class TimelineArchiveService:
             asset_digests=asset_digests,
             export_size=str(job_row["export_size"]),
             quality_tier="preview",
+            renderer_revision=manifest["renderer_revision"],
         )
         return {
             "work_id": work_id,
@@ -146,9 +147,18 @@ class TimelineArchiveService:
         narrative: str,
         now: datetime | None = None,
     ) -> dict[str, Any]:
-        """P10: Adds a 0–100 age milestone to the user's private digital life timeline."""
-        if not (0 <= age_milestone <= 120):
-            raise TimeCapsuleError("INVALID_AGE_MILESTONE", "age_milestone must be between 0 and 120", 400)
+        """P10: Adds an age milestone to the user's private digital life timeline."""
+        if not isinstance(age_milestone, int) or isinstance(age_milestone, bool) or not 0 <= age_milestone <= 120:
+            raise TimeCapsuleError("INVALID_AGE_MILESTONE", "age_milestone must be an integer from 0 through 120", 400)
+        try:
+            if not isinstance(event_date, str) or date.fromisoformat(event_date).isoformat() != event_date:
+                raise ValueError("Noncanonical calendar date")
+        except ValueError as exc:
+            raise TimeCapsuleError("INVALID_TIMELINE_EVENT_DATE", "event_date must be a valid YYYY-MM-DD date", 400) from exc
+        if not isinstance(narrative, str):
+            raise TimeCapsuleError("INVALID_TIMELINE_NARRATIVE", "narrative must be a string", 400)
+        if not isinstance(work_id, str) or not work_id.strip():
+            raise TimeCapsuleError("INVALID_TIMELINE_WORK_REFERENCE", "work_id must be a nonempty string", 400)
         self.get_work(actor_user_id=actor_user_id, work_id=work_id)
         now_str = utc_now_iso(now)
         entry_id = str(uuid.uuid4())
@@ -215,9 +225,8 @@ class TimelineArchiveService:
             consent_id=share_consent_id,
             required_purpose="share_public",
         )
-        current_dt = now or datetime.now(timezone.utc)
-        now_str = utc_now_iso(current_dt)
-        expires_str = utc_now_iso(current_dt + timedelta(hours=ttl_hours))
+        now_str = utc_now_iso(now)
+        expires_str = utc_now_iso(parse_iso_datetime(now_str) + timedelta(hours=ttl_hours))
         token = f"shr_{sha256_hex(f'{work_id}:{share_consent_id}:{now_str}:{uuid.uuid4()}')[:36]}"
 
         with self.db.transaction() as conn:
@@ -244,7 +253,7 @@ class TimelineArchiveService:
             raise TimeCapsuleError("SHARE_NOT_FOUND", "Share link does not exist", 404)
         if str(row["status"]) != "ACTIVE":
             raise TimeCapsuleError("SHARE_REVOKED", "Share link has been revoked and is no longer accessible", 410)
-        current_dt = now or datetime.now(timezone.utc)
+        current_dt = parse_iso_datetime(utc_now_iso(now))
         if parse_iso_datetime(str(row["expires_at"])) <= current_dt:
             raise TimeCapsuleError("SHARE_EXPIRED", "Share link has expired", 410)
 
@@ -381,9 +390,8 @@ class ContentModerationService:
             resource_type="moderation_case",
             resource_id=moderation_case_id,
         )
-        current_dt = now or datetime.now(timezone.utc)
-        now_str = utc_now_iso(current_dt)
-        sla_due_str = utc_now_iso(current_dt + timedelta(hours=sla_hours))
+        now_str = utc_now_iso(now)
+        sla_due_str = utc_now_iso(parse_iso_datetime(now_str) + timedelta(hours=sla_hours))
         ticket_id = str(uuid.uuid4())
 
         with self.db.transaction() as conn:

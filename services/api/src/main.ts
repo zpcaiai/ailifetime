@@ -61,6 +61,7 @@ async function run(): Promise<void> {
     allowSandboxStepUpHeader: configuration.allowSandboxStepUpHeader,
     appEnvironment: configuration.appEnvironment,
     clientIntegrations: configuration.clientIntegrations,
+    ...(configuration.consumerGuestTenantId === undefined ? {} : { consumerGuestTenantId: configuration.consumerGuestTenantId }),
     ...(timelineArtifacts === undefined ? {} : { timelineArtifacts }),
     ...(photoQuality === undefined ? {} : { photoQuality }),
     ...(seedream === undefined ? {} : { seedream: seedream.generation, seedreamReadiness: seedream.readiness }),

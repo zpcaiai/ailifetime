@@ -2,39 +2,76 @@ import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { parseArgs } from 'node:util';
+import { parseArgs, promisify } from 'node:util';
+import { crc32, deflate } from 'node:zlib';
 import { DomainError } from '../packages/core/dist/index.js';
-import { createApiServer, StaticTokenAuthenticator } from '../services/api/dist/index.js';
+import { StaticTokenAuthenticator } from '../services/api/dist/auth.js';
+import { createApiServer } from '../services/api/dist/server.js';
 import { FileTimelineArtifactStore } from '../services/api/dist/timeline-artifacts.js';
-import { timelineFixture, syntheticPng } from '../services/api/test/timeline-fixtures.mjs';
+import { timelineFixture } from '../services/api/test/timeline-fixtures.mjs';
+
+const ASSET_BATCH_SIZE = 4;
+const compressPixels = promisify(deflate);
+
+async function syntheticPng(age, width = 512, height = 512) {
+  if (!Number.isInteger(age) || age < 0 || age > 100 || width !== 512 || height !== 512) throw Error('NATIVE_IMAGE_SCOPE_INVALID');
+  function chunk(type, data) {
+    const body = Buffer.concat([Buffer.from(type), data]);
+    const length = Buffer.alloc(4), checksum = Buffer.alloc(4);
+    length.writeUInt32BE(data.length); checksum.writeUInt32BE(crc32(body));
+    return Buffer.concat([length, body, checksum]);
+  }
+  const header = Buffer.alloc(13); header.writeUInt32BE(width); header.writeUInt32BE(height, 4); header[8] = 8; header[9] = 2;
+  const stride = width * 3 + 1, pixels = Buffer.alloc(stride * height);
+  for (let y = 0; y < height; y++) for (let x = 0; x < width; x++) {
+    const p = y * stride + 1 + x * 3; pixels[p] = age * 11 % 256; pixels[p + 1] = x % 256; pixels[p + 2] = y % 256;
+  }
+  const compressed = await compressPixels(pixels);
+  return Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), chunk('IHDR', header), chunk('IDAT', compressed), chunk('IEND', Buffer.alloc(0))]);
+}
 
 // An explicitly synthetic transport/permission test dataset. No model is called,
 // and sandbox fixture quality records are not production or image-quality proof.
-export async function createNativeAlbumService({directory, syntheticTestImages, lifetimeSeconds = 1800} = {}) {
+export async function createNativeAlbumService({
+  directory, syntheticTestImages, lifetimeSeconds = 1800, identityClock = Date.now,
+} = {}) {
   if (syntheticTestImages !== true) throw Error('EXPLICIT_SYNTHETIC_TEST_IMAGES_REQUIRED');
   if (typeof directory !== 'string' || !isAbsolute(directory)) throw Error('ABSOLUTE_OUTPUT_REQUIRED');
   if (!Number.isInteger(lifetimeSeconds) || lifetimeSeconds < 1 || lifetimeSeconds > 3600) throw Error('LIFETIME_MUST_BE_1_TO_3600_SECONDS');
   try { mkdirSync(directory, {mode:0o700}); } catch (error) { if (error.code === 'EEXIST') throw Error('OUTPUT_MUST_NOT_EXIST'); throw error; }
-  let fixture, core, server;
+  let fixture, core, server, starting, closing;
   try {
     fixture = await timelineFixture(join(directory, 'runtime.sqlite'), {verifiedConsent:true});
     const store = new FileTimelineArtifactStore(join(directory, 'images'));
     const batch = [];
-    for (let age = 0; age <= 100; age += 5) batch.push(await fixture.readyNode(await store.put(`native-test-${age}`, syntheticPng(age, 512, 512), 'image/png'), age));
+    const ages = Array.from({length:21}, (_, index) => index * 5);
+    for (let index = 0; index < ages.length; index += ASSET_BATCH_SIZE) {
+      const group = ages.slice(index, index + ASSET_BATCH_SIZE);
+      const images = await Promise.all(group.map(age => syntheticPng(age)));
+      const writes = await Promise.allSettled(group.map(async (age, position) =>
+        store.put(`native-test-${age}`, images[position], 'image/png')));
+      const failure = writes.find(write => write.status === 'rejected');
+      if (failure) throw failure.reason;
+      for (const [position, {value: asset}] of writes.entries()) {
+        batch.push(await fixture.readyNode(asset, group[position]));
+      }
+    }
     const manifest = nodes => ({schemaVersion:'ltm.timeline-results.v1', sourceAssetId:'source', planVersion:'age-portrait-plan.v1', aiLabel:true, nodes});
     fixture.runtime.applyExternalBusinessEvent(fixture.service, fixture.callback('root', 'succeeded', manifest(batch)));
     await fixture.registry.execute(fixture.runtime, 'B14', {actor:fixture.actor, idempotencyKey:'single-root', input:{
       jobId:'single-root', sourceAssetId:'source', participantIds:['user'], targetAges:[37], currentAge:35,
       timelineProfile:'single-age-v1', seed:'native-album-test-only', promptPolicyVersion:'age-policy-v1', illustrativeLabel:true,
     }});
-    const single = await fixture.readyNode(await store.put('native-test-single', syntheticPng(37, 512, 512), 'image/png'), 37);
+    const singleImage = await syntheticPng(37);
+    const single = await fixture.readyNode(await store.put('native-test-single', singleImage, 'image/png'), 37);
     fixture.runtime.applyExternalBusinessEvent(fixture.service, fixture.callback('single-root', 'succeeded', manifest([single])));
-    const identity = {accessToken:randomBytes(32).toString('hex'), expiresAt:new Date(Date.now() + lifetimeSeconds * 1000).toISOString(),
+    const expiresAtMs = identityClock() + lifetimeSeconds * 1000;
+    const identity = {accessToken:randomBytes(32).toString('hex'), expiresAt:new Date(expiresAtMs).toISOString(),
       actorId:fixture.actor.actorId, tenantId:fixture.actor.tenantId, roles:['consumer'], purpose:'age_transformation'};
     const delegate = new StaticTokenAuthenticator([{tokenSha256:createHash('sha256').update(identity.accessToken).digest('hex'),
       actorId:identity.actorId, tenantId:identity.tenantId, roles:identity.roles, allowedPurposes:[identity.purpose]}]);
     const authenticator = { authenticate(request) {
-      if (Date.now() >= Date.parse(identity.expiresAt)) throw new DomainError('AUTH_UNAUTHENTICATED', 'Test identity expired');
+      if (!(identityClock() < expiresAtMs)) throw new DomainError('AUTH_UNAUTHENTICATED', 'Test identity expired');
       return delegate.authenticate(request);
     }};
     writeFileSync(join(directory, 'identity.json'), JSON.stringify(identity, null, 2) + '\n', {flag:'wx',mode:0o600});
@@ -67,14 +104,26 @@ export async function createNativeAlbumService({directory, syntheticTestImages, 
     });
     return {identity, directory,
       listen(port = 8189) {
+        if (closing) return Promise.reject(Error('NATIVE_ALBUM_CLOSED'));
         if (!Number.isInteger(port) || port < 0 || port > 65535) return Promise.reject(Error('PORT_INVALID'));
-        return new Promise((resolve,reject) => { const fail = error => reject(error); server.once('error',fail);
+        if (starting) return Promise.reject(Error('NATIVE_ALBUM_ALREADY_LISTENING'));
+        starting = new Promise((resolve,reject) => { const fail = error => { starting = null; reject(error); }; server.once('error',fail);
           server.listen(port, '127.0.0.1', () => {server.removeListener('error',fail);resolve(server.address());}); });
+        return starting;
       },
-      async close() {
-        server.closeIdleConnections();
-        if (server.listening) await new Promise((resolve,reject) => server.close(error => error ? reject(error) : resolve()));
-        core.closeAllConnections(); fixture.runtime.close();
+      close() {
+        if (closing) return closing;
+        closing = (async () => {
+          try {
+            if (starting) await starting;
+            const stopped = server.listening
+              ? new Promise((resolve,reject) => server.close(error => error ? reject(error) : resolve()))
+              : Promise.resolve();
+            server.closeAllConnections();
+            await stopped;
+          } finally { fixture.runtime.close(); }
+        })();
+        return closing;
       },
     };
   } catch (error) { if (server?.listening) server.close(); core?.closeAllConnections(); fixture?.runtime.close(); throw error; }

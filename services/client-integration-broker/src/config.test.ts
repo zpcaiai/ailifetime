@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { execFile, spawnSync } from "node:child_process";
 import { generateKeyPairSync } from "node:crypto";
 import { once } from "node:events";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -186,6 +186,28 @@ test("staging requires scoped media trust, authenticated TLS Redis, and explicit
 
 test("the staging process rejects cross-environment media trust before accessing mounted files or listening", () => {
   const result = spawnSync(process.execPath, [fileURLToPath(new URL("./main.js", import.meta.url))], {
+    env: { ...stagingEnvironment(), LTM_MEDIA_LIFECYCLE_EXPECTED_ENVIRONMENT: "production" },
+    encoding: "utf8",
+    timeout: 5_000,
+  });
+  assert.ifError(result.error);
+  assert.equal(result.status, 1);
+  assert.equal(result.stdout, "");
+  assert.deepEqual(
+    { ...JSON.parse(result.stderr), timestamp: "[time]" },
+    { timestamp: "[time]", level: "error", event: "client_integration_broker.start_failed", error: "BrokerError" },
+  );
+});
+
+test("the compiled preflight rejects invalid staging trust before loading provider dependencies", (context) => {
+  const directory = mkdtempSync(join(tmpdir(), "ltm-broker-preflight-"));
+  context.after(() => rmSync(directory, { recursive: true, force: true }));
+  const compiled = join(directory, "dist");
+  cpSync(fileURLToPath(new URL(".", import.meta.url)), compiled, { recursive: true });
+  writeFileSync(join(directory, "package.json"), '{"type":"module"}');
+
+  const result = spawnSync(process.execPath, [join(compiled, "main.js")], {
+    cwd: directory,
     env: { ...stagingEnvironment(), LTM_MEDIA_LIFECYCLE_EXPECTED_ENVIRONMENT: "production" },
     encoding: "utf8",
     timeout: 5_000,

@@ -121,3 +121,58 @@ test("OpenAPI exposes separate wardrobe consent, closed clothing choices and imm
   assert.match(specification,/creationKind: \{ enum: \[age, wardrobe\] \}/);
   assert.match(specification,/WardrobeContextResponse:[\s\S]*?required: \[participantId, position, authorized\]/);
 });
+
+test("B02-R03 OpenAPI 3.1 enforces closed command/query envelopes against unknown client fields, required idempotency headers, and stable error contracts", () => {
+  assert.match(specification, /^openapi: 3\.1\.0$/m);
+  for (const protectedPath of [
+    "/v1/commands:",
+    "/v1/queries:",
+    "/v1/capabilities:",
+    "/v1/capabilities/visible:",
+    "/v1/capabilities/{batchId}:",
+    "/v1/session:",
+    "/v1/consent-policy/authority:",
+    "/v1/photo-purchases:",
+    "/v1/timelines/{commandId}:",
+  ]) {
+    assert.equal(specification.includes(protectedPath), true, `Breaking OpenAPI removal detected for ${protectedPath}`);
+  }
+
+  const extractEnvelopeRefs = (envelopeName) => {
+    const blockMatch = specification.match(
+      new RegExp(`    ${envelopeName}:\\n      oneOf:\\n((?:        - \\$ref: "[^"]+"\\n)+)`),
+    );
+    assert.ok(blockMatch, `Missing ${envelopeName} oneOf block`);
+    return [...blockMatch[1].matchAll(/#\/components\/schemas\/([A-Za-z0-9_]+)/g)].map((match) => match[1]);
+  };
+
+  const commandRefs = extractEnvelopeRefs("CommandEnvelope");
+  const queryRefs = extractEnvelopeRefs("QueryEnvelope");
+  assert.ok(commandRefs.length >= 13);
+  assert.ok(queryRefs.length >= 7);
+
+  for (const schemaName of [...commandRefs, ...queryRefs]) {
+    const schemaMatch = specification.match(
+      new RegExp(`    ${schemaName}:\\n([\\s\\S]*?)(?=\\n    [A-Z][A-Za-z0-9_]*:|\\n  responses:|$)`),
+    );
+    assert.ok(schemaMatch, `Missing referenced envelope schema ${schemaName}`);
+    assert.match(
+      schemaMatch[1],
+      /additionalProperties: false/,
+      `Envelope schema ${schemaName} must reject unknown client fields (additionalProperties: false)`,
+    );
+  }
+
+  assert.match(
+    specification,
+    /\/v1\/commands:[\s\S]*?IdempotencyKey[\s\S]*?CommandEnvelope/,
+  );
+  assert.match(
+    specification,
+    /IdempotencyKey:\n\s+name: Idempotency-Key\n\s+in: header\n\s+required: true[\s\S]*?maxLength: 200/,
+  );
+  assert.match(
+    specification,
+    /    Error:\n\s+type: object\n\s+required: \[error, requestId\][\s\S]*?required: \[code, message, retryable, details\]/,
+  );
+});

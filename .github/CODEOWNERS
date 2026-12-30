@@ -4,6 +4,13 @@
 
 # Public clients and user-facing entrypoints.
 /apps/ @giftfuture
+/apps/developer-portal/ @giftfuture
+/apps/mobile/ @giftfuture
+/apps/web/ @giftfuture
+/apps/wechat-mini/ @giftfuture
+/apps/xhs-mini/ @giftfuture
+/packages/experience-governance/ @giftfuture
+/packages/public-web-platform/ @giftfuture
 /packages/sdk-ts/ @giftfuture
 /packages/sdk-python/ @giftfuture
 /packages/sdk-java/ @giftfuture
@@ -11,14 +18,30 @@
 # Versioned domain, API, event, identity, consent, and persistence contracts.
 /packages/core/ @giftfuture
 /packages/capabilities/ @giftfuture
+/services/api/ @giftfuture
 /services/api/openapi.yaml @giftfuture
 /infra/postgres/migrations/ @giftfuture
 
-# External-side-effect and credential boundaries.
+# Domain, control-plane, media, and external-side-effect service boundaries.
 /packages/providers/ @giftfuture
-/services/workers/ @giftfuture
-/services/integration-gateway/ @giftfuture
 /services/client-integration-broker/ @giftfuture
+/services/commerce-platform/ @giftfuture
+/services/commercial-operations/ @giftfuture
+/services/control-plane/ @giftfuture
+/services/data-intelligence/ @giftfuture
+/services/developer-platform/ @giftfuture
+/services/enterprise-control-plane/ @giftfuture
+/services/experience-platform/ @giftfuture
+/services/growth-operations-platform/ @giftfuture
+/services/integration-gateway/ @giftfuture
+/services/media-worker/ @giftfuture
+/services/migrator/ @giftfuture
+/services/notification-platform/ @giftfuture
+/services/orchestration-platform/ @giftfuture
+/services/partner-channel-platform/ @giftfuture
+/services/support-platform/ @giftfuture
+/services/timecapsule/ @giftfuture
+/services/workers/ @giftfuture
 
 # Deployment, assurance, factory, and release policy boundaries.
 /.github/workflows/ @giftfuture

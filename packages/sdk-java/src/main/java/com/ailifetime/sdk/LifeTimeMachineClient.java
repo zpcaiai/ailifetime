@@ -2,7 +2,6 @@ package com.ailifetime.sdk;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
-import java.io.InputStream;
 import java.math.BigDecimal;
 import java.net.URI;
 import java.net.http.HttpClient;
@@ -14,10 +13,17 @@ import java.nio.ByteBuffer;
 import java.nio.charset.CharacterCodingException;
 import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
+import java.security.GeneralSecurityException;
+import java.security.MessageDigest;
+import java.security.SecureRandom;
 import java.time.Duration;
+import java.time.Instant;
+import java.time.ZoneOffset;
 import java.time.ZonedDateTime;
 import java.time.format.DateTimeFormatter;
 import java.time.format.DateTimeParseException;
+import java.util.Collections;
+import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.ArrayList;
 import java.util.HashSet;
@@ -26,9 +32,39 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.TreeMap;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.function.Supplier;
 import java.util.regex.Pattern;
+import javax.crypto.Mac;
+import javax.crypto.spec.SecretKeySpec;
 
 public final class LifeTimeMachineClient {
+    public static final String PARTNER_API_VERSION = "2026-08-28";
+    public static final Duration PARTNER_HMAC_CLOCK_SKEW = Duration.ofSeconds(300);
+    public static final List<String> PARTNER_API_SURFACES = List.of(
+        "customer_session", "consent", "upload", "generation", "order", "delivery", "deletion"
+    );
+    private static final Map<String, String> PARTNER_SURFACE_PATHS = Map.of(
+        "customer_session", "customer-sessions",
+        "consent", "consents",
+        "upload", "uploads",
+        "generation", "generations",
+        "order", "orders",
+        "delivery", "deliveries",
+        "deletion", "deletions"
+    );
+    private static final Set<String> FORBIDDEN_SELF_CLAIMED_CONSENT_KEYS = Set.of(
+        "consentGranted", "consentVerified", "hasParticipantConsent", "bypassConsent", "clientDeclaredConsent"
+    );
+    private static final Pattern STRICT_UTC_PATTERN = Pattern.compile("\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{3}Z");
+    private static final Pattern SHA256_HEX_PATTERN = Pattern.compile("[a-f0-9]{64}");
+    private static final DateTimeFormatter STRICT_UTC_FORMATTER =
+        DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.ROOT).withZone(ZoneOffset.UTC);
+    private static final SecureRandom SECURE_RANDOM = new SecureRandom();
     private static final Pattern BATCH_ID = Pattern.compile("B(?:0[0-9]|[1-9][0-9]|1[01][0-9]|12[0-7])");
     private static final Pattern OPERATION = Pattern.compile("[a-z][A-Za-z0-9.-]*");
     private static final int DEFAULT_MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
@@ -461,12 +497,8 @@ public final class LifeTimeMachineClient {
                 } else {
                     builder.GET();
                 }
-                HttpResponse<InputStream> response = http.send(builder.build(), HttpResponse.BodyHandlers.ofInputStream());
-                String responseBody;
-                try (InputStream stream = response.body()) {
-                    responseBody = readBounded(stream, response.headers(), maxResponseBytes);
-                }
-                Map<String, Object> body = parseResponse(responseBody);
+                HttpResponse<byte[]> response = sendBounded(builder.build());
+                Map<String, Object> body = parseResponse(decodeResponse(response.body()));
                 int status = response.statusCode();
                 if ((status >= 200 && status < 300) || acceptedStatuses.contains(status)) return body;
                 ApiException error = parseError(status, body, response.headers());
@@ -496,6 +528,29 @@ public final class LifeTimeMachineClient {
         throw new IllegalStateException("bounded retry loop ended unexpectedly");
     }
 
+    private HttpResponse<byte[]> sendBounded(HttpRequest request) throws IOException, InterruptedException {
+        CompletableFuture<HttpResponse<byte[]>> exchange = http.sendAsync(
+            request, info -> boundedBody(info.headers(), maxResponseBytes)
+        );
+        try {
+            return exchange.get(timeout.toNanos(), TimeUnit.NANOSECONDS);
+        } catch (TimeoutException error) {
+            exchange.cancel(true);
+            HttpTimeoutException expired = new HttpTimeoutException("response was not complete before the request deadline");
+            expired.initCause(error);
+            throw expired;
+        } catch (InterruptedException error) {
+            exchange.cancel(true);
+            throw error;
+        } catch (ExecutionException error) {
+            Throwable cause = error.getCause();
+            if (cause instanceof IOException io) throw io;
+            if (cause instanceof RuntimeException runtime) throw runtime;
+            if (cause instanceof Error failure) throw failure;
+            throw new IOException("HTTP response failed", cause);
+        }
+    }
+
     private static URI validateBaseUri(URI value) {
         String scheme = value.getScheme() == null ? "" : value.getScheme().toLowerCase(Locale.ROOT);
         if (!value.isAbsolute() || !("http".equals(scheme) || "https".equals(scheme)) || value.getHost() == null) {
@@ -522,10 +577,13 @@ public final class LifeTimeMachineClient {
         String[] parts = host.split("\\.", -1);
         if (parts.length != 4 || !"127".equals(parts[0])) return false;
         for (String part : parts) {
-            try {
-                if (part.isEmpty() || Integer.parseInt(part) > 255) return false;
-            } catch (NumberFormatException error) {
-                return false;
+            if (part.isEmpty()) return false;
+            int octet = 0;
+            for (int index = 0; index < part.length(); index++) {
+                char digit = part.charAt(index);
+                if (digit < '0' || digit > '9') return false;
+                octet = octet * 10 + digit - '0';
+                if (octet > 255) return false;
             }
         }
         return true;
@@ -572,24 +630,27 @@ public final class LifeTimeMachineClient {
         );
     }
 
-    private static String readBounded(InputStream stream, HttpHeaders headers, int maximum) throws IOException {
+    private static HttpResponse.BodySubscriber<byte[]> boundedBody(HttpHeaders headers, int maximum) {
         long declared = headers.firstValueAsLong("content-length").orElse(-1);
         if (declared > maximum) throw invalidResponse("response body exceeds maxResponseBytes", null);
         ByteArrayOutputStream output = new ByteArrayOutputStream(Math.min(maximum, 8192));
-        byte[] buffer = new byte[8192];
-        int total = 0;
-        while (true) {
-            int read = stream.read(buffer);
-            if (read < 0) break;
-            total += read;
-            if (total > maximum) throw invalidResponse("response body exceeds maxResponseBytes", null);
-            output.write(buffer, 0, read);
-        }
+        return HttpResponse.BodySubscribers.mapping(
+            HttpResponse.BodySubscribers.ofByteArrayConsumer(chunk -> chunk.ifPresent(bytes -> {
+                if (bytes.length > maximum - output.size()) {
+                    throw invalidResponse("response body exceeds maxResponseBytes", null);
+                }
+                output.writeBytes(bytes);
+            })),
+            ignored -> output.toByteArray()
+        );
+    }
+
+    private static String decodeResponse(byte[] bytes) {
         try {
             return StandardCharsets.UTF_8.newDecoder()
                 .onMalformedInput(CodingErrorAction.REPORT)
                 .onUnmappableCharacter(CodingErrorAction.REPORT)
-                .decode(ByteBuffer.wrap(output.toByteArray()))
+                .decode(ByteBuffer.wrap(bytes))
                 .toString();
         } catch (CharacterCodingException error) {
             throw invalidResponse("server returned malformed UTF-8", null);
@@ -659,5 +720,611 @@ public final class LifeTimeMachineClient {
         Map<String, Object> result = new LinkedHashMap<>();
         for (Map.Entry<?, ?> entry : raw.entrySet()) result.put((String) entry.getKey(), entry.getValue());
         return result;
+    }
+
+    public record SignedPartnerApiRequest(
+        String method,
+        String path,
+        String apiVersion,
+        String occurredAt,
+        String nonce,
+        String idempotencyKey,
+        String serializedBody,
+        String bodySha256,
+        String canonicalRequest,
+        String signature,
+        Map<String, String> headers
+    ) {}
+
+    public record PartnerSurfaceResult(
+        boolean replayed,
+        String traceId,
+        boolean sandbox,
+        String recordJson,
+        String requestId
+    ) {}
+
+    public static String partnerSurfacePath(String surface, String apiVersion) {
+        String slug = surface == null ? null : PARTNER_SURFACE_PATHS.get(surface);
+        if (slug == null) {
+            throw new IllegalArgumentException("unsupported partner API surface '" + surface + "'");
+        }
+        validatePartnerToken(apiVersion, "apiVersion", 32);
+        return "/v1/partners/platform/v" + apiVersion + "/" + slug;
+    }
+
+    public static String stablePartnerJson(String jsonBody) {
+        Map<String, Object> parsed = parseInput(jsonBody);
+        return Json.stringify(toCanonicalSortedValue(parsed));
+    }
+
+    public static SignedPartnerApiRequest signPartnerApiRequest(
+        String clientId,
+        String clientSecret,
+        String partnerId,
+        String tenantId,
+        String subjectType,
+        boolean sandbox,
+        String apiVersion,
+        String method,
+        String path,
+        String jsonPayload,
+        String idempotencyKey,
+        String occurredAt,
+        String nonce
+    ) {
+        validatePartnerToken(clientId, "clientId", 200);
+        validatePartnerToken(partnerId, "partnerId", 200);
+        validatePartnerToken(tenantId, "tenantId", 200);
+        if (clientSecret == null || clientSecret.trim().length() < 24) {
+            throw new IllegalArgumentException("partner clientSecret must be at least 24 characters");
+        }
+        String resolvedSubject = subjectType == null ? "service_account" : subjectType;
+        if (!"human".equals(resolvedSubject) && !"service_account".equals(resolvedSubject)) {
+            throw new IllegalArgumentException("subjectType must be 'human' or 'service_account'");
+        }
+        String resolvedVersion = apiVersion == null ? PARTNER_API_VERSION : apiVersion;
+        validatePartnerToken(resolvedVersion, "apiVersion", 32);
+        if (idempotencyKey == null || idempotencyKey.trim().length() < 8) {
+            throw new IllegalArgumentException("partner idempotencyKey must be at least 8 characters");
+        }
+        validateIdempotencyKey(idempotencyKey);
+        if (path == null || !path.startsWith("/")) {
+            throw new IllegalArgumentException("partner request path must start with '/'");
+        }
+        if (method == null) {
+            throw new IllegalArgumentException("method is required");
+        }
+        String upperMethod = method.toUpperCase(Locale.ROOT);
+        if (!Set.of("POST", "PUT", "DELETE").contains(upperMethod)) {
+            throw new IllegalArgumentException("method must be POST, PUT, or DELETE");
+        }
+        String resolvedOccurredAt = occurredAt == null ? STRICT_UTC_FORMATTER.format(Instant.now()) : occurredAt;
+        if (parseStrictUtcInstant(resolvedOccurredAt) == null) {
+            throw new IllegalArgumentException("occurredAt must be canonical UTC (YYYY-MM-DDTHH:mm:ss.sssZ)");
+        }
+        String resolvedNonce = nonce == null ? randomNonceHex() : nonce;
+        validatePartnerToken(resolvedNonce, "nonce", 200);
+        if (resolvedNonce.length() < 8) {
+            throw new IllegalArgumentException("partner request nonce must be at least 8 characters");
+        }
+
+        Map<String, Object> parsedPayload = parseInput(jsonPayload);
+        for (String forbidden : FORBIDDEN_SELF_CLAIMED_CONSENT_KEYS) {
+            if (parsedPayload.containsKey(forbidden)) {
+                throw new IllegalArgumentException(
+                    "UNVERIFIED_CLIENT_CONSENT_ASSERTION_FORBIDDEN: '" + forbidden + "' is prohibited; supply a verifiable consent reference"
+                );
+            }
+        }
+        String serializedBody = Json.stringify(toCanonicalSortedValue(parsedPayload));
+        String bodySha256 = sha256Hex(serializedBody);
+        String canonicalRequest = String.join(
+            "\n",
+            "ltm-partner-hmac-v1",
+            resolvedVersion,
+            clientId,
+            tenantId,
+            resolvedSubject,
+            sandbox ? "sandbox" : "production",
+            upperMethod,
+            path,
+            resolvedOccurredAt,
+            resolvedNonce,
+            idempotencyKey,
+            bodySha256
+        );
+        String signature = hmacSha256Hex(clientSecret, canonicalRequest);
+
+        Map<String, String> headers = new LinkedHashMap<>();
+        headers.put("Accept", "application/json");
+        headers.put("Content-Type", "application/json");
+        headers.put("Idempotency-Key", idempotencyKey);
+        headers.put("X-Partner-Api-Version", resolvedVersion);
+        headers.put("X-Partner-Body-Sha256", bodySha256);
+        headers.put("X-Partner-Client-Id", clientId);
+        headers.put("X-Partner-Id", partnerId);
+        headers.put("X-Partner-Nonce", resolvedNonce);
+        headers.put("X-Partner-Sandbox", sandbox ? "true" : "false");
+        headers.put("X-Partner-Signature", signature);
+        headers.put("X-Partner-Subject-Type", resolvedSubject);
+        headers.put("X-Partner-Tenant-Id", tenantId);
+        headers.put("X-Partner-Timestamp", resolvedOccurredAt);
+        headers.put("X-Sdk-Version", "java/1.0.0");
+
+        return new SignedPartnerApiRequest(
+            upperMethod,
+            path,
+            resolvedVersion,
+            resolvedOccurredAt,
+            resolvedNonce,
+            idempotencyKey,
+            serializedBody,
+            bodySha256,
+            canonicalRequest,
+            signature,
+            Collections.unmodifiableMap(headers)
+        );
+    }
+
+    public static boolean verifyPartnerWebhookSignature(
+        String webhookSecret,
+        String eventId,
+        String timestamp,
+        String deliveryNonce,
+        String rawBody,
+        String signatureHeader,
+        Instant now,
+        Set<String> seenReplayKeys,
+        Duration maxSkew
+    ) {
+        if (webhookSecret == null || webhookSecret.trim().length() < 24) {
+            throw new IllegalArgumentException("webhookSecret must be at least 24 characters");
+        }
+        if (eventId == null || eventId.isBlank()
+            || deliveryNonce == null || deliveryNonce.isBlank()
+            || rawBody == null || signatureHeader == null) {
+            return false;
+        }
+        Instant parsedTs = parseStrictUtcInstant(timestamp);
+        if (parsedTs == null) {
+            return false;
+        }
+        Instant refNow = now == null ? Instant.now() : now;
+        Duration limit = maxSkew == null ? PARTNER_HMAC_CLOCK_SKEW : maxSkew;
+        long skewMillis = Math.abs(Duration.between(parsedTs, refNow).toMillis());
+        if (skewMillis > limit.toMillis()) {
+            return false;
+        }
+        String rawBodySha256 = sha256Hex(rawBody);
+        String canonical = String.join(
+            "\n",
+            "ltm-partner-webhook-v1",
+            eventId,
+            timestamp,
+            deliveryNonce,
+            rawBodySha256
+        );
+        String expected = "v1=" + hmacSha256Hex(webhookSecret, canonical);
+        if (!MessageDigest.isEqual(
+            expected.getBytes(StandardCharsets.UTF_8),
+            signatureHeader.getBytes(StandardCharsets.UTF_8)
+        )) {
+            return false;
+        }
+        if (seenReplayKeys != null) {
+            String replayKey = eventId + ":" + deliveryNonce;
+            if (!seenReplayKeys.add(replayKey)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    public static final class PartnerPlatformClient {
+        private final URI baseUri;
+        private final String partnerId;
+        private final String tenantId;
+        private final String clientId;
+        private final String clientSecret;
+        private final String subjectType;
+        private final boolean sandbox;
+        private final String apiVersion;
+        private final Duration timeout;
+        private final int maxRetries;
+        private final int maxResponseBytes;
+        private final Duration maxRetryDelay;
+        private final Supplier<Instant> clock;
+        private final HttpClient http;
+
+        public PartnerPlatformClient(
+            URI baseUri,
+            String partnerId,
+            String tenantId,
+            String clientId,
+            String clientSecret,
+            String subjectType,
+            boolean sandbox,
+            String apiVersion,
+            Duration timeout,
+            int maxRetries,
+            int maxResponseBytes,
+            Duration maxRetryDelay,
+            Supplier<Instant> clock
+        ) {
+            this.baseUri = validateBaseUri(Objects.requireNonNull(baseUri, "baseUri"));
+            validatePartnerToken(partnerId, "partnerId", 200);
+            validatePartnerToken(tenantId, "tenantId", 200);
+            validatePartnerToken(clientId, "clientId", 200);
+            if (clientSecret == null || clientSecret.trim().length() < 24) {
+                throw new IllegalArgumentException("clientSecret must be at least 24 characters");
+            }
+            String resolvedSubject = subjectType == null ? "service_account" : subjectType;
+            if (!"human".equals(resolvedSubject) && !"service_account".equals(resolvedSubject)) {
+                throw new IllegalArgumentException("subjectType must be 'human' or 'service_account'");
+            }
+            String resolvedVersion = apiVersion == null ? PARTNER_API_VERSION : apiVersion;
+            validatePartnerToken(resolvedVersion, "apiVersion", 32);
+            Objects.requireNonNull(timeout, "timeout");
+            Objects.requireNonNull(maxRetryDelay, "maxRetryDelay");
+            if (timeout.isNegative() || timeout.isZero() || timeout.compareTo(MAX_TIMEOUT) > 0 || maxRetries < 0 || maxRetries > 5) {
+                throw new IllegalArgumentException("invalid timeout or retry bound");
+            }
+            if (maxResponseBytes < 1 || maxResponseBytes > MAX_RESPONSE_BYTES) {
+                throw new IllegalArgumentException("maxResponseBytes must be from 1 through 16777216");
+            }
+            if (maxRetryDelay.isNegative() || maxRetryDelay.compareTo(Duration.ofSeconds(60)) > 0) {
+                throw new IllegalArgumentException("maxRetryDelay must be from zero through 60 seconds");
+            }
+            this.partnerId = partnerId;
+            this.tenantId = tenantId;
+            this.clientId = clientId;
+            this.clientSecret = clientSecret;
+            this.subjectType = resolvedSubject;
+            this.sandbox = sandbox;
+            this.apiVersion = resolvedVersion;
+            this.timeout = timeout;
+            this.maxRetries = maxRetries;
+            this.maxResponseBytes = maxResponseBytes;
+            this.maxRetryDelay = maxRetryDelay;
+            this.clock = clock == null ? Instant::now : clock;
+            this.http = HttpClient.newBuilder()
+                .connectTimeout(timeout)
+                .followRedirects(HttpClient.Redirect.NEVER)
+                .build();
+        }
+
+        public PartnerSurfaceResult bindConsent(
+            String participantId,
+            String coreConsentId,
+            String purpose,
+            String consentReferenceId,
+            String idempotencyKey
+        ) throws IOException, InterruptedException {
+            validatePartnerToken(participantId, "participantId", 200);
+            validatePartnerToken(coreConsentId, "coreConsentId", 200);
+            Map<String, Object> payload = new LinkedHashMap<>();
+            payload.put("participantId", participantId);
+            payload.put("coreConsentId", coreConsentId);
+            if (purpose != null) payload.put("purpose", purpose);
+            if (consentReferenceId != null) payload.put("consentReferenceId", consentReferenceId);
+            return invokeSurface("consent", Json.stringify(payload), idempotencyKey);
+        }
+
+        public PartnerSurfaceResult createCustomerSession(
+            String consentReferenceId,
+            String customerExternalId,
+            String channel,
+            String sessionId,
+            String idempotencyKey
+        ) throws IOException, InterruptedException {
+            validatePartnerToken(consentReferenceId, "consentReferenceId", 200);
+            validatePartnerToken(customerExternalId, "customerExternalId", 200);
+            Map<String, Object> payload = new LinkedHashMap<>();
+            payload.put("consentReferenceId", consentReferenceId);
+            payload.put("customerExternalId", customerExternalId);
+            if (channel != null) payload.put("channel", channel);
+            if (sessionId != null) payload.put("sessionId", sessionId);
+            return invokeSurface("customer_session", Json.stringify(payload), idempotencyKey);
+        }
+
+        public PartnerSurfaceResult registerUpload(
+            String consentReferenceId,
+            String contentSha256,
+            long byteLength,
+            String uploadId,
+            String idempotencyKey
+        ) throws IOException, InterruptedException {
+            validatePartnerToken(consentReferenceId, "consentReferenceId", 200);
+            if (contentSha256 == null || !SHA256_HEX_PATTERN.matcher(contentSha256).matches()) {
+                throw new IllegalArgumentException("contentSha256 must be a lowercase 64-character hex SHA-256 digest");
+            }
+            if (byteLength <= 0 || byteLength > 25L * 1024L * 1024L) {
+                throw new IllegalArgumentException("byteLength must be between 1 and 26214400");
+            }
+            Map<String, Object> payload = new LinkedHashMap<>();
+            payload.put("consentReferenceId", consentReferenceId);
+            payload.put("contentSha256", contentSha256);
+            payload.put("byteLength", byteLength);
+            if (uploadId != null) payload.put("uploadId", uploadId);
+            return invokeSurface("upload", Json.stringify(payload), idempotencyKey);
+        }
+
+        public PartnerSurfaceResult createGeneration(
+            String consentReferenceId,
+            String uploadId,
+            List<Integer> targetAges,
+            String templateId,
+            String generationId,
+            String idempotencyKey
+        ) throws IOException, InterruptedException {
+            validatePartnerToken(consentReferenceId, "consentReferenceId", 200);
+            validatePartnerToken(uploadId, "uploadId", 200);
+            if (targetAges == null || targetAges.isEmpty() || targetAges.stream().anyMatch(a -> a == null || a < 0 || a > 100)) {
+                throw new IllegalArgumentException("targetAges must be a non-empty list of integers in 0..100");
+            }
+            Map<String, Object> payload = new LinkedHashMap<>();
+            payload.put("consentReferenceId", consentReferenceId);
+            payload.put("uploadId", uploadId);
+            payload.put("targetAges", List.copyOf(targetAges));
+            if (templateId != null) payload.put("templateId", templateId);
+            if (generationId != null) payload.put("generationId", generationId);
+            return invokeSurface("generation", Json.stringify(payload), idempotencyKey);
+        }
+
+        public PartnerSurfaceResult createOrder(
+            String consentReferenceId,
+            String externalOrderReference,
+            String sku,
+            long amountMinor,
+            String currency,
+            String generationId,
+            String orderId,
+            String idempotencyKey
+        ) throws IOException, InterruptedException {
+            validatePartnerToken(consentReferenceId, "consentReferenceId", 200);
+            validatePartnerToken(externalOrderReference, "externalOrderReference", 200);
+            validatePartnerToken(sku, "sku", 200);
+            if (amountMinor < 0) {
+                throw new IllegalArgumentException("amountMinor must be non-negative");
+            }
+            Map<String, Object> payload = new LinkedHashMap<>();
+            payload.put("consentReferenceId", consentReferenceId);
+            payload.put("externalOrderReference", externalOrderReference);
+            payload.put("sku", sku);
+            payload.put("amountMinor", amountMinor);
+            if (currency != null) payload.put("currency", currency);
+            if (generationId != null) payload.put("generationId", generationId);
+            if (orderId != null) payload.put("orderId", orderId);
+            return invokeSurface("order", Json.stringify(payload), idempotencyKey);
+        }
+
+        public PartnerSurfaceResult createDelivery(
+            String consentReferenceId,
+            String orderId,
+            String channel,
+            String deliveryId,
+            String idempotencyKey
+        ) throws IOException, InterruptedException {
+            validatePartnerToken(consentReferenceId, "consentReferenceId", 200);
+            validatePartnerToken(orderId, "orderId", 200);
+            Map<String, Object> payload = new LinkedHashMap<>();
+            payload.put("consentReferenceId", consentReferenceId);
+            payload.put("orderId", orderId);
+            if (channel != null) payload.put("channel", channel);
+            if (deliveryId != null) payload.put("deliveryId", deliveryId);
+            return invokeSurface("delivery", Json.stringify(payload), idempotencyKey);
+        }
+
+        public PartnerSurfaceResult requestDeletion(
+            String consentReferenceId,
+            String targetResourceId,
+            String reason,
+            String deletionId,
+            String idempotencyKey
+        ) throws IOException, InterruptedException {
+            validatePartnerToken(consentReferenceId, "consentReferenceId", 200);
+            validatePartnerToken(targetResourceId, "targetResourceId", 200);
+            if (reason == null || reason.isBlank() || reason.length() > 200 || hasControl(reason)) {
+                throw new IllegalArgumentException("a valid reason is required");
+            }
+            Map<String, Object> payload = new LinkedHashMap<>();
+            payload.put("consentReferenceId", consentReferenceId);
+            payload.put("targetResourceId", targetResourceId);
+            payload.put("reason", reason.trim());
+            if (deletionId != null) payload.put("deletionId", deletionId);
+            return invokeSurface("deletion", Json.stringify(payload), idempotencyKey);
+        }
+
+        public PartnerSurfaceResult invokeSurface(String surface, String jsonPayload, String idempotencyKey)
+            throws IOException, InterruptedException {
+            String path = partnerSurfacePath(surface, apiVersion);
+            Map<String, Object> parsedPayload = parseInput(jsonPayload);
+            if (!"consent".equals(surface)) {
+                Object cref = parsedPayload.get("consentReferenceId");
+                if (!(cref instanceof String crefStr) || crefStr.isBlank()) {
+                    throw new IllegalArgumentException("CONSENT_REFERENCE_REQUIRED: partner surface '" + surface + "' requires consentReferenceId");
+                }
+            }
+            for (int attempt = 0; attempt <= maxRetries; attempt++) {
+                SignedPartnerApiRequest signed = signPartnerApiRequest(
+                    clientId,
+                    clientSecret,
+                    partnerId,
+                    tenantId,
+                    subjectType,
+                    sandbox,
+                    apiVersion,
+                    "POST",
+                    path,
+                    jsonPayload,
+                    idempotencyKey,
+                    STRICT_UTC_FORMATTER.format(clock.get()),
+                    null
+                );
+                try {
+                    HttpRequest.Builder builder = HttpRequest.newBuilder(baseUri.resolve(path))
+                        .timeout(timeout)
+                        .POST(HttpRequest.BodyPublishers.ofString(signed.serializedBody(), StandardCharsets.UTF_8));
+                    for (Map.Entry<String, String> header : signed.headers().entrySet()) {
+                        builder.header(header.getKey(), header.getValue());
+                    }
+                    HttpResponse<byte[]> response = sendBoundedPartner(builder.build());
+                    Map<String, Object> body = parseResponse(decodeResponse(response.body()));
+                    int status = response.statusCode();
+                    if (status >= 200 && status < 300) {
+                        if (!(body.get("data") instanceof Map<?, ?> rawData) || !(body.get("meta") instanceof Map<?, ?> rawMeta)) {
+                            throw invalidResponse("partner response must contain data and meta", null);
+                        }
+                        Map<String, Object> data = stringMap(rawData);
+                        Map<String, Object> meta = stringMap(rawMeta);
+                        String requestId = requiredString(meta.get("requestId"), "partner meta.requestId", null);
+                        if (!surface.equals(meta.get("surface")) || !apiVersion.equals(meta.get("apiVersion"))) {
+                            throw invalidResponse("partner response meta surface or apiVersion mismatch", requestId);
+                        }
+                        boolean replayed = requiredBoolean(data.get("replayed"), "partner data.replayed", requestId);
+                        String traceId = requiredString(data.get("traceId"), "partner data.traceId", requestId);
+                        boolean sandboxVal = requiredBoolean(data.get("sandbox"), "partner data.sandbox", requestId);
+                        if (!(data.get("record") instanceof Map<?, ?> rawRecord)) {
+                            throw invalidResponse("partner data.record must be an object", requestId);
+                        }
+                        return new PartnerSurfaceResult(replayed, traceId, sandboxVal, Json.stringify(rawRecord), requestId);
+                    }
+                    ApiException error = parseError(status, body, response.headers());
+                    if (attempt < maxRetries && isRetryableStatus(status) && error.retryable()) {
+                        sleep(partnerRetryDelay(response.headers(), attempt));
+                        continue;
+                    }
+                    throw error;
+                } catch (HttpTimeoutException error) {
+                    if (attempt < maxRetries) {
+                        sleep(partnerRetryDelay(null, attempt));
+                        continue;
+                    }
+                    throw new TransportException("REQUEST_TIMEOUT", "request timed out", error);
+                } catch (IOException error) {
+                    if (error instanceof TransportException) throw error;
+                    if (attempt < maxRetries) {
+                        sleep(partnerRetryDelay(null, attempt));
+                        continue;
+                    }
+                    throw new TransportException("NETWORK_ERROR", "network request failed", error);
+                } catch (InterruptedException error) {
+                    Thread.currentThread().interrupt();
+                    throw error;
+                }
+            }
+            throw new IllegalStateException("bounded retry loop ended unexpectedly");
+        }
+
+        private HttpResponse<byte[]> sendBoundedPartner(HttpRequest request) throws IOException, InterruptedException {
+            CompletableFuture<HttpResponse<byte[]>> exchange = http.sendAsync(
+                request, info -> boundedBody(info.headers(), maxResponseBytes)
+            );
+            try {
+                return exchange.get(timeout.toNanos(), TimeUnit.NANOSECONDS);
+            } catch (TimeoutException error) {
+                exchange.cancel(true);
+                HttpTimeoutException expired = new HttpTimeoutException("response was not complete before the request deadline");
+                expired.initCause(error);
+                throw expired;
+            } catch (InterruptedException error) {
+                exchange.cancel(true);
+                throw error;
+            } catch (ExecutionException error) {
+                Throwable cause = error.getCause();
+                if (cause instanceof IOException io) throw io;
+                if (cause instanceof RuntimeException runtime) throw runtime;
+                if (cause instanceof Error failure) throw failure;
+                throw new IOException("HTTP response failed", cause);
+            }
+        }
+
+        private long partnerRetryDelay(HttpHeaders headers, int attempt) {
+            long requested = 25L << attempt;
+            String retryAfter = headers == null ? null : headers.firstValue("retry-after").orElse(null);
+            if (retryAfter != null) {
+                try {
+                    double seconds = Double.parseDouble(retryAfter);
+                    if (Double.isFinite(seconds) && seconds >= 0) requested = (long) Math.ceil(seconds * 1000);
+                } catch (NumberFormatException ignored) {
+                    // Use bounded exponential backoff.
+                }
+            }
+            return Math.min(maxRetryDelay.toMillis(), Math.max(0, requested));
+        }
+    }
+
+    private static Object toCanonicalSortedValue(Object value) {
+        if (value instanceof Map<?, ?> rawMap) {
+            TreeMap<String, Object> sorted = new TreeMap<>();
+            for (Map.Entry<?, ?> entry : rawMap.entrySet()) {
+                if (!(entry.getKey() instanceof String key)) {
+                    throw new IllegalArgumentException("JSON object keys must be strings");
+                }
+                sorted.put(key, toCanonicalSortedValue(entry.getValue()));
+            }
+            return sorted;
+        }
+        if (value instanceof List<?> rawList) {
+            List<Object> converted = new ArrayList<>(rawList.size());
+            for (Object item : rawList) {
+                converted.add(toCanonicalSortedValue(item));
+            }
+            return converted;
+        }
+        return value;
+    }
+
+    private static void validatePartnerToken(String value, String label, int maxLength) {
+        if (value == null || value.isBlank() || value.length() > maxLength || !value.equals(value.trim()) || hasControl(value)
+            || value.chars().anyMatch(Character::isWhitespace)) {
+            throw new IllegalArgumentException("a valid " + label + " is required");
+        }
+    }
+
+    private static Instant parseStrictUtcInstant(String timestamp) {
+        if (timestamp == null || !STRICT_UTC_PATTERN.matcher(timestamp).matches()) {
+            return null;
+        }
+        int year = Integer.parseInt(timestamp.substring(0, 4));
+        int month = Integer.parseInt(timestamp.substring(5, 7));
+        int day = Integer.parseInt(timestamp.substring(8, 10));
+        int hour = Integer.parseInt(timestamp.substring(11, 13));
+        int minute = Integer.parseInt(timestamp.substring(14, 16));
+        int second = Integer.parseInt(timestamp.substring(17, 19));
+        int millis = Integer.parseInt(timestamp.substring(20, 23));
+        if (month < 1 || month > 12 || hour > 23 || minute > 59 || second > 59) {
+            return null;
+        }
+        if (!java.time.YearMonth.of(year, month).isValidDay(day)) {
+            return null;
+        }
+        return ZonedDateTime.of(year, month, day, hour, minute, second, millis * 1_000_000, ZoneOffset.UTC).toInstant();
+    }
+
+    private static String randomNonceHex() {
+        byte[] bytes = new byte[16];
+        SECURE_RANDOM.nextBytes(bytes);
+        return HexFormat.of().formatHex(bytes);
+    }
+
+    private static String sha256Hex(String value) {
+        try {
+            MessageDigest digest = MessageDigest.getInstance("SHA-256");
+            return HexFormat.of().formatHex(digest.digest(value.getBytes(StandardCharsets.UTF_8)));
+        } catch (GeneralSecurityException error) {
+            throw new IllegalStateException("SHA-256 unavailable", error);
+        }
+    }
+
+    private static String hmacSha256Hex(String secret, String message) {
+        try {
+            Mac mac = Mac.getInstance("HmacSHA256");
+            mac.init(new SecretKeySpec(secret.getBytes(StandardCharsets.UTF_8), "HmacSHA256"));
+            return HexFormat.of().formatHex(mac.doFinal(message.getBytes(StandardCharsets.UTF_8)));
+        } catch (GeneralSecurityException error) {
+            throw new IllegalStateException("HmacSHA256 unavailable", error);
+        }
     }
 }

@@ -1,12 +1,13 @@
 """
 TimeCapsule Domain Package — P03:
 Media Vault, Presigned Private Upload Intents, Magic-Byte MIME Sniffing,
-Binary EXIF/GPS Metadata Stripper (PNG & JPEG), Pixel/Size Guards (A14),
+Binary EXIF/GPS Metadata Stripper, Pixel/Size Guards (A14),
 User-Scoped Object ACL (A10), and Orphan Object Scanner (A05).
 """
 from __future__ import annotations
 
 from datetime import datetime
+import re
 import struct
 from typing import Any
 import uuid
@@ -32,7 +33,7 @@ MAX_DIMENSION_PX = 8192
 class MediaVaultService:
     """
     P03: Enforces private upload intents, binary MIME & polyglot inspection (A14),
-    EXIF/GPS removal for PNG and JPEG, owner-scoped ACL (A10), and orphan reconciliation (A05).
+    EXIF/GPS removal for PNG, JPEG and WebP, owner-scoped ACL (A10), and orphan reconciliation (A05).
     """
 
     def __init__(
@@ -96,7 +97,7 @@ class MediaVaultService:
                 f"Upload size {declared_size_bytes} outside allowed range 1..{self.max_upload_bytes}",
                 413,
             )
-        if len(declared_sha256) != 64:
+        if not isinstance(declared_sha256, str) or re.fullmatch(r"[0-9a-fA-F]{64}", declared_sha256) is None:
             raise TimeCapsuleError("INVALID_SHA256", "Declared sha256 must be 64 hex characters", 400)
 
         now_str = utc_now_iso(now)
@@ -159,13 +160,20 @@ class MediaVaultService:
         if actual_raw_sha256 != str(row["sha256"]):
             self._quarantine_asset(asset_id, int(row["version"]))
             raise TimeCapsuleError("UPLOAD_SHA256_MISMATCH", "Uploaded payload SHA-256 does not match intent", 400)
+        if len(raw_bytes) != int(row["byte_size"]):
+            self._quarantine_asset(asset_id, int(row["version"]))
+            raise TimeCapsuleError("UPLOAD_SIZE_MISMATCH", "Uploaded byte count does not match intent", 400)
 
         for bad_marker in POLYGLOT_PATTERNS:
             if bad_marker in raw_bytes.lower():
                 self._quarantine_asset(asset_id, int(row["version"]))
                 raise TimeCapsuleError("MALICIOUS_POLYGLOT_DETECTED", "Disguised script or executable payload rejected", 400)
 
-        sniffed_mime, width, height, sanitized_bytes, exif_removed = self._inspect_and_strip_exif(raw_bytes)
+        try:
+            sniffed_mime, width, height, sanitized_bytes, exif_removed = self._inspect_and_strip_exif(raw_bytes)
+        except TimeCapsuleError:
+            self._quarantine_asset(asset_id, int(row["version"]))
+            raise
         if sniffed_mime != str(row["media_type"]):
             self._quarantine_asset(asset_id, int(row["version"]))
             raise TimeCapsuleError(
@@ -444,11 +452,64 @@ class MediaVaultService:
 
     @staticmethod
     def _parse_and_strip_webp(data: bytes) -> tuple[str, int, int, bytes, bool]:
-        if len(data) < 30:
-            raise TimeCapsuleError("CORRUPT_IMAGE", "Truncated WebP file", 400)
-        chunk_type = data[12:16]
-        if chunk_type == b"VP8X" and len(data) >= 30:
-            width = 1 + int.from_bytes(data[24:27], "little")
-            height = 1 + int.from_bytes(data[27:30], "little")
-            return "image/webp", width, height, data, False
-        raise TimeCapsuleError("CORRUPT_IMAGE", "Unsupported WebP header", 400)
+        if int.from_bytes(data[4:8], "little") + 8 != len(data):
+            raise TimeCapsuleError("CORRUPT_IMAGE", "Invalid WebP RIFF length", 400)
+
+        offset = 12
+        out = bytearray(data[:12])
+        canvas = None
+        frame = None
+        has_animation_frame = False
+        removed_meta = False
+        while offset < len(data):
+            if offset + 8 > len(data):
+                raise TimeCapsuleError("CORRUPT_IMAGE", "Truncated WebP chunk header", 400)
+            kind = data[offset:offset + 4]
+            size = int.from_bytes(data[offset + 4:offset + 8], "little")
+            start = offset + 8
+            next_offset = start + size + (size & 1)
+            if next_offset > len(data):
+                raise TimeCapsuleError("CORRUPT_IMAGE", "Truncated WebP chunk", 400)
+
+            if kind == b"VP8X":
+                if offset != 12 or size != 10:
+                    raise TimeCapsuleError("CORRUPT_IMAGE", "Invalid extended WebP header", 400)
+                canvas = (
+                    1 + int.from_bytes(data[start + 4:start + 7], "little"),
+                    1 + int.from_bytes(data[start + 7:start + 10], "little"),
+                )
+            elif kind in (b"VP8 ", b"VP8L"):
+                frame = MediaVaultService._webp_frame_dimensions(kind, data[start:start + min(size, 10)])
+            elif kind == b"ANMF":
+                if canvas is None or size <= 16:
+                    raise TimeCapsuleError("CORRUPT_IMAGE", "Invalid WebP animation frame", 400)
+                has_animation_frame = True
+
+            if kind in (b"EXIF", b"XMP "):
+                removed_meta = True
+            else:
+                out.extend(data[offset:next_offset])
+            offset = next_offset
+
+        dimensions = canvas or frame
+        if dimensions is None or (frame is None and not has_animation_frame):
+            raise TimeCapsuleError("CORRUPT_IMAGE", "WebP missing image data", 400)
+        width, height = dimensions
+        if canvas:
+            # Clear the EXIF and XMP feature bits in the first VP8X chunk.
+            old_flags = out[20]
+            out[20] &= ~0x0C
+            removed_meta = removed_meta or old_flags != out[20]
+        out[4:8] = (len(out) - 8).to_bytes(4, "little")
+        return "image/webp", width, height, bytes(out), removed_meta
+
+    @staticmethod
+    def _webp_frame_dimensions(kind: bytes, header: bytes) -> tuple[int, int]:
+        if kind == b"VP8 " and len(header) == 10 and not header[0] & 1 and header[3:6] == b"\x9d\x01\x2a":
+            width, height = struct.unpack_from("<HH", header, 6)
+            return width & 0x3FFF, height & 0x3FFF
+        if kind == b"VP8L" and len(header) >= 5 and header[0] == 0x2F:
+            bits = int.from_bytes(header[1:5], "little")
+            if bits >> 29 == 0:
+                return 1 + (bits & 0x3FFF), 1 + ((bits >> 14) & 0x3FFF)
+        raise TimeCapsuleError("CORRUPT_IMAGE", "Invalid WebP frame header", 400)

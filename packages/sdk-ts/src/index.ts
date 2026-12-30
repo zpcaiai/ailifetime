@@ -1,3 +1,5 @@
+import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
+
 export interface ClientSession {
   accessToken: string;
   purpose: string;
@@ -166,6 +168,7 @@ export interface ClientOptions {
   session: ClientSession;
   timeoutMs?: number;
   maxRetries?: number;
+  /** Maximum byte length of the decoded response body. */
   maxResponseBytes?: number;
   maxRetryDelayMs?: number;
   fetch?: typeof fetch;
@@ -755,7 +758,9 @@ function validatePlainJsonInput(value: unknown): asserts value is Record<string,
 }
 
 async function readBoundedBody(response: Response, limit: number): Promise<string> {
-  const declaredLength = response.headers.get("content-length");
+  const encoding = response.headers.get("content-encoding")?.trim().toLowerCase();
+  // With content coding, the header describes wire bytes and Fetch exposes decoded bytes.
+  const declaredLength = !encoding || encoding === "identity" ? response.headers.get("content-length") : null;
   if (declaredLength !== null && /^\d+$/.test(declaredLength) && Number(declaredLength) > limit) {
     await response.body?.cancel().catch(() => undefined);
     throw invalidResponse("response body exceeds maxResponseBytes");
@@ -852,4 +857,592 @@ function retryDelayMs(retryAfter: string | null, attempt: number, maximum: numbe
 
 function delay(milliseconds: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, milliseconds));
+}
+
+export const PARTNER_API_VERSION = "2026-08-28" as const;
+export const PARTNER_HMAC_CLOCK_SKEW_MS = 300_000 as const;
+export const PARTNER_API_SURFACES = Object.freeze([
+  "customer_session",
+  "consent",
+  "upload",
+  "generation",
+  "order",
+  "delivery",
+  "deletion",
+] as const);
+export type PartnerApiSurface = (typeof PARTNER_API_SURFACES)[number];
+
+const PARTNER_SURFACE_PATHS: Readonly<Record<PartnerApiSurface, string>> = Object.freeze({
+  customer_session: "customer-sessions",
+  consent: "consents",
+  upload: "uploads",
+  generation: "generations",
+  order: "orders",
+  delivery: "deliveries",
+  deletion: "deletions",
+});
+
+const FORBIDDEN_SELF_CLAIMED_CONSENT_KEYS = new Set([
+  "consentGranted",
+  "consentVerified",
+  "hasParticipantConsent",
+  "bypassConsent",
+  "clientDeclaredConsent",
+]);
+
+const STRICT_UTC_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/u;
+const SHA256_HEX_RE = /^[a-f0-9]{64}$/u;
+
+export interface PartnerSignRequestInput {
+  readonly clientId: string;
+  readonly clientSecret: string;
+  readonly partnerId: string;
+  readonly tenantId: string;
+  readonly subjectType?: "human" | "service_account";
+  readonly sandbox?: boolean;
+  readonly apiVersion?: string;
+  readonly method: "POST" | "PUT" | "DELETE";
+  readonly path: string;
+  readonly payload: Record<string, unknown>;
+  readonly idempotencyKey: string;
+  readonly occurredAt?: string;
+  readonly nonce?: string;
+}
+
+export interface SignedPartnerApiRequest {
+  readonly method: "POST" | "PUT" | "DELETE";
+  readonly path: string;
+  readonly apiVersion: string;
+  readonly occurredAt: string;
+  readonly nonce: string;
+  readonly idempotencyKey: string;
+  readonly serializedBody: string;
+  readonly bodySha256: string;
+  readonly canonicalRequest: string;
+  readonly signature: string;
+  readonly headers: Readonly<Record<string, string>>;
+}
+
+export interface PartnerWebhookVerifyInput {
+  readonly webhookSecret: string;
+  readonly eventId: string;
+  readonly timestamp: string;
+  readonly deliveryNonce: string;
+  readonly rawBody: string;
+  readonly signatureHeader: string;
+  readonly now?: Date;
+  readonly seenReplayKeys?: Set<string>;
+  readonly maxSkewMs?: number;
+}
+
+export interface PartnerPlatformClientOptions {
+  readonly baseUrl: string;
+  readonly partnerId: string;
+  readonly tenantId: string;
+  readonly clientId: string;
+  readonly clientSecret: string;
+  readonly subjectType?: "human" | "service_account";
+  readonly sandbox?: boolean;
+  readonly apiVersion?: string;
+  readonly timeoutMs?: number;
+  readonly maxRetries?: number;
+  readonly maxResponseBytes?: number;
+  readonly maxRetryDelayMs?: number;
+  readonly fetch?: typeof fetch;
+  readonly now?: () => Date;
+}
+
+export interface PartnerSurfaceResult<TRecord = Record<string, unknown>> {
+  readonly replayed: boolean;
+  readonly traceId: string;
+  readonly sandbox: boolean;
+  readonly record: TRecord;
+  readonly requestId: string;
+}
+
+export interface PartnerConsentBindInput {
+  readonly participantId: string;
+  readonly coreConsentId: string;
+  readonly purpose?: string;
+  readonly consentReferenceId?: string;
+}
+
+export interface PartnerCustomerSessionInput {
+  readonly consentReferenceId: string;
+  readonly customerExternalId: string;
+  readonly channel?: string;
+  readonly sessionId?: string;
+}
+
+export interface PartnerUploadInput {
+  readonly consentReferenceId: string;
+  readonly contentSha256: string;
+  readonly byteLength: number;
+  readonly uploadId?: string;
+}
+
+export interface PartnerGenerationInput {
+  readonly consentReferenceId: string;
+  readonly uploadId: string;
+  readonly targetAges: readonly number[];
+  readonly templateId?: string;
+  readonly generationId?: string;
+}
+
+export interface PartnerOrderInput {
+  readonly consentReferenceId: string;
+  readonly externalOrderReference: string;
+  readonly sku: string;
+  readonly amountMinor: number;
+  readonly currency?: string;
+  readonly generationId?: string;
+  readonly orderId?: string;
+}
+
+export interface PartnerDeliveryInput {
+  readonly consentReferenceId: string;
+  readonly orderId: string;
+  readonly channel?: string;
+  readonly deliveryId?: string;
+}
+
+export interface PartnerDeletionInput {
+  readonly consentReferenceId: string;
+  readonly targetResourceId: string;
+  readonly reason: string;
+  readonly deletionId?: string;
+}
+
+export function partnerSurfacePath(surface: PartnerApiSurface, apiVersion: string = PARTNER_API_VERSION): string {
+  const slug = PARTNER_SURFACE_PATHS[surface];
+  if (slug === undefined) {
+    throw new Error(`unsupported partner API surface '${String(surface)}'`);
+  }
+  validateHeaderValue(apiVersion, "partner API version", 32, true, true);
+  return `/v1/partners/platform/v${apiVersion}/${slug}`;
+}
+
+export function stablePartnerJson(value: unknown): string {
+  if (Array.isArray(value)) {
+    return `[${value.map((item) => stablePartnerJson(item)).join(",")}]`;
+  }
+  if (value !== null && typeof value === "object") {
+    const entries = Object.entries(value as Record<string, unknown>).sort(([a], [b]) =>
+      a < b ? -1 : a > b ? 1 : 0,
+    );
+    return `{${entries.map(([key, item]) => `${JSON.stringify(key)}:${stablePartnerJson(item)}`).join(",")}}`;
+  }
+  return JSON.stringify(value) ?? "null";
+}
+
+function sha256Hex(value: string): string {
+  return createHash("sha256").update(value, "utf8").digest("hex");
+}
+
+function isStrictUtcTimestamp(value: string): boolean {
+  return STRICT_UTC_RE.test(value) && new Date(value).toISOString() === value;
+}
+
+function assertNoSelfClaimedConsentFields(payload: Record<string, unknown>): void {
+  for (const key of Object.keys(payload)) {
+    if (FORBIDDEN_SELF_CLAIMED_CONSENT_KEYS.has(key)) {
+      throw new Error(
+        `UNVERIFIED_CLIENT_CONSENT_ASSERTION_FORBIDDEN: '${key}' is prohibited; supply a verifiable consent reference`,
+      );
+    }
+  }
+}
+
+export function signPartnerApiRequest(input: PartnerSignRequestInput): SignedPartnerApiRequest {
+  validateHeaderValue(input.clientId, "partner clientId", 200, true, true);
+  validateHeaderValue(input.partnerId, "partnerId", 200, true, true);
+  validateHeaderValue(input.tenantId, "partner tenantId", 200, true, true);
+  if (typeof input.clientSecret !== "string" || input.clientSecret.trim().length < 24) {
+    throw new Error("partner clientSecret must be at least 24 characters");
+  }
+  const subjectType = input.subjectType ?? "service_account";
+  if (subjectType !== "human" && subjectType !== "service_account") {
+    throw new Error("partner subjectType must be 'human' or 'service_account'");
+  }
+  const sandbox = input.sandbox ?? true;
+  if (typeof sandbox !== "boolean") {
+    throw new Error("partner sandbox flag must be boolean");
+  }
+  const apiVersion = input.apiVersion ?? PARTNER_API_VERSION;
+  validateHeaderValue(apiVersion, "partner API version", 32, true, true);
+  if (input.idempotencyKey.trim().length < 8) {
+    throw new Error("partner idempotencyKey must be at least 8 characters");
+  }
+  validateIdempotencyKey(input.idempotencyKey);
+  if (typeof input.path !== "string" || !input.path.startsWith("/")) {
+    throw new Error("partner request path must start with '/'");
+  }
+  const occurredAt = input.occurredAt ?? new Date().toISOString();
+  if (!isStrictUtcTimestamp(occurredAt)) {
+    throw new Error("partner occurredAt must be canonical UTC (YYYY-MM-DDTHH:mm:ss.sssZ)");
+  }
+  const nonce = input.nonce ?? randomBytes(16).toString("hex");
+  validateHeaderValue(nonce, "partner request nonce", 200, true, true);
+  if (nonce.length < 8) {
+    throw new Error("partner request nonce must be at least 8 characters");
+  }
+
+  validatePlainJsonInput(input.payload);
+  assertNoSelfClaimedConsentFields(input.payload);
+
+  const serializedBody = stablePartnerJson(input.payload);
+  const bodySha256 = sha256Hex(serializedBody);
+  const canonicalRequest = [
+    "ltm-partner-hmac-v1",
+    apiVersion,
+    input.clientId,
+    input.tenantId,
+    subjectType,
+    sandbox ? "sandbox" : "production",
+    input.method.toUpperCase(),
+    input.path,
+    occurredAt,
+    nonce,
+    input.idempotencyKey,
+    bodySha256,
+  ].join("\n");
+  const signature = createHmac("sha256", input.clientSecret).update(canonicalRequest, "utf8").digest("hex");
+
+  const headers: Readonly<Record<string, string>> = Object.freeze({
+    "accept": "application/json",
+    "content-type": "application/json",
+    "idempotency-key": input.idempotencyKey,
+    "x-partner-api-version": apiVersion,
+    "x-partner-body-sha256": bodySha256,
+    "x-partner-client-id": input.clientId,
+    "x-partner-id": input.partnerId,
+    "x-partner-nonce": nonce,
+    "x-partner-sandbox": sandbox ? "true" : "false",
+    "x-partner-signature": signature,
+    "x-partner-subject-type": subjectType,
+    "x-partner-tenant-id": input.tenantId,
+    "x-partner-timestamp": occurredAt,
+    "x-sdk-version": "typescript/1.0.0",
+  });
+
+  return Object.freeze({
+    method: input.method,
+    path: input.path,
+    apiVersion,
+    occurredAt,
+    nonce,
+    idempotencyKey: input.idempotencyKey,
+    serializedBody,
+    bodySha256,
+    canonicalRequest,
+    signature,
+    headers,
+  });
+}
+
+export function verifyPartnerWebhookSignature(input: PartnerWebhookVerifyInput): boolean {
+  if (typeof input.webhookSecret !== "string" || input.webhookSecret.trim().length < 24) {
+    throw new Error("webhookSecret must be at least 24 characters");
+  }
+  if (
+    typeof input.eventId !== "string" ||
+    input.eventId.trim() === "" ||
+    typeof input.deliveryNonce !== "string" ||
+    input.deliveryNonce.trim() === "" ||
+    typeof input.rawBody !== "string" ||
+    typeof input.signatureHeader !== "string" ||
+    !isStrictUtcTimestamp(input.timestamp)
+  ) {
+    return false;
+  }
+  const nowMs = (input.now ?? new Date()).getTime();
+  const maxSkewMs = input.maxSkewMs ?? PARTNER_HMAC_CLOCK_SKEW_MS;
+  if (Math.abs(Date.parse(input.timestamp) - nowMs) > maxSkewMs) {
+    return false;
+  }
+  const rawBodySha256 = sha256Hex(input.rawBody);
+  const canonical = [
+    "ltm-partner-webhook-v1",
+    input.eventId,
+    input.timestamp,
+    input.deliveryNonce,
+    rawBodySha256,
+  ].join("\n");
+  const expected = `v1=${createHmac("sha256", input.webhookSecret).update(canonical, "utf8").digest("hex")}`;
+  const left = Buffer.from(expected, "utf8");
+  const right = Buffer.from(input.signatureHeader, "utf8");
+  if (left.byteLength !== right.byteLength || !timingSafeEqual(left, right)) {
+    return false;
+  }
+  if (input.seenReplayKeys !== undefined) {
+    const replayKey = `${input.eventId}:${input.deliveryNonce}`;
+    if (input.seenReplayKeys.has(replayKey)) {
+      return false;
+    }
+    input.seenReplayKeys.add(replayKey);
+  }
+  return true;
+}
+
+export class PartnerPlatformClient {
+  readonly #baseUrl: string;
+  readonly #partnerId: string;
+  readonly #tenantId: string;
+  readonly #clientId: string;
+  readonly #clientSecret: string;
+  readonly #subjectType: "human" | "service_account";
+  readonly #sandbox: boolean;
+  readonly #apiVersion: string;
+  readonly #timeoutMs: number;
+  readonly #maxRetries: number;
+  readonly #maxResponseBytes: number;
+  readonly #maxRetryDelayMs: number;
+  readonly #fetch: typeof fetch;
+  readonly #now: () => Date;
+
+  constructor(options: PartnerPlatformClientOptions) {
+    this.#baseUrl = validateBaseUrl(options.baseUrl);
+    validateHeaderValue(options.partnerId, "partnerId", 200, true, true);
+    validateHeaderValue(options.tenantId, "tenantId", 200, true, true);
+    validateHeaderValue(options.clientId, "clientId", 200, true, true);
+    if (typeof options.clientSecret !== "string" || options.clientSecret.trim().length < 24) {
+      throw new Error("clientSecret must be at least 24 characters");
+    }
+    this.#partnerId = options.partnerId;
+    this.#tenantId = options.tenantId;
+    this.#clientId = options.clientId;
+    this.#clientSecret = options.clientSecret;
+    this.#subjectType = options.subjectType ?? "service_account";
+    this.#sandbox = options.sandbox ?? true;
+    this.#apiVersion = options.apiVersion ?? PARTNER_API_VERSION;
+    validateHeaderValue(this.#apiVersion, "apiVersion", 32, true, true);
+    this.#timeoutMs = options.timeoutMs ?? 10_000;
+    this.#maxRetries = options.maxRetries ?? 2;
+    this.#maxResponseBytes = options.maxResponseBytes ?? DEFAULT_MAX_RESPONSE_BYTES;
+    this.#maxRetryDelayMs = options.maxRetryDelayMs ?? DEFAULT_MAX_RETRY_DELAY_MS;
+    this.#fetch = options.fetch ?? globalThis.fetch;
+    this.#now = options.now ?? (() => new Date());
+    if (!Number.isInteger(this.#timeoutMs) || this.#timeoutMs <= 0 || this.#timeoutMs > MAX_TIMEOUT_MS) {
+      throw new Error("timeoutMs must be an integer from 1 through 120000");
+    }
+    if (!Number.isInteger(this.#maxRetries) || this.#maxRetries < 0 || this.#maxRetries > 5) {
+      throw new Error("maxRetries must be an integer from 0 through 5");
+    }
+    if (!Number.isInteger(this.#maxResponseBytes) || this.#maxResponseBytes < 1 || this.#maxResponseBytes > MAX_RESPONSE_BYTES) {
+      throw new Error("maxResponseBytes must be an integer from 1 through 16777216");
+    }
+    if (!Number.isInteger(this.#maxRetryDelayMs) || this.#maxRetryDelayMs < 0 || this.#maxRetryDelayMs > 60_000) {
+      throw new Error("maxRetryDelayMs must be an integer from 0 through 60000");
+    }
+    if (typeof this.#fetch !== "function") {
+      throw new Error("a Fetch implementation is required");
+    }
+  }
+
+  bindConsent(input: PartnerConsentBindInput, idempotencyKey: string): Promise<PartnerSurfaceResult> {
+    validateHeaderValue(input.participantId, "participantId", 200, true, true);
+    validateHeaderValue(input.coreConsentId, "coreConsentId", 200, true, true);
+    const payload: Record<string, unknown> = {
+      participantId: input.participantId,
+      coreConsentId: input.coreConsentId,
+      ...(input.purpose !== undefined ? { purpose: input.purpose } : {}),
+      ...(input.consentReferenceId !== undefined ? { consentReferenceId: input.consentReferenceId } : {}),
+    };
+    return this.invokeSurface("consent", payload, idempotencyKey);
+  }
+
+  createCustomerSession(input: PartnerCustomerSessionInput, idempotencyKey: string): Promise<PartnerSurfaceResult> {
+    validateHeaderValue(input.consentReferenceId, "consentReferenceId", 200, true, true);
+    validateHeaderValue(input.customerExternalId, "customerExternalId", 200, true, true);
+    const payload: Record<string, unknown> = {
+      consentReferenceId: input.consentReferenceId,
+      customerExternalId: input.customerExternalId,
+      ...(input.channel !== undefined ? { channel: input.channel } : {}),
+      ...(input.sessionId !== undefined ? { sessionId: input.sessionId } : {}),
+    };
+    return this.invokeSurface("customer_session", payload, idempotencyKey);
+  }
+
+  registerUpload(input: PartnerUploadInput, idempotencyKey: string): Promise<PartnerSurfaceResult> {
+    validateHeaderValue(input.consentReferenceId, "consentReferenceId", 200, true, true);
+    if (!SHA256_HEX_RE.test(input.contentSha256)) {
+      throw new Error("contentSha256 must be a lowercase 64-character hex SHA-256 digest");
+    }
+    if (!Number.isSafeInteger(input.byteLength) || input.byteLength <= 0 || input.byteLength > 25 * 1024 * 1024) {
+      throw new Error("byteLength must be an integer between 1 and 26214400");
+    }
+    const payload: Record<string, unknown> = {
+      consentReferenceId: input.consentReferenceId,
+      contentSha256: input.contentSha256,
+      byteLength: input.byteLength,
+      ...(input.uploadId !== undefined ? { uploadId: input.uploadId } : {}),
+    };
+    return this.invokeSurface("upload", payload, idempotencyKey);
+  }
+
+  createGeneration(input: PartnerGenerationInput, idempotencyKey: string): Promise<PartnerSurfaceResult> {
+    validateHeaderValue(input.consentReferenceId, "consentReferenceId", 200, true, true);
+    validateHeaderValue(input.uploadId, "uploadId", 200, true, true);
+    if (
+      !Array.isArray(input.targetAges) ||
+      input.targetAges.length === 0 ||
+      input.targetAges.some((age) => !Number.isInteger(age) || age < 0 || age > 100)
+    ) {
+      throw new Error("targetAges must be a non-empty array of integers in 0..100");
+    }
+    const payload: Record<string, unknown> = {
+      consentReferenceId: input.consentReferenceId,
+      uploadId: input.uploadId,
+      targetAges: [...input.targetAges],
+      ...(input.templateId !== undefined ? { templateId: input.templateId } : {}),
+      ...(input.generationId !== undefined ? { generationId: input.generationId } : {}),
+    };
+    return this.invokeSurface("generation", payload, idempotencyKey);
+  }
+
+  createOrder(input: PartnerOrderInput, idempotencyKey: string): Promise<PartnerSurfaceResult> {
+    validateHeaderValue(input.consentReferenceId, "consentReferenceId", 200, true, true);
+    validateHeaderValue(input.externalOrderReference, "externalOrderReference", 200, true, true);
+    validateHeaderValue(input.sku, "sku", 200, true, true);
+    if (!Number.isSafeInteger(input.amountMinor) || input.amountMinor < 0) {
+      throw new Error("amountMinor must be a non-negative safe integer");
+    }
+    const payload: Record<string, unknown> = {
+      consentReferenceId: input.consentReferenceId,
+      externalOrderReference: input.externalOrderReference,
+      sku: input.sku,
+      amountMinor: input.amountMinor,
+      ...(input.currency !== undefined ? { currency: input.currency } : {}),
+      ...(input.generationId !== undefined ? { generationId: input.generationId } : {}),
+      ...(input.orderId !== undefined ? { orderId: input.orderId } : {}),
+    };
+    return this.invokeSurface("order", payload, idempotencyKey);
+  }
+
+  createDelivery(input: PartnerDeliveryInput, idempotencyKey: string): Promise<PartnerSurfaceResult> {
+    validateHeaderValue(input.consentReferenceId, "consentReferenceId", 200, true, true);
+    validateHeaderValue(input.orderId, "orderId", 200, true, true);
+    const payload: Record<string, unknown> = {
+      consentReferenceId: input.consentReferenceId,
+      orderId: input.orderId,
+      ...(input.channel !== undefined ? { channel: input.channel } : {}),
+      ...(input.deliveryId !== undefined ? { deliveryId: input.deliveryId } : {}),
+    };
+    return this.invokeSurface("delivery", payload, idempotencyKey);
+  }
+
+  requestDeletion(input: PartnerDeletionInput, idempotencyKey: string): Promise<PartnerSurfaceResult> {
+    validateHeaderValue(input.consentReferenceId, "consentReferenceId", 200, true, true);
+    validateHeaderValue(input.targetResourceId, "targetResourceId", 200, true, true);
+    validateHeaderValue(input.reason, "reason", 200, false, true);
+    const payload: Record<string, unknown> = {
+      consentReferenceId: input.consentReferenceId,
+      targetResourceId: input.targetResourceId,
+      reason: input.reason,
+      ...(input.deletionId !== undefined ? { deletionId: input.deletionId } : {}),
+    };
+    return this.invokeSurface("deletion", payload, idempotencyKey);
+  }
+
+  async invokeSurface<TRecord = Record<string, unknown>>(
+    surface: PartnerApiSurface,
+    payload: Record<string, unknown>,
+    idempotencyKey: string,
+  ): Promise<PartnerSurfaceResult<TRecord>> {
+    const path = partnerSurfacePath(surface, this.#apiVersion);
+    if (surface !== "consent") {
+      const ref = payload.consentReferenceId;
+      if (typeof ref !== "string" || ref.trim() === "") {
+        throw new Error(`CONSENT_REFERENCE_REQUIRED: partner surface '${surface}' requires consentReferenceId`);
+      }
+    }
+    let attempt = 0;
+    while (true) {
+      const signed = signPartnerApiRequest({
+        clientId: this.#clientId,
+        clientSecret: this.#clientSecret,
+        partnerId: this.#partnerId,
+        tenantId: this.#tenantId,
+        subjectType: this.#subjectType,
+        sandbox: this.#sandbox,
+        apiVersion: this.#apiVersion,
+        method: "POST",
+        path,
+        payload,
+        idempotencyKey,
+        occurredAt: this.#now().toISOString(),
+      });
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), this.#timeoutMs);
+      try {
+        const response = await this.#fetch(`${this.#baseUrl}${path}`, {
+          method: "POST",
+          headers: signed.headers,
+          body: signed.serializedBody,
+          redirect: "error",
+          signal: controller.signal,
+        });
+        const raw = await readBoundedBody(response, this.#maxResponseBytes);
+        const value = parseJsonObject(raw);
+        const headerRequestId = response.headers.get("x-request-id") ?? undefined;
+        if (response.ok) {
+          if (!isObject(value.data) || !isObject(value.meta)) {
+            throw invalidResponse("partner response must contain data and meta", headerRequestId);
+          }
+          const requestId = requiredString(value.meta.requestId, "partner meta.requestId");
+          if (value.meta.surface !== surface || value.meta.apiVersion !== this.#apiVersion) {
+            throw invalidResponse("partner response meta surface or apiVersion mismatch", requestId);
+          }
+          if (
+            typeof value.data.replayed !== "boolean" ||
+            typeof value.data.traceId !== "string" ||
+            typeof value.data.sandbox !== "boolean" ||
+            !isObject(value.data.record)
+          ) {
+            throw invalidResponse("partner response data fields are invalid", requestId);
+          }
+          return Object.freeze({
+            replayed: value.data.replayed,
+            traceId: value.data.traceId,
+            sandbox: value.data.sandbox,
+            record: value.data.record as TRecord,
+            requestId,
+          });
+        }
+        const error = parseErrorEnvelope(value, headerRequestId);
+        if (attempt < this.#maxRetries && isRetryableStatus(response.status) && error.error.retryable) {
+          await delay(retryDelayMs(response.headers.get("retry-after"), attempt, this.#maxRetryDelayMs));
+          attempt += 1;
+          continue;
+        }
+        throw new LifeTimeMachineApiError(
+          response.status,
+          error.error.code,
+          error.error.message,
+          error.requestId,
+          error.error.retryable,
+          error.error.details,
+        );
+      } catch (error) {
+        if (error instanceof LifeTimeMachineApiError) throw error;
+        const timeoutError = controller.signal.aborted || (error instanceof Error && error.name === "AbortError");
+        const transportError =
+          error instanceof LifeTimeMachineTransportError
+            ? error
+            : new LifeTimeMachineTransportError(
+                timeoutError ? "REQUEST_TIMEOUT" : "NETWORK_ERROR",
+                timeoutError ? "request timed out" : "network request failed",
+                error,
+              );
+        if (attempt < this.#maxRetries) {
+          await delay(retryDelayMs(null, attempt, this.#maxRetryDelayMs));
+          attempt += 1;
+          continue;
+        }
+        throw transportError;
+      } finally {
+        clearTimeout(timeout);
+      }
+    }
+  }
 }

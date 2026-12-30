@@ -871,3 +871,120 @@ test("PostgreSQL readiness recovers after an idle pooled connection is terminate
     await runtime.close();
   }
 });
+
+test("PostgreSQL B02-R04 enforces sensitive-payload blocks, unknown event schemaVersion quarantine, deduplication windows, and dead-outbox replay", {
+  skip: connectionString === undefined ? "set LTM_TEST_POSTGRES_URL to a migrated disposable database" : false,
+}, async () => {
+  assert.ok(connectionString);
+  let currentMs = Date.parse("2026-12-13T12:15:00.000Z");
+  const runtime = await PostgresLifeTimeMachineRuntime.connect({
+    connectionString,
+    applicationName: "ltm-b02-r04-pg-integration",
+    evidencePolicy: "disabled",
+    allowLegacyConsentPolicy: true,
+    clock: { now: () => new Date(currentMs) },
+  });
+  const tenantActor = {
+    actorId: "service-b02-pg",
+    tenantId: `tenant-b02-pg-${Date.now()}`,
+    roles: ["platform_admin"],
+    purpose: "platform_architecture",
+    requestId: "req-b02-pg-1",
+  };
+  try {
+    await assert.rejects(
+      runtime.receiveInboxEvent(tenantActor, {
+        source: "upload-hook",
+        sourceEventId: "pg-raw-face",
+        eventType: "media.uploaded",
+        payload: { portrait: "data:image/jpeg;base64,/9j/4AAQSkZJRgABAQ==" },
+      }),
+      (error) => error instanceof DomainError && error.code === "VALIDATION_FAILED",
+    );
+    await assert.rejects(
+      runtime.receiveInboxEvent(tenantActor, {
+        source: "payment-hook",
+        sourceEventId: "pg-raw-card",
+        eventType: "payment.captured",
+        payload: { cardNumber: "4111111111111111" },
+      }),
+      (error) => error instanceof DomainError && error.code === "VALIDATION_FAILED",
+    );
+
+    const outboxBefore = (await runtime.listOutbox(tenantActor)).length;
+    const quarantined = await runtime.receiveInboxEvent(tenantActor, {
+      source: "partner-webhook",
+      sourceEventId: "pg-future-v99",
+      eventType: "partner.order.synced",
+      schemaVersion: "ltm.event.v99",
+      payload: { partnerOrderId: "po-pg-99" },
+    });
+    assert.equal(quarantined.replayed, false);
+    assert.equal(quarantined.value.status, "rejected");
+    assert.notEqual(quarantined.value.processedAt, null);
+    assert.equal((await runtime.listOutbox(tenantActor)).length, outboxBefore);
+
+    const accepted = await runtime.receiveInboxEvent(tenantActor, {
+      source: "payment-provider",
+      sourceEventId: "pg-window-1",
+      eventType: "payment.captured",
+      deduplicationWindowSeconds: 10,
+      payload: { amountMinor: 900, currency: "CNY" },
+    });
+    assert.equal(accepted.replayed, false);
+    assert.equal(accepted.value.status, "received");
+
+    currentMs += 4_000;
+    const withinWindow = await runtime.receiveInboxEvent(tenantActor, {
+      source: "payment-provider",
+      sourceEventId: "pg-window-1",
+      eventType: "payment.captured",
+      deduplicationWindowSeconds: 10,
+      payload: { amountMinor: 900, currency: "CNY" },
+    });
+    assert.equal(withinWindow.replayed, true);
+
+    await assert.rejects(
+      runtime.receiveInboxEvent(tenantActor, {
+        source: "payment-provider",
+        sourceEventId: "pg-window-1",
+        eventType: "payment.captured",
+        deduplicationWindowSeconds: 10,
+        payload: { amountMinor: 999, currency: "CNY" },
+      }),
+      (error) => error instanceof DomainError && error.code === "EVENT_FINGERPRINT_CONFLICT",
+    );
+
+    currentMs += 8_000;
+    await assert.rejects(
+      runtime.receiveInboxEvent(tenantActor, {
+        source: "payment-provider",
+        sourceEventId: "pg-window-1",
+        eventType: "payment.captured",
+        deduplicationWindowSeconds: 10,
+        payload: { amountMinor: 900, currency: "CNY" },
+      }),
+      (error) => error instanceof DomainError && error.code === "EVIDENCE_EXPIRED",
+    );
+
+    const claimed = await runtime.claimOutbox(tenantActor, "pg-worker-1", 10, 5_000);
+    assert.equal(claimed.length, 1);
+    const dead = await runtime.markOutboxFailed(tenantActor, claimed[0].id, "pg-worker-1", "transient outage", {
+      dead: true,
+    });
+    assert.equal(dead.status, "dead");
+    const requeued = await runtime.replayDeadOutboxEvent(tenantActor, dead.id);
+    assert.equal(requeued.status, "pending");
+    const reclaimed = await runtime.claimOutbox(tenantActor, "pg-worker-2", 10, 5_000);
+    assert.equal(reclaimed.length, 1);
+    assert.equal(reclaimed[0].id, dead.id);
+    assert.equal((await runtime.markOutboxPublished(tenantActor, dead.id, "pg-worker-2")).status, "published");
+
+    const auditActions = (await runtime.listAudit(tenantActor, 20)).map((entry) => entry.action);
+    assert.ok(auditActions.includes("inbox.quarantined_unknown_version"));
+    assert.ok(auditActions.includes("outbox.replayed"));
+    assert.equal((await runtime.verifyAuditChain(tenantActor)).valid, true);
+  } finally {
+    await runtime.close();
+  }
+});

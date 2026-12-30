@@ -41,8 +41,12 @@ Page({
   currentAgeChanged(event) { this.setData({ currentAge: event.detail.value }); },
   templateChanged(event) { this.setData({ templateId: event.detail.value.trim() }); },
   consentChanged(event) { this.setData({ consentAccepted: event.detail.value.includes("accepted") }); },
+  async openJob(commandId) {
+    const url = `/pages/job/index?commandId=${encodeURIComponent(commandId)}`;
+    await new Promise((success, fail) => wx.redirectTo({ url, success, fail }));
+  },
   async generate() {
-    if (this.data.busy) return;
+    if (!this.active || this.data.busy) return;
     const participantId = this.data.participantId;
     const assetId = this.data.assetId;
     const templateId = this.data.templateId;
@@ -73,9 +77,9 @@ Page({
         draftId: api.idempotencyKey("wechat-draft"), jobId: api.idempotencyKey("wechat-job"), seed: api.idempotencyKey("seed"), effectUncertain: false, commandId: "" };
     }
     const submission = this.submission;
-    if (submission.commandId) { wx.redirectTo({ url: `/pages/job/index?commandId=${encodeURIComponent(submission.commandId)}` }); return; }
     this.setData({ busy: true, error: "" });
     try {
+      if (submission.commandId) { await this.openJob(submission.commandId); return; }
       const activeSession = session.requireSession();
       policy.requireCapabilities(["B07", "B08", "B14"], activeSession.roles);
       const grantorCapacity = participantId === activeSession.actorId ? "self" : "guardian";
@@ -120,8 +124,12 @@ Page({
       submission.commandId = commandId;
       submission.effectUncertain = false;
       if (!this.active) return;
-      wx.redirectTo({ url: `/pages/job/index?commandId=${encodeURIComponent(commandId)}` });
+      await this.openJob(commandId);
     } catch (error) {
+      if (submission.commandId) {
+        if (this.active) this.setData({ error: "生成已提交，未能打开进度页，请重试。" });
+        return;
+      }
       if (error.message === "PAYMENT_USER_CANCELLED") submission.effectUncertain = false;
       if (this.active) this.setData({ error: /^(PHOTO_|PAYMENT_|EXTERNAL_ADAPTER_UNAVAILABLE|DEPENDENCY_UNAVAILABLE)/.test(error.message || "") ? purchases.errorText(error) : error instanceof Error ? error.message : "GENERATION_SUBMIT_FAILED" });
     } finally { this.setData({ busy: false }); }

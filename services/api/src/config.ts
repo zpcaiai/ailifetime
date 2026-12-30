@@ -36,6 +36,7 @@ export interface ApiConfiguration {
   readonly metricsTokenSha256: string | undefined;
   readonly clientIntegrations: ClientIntegrationPorts;
   readonly browserOidcConfiguration: BrowserOidcPublicConfiguration | undefined;
+  readonly consumerGuestTenantId?: string;
 }
 
 const EVIDENCE_ENVIRONMENT: Readonly<Record<AppEnvironment, EvidenceEnvironment>> = {
@@ -118,6 +119,10 @@ export function loadApiConfiguration(
     assertDigestOnlyProductionTokens(environment.LTM_API_TOKENS_JSON);
   }
   const authenticator = configuredAuthenticator(authMode, appEnvironment, environment);
+  const consumerGuestTenantId = environment.LTM_CONSUMER_GUEST_TENANT_ID;
+  if (consumerGuestTenantId !== undefined && !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(consumerGuestTenantId)) {
+    throw new DomainError("CONFIGURATION_INVALID", "LTM_CONSUMER_GUEST_TENANT_ID must name the server-enrolled consumer tenant");
+  }
 
   const databasePath = resolveProductPath(
     environment.LTM_DATABASE_PATH?.trim() || ".data/ltm-local.sqlite",
@@ -204,6 +209,7 @@ export function loadApiConfiguration(
     metricsTokenSha256,
     clientIntegrations,
     browserOidcConfiguration,
+    ...(consumerGuestTenantId === undefined ? {} : { consumerGuestTenantId }),
   };
 }
 

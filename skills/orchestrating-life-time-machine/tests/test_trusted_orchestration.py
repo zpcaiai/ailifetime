@@ -395,6 +395,200 @@ class TrustedOrchestrationTests(unittest.TestCase):
         self.assertEqual(rejected.returncode, 1)
         self.assertIn("outside the lease", rejected.stderr)
 
+    def test_certify_preserves_lease_provenance_and_unlocks_multi_batch_dag_progression(self) -> None:
+        fixture = FactoryFixture()
+        self.addCleanup(fixture.close)
+        self.assertEqual(fixture.gate_result.returncode, 0, fixture.gate_result.stderr)
+        fixture.run_orchestrator("finish", "B00", "--owner", "agent-a", "--report", "evidence/completion/B00.json")
+
+        b00_attest_path = fixture.repo / "evidence/B00/factory-attestation.json"
+        b00_attest_path.parent.mkdir(parents=True, exist_ok=True)
+        b00_attest_path.write_text(
+            json.dumps({
+                "status": "factory_attested",
+                "scope": "code_implementation_only",
+                "productionReleaseApproved": False,
+                "externalCertification": "NOT_CERTIFIED",
+                "completionReportSha256": digest(fixture.report_path),
+                "resultCommit": fixture.result_commit,
+                "resultTree": fixture.bundle["source_tree"],
+                "gateReceiptSha256": digest(fixture.bundle_path),
+            }, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        certified_b00 = fixture.run_orchestrator(
+            "certify", "B00", "--certificate", "evidence/B00/factory-attestation.json",
+        )
+        self.assertEqual(certified_b00.returncode, 0, certified_b00.stderr)
+
+        state_after_b00 = json.loads(fixture.state_path.read_text(encoding="utf-8"))
+        self.assertEqual(state_after_b00["batches"]["B00"]["state"], "factory_attested")
+        self.assertEqual(state_after_b00["batches"]["B00"]["lease_owner"], "agent-a")
+        self.assertEqual(state_after_b00["batches"]["B01"]["state"], "ready")
+        self.assertEqual(fixture.run_verifier().returncode, 0)
+
+        # Fail closed when coordinator HEAD does not yet contain B00's verified_result_commit
+        worktree_b01 = fixture.root / "worktree-b01"
+        missing_dep_base = fixture.run_orchestrator(
+            "create-worktree", "B01", "--worktree", str(worktree_b01), "--branch", "feat/b01",
+            check=False,
+        )
+        self.assertEqual(missing_dep_base.returncode, 1)
+        self.assertIn("Dependency B00 result is not contained in the Batch base", missing_dep_base.stderr)
+
+        # Fail closed when requested --base is an unrelated orphan history not descending from orchestration base_commit
+        tree_oid = fixture.git("rev-parse", "HEAD^{tree}").stdout.strip()
+        orphan_commit = fixture.git("commit-tree", tree_oid, "-m", "orphan root").stdout.strip()
+        unrelated_base = fixture.run_orchestrator(
+            "create-worktree", "B01", "--base", orphan_commit, "--worktree", str(worktree_b01), "--branch", "feat/b01",
+            check=False,
+        )
+        self.assertEqual(unrelated_base.returncode, 1)
+        self.assertIn("Batch base commit must descend from the immutable orchestration base commit", unrelated_base.stderr)
+
+        # Succeed when explicit monotonic descendant --base (B00 result_commit) contains verified B00 result
+        self.addCleanup(
+            lambda: subprocess.run(
+                ["git", "-C", str(fixture.repo), "worktree", "remove", "--force", str(worktree_b01)],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                check=False,
+            )
+        )
+        fixture.run_orchestrator(
+            "create-worktree", "B01",
+            "--base", fixture.result_commit,
+            "--worktree", str(worktree_b01),
+            "--branch", "feat/b01",
+        )
+        fixture.run_orchestrator(
+            "start", "B01",
+            "--owner", "agent-b",
+            "--base", fixture.result_commit,
+            "--worktree", str(worktree_b01),
+            "--branch", "feat/b01",
+            "--allowed-path", "src",
+            "--acceptance-command", '["python3","tests/acceptance.py"]',
+            "--acceptance-timeout-seconds", "30",
+        )
+        (worktree_b01 / "src/b01_module.py").write_text(
+            "def b01_architecture():\n    return 'ready'\n",
+            encoding="utf-8",
+        )
+        fixture.git("add", "src/b01_module.py", cwd=worktree_b01)
+        fixture.git("commit", "-m", "implement B01", cwd=worktree_b01)
+        b01_result_commit = fixture.git("rev-parse", "HEAD", cwd=worktree_b01).stdout.strip()
+
+        b01_gates = fixture.run_orchestrator("run-gates", "B01", "--owner", "agent-b")
+        self.assertEqual(b01_gates.returncode, 0, b01_gates.stderr)
+
+        state_mid_b01 = json.loads(fixture.state_path.read_text(encoding="utf-8"))
+        b01_gate_ref = state_mid_b01["batches"]["B01"]["gate_receipt"]
+        b01_lease_ref = state_mid_b01["batches"]["B01"]["lease_receipt"]
+        b01_bundle_path = fixture.repo / b01_gate_ref["path"]
+        b01_bundle = json.loads(b01_bundle_path.read_text(encoding="utf-8"))
+        b01_cmd_ref = b01_bundle["command_receipts"][0]
+        b01_cmd_receipt = json.loads((fixture.repo / b01_cmd_ref["path"]).read_text(encoding="utf-8"))
+        b01_reqs = [f"B01-R0{index}" for index in range(1, 6)]
+        b01_ev_paths = [b01_cmd_ref["path"], b01_gate_ref["path"], b01_lease_ref["path"]]
+        b01_report_path = fixture.repo / "evidence/completion/B01.json"
+        b01_report_path.write_text(
+            json.dumps({
+                "schema_version": "1.0",
+                "package_version": "2.0.0",
+                "batch_id": "B01",
+                "status": "passed",
+                "repo_root": str(fixture.repo),
+                "base_commit": fixture.result_commit,
+                "result_commit": b01_result_commit,
+                "started_at": b01_bundle["started_at"],
+                "completed_at": b01_bundle["completed_at"],
+                "agent": {
+                    "host": "other",
+                    "model": None,
+                    "session_id": "fixture-b01-session",
+                    "worktree": str(worktree_b01),
+                },
+                "dependencies": [{
+                    "batch_id": "B00",
+                    "report_path": "evidence/completion/B00.json",
+                    "sha256": digest(fixture.report_path),
+                    "status": "passed",
+                }],
+                "changed_files": [{"path": "src/b01_module.py", "change": "added", "reason": "B01 implementation"}],
+                "entrypoints": ["src/b01_module.py"],
+                "contracts": [],
+                "migrations": [],
+                "tests": [{
+                    "name": "b01-trusted-acceptance",
+                    "scope": "integration",
+                    "command": '["python3","tests/acceptance.py"]',
+                    "exit_code": b01_cmd_receipt["exit_code"],
+                    "status": b01_cmd_receipt["status"],
+                    "artifact": b01_cmd_ref["path"],
+                    "duration_ms": b01_cmd_receipt["duration_ms"],
+                }],
+                "evidence": [
+                    {
+                        "type": "command-log",
+                        "path": p,
+                        "sha256": digest(fixture.repo / p),
+                        "created_at": b01_bundle["completed_at"],
+                        "producer": "trusted-orchestrator",
+                        "supports": b01_reqs,
+                        "contains_sensitive_data": False,
+                        "redaction": None,
+                        "notes": "B01 trusted execution artifact.",
+                    }
+                    for p in b01_ev_paths
+                ],
+                "traceability": [
+                    {
+                        "requirement_id": req,
+                        "source_files": ["src/b01_module.py"],
+                        "symbols": ["b01_architecture"],
+                        "tests": ["b01-trusted-acceptance"],
+                        "evidence": b01_ev_paths,
+                        "notes": "B01 requirement binding.",
+                    }
+                    for req in b01_reqs
+                ],
+                "risks": [],
+                "follow_ups": [],
+                "blockers": [],
+                "assertions": {
+                    "no_placeholders": True,
+                    "no_skipped_required_tests": True,
+                    "no_fake_evidence": True,
+                    "no_real_customer_media": True,
+                    "no_secrets": True,
+                    "clean_room_reproducible": True,
+                },
+            }, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        fixture.run_orchestrator("finish", "B01", "--owner", "agent-b", "--report", "evidence/completion/B01.json")
+        b01_attest_path = fixture.repo / "evidence/B01/factory-attestation.json"
+        b01_attest_path.parent.mkdir(parents=True, exist_ok=True)
+        b01_attest_path.write_text(
+            json.dumps({
+                "status": "factory_attested",
+                "scope": "code_implementation_only",
+                "productionReleaseApproved": False,
+                "externalCertification": "NOT_CERTIFIED",
+                "completionReportSha256": digest(b01_report_path),
+                "resultCommit": b01_result_commit,
+                "resultTree": b01_bundle["source_tree"],
+                "gateReceiptSha256": digest(b01_bundle_path),
+            }, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        fixture.run_orchestrator("certify", "B01", "--certificate", "evidence/B01/factory-attestation.json")
+        final_state = json.loads(fixture.state_path.read_text(encoding="utf-8"))
+        self.assertEqual(final_state["batches"]["B01"]["state"], "factory_attested")
+        self.assertEqual(final_state["batches"]["B02"]["state"], "ready")
+        self.assertEqual(final_state["batches"]["B12"]["state"], "planned")
+
 
 if __name__ == "__main__":
     unittest.main()

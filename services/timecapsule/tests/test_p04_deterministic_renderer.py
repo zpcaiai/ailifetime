@@ -8,7 +8,11 @@ Executable verification tests for Slice 3 (P04):
 """
 from __future__ import annotations
 
+import os
+import struct
 import unittest
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 from services.timecapsule.catalog_service import CatalogService
 from services.timecapsule.db_and_identity import (
@@ -77,12 +81,29 @@ class TestP04DeterministicRenderer(unittest.TestCase):
             self.renderer.generate_qr_matrix("https://evil-phishing.example.org/steal")
         self.assertEqual(ctx_qr.exception.code, "UNTRUSTED_QR_URL")
 
-        # Trusted QR URL produces deterministic 21x21 matrix with standard 7x7 finder corners
+        # This URL needs version 3 at error-correction level M.
         qr = self.renderer.generate_qr_matrix("https://timecapsule.cn/s/grant_123456")
-        self.assertEqual(len(qr), 21)
+        self.assertEqual(len(qr), 29)
         self.assertEqual(qr[0][:7], [1, 1, 1, 1, 1, 1, 1])
         self.assertEqual(qr[0][-7:], [1, 1, 1, 1, 1, 1, 1])
         self.assertEqual(qr[-7][:7], [1, 1, 1, 1, 1, 1, 1])
+        with self.assertRaises(TimeCapsuleError) as too_small:
+            self.renderer.generate_qr_matrix("https://timecapsule.cn/s/grant_123456", size=21)
+        self.assertEqual(too_small.exception.code, "QR_PAYLOAD_UNENCODABLE")
+
+    def test_qr_encoder_validates_bounds_and_surfaces_missing_runtime(self) -> None:
+        url = "https://timecapsule.cn/s/grant_123456"
+        with self.assertRaises(TimeCapsuleError) as invalid_size:
+            self.renderer.generate_qr_matrix(url, size=22)
+        self.assertEqual(invalid_size.exception.code, "INVALID_QR_SIZE")
+        with self.assertRaises(TimeCapsuleError) as too_long:
+            self.renderer.generate_qr_matrix(url + "a" * 512)
+        self.assertEqual(too_long.exception.code, "QR_PAYLOAD_TOO_LONG")
+        with TemporaryDirectory(prefix="timecapsule-no-node-") as directory:
+            with patch.dict(os.environ, {"PATH": directory}):
+                with self.assertRaises(TimeCapsuleError) as unavailable:
+                    self.renderer.generate_qr_matrix(url)
+        self.assertEqual(unavailable.exception.code, "QR_ENCODER_UNAVAILABLE")
 
     def test_deterministic_svg_and_png_rendering_and_preview_hd_parity(self) -> None:
         tpl = self.catalog.get_template_revision("life_0_100", "1.0.0")
@@ -114,6 +135,7 @@ class TestP04DeterministicRenderer(unittest.TestCase):
         )
         self.assertEqual(hd1.width_px, 1080)
         self.assertEqual(hd1.height_px, 1440)
+        self.assertEqual(struct.unpack_from(">II", hd1.png_bytes, 16), (hd1.width_px, hd1.height_px))
         self.assertEqual(hd1.input_digest, hd2.input_digest)
         self.assertEqual(hd1.media_digest, hd2.media_digest)
         self.assertIn("AI生成合成内容", hd1.svg_document)
@@ -131,7 +153,25 @@ class TestP04DeterministicRenderer(unittest.TestCase):
         )
         self.assertEqual(preview.width_px, 540)
         self.assertEqual(preview.height_px, 720)
+        self.assertEqual(struct.unpack_from(">II", preview.png_bytes, 16), (preview.width_px, preview.height_px))
         self.assertEqual(set(preview.typeset_blocks.keys()), set(hd1.typeset_blocks.keys()))
+
+        legacy = self.renderer.render_card(
+            template_manifest=tpl, style_manifest=style, fields=fields, asset_digests=["a" * 64],
+            export_size="3:4", quality_tier="hd", qr_url="https://timecapsule.cn/s/work_001",
+            renderer_revision="tc-renderer-1.0.0",
+        )
+        self.assertEqual(struct.unpack_from(">II", legacy.png_bytes, 16), (135, 180))
+        self.assertEqual(legacy.input_digest, "7c858da3f3c01c9004cfe2b9cf8c7381b956d61927b519632f3af46f3c0eaef2")
+        self.assertEqual(legacy.media_digest, "288c6e0a922324f1c2092e8675f01a5da6e021c2843418219868280ef0baf187")
+
+        prior_full_size = self.renderer.render_card(
+            template_manifest=tpl, style_manifest=style, fields=fields, asset_digests=["a" * 64],
+            export_size="3:4", quality_tier="hd", qr_url="https://timecapsule.cn/s/grant_123456",
+            renderer_revision="tc-renderer-1.1.0",
+        )
+        self.assertEqual(prior_full_size.input_digest, "35ac966f53c4d94302c2891a3d1dd6c26ca3dd8556c7240be6bdab05792f1d01")
+        self.assertEqual(prior_full_size.media_digest, "feaddb69b2eb8d47b10c23139a3de827d757828a77717e6a37a4130a86ed7296")
 
 
 if __name__ == "__main__":

@@ -306,16 +306,21 @@ export class VideoPipelineService {
         visualReviewStatus: rendered.mediaVerification.visualReviewStatus,
       });
     }
+    const passesVideoQuality = (r: { identityScore: number; flicker: number; opticalFlow: number; cutShock: number }): boolean =>
+      r.identityScore >= 0.75 && r.identityScore <= 1
+      && r.flicker >= 0 && r.flicker <= 0.2
+      && r.opticalFlow >= 0 && r.opticalFlow <= 0.3
+      && r.cutShock >= 0 && r.cutShock <= 0.3;
     let rendered = await this.renderer.render(graph, idempotencyKey);
     if (!("identityScore" in rendered) || rendered.identityScore === undefined) {
       throw new ExperienceError("VALIDATION_FAILED", "interpolated/faded video requires measured transition metrics");
     }
     let appliedGraph = graph;
-    if (rendered.identityScore < 0.75 || rendered.flicker > 0.2 || rendered.opticalFlow > 0.3 || rendered.cutShock > 0.3) {
+    if (!passesVideoQuality(rendered)) {
       appliedGraph = Object.freeze({ ...clone(graph), transition: "fade" as const, cameraMotion: "none" as const });
       rendered = await this.renderer.render(appliedGraph, `${idempotencyKey}:safe-fade`);
-      if (!("identityScore" in rendered) || rendered.identityScore === undefined || rendered.identityScore < 0.75 || rendered.flicker > 0.2) {
-        throw new ExperienceError("POLICY_BLOCKED", "safe fade rendering still failed identity or flicker gates");
+      if (!("identityScore" in rendered) || rendered.identityScore === undefined || !passesVideoQuality(rendered)) {
+        throw new ExperienceError("POLICY_BLOCKED", "safe fade rendering still failed video quality gates");
       }
     }
     const saved: VideoRenderRecord = {

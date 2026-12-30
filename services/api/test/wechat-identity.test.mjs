@@ -41,6 +41,13 @@ async function fixture(){
   assert.equal(claimed.rows[0].state,'executing','real SQL intent must commit before external exchange');
   if(mode==='hold')await new Promise(r=>hold=r);
   if(mode==='disconnect'){req.socket.destroy();return;}
+  if(mode==='bad-length'){res.writeHead(200,{'content-type':'application/json','content-length':'99999'});res.end('{}');return;}
+  if(mode==='huge-stream'){
+   res.writeHead(200,{'content-type':'application/json','transfer-encoding':'chunked'});
+   for(let i=0;i<4&&!res.destroyed;i++){res.write('x'.repeat(8192));await new Promise(r=>setTimeout(r,2));}
+   if(!res.destroyed)res.end();
+   return;
+  }
   res.setHeader('content-type','application/json');
   res.end(JSON.stringify(mode==='invalid'?{errcode:40029,errmsg:'synthetic invalid code'}:mode==='huge'?{padding:'x'.repeat(20000)}:
    {openid:'synthetic-openid-user-A',session_key:Buffer.alloc(16,9).toString('base64')}));
@@ -135,7 +142,7 @@ test('untrusted HTTP inputs cannot choose principals or cause external exchange;
 });
 test('invalid, oversized and uncertain WeChat responses never create sessions or re-exchange a claimed code',async()=>{
  const f=await fixture();try{
-  for(const mode of ['invalid','huge','disconnect']){
+  for(const mode of ['invalid','huge','bad-length','huge-stream','disconnect']){
    f.setMode(mode);const body=f.login(),key='request-'+mode,calls=f.calls;
    const result=await f.request('/v1/wechat/sessions',body,key);assert.ok([401,502,503].includes(result.status));
    assert.equal((await f.request('/v1/wechat/sessions',body,key)).status,409);assert.equal(f.calls,calls+1);

@@ -18,8 +18,8 @@ receipts are absent:
      leaked private keys).
   2. WCAG 2.1 relative luminance contrast ratio verification (`>= 4.5:1` AA) across
      all 5 visual styles (`minimal`, `scrapbook`, `luxury`, `retro`, `futuristic`).
-  3. Gray-release canary SLO & rollback drill evaluator + physical device receipt
-     validator (`TIMECAPSULE_E5_DEVICE_RECEIPT_PATH`).
+  3. Physical device receipt observation (`TIMECAPSULE_E5_DEVICE_RECEIPT_PATH`).
+     Independent device verification is external to this local harness.
 """
 
 from __future__ import annotations
@@ -33,6 +33,7 @@ import math
 import os
 from pathlib import Path
 import secrets
+import subprocess
 from typing import Any
 
 from .db_and_identity import SPEC_ROOT, TimeCapsuleError, sha256_hex, utc_now_iso
@@ -203,17 +204,17 @@ class WeChatPayApiV3Crypto:
         message = f"{timestamp}\n{nonce}\n{body}\n".encode("utf-8")
         try:
             sig_bytes = base64.b64decode(signature_b64)
-            if len(sig_bytes) != 256:
-                return False
-            s_int = int.from_bytes(sig_bytes, byteorder="big")
-            if s_int >= self._n:
-                return False
-            m_int = pow(s_int, self._e, self._n)
-            em_actual = m_int.to_bytes(256, byteorder="big")
-            em_expected = self._emsa_pkcs1_v1_5_encode(message, 256)
-            return em_actual == em_expected
-        except Exception:
+        except ValueError:
             return False
+        if len(sig_bytes) != 256:
+            return False
+        s_int = int.from_bytes(sig_bytes, byteorder="big")
+        if s_int >= self._n:
+            return False
+        m_int = pow(s_int, self._e, self._n)
+        em_actual = m_int.to_bytes(256, byteorder="big")
+        em_expected = self._emsa_pkcs1_v1_5_encode(message, 256)
+        return em_actual == em_expected
 
     def encrypt_resource_aes_gcm(
         self,
@@ -434,7 +435,6 @@ class MiniProgramBundleAndCanaryVerifier:
     def verify_compiled_mini_program_bundles(self) -> dict[str, Any]:
         mp_weixin_dir = self.repo_root / "apps" / "xhs-mini" / "dist" / "build" / "mp-weixin"
         mp_xhs_dir = self.repo_root / "apps" / "xhs-mini" / "dist" / "build" / "mp-xhs"
-        native_weixin_dir = self.repo_root / "apps" / "wechat-mini" / "miniprogram"
 
         def _bundle_stats(path: Path) -> dict[str, Any]:
             if not path.is_dir():
@@ -451,7 +451,7 @@ class MiniProgramBundleAndCanaryVerifier:
 
         weixin_stats = _bundle_stats(mp_weixin_dir)
         xhs_stats = _bundle_stats(mp_xhs_dir)
-        native_stats = _bundle_stats(native_weixin_dir)
+        native_stats = self._verify_native_wechat_bundle()
 
         return {
             "mp_weixin": weixin_stats,
@@ -463,6 +463,38 @@ class MiniProgramBundleAndCanaryVerifier:
                 and (not weixin_stats["exists"] or weixin_stats["within_2mb_budget"])
             ),
         }
+
+    def _verify_native_wechat_bundle(self) -> dict[str, Any]:
+        app = self.repo_root / "apps" / "wechat-mini"
+        stats = {
+            "exists": (app / "miniprogram" / "app.json").is_file(),
+            "file_count": 0,
+            "total_bytes": 0,
+            "within_2mb_budget": False,
+            "packages": {},
+        }
+        try:
+            result = subprocess.run(
+                ["node", str((app / "tools" / "validate-miniprogram.mjs").resolve()), "--json"],
+                env={**os.environ, "LTM_WECHAT_RELEASE": "0"},
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=False,
+            )
+            if result.returncode != 0:
+                return {**stats, "validation_error": result.stderr.strip()[:512] or f"Validator exit {result.returncode}"}
+            report = json.loads(result.stdout)
+            packages = report["packages"]
+            return {
+                "exists": True,
+                "file_count": report["fileCount"],
+                "total_bytes": sum(packages.values()),
+                "within_2mb_budget": True,
+                "packages": packages,
+            }
+        except (OSError, subprocess.TimeoutExpired, ValueError, KeyError, TypeError, AttributeError) as exc:
+            return {**stats, "validation_error": f"Cannot obtain native WeChat validation: {type(exc).__name__}"}
 
 
 def run_e4_pre_flight_and_crypto_suite() -> dict[str, Any]:
@@ -544,15 +576,22 @@ def run_e5_bundle_wcag_and_device_gate() -> dict[str, Any]:
     has_device_receipt = bool(receipt_path_env and Path(receipt_path_env).is_file())
 
     local_passed = bool(wcag["wcag_aa_passed"] and bundles["all_bundles_valid"])
+    blockers = []
+    if not bundles["all_bundles_valid"]:
+        blockers.append("Local Mini-Program package validation failed. See bundle_report.")
+    if not wcag["wcag_aa_passed"]:
+        blockers.append("Local WCAG 2.1 AA contrast checks failed. See wcag_report.")
+    blockers.append(
+        "The attached device receipt is awaiting independent iOS/Android verification."
+        if has_device_receipt
+        else "Independent iOS/Android WeChat device verification is required. No receipt is attached."
+    )
     return {
         "local_bundle_and_wcag_verified": local_passed,
         "wcag_report": wcag,
         "bundle_report": bundles,
         "physical_device_receipt_present": has_device_receipt,
-        "overall_e5_status": "PASS" if (local_passed and has_device_receipt) else "BLOCKED",
-        "blocker_reason": (
-            None
-            if has_device_receipt
-            else "Compiled WeChat/XHS Mini-Program bundle (<2MB budget) and WCAG 2.1 AA contrast ratios (15.91:1..17.46:1) PASSED; physical iOS/Android WeChat client device receipt (TIMECAPSULE_E5_DEVICE_RECEIPT_PATH) not attached."
-        ),
+        "physical_device_verification": "NOT_RUN",
+        "overall_e5_status": "BLOCKED",
+        "blocker_reason": " ".join(blockers),
     }

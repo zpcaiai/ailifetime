@@ -1718,3 +1718,120 @@ test("unknown schema versions fail closed before migrations run", () => {
   assert.equal(unchanged.prepare("SELECT value FROM schema_metadata WHERE key = 'schema_version'").get().value, "999");
   unchanged.close();
 });
+
+test("B02-R04 inbox isolates unknown event schema versions, enforces deduplication window & sensitive-payload blocks, and replays dead outbox events", () => {
+  let currentMs = Date.parse("2026-12-13T12:00:00.000Z");
+  const runtime = new LifeTimeMachineRuntime({
+    databasePath: databasePath(),
+    clock: { now: () => new Date(currentMs) },
+  });
+  const context = actor();
+
+  // 1. Sensitive payload prohibition (raw face data URI and payment card credentials)
+  expectDomainError(
+    () =>
+      runtime.receiveInboxEvent(context, {
+        source: "upload-hook",
+        sourceEventId: "evt-raw-face",
+        eventType: "media.uploaded",
+        payload: { preview: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAUA" },
+      }),
+    "VALIDATION_FAILED",
+  );
+  expectDomainError(
+    () =>
+      runtime.receiveInboxEvent(context, {
+        source: "billing-hook",
+        sourceEventId: "evt-raw-card",
+        eventType: "payment.captured",
+        payload: { cardNumber: "4111111111111111" },
+      }),
+    "VALIDATION_FAILED",
+  );
+  expectDomainError(
+    () =>
+      runtime.createRecord(context, {
+        collection: "orders",
+        id: "ord-bad-outbox",
+        processingPurpose: context.purpose,
+        data: { cvv: "123" },
+        idempotencyKey: "idem-ord-bad-outbox",
+      }),
+    "VALIDATION_FAILED",
+  );
+
+  // 2. Unknown event schemaVersion isolation: stored as rejected, audited, and zero downstream outbox emission
+  const outboxBefore = runtime.listOutbox(context).length;
+  const quarantined = runtime.receiveInboxEvent(context, {
+    source: "partner-webhook",
+    sourceEventId: "evt-future-v99",
+    eventType: "partner.order.synced",
+    schemaVersion: "ltm.event.v99",
+    payload: { partnerOrderId: "po-99" },
+  });
+  assert.equal(quarantined.replayed, false);
+  assert.equal(quarantined.value.status, "rejected");
+  assert.notEqual(quarantined.value.processedAt, null);
+  assert.equal(runtime.listOutbox(context).length, outboxBefore);
+  const replayedQuarantine = runtime.receiveInboxEvent(context, {
+    source: "partner-webhook",
+    sourceEventId: "evt-future-v99",
+    eventType: "partner.order.synced",
+    schemaVersion: "ltm.event.v99",
+    payload: { partnerOrderId: "po-99" },
+  });
+  assert.equal(replayedQuarantine.replayed, true);
+  assert.equal(replayedQuarantine.value.status, "rejected");
+
+  // 3. Deduplication window enforcement
+  const windowed = runtime.receiveInboxEvent(context, {
+    source: "payment-provider",
+    sourceEventId: "evt-window-1",
+    eventType: "payment.captured",
+    deduplicationWindowSeconds: 10,
+    payload: { amountMinor: 500, currency: "CNY" },
+  });
+  assert.equal(windowed.replayed, false);
+  currentMs += 5_000;
+  assert.equal(
+    runtime.receiveInboxEvent(context, {
+      source: "payment-provider",
+      sourceEventId: "evt-window-1",
+      eventType: "payment.captured",
+      deduplicationWindowSeconds: 10,
+      payload: { amountMinor: 500, currency: "CNY" },
+    }).replayed,
+    true,
+  );
+  currentMs += 6_000;
+  expectDomainError(
+    () =>
+      runtime.receiveInboxEvent(context, {
+        source: "payment-provider",
+        sourceEventId: "evt-window-1",
+        eventType: "payment.captured",
+        deduplicationWindowSeconds: 10,
+        payload: { amountMinor: 500, currency: "CNY" },
+      }),
+    "EVIDENCE_EXPIRED",
+  );
+
+  // 4. Dead-lettered outbox event replay and audit chain verification
+  const claimed = runtime.claimOutbox(context, "worker-replay-1", 10, 5_000);
+  assert.equal(claimed.length, 1);
+  expectDomainError(() => runtime.replayDeadOutboxEvent(context, claimed[0].id), "VERSION_CONFLICT");
+  const dead = runtime.markOutboxFailed(context, claimed[0].id, "worker-replay-1", "downstream timeout", { dead: true });
+  assert.equal(dead.status, "dead");
+  const requeued = runtime.replayDeadOutboxEvent(context, dead.id);
+  assert.equal(requeued.status, "pending");
+  const reclaimed = runtime.claimOutbox(context, "worker-replay-2", 10, 5_000);
+  assert.equal(reclaimed.length, 1);
+  assert.equal(reclaimed[0].id, dead.id);
+  assert.equal(runtime.markOutboxPublished(context, dead.id, "worker-replay-2").status, "published");
+
+  const audits = runtime.listAudit(context, 20).map((entry) => entry.action);
+  assert.ok(audits.includes("inbox.quarantined_unknown_version"));
+  assert.ok(audits.includes("outbox.replayed"));
+  assert.equal(runtime.verifyAuditChain(context).valid, true);
+  runtime.close();
+});
