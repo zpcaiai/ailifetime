@@ -1,0 +1,4 @@
+interface:
+  display_name: "角色定妆"
+  short_description: "从成人照片和小羊设计生成四张可复用角色参考图 · AI Life Time Machine"
+  default_prompt: "使用 $spring-film-characters 处理 30 秒春节短片，并注明验证范围。"
