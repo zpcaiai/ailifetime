@@ -643,7 +643,11 @@ test(
       "/v1/commerce/b28/orders/ord_b28_pg_alice_1/settle",
       {
         token: TOKENS.buyerAlice,
-        body: { settlementKind: "b26_payment", paymentId: unpaidPaymentIntent.id },
+        body: {
+          settlementKind: "b26_payment",
+          paymentId: unpaidPaymentIntent.id,
+          paymentIdempotencyKey: "idem-b28-pg-pay-intent-unpaid-1",
+        },
       },
     );
     assert.equal(unpaidSettleRes.status, 409);
@@ -658,7 +662,11 @@ test(
       "/v1/commerce/b28/orders/ord_b28_pg_alice_1/settle",
       {
         token: TOKENS.buyerAlice,
-        body: { settlementKind: "b26_payment", paymentId: alicePaymentIntent.id },
+        body: {
+          settlementKind: "b26_payment",
+          paymentId: alicePaymentIntent.id,
+          paymentIdempotencyKey: "idem-b28-pg-pay-intent-alice-1",
+        },
       },
     );
     assert.equal(settlePaidRes.status, 200);
@@ -687,7 +695,11 @@ test(
       "/v1/commerce/b28/orders/ord_b28_pg_alice_double_spend/settle",
       {
         token: TOKENS.buyerAlice,
-        body: { settlementKind: "b26_payment", paymentId: alicePaymentIntent.id },
+        body: {
+          settlementKind: "b26_payment",
+          paymentId: alicePaymentIntent.id,
+          paymentIdempotencyKey: "idem-b28-pg-pay-intent-alice-1",
+        },
       },
     );
     assert.equal(doubleSpendSettleRes.status, 409);
@@ -695,6 +707,50 @@ test(
       doubleSpendSettleRes.json.error.details.reasonCode,
       "PAYMENT_ALREADY_BOUND_TO_ANOTHER_ORDER",
     );
+
+    // N2: Bob (same tenant) creates an order and tries to claim Alice's paid payment without the secret intent key
+    const bobOrdRes = await callApi("POST", "/v1/commerce/b28/orders", {
+      token: TOKENS.buyerBob,
+      body: {
+        orderId: "ord_b28_pg_bob_steal",
+        items: [
+          { itemId: "item_bs_1", quoteId: quoteAlice.id, participantIds: ["buyer-bob-a"] },
+        ],
+      },
+    });
+    assert.equal(bobOrdRes.status, 201);
+    for (const proof of [{}, { paymentIdempotencyKey: "totally-guessed-key-1" }]) {
+      const stealRes = await callApi(
+        "POST",
+        "/v1/commerce/b28/orders/ord_b28_pg_bob_steal/settle",
+        {
+          token: TOKENS.buyerBob,
+          body: { settlementKind: "b26_payment", paymentId: alicePaymentIntent.id, ...proof },
+        },
+      );
+      assert.equal(stealRes.status, 403);
+      assert.equal(stealRes.json.error.details.reasonCode, "PAYMENT_OWNERSHIP_PROOF_REQUIRED");
+    }
+
+    // N6: settle on a nonexistent order is 403 (never a 404 existence oracle) for a buyer
+    const settleProbeRes = await callApi(
+      "POST",
+      "/v1/commerce/b28/orders/ord_nonexistent_settle_probe/settle",
+      { token: TOKENS.buyerBob, body: { settlementKind: "b27_credits" } },
+    );
+    assert.equal(settleProbeRes.status, 403);
+
+    // N1: a partner-scoped caller cannot create an order on behalf of another buyer
+    const partnerOnBehalfRes = await callApi("POST", "/v1/commerce/b28/orders", {
+      token: TOKENS.partnerStudio1,
+      body: {
+        orderId: "ord_partner_on_behalf",
+        buyerActorId: "buyer-alice-a",
+        items: [{ itemId: "it1", quoteId: quoteAlice.id, participantIds: ["buyer-alice-a"] }],
+      },
+    });
+    assert.equal(partnerOnBehalfRes.status, 403);
+    assert.equal(partnerOnBehalfRes.json.error.details.reasonCode, "ON_BEHALF_BUYER_FORBIDDEN");
 
     // Grant live B04 consent in PG17 -> verify-consent advances awaiting-consent -> paid!
     await registerAndConsentParticipant(runtime, tenantA, "buyer-alice-a");
@@ -743,6 +799,7 @@ test(
         job: {
           id: "job_b09_pg_alice_1",
           ownerActorId: "buyer-alice-a",
+          videoJobId: "vid_b16_pg_1",
           state: "ready",
           nodes: nodes10,
         },
@@ -767,6 +824,26 @@ test(
       data: { shareId: "shr_b10_pg_alice_1", status: "active", revokedAt: null },
       idempotencyKey: "idem-seed-b10-shr-alice-1",
     });
+
+    const foreignVideoRes = await callApi(
+      "POST",
+      "/v1/commerce/b28/orders/ord_b28_pg_alice_1/workflow",
+      {
+        token: TOKENS.adminA,
+        body: {
+          eventId: "ev_pg_wf_foreign_video",
+          phase: "started",
+          itemId: "item_cinema_1",
+          generationJobId: "job_b09_pg_alice_1",
+          videoJobId: "vid_someone_elses",
+        },
+      },
+    );
+    assert.equal(foreignVideoRes.status, 403);
+    assert.equal(
+      foreignVideoRes.json.error.details.reasonCode,
+      "CROSS_OWNER_VIDEO_JOB_LINK_FORBIDDEN",
+    );
 
     const wfStartRes = await callApi(
       "POST",

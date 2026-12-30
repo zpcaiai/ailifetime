@@ -174,7 +174,8 @@ async function seedCatalogQuoteAndPaidPayment(commerceRepo, clock, opts = {}) {
   const sku = opts.sku ?? "SKU_4K_TIMELINE_VIDEO";
   const totalMinor = opts.totalMinor ?? 12_000;
   const currency = opts.currency ?? "CNY";
-  const paymentId = opts.paymentId ?? "pay_b26_live_001";
+  const paymentIdempotencyKey = opts.paymentIdempotencyKey ?? "idem-b28-svc-pay-intent-001";
+  const paymentId = opts.paymentId ?? commerceSha256(`${tenantId}:${paymentIdempotencyKey}`);
   const paymentState = opts.paymentState ?? "paid";
 
   const catalog = new CatalogPricingService(clock);
@@ -239,7 +240,7 @@ async function seedCatalogQuoteAndPaidPayment(commerceRepo, clock, opts = {}) {
     };
   });
 
-  return { quote, paymentId };
+  return { quote, paymentId, paymentIdempotencyKey };
 }
 
 test("B28-R01, B28-R02, B28-R03, B28-R05, Constraints 1..3 & Negative Cases 1..2: live B25 quote + B04 consent + B26 payment -> B09 workflow + B10 share -> duplicate completion dedup -> signed download (forwarded link blocked & failed fetch uncharged) -> post-refund cascade revocation", async () => {
@@ -248,7 +249,7 @@ test("B28-R01, B28-R02, B28-R03, B28-R05, Constraints 1..3 & Negative Cases 1..2
     const mallory = makeBuyerActor("buyer_mallory");
     const admin = () => makeAdminActor(clock);
 
-    const { quote, paymentId } = await seedCatalogQuoteAndPaidPayment(commerceRepo, clock, {
+    const { quote, paymentId, paymentIdempotencyKey } = await seedCatalogQuoteAndPaidPayment(commerceRepo, clock, {
       totalMinor: 9_600,
     });
 
@@ -303,7 +304,7 @@ test("B28-R01, B28-R02, B28-R03, B28-R05, Constraints 1..3 & Negative Cases 1..2
     const settledPreConsent = await b28.settleOrderFromVerifiedPaymentOrCredits(
       alice,
       "ord_svc_001",
-      { settlementKind: "b26_payment", paymentId },
+      { settlementKind: "b26_payment", paymentId, paymentIdempotencyKey },
       "idem_b28_settle_1",
     );
     assert.equal(settledPreConsent.value.order.state, "awaiting-consent");
@@ -331,12 +332,81 @@ test("B28-R01, B28-R02, B28-R03, B28-R05, Constraints 1..3 & Negative Cases 1..2
         b28.settleOrderFromVerifiedPaymentOrCredits(
           alice,
           "ord_svc_001_double_spend",
-          { settlementKind: "b26_payment", paymentId },
+          { settlementKind: "b26_payment", paymentId, paymentIdempotencyKey },
           "idem_b28_settle_ds",
         ),
       (err) =>
         err.code === "VERSION_CONFLICT" &&
         err.details?.reasonCode === "PAYMENT_ALREADY_BOUND_TO_ANOTHER_ORDER",
+    );
+
+    // N2: Mallory (same tenant) cannot claim Alice's paid payment without the secret intent Idempotency-Key!
+    await b28.createOrder(
+      mallory,
+      {
+        orderId: "ord_mallory_steal",
+        jurisdictionRegion: "CN",
+        items: [
+          {
+            itemId: "item_ms_1",
+            quoteId: quote.id,
+            participantIds: ["buyer_mallory"],
+            companionVideoRequired: true,
+          },
+        ],
+      },
+      "idem_b28_create_ms",
+    );
+    await assert.rejects(
+      () =>
+        b28.settleOrderFromVerifiedPaymentOrCredits(
+          mallory,
+          "ord_mallory_steal",
+          { settlementKind: "b26_payment", paymentId, paymentIdempotencyKey: "guessed-wrong-key-000" },
+          "idem_b28_settle_ms",
+        ),
+      (err) =>
+        err.code === "AUTH_FORBIDDEN" &&
+        err.details?.reasonCode === "PAYMENT_OWNERSHIP_PROOF_REQUIRED",
+    );
+    await assert.rejects(
+      () =>
+        b28.settleOrderFromVerifiedPaymentOrCredits(
+          mallory,
+          "ord_mallory_steal",
+          { settlementKind: "b26_payment", paymentId },
+          "idem_b28_settle_ms_noproof",
+        ),
+      (err) => err.details?.reasonCode === "PAYMENT_OWNERSHIP_PROOF_REQUIRED",
+    );
+
+    // N6: settle on a nonexistent order is indistinguishable from forbidden for non-privileged buyers
+    await assert.rejects(
+      () =>
+        b28.settleOrderFromVerifiedPaymentOrCredits(
+          mallory,
+          "ord_does_not_exist_probe",
+          { settlementKind: "b27_credits" },
+          "idem_b28_settle_probe",
+        ),
+      (err) => err.code === "AUTH_FORBIDDEN",
+    );
+
+    // N1: a non-privileged caller cannot create an order on behalf of another buyer
+    await assert.rejects(
+      () =>
+        b28.createOrder(
+          mallory,
+          {
+            orderId: "ord_on_behalf",
+            buyerActorId: "buyer_alice",
+            items: [
+              { itemId: "i1", quoteId: quote.id, participantIds: ["buyer_alice"] },
+            ],
+          },
+          "idem_b28_on_behalf",
+        ),
+      (err) => err.details?.reasonCode === "ON_BEHALF_BUYER_FORBIDDEN",
     );
 
     // 3. Alice grants live B04 consent -> verifying consent transitions awaiting-consent -> paid!
@@ -376,6 +446,7 @@ test("B28-R01, B28-R02, B28-R03, B28-R05, Constraints 1..3 & Negative Cases 1..2
           job: {
             id: "job_b09_full_1",
             ownerActorId: "buyer_alice",
+            videoJobId: "vid_b16_1",
             state: "ready",
             nodes: nodes10,
           },
@@ -406,6 +477,24 @@ test("B28-R01, B28-R02, B28-R03, B28-R05, Constraints 1..3 & Negative Cases 1..2
         data: { shareId: "shr_b10_1", status: "active", revokedAt: null },
         idempotencyKey: "seed_b10_shr_1",
       },
+    );
+
+    // N3: a client-supplied videoJobId not bound to the verified B09 job is rejected
+    await assert.rejects(
+      () =>
+        b28.applyVerifiedWorkflowProgressAndDeliverables(
+          admin(),
+          "ord_svc_001",
+          {
+            eventId: "ev_wf_foreign_video",
+            phase: "started",
+            itemId: "item_1",
+            generationJobId: "job_b09_full_1",
+            videoJobId: "vid_someone_elses",
+          },
+          "idem_b28_wf_foreign_video",
+        ),
+      (err) => err.details?.reasonCode === "CROSS_OWNER_VIDEO_JOB_LINK_FORBIDDEN",
     );
 
     const wfStart = await b28.applyVerifiedWorkflowProgressAndDeliverables(

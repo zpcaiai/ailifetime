@@ -804,6 +804,32 @@ export class B28OrdersDigitalDeliveryService {
   }
 
   /**
+   * Loads an order for a mutation caller. For non-privileged callers a missing order is
+   * indistinguishable from a forbidden one (no 404-vs-403 existence oracle, N6).
+   */
+  private async loadOrderForCaller(
+    sys: ActorContext,
+    actor: ActorContext,
+    authInfo: B28AuthenticatedActorInfo,
+    orderId: string,
+  ): Promise<{ readonly env: RecordEnvelope<JsonObject>; readonly order: B28OrderRecord }> {
+    const env = await tryGetRecord<JsonObject>(this.runtime, sys, B28_ORDERS_COLLECTION, orderId);
+    if (env === undefined) {
+      if (authInfo.isPrivilegedReader) {
+        throw new DomainError("RESOURCE_NOT_FOUND", `Order '${orderId}' does not exist`);
+      }
+      throw new DomainError(
+        "AUTH_FORBIDDEN",
+        "Order is accessible only to the buyer, bound partner, or authorized support/finance operator",
+        { details: { reasonCode: "ORDER_OWNERSHIP_REQUIRED" } },
+      );
+    }
+    const order = env.data as unknown as B28OrderRecord;
+    this.assertOrderAccessAllowed(actor, authInfo, order);
+    return { env, order };
+  }
+
+  /**
    * Server-side live participant consent & B05 deletion tombstone probe.
    * Never trusts client-supplied consent booleans or hashes!
    */
@@ -1038,14 +1064,11 @@ export class B28OrdersDigitalDeliveryService {
     let buyerActorId = actor.actorId;
     if (obj.buyerActorId !== undefined) {
       const requestedBuyer = requireB28Identifier(obj.buyerActorId, "buyerActorId");
-      if (
-        requestedBuyer !== actor.actorId &&
-        !authInfo.isPrivilegedMutator &&
-        !authInfo.isPartnerScoped
-      ) {
+      if (requestedBuyer !== actor.actorId && !authInfo.isPrivilegedMutator) {
         throw new DomainError(
           "AUTH_FORBIDDEN",
-          "Consumer caller cannot create an order on behalf of another buyerActorId",
+          "Only privileged support/finance operators may create an order on behalf of another buyerActorId",
+          { details: { reasonCode: "ON_BEHALF_BUYER_FORBIDDEN" } },
         );
       }
       buyerActorId = requestedBuyer;
@@ -1375,18 +1398,42 @@ export class B28OrdersDigitalDeliveryService {
 
     const obj = assertB28ClosedObjectKeys(
       rawPayload,
-      ["eventId", "settlementKind", "paymentId", "creditUnits", "reservationId"],
+      [
+        "eventId",
+        "settlementKind",
+        "paymentId",
+        "paymentIdempotencyKey",
+        "creditUnits",
+        "reservationId",
+      ],
       "settleOrderFromVerifiedPaymentOrCredits",
     );
     assertB28NoSensitiveContent(obj, "settleOrderFromVerifiedPaymentOrCredits");
 
-    const existing = await this.runtime.getRecord<JsonObject>(sys, B28_ORDERS_COLLECTION, orderId);
-    const preOrder = existing.data as unknown as B28OrderRecord;
-    this.assertOrderAccessAllowed(actor, authInfo, preOrder);
+    await this.loadOrderForCaller(sys, actor, authInfo, orderId);
 
     const settlementKind = obj.settlementKind ?? "b26_payment";
     if (settlementKind !== "b26_payment" && settlementKind !== "b27_credits") {
       throw new DomainError("VALIDATION_FAILED", "settlementKind must be 'b26_payment' or 'b27_credits'");
+    }
+
+    // N2: B26 payments carry no owner. Non-privileged callers must prove possession of the
+    // secret Idempotency-Key that created the intent (paymentId = sha256(tenantId:key)),
+    // so a leaked/guessed paymentId alone cannot be claimed by another buyer.
+    if (settlementKind === "b26_payment" && !authInfo.isPrivilegedMutator) {
+      const proofKey = obj.paymentIdempotencyKey;
+      const claimedPaymentId = requireB28Identifier(obj.paymentId, "paymentId");
+      const expected =
+        typeof proofKey === "string" && proofKey.length >= 8
+          ? commerceSha256(`${actor.tenantId}:${proofKey}`)
+          : "";
+      if (expected === "" || expected !== claimedPaymentId) {
+        throw new DomainError(
+          "AUTH_FORBIDDEN",
+          "B26 payment ownership proof (paymentIdempotencyKey) is required and must match the payment",
+          { details: { reasonCode: "PAYMENT_OWNERSHIP_PROOF_REQUIRED" } },
+        );
+      }
     }
 
     return this.runClaimedIdempotentAction({
@@ -1787,15 +1834,26 @@ export class B28OrdersDigitalDeliveryService {
           jobEnv.data) as Record<string, unknown>;
         const jobOwner = String(jobObj.ownerActorId ?? jobEnv.ownerActorId ?? "");
         const jobPartnerId = typeof jobObj.partnerId === "string" ? jobObj.partnerId : null;
-        const jobOwnershipValid =
-          jobOwner === currentOrder.buyerActorId ||
-          (currentOrder.partnerId !== null && jobPartnerId === currentOrder.partnerId);
-        if (!jobOwnershipValid) {
+        void jobPartnerId;
+        if (jobOwner !== currentOrder.buyerActorId) {
           throw new DomainError(
             "AUTH_FORBIDDEN",
-            `B09 generation job '${generationJobId}' does not belong to order buyer or partner scope`,
+            `B09 generation job '${generationJobId}' does not belong to the order buyer`,
             { details: { reasonCode: "CROSS_OWNER_B09_JOB_LINK_FORBIDDEN" } },
           );
+        }
+        // N3: videoJobId is never trusted from the client; it must equal the video job id
+        // recorded on the owner-verified B09 job record.
+        if (videoJobId !== null) {
+          const recordedVideoJobId =
+            typeof jobObj.videoJobId === "string" ? jobObj.videoJobId : null;
+          if (recordedVideoJobId !== videoJobId) {
+            throw new DomainError(
+              "AUTH_FORBIDDEN",
+              `Video job '${videoJobId}' is not bound to verified B09 job '${generationJobId}'`,
+              { details: { reasonCode: "CROSS_OWNER_VIDEO_JOB_LINK_FORBIDDEN" } },
+            );
+          }
         }
 
         if (exportId !== null) {
@@ -2490,9 +2548,7 @@ export class B28OrdersDigitalDeliveryService {
       assertAuthenticatedB28Actor(actor, "privileged_mutate", nowMs);
     }
 
-    const preEnv = await this.runtime.getRecord<JsonObject>(sys, B28_ORDERS_COLLECTION, orderId);
-    const preOrder = preEnv.data as unknown as B28OrderRecord;
-    this.assertOrderAccessAllowed(actor, authInfo, preOrder);
+    await this.loadOrderForCaller(sys, actor, authInfo, orderId);
 
     return this.runClaimedIdempotentAction({
       sys,
