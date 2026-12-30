@@ -79,6 +79,8 @@ import {
   handleB10PublicShareRequest,
 } from "./b10-export-share-api.js";
 import { handleB11FamilyLibraryRequest } from "./b11-family-library-api.js";
+import { handleB19FamilyGraphRequest } from "./b19-family-graph-api.js";
+import { handleB22FutureSelfNarrativeRequest } from "./b22-future-self-narrative-api.js";
 import { handleB87DoubleEntryLedgerRequest } from "./b87-double-entry-ledger-api.js";
 import { TimelineDeliveryService } from "./timeline-delivery.js";
 import type { TimelinePhotoQualityService } from "./timeline-photo-quality.js";
@@ -1513,6 +1515,60 @@ async function handleRequest(
           {
             "cache-control": "private, no-store",
             ...(handledB11.headers ?? {}),
+          },
+        );
+        return;
+      }
+    }
+
+    if (path === "/v1/family/b19" || path.startsWith("/v1/family/b19/")) {
+      const b19Context = await authenticate(options, request, requestId, "family_graph");
+      const b19IdempotencyKey = method === "POST" ? requireIdempotencyKey(request) : undefined;
+      const handledB19 = await handleB19FamilyGraphRequest({
+        method,
+        path,
+        url,
+        context: b19Context,
+        ...(b19IdempotencyKey === undefined ? {} : { idempotencyKey: b19IdempotencyKey }),
+        readBody: () => readJsonBody(request, bodyLimit),
+        runtime: options.runtime,
+        ...(options.clock === undefined ? {} : { now: options.clock }),
+      });
+      if (handledB19 !== undefined) {
+        sendJsonWithHeaders(
+          response,
+          handledB19.status,
+          { data: handledB19.data, meta: { requestId } },
+          {
+            "cache-control": "private, no-store",
+            ...(handledB19.headers ?? {}),
+          },
+        );
+        return;
+      }
+    }
+
+    if (path === "/v1/future-self/b22" || path.startsWith("/v1/future-self/b22/")) {
+      const b22Context = await authenticate(options, request, requestId, "future_self_narrative");
+      const b22IdempotencyKey = method === "POST" ? requireIdempotencyKey(request) : undefined;
+      const handledB22 = await handleB22FutureSelfNarrativeRequest({
+        method,
+        path,
+        url,
+        context: b22Context,
+        ...(b22IdempotencyKey === undefined ? {} : { idempotencyKey: b22IdempotencyKey }),
+        readBody: () => readJsonBody(request, bodyLimit),
+        runtime: options.runtime,
+        ...(options.clock === undefined ? {} : { now: options.clock }),
+      });
+      if (handledB22 !== undefined) {
+        sendJsonWithHeaders(
+          response,
+          handledB22.status,
+          { data: handledB22.data, meta: { requestId } },
+          {
+            "cache-control": "private, no-store",
+            ...(handledB22.headers ?? {}),
           },
         );
         return;

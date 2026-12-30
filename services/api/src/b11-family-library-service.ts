@@ -830,7 +830,9 @@ export class B11FamilyLibraryService {
     const seen = new Map<string, RecordEnvelope<JsonObject>>();
     const effectiveWorkId =
       stored.upstreamWorkId ??
-      (stored.derivedKind === "export_package" ? null : stored.upstreamRefId);
+      (stored.derivedKind === "export_package" || stored.derivedKind === "future_self_time_capsule"
+        ? null
+        : stored.upstreamRefId);
     if (effectiveWorkId !== null) {
       for (const rec of sharesMap.byWorkId.get(effectiveWorkId) ?? []) {
         seen.set(rec.id, rec);
@@ -958,6 +960,17 @@ export class B11FamilyLibraryService {
           return "UPSTREAM_EXPORT_REVOKED";
         }
         effectiveWorkId = (expEnv.data as unknown as B10ExportPackageRecord).workId;
+      } else if (stored.derivedKind === "future_self_time_capsule") {
+        const narEnv = await tryGetRecord<JsonObject>(
+          this.runtime,
+          sys,
+          "future-self.b22-narratives",
+          stored.upstreamRefId,
+        );
+        if (narEnv === undefined || narEnv.data.status !== "active") {
+          return "UPSTREAM_NARRATIVE_PURGED";
+        }
+        effectiveWorkId = stored.upstreamWorkId ?? null;
       } else if (effectiveWorkId === null || effectiveWorkId === undefined) {
         effectiveWorkId = stored.upstreamRefId;
       }
@@ -975,6 +988,17 @@ export class B11FamilyLibraryService {
         const cert = certEnv.data as unknown as B17WorkCertificateRecord;
         if (cert.lifecycleStatus !== "certified_active") {
           return "UPSTREAM_SAFETY_TAKEDOWN";
+        }
+        if (typeof cert.sourceAssetId === "string" && cert.sourceAssetId.length > 0) {
+          const certRawDel = await tryGetRecord<JsonObject>(
+            this.runtime,
+            sys,
+            MEDIA_DELETION_RECEIPTS_COLLECTION,
+            cert.sourceAssetId,
+          );
+          if (certRawDel !== undefined) {
+            return "UPSTREAM_MEDIA_ERASED";
+          }
         }
         for (const [kind, val] of [
           ["model", cert.modelVersion],
@@ -1002,6 +1026,8 @@ export class B11FamilyLibraryService {
       readonly sourceRawAssetId: string | null;
       readonly upstreamWorkId: string | null;
       readonly layer: B11AssetLayer;
+      readonly derivedKind?: B11DerivedItemKind | null | undefined;
+      readonly upstreamRefId?: string | null | undefined;
     },
   ): boolean {
     const scopeObj = (c.scope ?? {}) as { readonly resource?: unknown; readonly actions?: unknown };
@@ -1013,6 +1039,19 @@ export class B11FamilyLibraryService {
       assetTarget.sourceRawAssetId !== null ? `media.asset:${assetTarget.sourceRawAssetId}` : null;
     const workRes =
       assetTarget.upstreamWorkId !== null ? `work:${assetTarget.upstreamWorkId}` : null;
+
+    if (assetTarget.derivedKind === "future_self_time_capsule") {
+      const matchesFutureSelfOrLibrary =
+        resource.startsWith("future-self:") ||
+        resource.startsWith("library:") ||
+        resource.startsWith("family:") ||
+        (rawRes !== null && resource === rawRes) ||
+        (workRes !== null && resource === workRes);
+      if (!matchesFutureSelfOrLibrary) return false;
+      return actions.some((a) =>
+        ["process", "transform", "share", "publish", "archive", "store"].includes(a),
+      );
+    }
 
     if (c.purpose === "age_transformation") {
       if (rawRes === null || resource !== rawRes) return false;
@@ -1034,6 +1073,8 @@ export class B11FamilyLibraryService {
       readonly sourceRawAssetId: string | null;
       readonly upstreamWorkId: string | null;
       readonly layer: B11AssetLayer;
+      readonly derivedKind?: B11DerivedItemKind | null | undefined;
+      readonly upstreamRefId?: string | null | undefined;
     },
   ): Promise<readonly B11ParticipantConsentSummary[]> {
     const summaries: B11ParticipantConsentSummary[] = [];
@@ -2125,6 +2166,98 @@ export class B11FamilyLibraryService {
           if (typeof maybePkgBytes === "number" && Number.isSafeInteger(maybePkgBytes) && maybePkgBytes > 0) {
             upstreamVerifiedBytes = maybePkgBytes;
           }
+        } else if (derivedKind === "future_self_time_capsule") {
+          const narEnv = await tryGetRecord<JsonObject>(
+            this.runtime,
+            sys,
+            "future-self.b22-narratives",
+            upstreamRefId,
+          );
+          if (narEnv === undefined) {
+            throw new DomainError(
+              "RESOURCE_NOT_FOUND",
+              `B22 future-self narrative '${upstreamRefId}' was not found`,
+            );
+          }
+          if (narEnv.data.ownerActorId !== actor.actorId && !isServiceAccount(actor)) {
+            throw new DomainError(
+              "AUTH_FORBIDDEN",
+              "Caller is not the owner of B22 future-self narrative",
+            );
+          }
+          if (narEnv.data.status !== "active") {
+            throw new DomainError(
+              "EVIDENCE_EXPIRED",
+              "B22 future-self narrative has been purged",
+              { httpStatus: 410 },
+            );
+          }
+          participantIds =
+            typeof narEnv.data.participantId === "string" ? [narEnv.data.participantId] : [];
+          contentSha256 =
+            typeof narEnv.data.capsuleContentSha256 === "string"
+              ? narEnv.data.capsuleContentSha256
+              : b11Sha256(`b22-capsule:${upstreamRefId}`);
+          containsMinor = narEnv.data.containsMinor === true;
+          const maybeNarBytes = narEnv.data.capsuleByteLength;
+          if (
+            typeof maybeNarBytes === "number" &&
+            Number.isSafeInteger(maybeNarBytes) &&
+            maybeNarBytes > 0
+          ) {
+            upstreamVerifiedBytes = maybeNarBytes;
+          }
+          const linkedProv = narEnv.data.linkedWorkProvenance as
+            | { readonly workId?: unknown }
+            | null
+            | undefined;
+          upstreamWorkId =
+            linkedProv && typeof linkedProv.workId === "string" ? linkedProv.workId : null;
+          if (upstreamWorkId !== null) {
+            const certEnv = await tryGetRecord<JsonObject>(
+              this.runtime,
+              sys,
+              B17_CERTIFICATES_COLLECTION,
+              upstreamWorkId,
+            );
+            if (certEnv === undefined || certEnv.data.lifecycleStatus !== "certified_active") {
+              throw new DomainError(
+                "EVIDENCE_EXPIRED",
+                `Linked B17 work '${upstreamWorkId}' is inactive or taken down`,
+                { httpStatus: 410 },
+              );
+            }
+            const maybeSourceId = certEnv.data.sourceAssetId;
+            if (typeof maybeSourceId === "string" && maybeSourceId.length > 0) {
+              const delEnv = await tryGetRecord<JsonObject>(
+                this.runtime,
+                sys,
+                MEDIA_DELETION_RECEIPTS_COLLECTION,
+                maybeSourceId,
+              );
+              if (delEnv !== undefined) {
+                throw new DomainError(
+                  "EVIDENCE_EXPIRED",
+                  `Source media '${maybeSourceId}' for linked B17 work '${upstreamWorkId}' was erased`,
+                  { httpStatus: 410 },
+                );
+              }
+              const intakeEnv = await tryGetRecord<JsonObject>(
+                this.runtime,
+                sys,
+                MEDIA_INTAKE_COLLECTION,
+                maybeSourceId,
+              );
+              if (intakeEnv !== undefined) {
+                if (intakeEnv.data.malwareState !== "clean") {
+                  throw new DomainError("EVIDENCE_EXPIRED", "Linked raw media intake is blocked", {
+                    httpStatus: 410,
+                  });
+                }
+                sourceRawAssetId = maybeSourceId;
+              }
+            }
+          }
         } else {
           const certEnv = await tryGetRecord<JsonObject>(
             this.runtime,
@@ -2175,33 +2308,48 @@ export class B11FamilyLibraryService {
           sys,
           participantIds,
           now.getTime(),
-          { sourceRawAssetId, upstreamWorkId, layer },
+          { sourceRawAssetId, upstreamWorkId, layer, derivedKind, upstreamRefId },
         );
         for (const pSum of regConsentSummaries) {
-          const hasActiveTransform =
-            pSum.activeSelfPurposes.includes("age_transformation") ||
-            pSum.activeGuardianPurposes.includes("age_transformation");
-          if (!hasActiveTransform) {
-            throw new DomainError(
-              "CONSENT_REQUIRED",
-              `Participant '${pSum.participantId}' does not have active scoped age_transformation consent for this asset`,
-            );
-          }
-          if (
-            scopeInfo.scopeKind === "household" &&
-            pSum.ownerActorId !== actor.actorId &&
-            pSum.verifiedGuardianActorId !== actor.actorId
-          ) {
-            const hasActiveShare =
-              pSum.activeSelfPurposes.includes("sharing") ||
+          if (derivedKind === "future_self_time_capsule") {
+            const hasActiveNarrative =
+              pSum.activeSelfPurposes.includes("future_self_narrative") ||
+              pSum.activeGuardianPurposes.includes("future_self_narrative");
+            const hasActiveLibrary =
               pSum.activeSelfPurposes.includes("family_library") ||
-              pSum.activeGuardianPurposes.includes("sharing") ||
               pSum.activeGuardianPurposes.includes("family_library");
-            if (!hasActiveShare) {
+            if (!hasActiveNarrative || !hasActiveLibrary) {
               throw new DomainError(
                 "CONSENT_REQUIRED",
-                `Participant '${pSum.participantId}' does not have active scoped sharing or family_library consent for household storage`,
+                `Participant '${pSum.participantId}' requires active B04 'future_self_narrative' and 'family_library' consents to archive a B22 time capsule`,
               );
+            }
+          } else {
+            const hasActiveTransform =
+              pSum.activeSelfPurposes.includes("age_transformation") ||
+              pSum.activeGuardianPurposes.includes("age_transformation");
+            if (!hasActiveTransform) {
+              throw new DomainError(
+                "CONSENT_REQUIRED",
+                `Participant '${pSum.participantId}' does not have active scoped age_transformation consent for this asset`,
+              );
+            }
+            if (
+              scopeInfo.scopeKind === "household" &&
+              pSum.ownerActorId !== actor.actorId &&
+              pSum.verifiedGuardianActorId !== actor.actorId
+            ) {
+              const hasActiveShare =
+                pSum.activeSelfPurposes.includes("sharing") ||
+                pSum.activeSelfPurposes.includes("family_library") ||
+                pSum.activeGuardianPurposes.includes("sharing") ||
+                pSum.activeGuardianPurposes.includes("family_library");
+              if (!hasActiveShare) {
+                throw new DomainError(
+                  "CONSENT_REQUIRED",
+                  `Participant '${pSum.participantId}' does not have active scoped sharing or family_library consent for household storage`,
+                );
+              }
             }
           }
         }
@@ -2244,6 +2392,13 @@ export class B11FamilyLibraryService {
         });
 
         const planSpec = B11_STORAGE_PLAN_TABLE[preQuota.verifiedPlanTier];
+        if (scopeInfo.scopeKind === "household" && !planSpec.householdCollaborationAllowed) {
+          throw new DomainError(
+            "PROCESSING_RESTRICTED",
+            `Household storage plan '${preQuota.verifiedPlanTier}' does not allow household library collaboration; upgrade storage plan first`,
+            { httpStatus: 422, details: { catalogCode: "QUOTA_EXCEEDED" } },
+          );
+        }
         const activeRetentionUntil = new Date(
           now.getTime() + planSpec.activeRetentionDays * 24 * 3600 * 1_000,
         ).toISOString();
@@ -2274,9 +2429,11 @@ export class B11FamilyLibraryService {
           externalRedistributionRestricted: false,
           lifecycleState: "active",
           purposes: Object.freeze(
-            scopeInfo.scopeKind === "household"
-              ? ["age_transformation", "family_library"]
-              : ["age_transformation"],
+            derivedKind === "future_self_time_capsule"
+              ? ["future_self_narrative", "family_library"]
+              : scopeInfo.scopeKind === "household"
+                ? ["age_transformation", "family_library"]
+                : ["age_transformation"],
           ),
           albumIds: Object.freeze([]),
           favoritedByActorIds: Object.freeze([]),
@@ -2972,8 +3129,14 @@ export class B11FamilyLibraryService {
       sourceRawAssetId: stored.layer === "raw_media" ? stored.upstreamRefId : stored.sourceRawAssetId,
       upstreamWorkId:
         stored.upstreamWorkId ??
-        (stored.layer === "derived_work" && stored.derivedKind !== "export_package" ? stored.upstreamRefId : null),
+        (stored.layer === "derived_work" &&
+        stored.derivedKind !== "export_package" &&
+        stored.derivedKind !== "future_self_time_capsule"
+          ? stored.upstreamRefId
+          : null),
       layer: stored.layer,
+      derivedKind: stored.derivedKind,
+      upstreamRefId: stored.upstreamRefId,
     };
 
     const consentStatuses: {
@@ -2994,7 +3157,11 @@ export class B11FamilyLibraryService {
           coOwnerActorIds.push(c.grantorActorId);
         }
       }
-      for (const reqPurpose of ["age_transformation", "sharing"]) {
+      const cardPurposes =
+        stored.derivedKind === "future_self_time_capsule"
+          ? (["future_self_narrative", "family_library"] as const)
+          : (["age_transformation", "sharing"] as const);
+      for (const reqPurpose of cardPurposes) {
         const matching = consents.filter(
           (c) => c.purpose === reqPurpose && this.consentScopeMatchesAsset(c, assetConsentTarget),
         );
@@ -3117,6 +3284,7 @@ export class B11FamilyLibraryService {
         card.downloadEntrypoint.blockedReason === "UPSTREAM_MEDIA_ERASED" ||
         card.downloadEntrypoint.blockedReason === "UPSTREAM_SAFETY_TAKEDOWN" ||
         card.downloadEntrypoint.blockedReason === "UPSTREAM_EXPORT_REVOKED" ||
+        card.downloadEntrypoint.blockedReason === "UPSTREAM_NARRATIVE_PURGED" ||
         card.downloadEntrypoint.blockedReason === "UPSTREAM_SAFETY_CIRCUIT_OPEN"
       ) {
         throw new DomainError(
@@ -3213,8 +3381,14 @@ export class B11FamilyLibraryService {
           sourceRawAssetId: stored.layer === "raw_media" ? stored.upstreamRefId : stored.sourceRawAssetId,
           upstreamWorkId:
             stored.upstreamWorkId ??
-            (stored.layer === "derived_work" && stored.derivedKind !== "export_package" ? stored.upstreamRefId : null),
+            (stored.layer === "derived_work" &&
+            stored.derivedKind !== "export_package" &&
+            stored.derivedKind !== "future_self_time_capsule"
+              ? stored.upstreamRefId
+              : null),
           layer: stored.layer,
+          derivedKind: stored.derivedKind,
+          upstreamRefId: stored.upstreamRefId,
         };
         const summaries = await this.resolveLiveParticipantConsentSummaries(
           sys,
@@ -3821,8 +3995,14 @@ export class B11FamilyLibraryService {
                 sourceRawAssetId: s.layer === "raw_media" ? s.upstreamRefId : s.sourceRawAssetId,
                 upstreamWorkId:
                   s.upstreamWorkId ??
-                  (s.layer === "derived_work" && s.derivedKind !== "export_package" ? s.upstreamRefId : null),
+                  (s.layer === "derived_work" &&
+                  s.derivedKind !== "export_package" &&
+                  s.derivedKind !== "future_self_time_capsule"
+                    ? s.upstreamRefId
+                    : null),
                 layer: s.layer,
+                derivedKind: s.derivedKind,
+                upstreamRefId: s.upstreamRefId,
               };
               return consents.some(
                 (c) =>

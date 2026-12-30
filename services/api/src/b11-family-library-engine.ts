@@ -33,6 +33,7 @@ export const B11_DERIVED_ITEM_KINDS = [
   "video_story",
   "export_package",
   "print_master",
+  "future_self_time_capsule",
 ] as const;
 export type B11DerivedItemKind = (typeof B11_DERIVED_ITEM_KINDS)[number];
 
@@ -963,15 +964,23 @@ export function buildB11AssetGovernanceCard(input: {
     (o) => o.orderKind === "print" && ACTIVE_PRINT_HOLD_STATUSES.has(o.status),
   );
   const paidPrintOrderHoldActive = activePaidPrintOrders.length > 0;
-  const missingParticipantTransformConsent = input.asset.participantIds.some(
-    (pid) =>
-      !input.consentStatuses.some(
-        (c) => c.participantId === pid && c.purpose === "age_transformation" && c.status === "active",
-      ),
+  const requiredCardPurposes: readonly string[] =
+    input.asset.derivedKind === "future_self_time_capsule"
+      ? ["future_self_narrative", "family_library"]
+      : ["age_transformation"];
+  const missingParticipantTransformConsent = input.asset.participantIds.some((pid) =>
+    requiredCardPurposes.some(
+      (reqP) =>
+        !input.consentStatuses.some(
+          (c) => c.participantId === pid && c.purpose === reqP && c.status === "active",
+        ),
+    ),
   );
   const anyRequiredConsentWithdrawn =
     missingParticipantTransformConsent ||
-    input.consentStatuses.some((c) => c.purpose === "age_transformation" && c.status !== "active");
+    input.consentStatuses.some(
+      (c) => requiredCardPurposes.includes(c.purpose) && c.status !== "active",
+    );
 
   let downloadAvailable = true;
   let blockedReason: string | null = null;

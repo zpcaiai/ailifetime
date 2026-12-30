@@ -656,8 +656,8 @@ export async function dispatchQuery(
     }
     case "inbox.get":
       return runtime.getInboxEvent(context, string(input.eventId, "input.eventId", 128));
-    case "outbox.list":
-      return runtime.listOutbox(context, {
+    case "outbox.list": {
+      const events = await runtime.listOutbox(context, {
         ...(input.status === undefined
           ? {}
           : {
@@ -669,6 +669,12 @@ export async function dispatchQuery(
             }),
         ...(input.limit === undefined ? {} : { limit: integer(input.limit, "input.limit", 1, 200) }),
       });
+      return events.filter(
+        (ev) =>
+          !ev.aggregateType.startsWith("future-self.b22-") &&
+          !ev.aggregateType.endsWith("-tenant-secrets"),
+      );
+    }
     case "audit.list":
       return runtime.listAudit(context, input.limit === undefined ? 100 : integer(input.limit, "input.limit", 1, 500));
     case "audit.verify":
@@ -780,6 +786,18 @@ function callerMutableCollection(value: unknown): string {
       "B11 account, household family library, and quota/conflict state is server-managed; use /v1/library/b11",
     );
   }
+  if (collection.startsWith("family.b19-")) {
+    throw new DomainError(
+      "AUTH_FORBIDDEN",
+      "B19 family relationship graph, invitations, role leases, and stage consent state is server-managed; use /v1/family/b19",
+    );
+  }
+  if (collection.startsWith("future-self.b22-")) {
+    throw new DomainError(
+      "AUTH_FORBIDDEN",
+      "B22 future-self profiles, narratives, time-capsules, and narrative memories are server-managed; use /v1/future-self/b22",
+    );
+  }
   if (collection.startsWith("media.quality-") || collection.startsWith("media.qsample.")) {
     throw new DomainError("AUTH_FORBIDDEN", "Quality state is server-managed");
   }
@@ -834,6 +852,18 @@ function callerReadableCollection(value: unknown): string {
     throw new DomainError(
       "AUTH_FORBIDDEN",
       "Use the governed B11 account and family library API (/v1/library/b11)",
+    );
+  }
+  if (collection.startsWith("family.b19-")) {
+    throw new DomainError(
+      "AUTH_FORBIDDEN",
+      "Use the governed B19 family relationship graph and per-person stage consent API (/v1/family/b19)",
+    );
+  }
+  if (collection.startsWith("future-self.b22-")) {
+    throw new DomainError(
+      "AUTH_FORBIDDEN",
+      "Use the governed B22 future-self narrative, time-capsule, and memory API (/v1/future-self/b22)",
     );
   }
   if ((collection.startsWith("media.quality-") && collection !== "media.quality-decisions") || collection.startsWith("media.qsample.")) {
