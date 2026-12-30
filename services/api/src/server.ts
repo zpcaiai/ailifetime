@@ -87,6 +87,10 @@ import {
 } from "./b21-child-safeguards-api.js";
 import { handleB22FutureSelfNarrativeRequest } from "./b22-future-self-narrative-api.js";
 import { handleB23FutureSelfDialogueRequest } from "./b23-future-self-dialogue-api.js";
+import {
+  handleB24AnnualArchiveRitualsRequest,
+  handleB24PublicUnsubscribeRequest,
+} from "./b24-annual-archive-rituals-api.js";
 import { handleB44PrivacySecurityComplianceRequest } from "./b44-privacy-security-compliance-api.js";
 import { handleB87DoubleEntryLedgerRequest } from "./b87-double-entry-ledger-api.js";
 import { TimelineDeliveryService } from "./timeline-delivery.js";
@@ -1670,6 +1674,58 @@ async function handleRequest(
           {
             "cache-control": "private, no-store, must-revalidate",
             ...(handledB23.headers ?? {}),
+          },
+        );
+        return;
+      }
+    }
+
+    if (path === "/v1/public/rituals/b24/unsubscribe") {
+      assertServerResolvedContext(request);
+      response.setHeader("cache-control", "private, no-store, must-revalidate");
+      response.setHeader("x-robots-tag", "noindex, nofollow, noarchive, nosnippet");
+      const viewerKey = `ip:${request.socket.remoteAddress ?? "loopback"}`;
+      const handledPubB24 = await handleB24PublicUnsubscribeRequest({
+        method,
+        path,
+        url,
+        viewerKey,
+        readBody: () => readJsonBody(request, bodyLimit),
+        runtime: options.runtime,
+        ...(options.clock === undefined ? {} : { now: options.clock }),
+      });
+      if (handledPubB24 !== undefined) {
+        sendJsonWithHeaders(
+          response,
+          handledPubB24.status,
+          { data: handledPubB24.data, meta: { requestId } },
+          handledPubB24.headers,
+        );
+        return;
+      }
+    }
+
+    if (path === "/v1/rituals/b24" || path.startsWith("/v1/rituals/b24/")) {
+      const b24Context = await authenticate(options, request, requestId, "annual_archive");
+      const b24IdempotencyKey = headerValue(request, "idempotency-key")?.trim();
+      const handledB24 = await handleB24AnnualArchiveRitualsRequest({
+        method,
+        path,
+        url,
+        context: b24Context,
+        ...(b24IdempotencyKey === undefined ? {} : { idempotencyKey: b24IdempotencyKey }),
+        readBody: () => readJsonBody(request, bodyLimit),
+        runtime: options.runtime,
+        ...(options.clock === undefined ? {} : { now: options.clock }),
+      });
+      if (handledB24 !== undefined) {
+        sendJsonWithHeaders(
+          response,
+          handledB24.status,
+          { data: handledB24.data, meta: { requestId } },
+          {
+            "cache-control": "private, no-store, must-revalidate",
+            ...(handledB24.headers ?? {}),
           },
         );
         return;

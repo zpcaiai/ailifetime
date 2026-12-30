@@ -49,6 +49,7 @@ const SERVER_MANAGED_MUTATION_COLLECTIONS = new Set<string>([
   "security.baselines",
   "operations.recovery-drills",
   "release.promotions",
+  "family.annual-rituals",
   RIGHTS_REQUEST_COLLECTION,
   CONSENT_JOURNEY_RECEIPTS_COLLECTION,
 ]);
@@ -678,6 +679,7 @@ export async function dispatchQuery(
           !ev.aggregateType.startsWith("future-self.b22-") &&
           !ev.aggregateType.startsWith("child-safety.b21-") &&
           !ev.aggregateType.startsWith("future-dialogue.b23-") &&
+          !ev.aggregateType.startsWith("rituals.b24-") &&
           !ev.aggregateType.startsWith("compliance.b44-") &&
           !ev.aggregateType.endsWith("-tenant-secrets") &&
           !ev.aggregateType.endsWith("-keyring"),
@@ -824,6 +826,12 @@ function callerMutableCollection(value: unknown): string {
       "B23 future-self dialogue sessions, encrypted turns, memory controls, crisis escalations, and minor pilot reviews are server-managed; use /v1/future-dialogue/b23",
     );
   }
+  if (collection.startsWith("rituals.b24-")) {
+    throw new DomainError(
+      "AUTH_FORBIDDEN",
+      "B24 annual archive, ritual subscriptions, billing dedup ledger, and deliverables are server-managed; use /v1/rituals/b24",
+    );
+  }
   if (collection.startsWith("compliance.b44-")) {
     throw new DomainError(
       "AUTH_FORBIDDEN",
@@ -914,6 +922,12 @@ function callerReadableCollection(value: unknown): string {
     throw new DomainError(
       "AUTH_FORBIDDEN",
       "Use the governed B23 future-self dialogue and anthropomorphic interaction safety API (/v1/future-dialogue/b23)",
+    );
+  }
+  if (collection.startsWith("rituals.b24-")) {
+    throw new DomainError(
+      "AUTH_FORBIDDEN",
+      "Use the governed B24 annual updates, family rituals, and open-format archive API (/v1/rituals/b24)",
     );
   }
   if (collection.startsWith("compliance.b44-")) {
