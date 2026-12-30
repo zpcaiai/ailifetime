@@ -14,6 +14,7 @@ test('configured Vercel build produces actual API code and only a non-sensitive 
   assert.equal(config.outputDirectory,'native-album-public');
   assert.deepEqual(config.rewrites,[{source:'/(.*)',destination:'/api/native-album'}]);
   const includes=config.functions['api/native-album.mjs'].includeFiles;
+  assert.ok(includes.length<=256);
   for(const file of ['tools/native-album-api.mjs','tools/native-album-serverless.mjs','services/api/dist/**','services/api/test/timeline-fixtures.mjs','packages/*/dist/**']) assert.ok(includes.includes(file));
   assert.ok(!includes.includes('identity.json')&&!includes.includes('.env'));
   const result=spawnSync(process.execPath,['tools/native-album-build.mjs'],{cwd:root,encoding:'utf8'});

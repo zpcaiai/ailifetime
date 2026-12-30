@@ -1,0 +1,4 @@
+.studio-badge { display: inline-block; padding: 6rpx 16rpx; border-radius: 999rpx; font-size: 24rpx; font-weight: 600; background: #2b1d16; color: #fff6ea; margin-bottom: 12rpx; }
+.cast-grid { display: flex; flex-wrap: wrap; gap: 16rpx; margin: 16rpx 0; }
+.cast-item { flex: 1 1 45%; min-width: 260rpx; padding: 16rpx; border-radius: 16rpx; background: #faf5ef; }
+.shot-row { display: flex; align-items: center; justify-content: space-between; gap: 12rpx; padding: 12rpx 0; }

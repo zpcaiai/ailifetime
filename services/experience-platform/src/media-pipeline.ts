@@ -116,64 +116,225 @@ export class QualityGateService{
   }
 }
 
-export interface VideoRenderGraph{readonly id:string;readonly keyframeIds:readonly string[];readonly transition:"interpolate"|"fade";readonly cameraMotion:"none"|"pan"|"zoom";readonly durationSeconds:number;readonly coverAssetId:string;readonly endingCard:string;readonly brandId:string;readonly aiLabel:string;readonly narration?:Readonly<{voiceId:string;voiceClone:boolean;consentId?:string}>;readonly musicAssetId?:string;readonly captionTrackIds:readonly string[];readonly locales:readonly string[];readonly outputs:readonly("mobile_share"|"hd_download"|"studio_screen"|"print_qr")[];readonly masterAssetId:string;readonly licenses:readonly {assetId:string;licenseId:string;regions:readonly string[]}[];}
-export interface VideoRenderer{render(graph:VideoRenderGraph,idempotencyKey:string):Promise<{readonly artifactId:string;readonly identityScore:number;readonly flicker:number;readonly opticalFlow:number;readonly cutShock:number}>;}
-function passesVideoQuality(rendered: Awaited<ReturnType<VideoRenderer["render"]>>): boolean {
-  return rendered.identityScore >= .75 && rendered.identityScore <= 1
-    && rendered.flicker >= 0 && rendered.flicker <= .2
-    && rendered.opticalFlow >= 0 && rendered.opticalFlow <= .3
-    && rendered.cutShock >= 0 && rendered.cutShock <= .3;
+export const SPRING_FILM_SHOT_DURATIONS: readonly number[] = Object.freeze([4, 4, 4, 4, 4, 4, 6]);
+export const SPRING_FILM_CUT_FRAMES: readonly number[] = Object.freeze([0, 96, 192, 288, 384, 480, 576, 720]);
+
+export interface VideoShotClip {
+  readonly shotNumber: number;
+  readonly firstFrameAssetId: string;
+  readonly clipAssetId: string;
+  readonly clipSha256: string;
+  readonly providerOperationId: string;
+  readonly durationSeconds: number;
+  readonly startFrame: number;
+  readonly frameCount: number;
+}
+
+export interface HardCutMediaVerification {
+  readonly codec: "h264";
+  readonly pixelFormat: "yuv420p";
+  readonly audioCodec: "aac";
+  readonly sampleRateHz: 48000;
+  readonly audioChannels: 2;
+  readonly fps: 24;
+  readonly totalFrames: 720;
+  readonly durationSeconds: number;
+  readonly cutFrames: readonly number[];
+  readonly decodedCleanly: true;
+  readonly captionsVerified: true;
+  readonly aiLabelBurned: true;
+  readonly visualReviewStatus: "NOT_RUN" | "APPROVED";
+}
+
+export interface VideoRenderGraph {
+  readonly id: string;
+  readonly keyframeIds: readonly string[];
+  readonly shotClips?: readonly VideoShotClip[];
+  readonly transition: "interpolate" | "fade" | "hard_cut";
+  readonly cameraMotion: "none" | "pan" | "zoom";
+  readonly durationSeconds: number;
+  readonly coverAssetId: string;
+  readonly endingCard: string;
+  readonly brandId: string;
+  readonly aiLabel: string;
+  readonly narration?: Readonly<{ voiceId: string; voiceClone: boolean; consentId?: string }>;
+  readonly musicAssetId?: string;
+  readonly captionTrackIds: readonly string[];
+  readonly locales: readonly string[];
+  readonly outputs: readonly ("mobile_share" | "hd_download" | "studio_screen" | "print_qr")[];
+  readonly masterAssetId: string;
+  readonly licenses: readonly { assetId: string; licenseId: string; regions: readonly string[] }[];
+}
+
+export type VideoRendererOutput =
+  | {
+      readonly artifactId: string;
+      readonly identityScore: number;
+      readonly flicker: number;
+      readonly opticalFlow: number;
+      readonly cutShock: number;
+      readonly mediaVerification?: never;
+    }
+  | {
+      readonly artifactId: string;
+      readonly mediaVerification: HardCutMediaVerification;
+      readonly identityScore?: never;
+    };
+
+export interface VideoRenderer {
+  render(graph: VideoRenderGraph, idempotencyKey: string): Promise<VideoRendererOutput>;
+}
+
+export interface VideoRenderRecord {
+  readonly fingerprint: string;
+  readonly artifactId: string;
+  readonly transition: VideoRenderGraph["transition"];
+  readonly masterAssetId: string;
+  readonly visualReviewStatus?: "NOT_RUN" | "APPROVED";
+}
+
+export interface VideoRenderDeduplicationStore {
+  get(key: string): Promise<VideoRenderRecord | undefined> | VideoRenderRecord | undefined;
+  set(key: string, record: VideoRenderRecord): Promise<void> | void;
+}
+
+function validateSpringHardCutShots(shotClips: readonly VideoShotClip[] | undefined, durationSeconds: number): void {
+  if (!Array.isArray(shotClips) || shotClips.length !== 7 || durationSeconds !== 30) {
+    throw new ExperienceError("VALIDATION_FAILED", "hard_cut video requires 7 ordered shotClips totaling 30 seconds");
+  }
+  unique(shotClips.map((clip) => clip.clipAssetId), "shot clipAssetId");
+  unique(shotClips.map((clip) => clip.firstFrameAssetId), "shot firstFrameAssetId");
+  unique(shotClips.map((clip) => clip.clipSha256), "shot clipSha256");
+  unique(shotClips.map((clip) => clip.providerOperationId), "shot providerOperationId");
+  for (let i = 0; i < 7; i += 1) {
+    const clip = shotClips[i]!;
+    const expectedSeconds = SPRING_FILM_SHOT_DURATIONS[i]!;
+    const expectedStart = SPRING_FILM_CUT_FRAMES[i]!;
+    const expectedFrames = expectedSeconds * 24;
+    if (
+      clip.shotNumber !== i + 1 ||
+      clip.durationSeconds !== expectedSeconds ||
+      clip.startFrame !== expectedStart ||
+      clip.frameCount !== expectedFrames ||
+      !/^[a-f0-9]{64}$/u.test(clip.clipSha256)
+    ) {
+      throw new ExperienceError("VALIDATION_FAILED", `shot ${i + 1} violates Spring30 timeline or SHA-256 provenance`);
+    }
+  }
+}
+
+function validateHardCutVerification(v: HardCutMediaVerification): void {
+  if (
+    v.codec !== "h264" ||
+    v.pixelFormat !== "yuv420p" ||
+    v.audioCodec !== "aac" ||
+    v.sampleRateHz !== 48000 ||
+    v.audioChannels !== 2 ||
+    v.fps !== 24 ||
+    v.totalFrames !== 720 ||
+    !Number.isFinite(v.durationSeconds) ||
+    Math.abs(v.durationSeconds - 30) > 0.042 ||
+    v.cutFrames.length !== SPRING_FILM_CUT_FRAMES.length ||
+    v.cutFrames.some((frame, idx) => frame !== SPRING_FILM_CUT_FRAMES[idx]) ||
+    v.decodedCleanly !== true ||
+    v.captionsVerified !== true ||
+    v.aiLabelBurned !== true ||
+    (v.visualReviewStatus !== "NOT_RUN" && v.visualReviewStatus !== "APPROVED")
+  ) {
+    throw new ExperienceError("POLICY_BLOCKED", "hard_cut media verification failed H.264/AAC/720-frame/42ms duration tolerance");
+  }
 }
 
 export class VideoPipelineService {
-  readonly #renders = new Map<string, { fingerprint: string; artifactId: string; graph: VideoRenderGraph }>();
+  readonly #memory = new Map<string, VideoRenderRecord>();
+  constructor(
+    readonly renderer: VideoRenderer,
+    readonly store?: VideoRenderDeduplicationStore,
+  ) {}
 
-  constructor(readonly renderer: VideoRenderer) {}
-
-  async render(graph: VideoRenderGraph, idempotencyKey: string, region: string): Promise<Readonly<{
-    artifactId: string;
-    transition: VideoRenderGraph["transition"];
-    masterAssetId: string;
-  }>> {
+  async render(
+    graph: VideoRenderGraph,
+    idempotencyKey: string,
+    region: string,
+  ): Promise<Readonly<{ artifactId: string; transition: VideoRenderGraph["transition"]; masterAssetId: string; visualReviewStatus?: "NOT_RUN" | "APPROVED" }>> {
     required(graph.id, "video graph id");
     required(idempotencyKey, "video idempotencyKey");
     unique(graph.keyframeIds, "video keyframes");
     unique(graph.captionTrackIds, "caption tracks");
     unique(graph.locales, "video locales");
     unique(graph.outputs, "video outputs");
-    if (!/AI|人工智能/iu.test(graph.aiLabel)) {
-      throw new ExperienceError("POLICY_BLOCKED", "video requires a visible AI label");
-    }
+    if (!/AI|人工智能/iu.test(graph.aiLabel)) throw new ExperienceError("POLICY_BLOCKED", "video requires a visible AI label");
     if (graph.narration?.voiceClone === true && graph.narration.consentId === undefined) {
       throw new ExperienceError("CONSENT_REQUIRED", "voice cloning requires separate consent");
     }
     if (graph.licenses.some((license) => !license.regions.includes(region))) {
       throw new ExperienceError("POLICY_BLOCKED", "video asset license does not cover the target region");
     }
-
+    if (graph.transition === "hard_cut") {
+      validateSpringHardCutShots(graph.shotClips, graph.durationSeconds);
+    }
     const fingerprint = digest(graph);
-    const prior = this.#renders.get(idempotencyKey);
+    const prior = this.store ? await this.store.get(idempotencyKey) : this.#memory.get(idempotencyKey);
     if (prior !== undefined) {
-      if (prior.fingerprint !== fingerprint) {
-        throw new ExperienceError("CONFLICT", "video idempotency key was reused");
-      }
+      if (prior.fingerprint !== fingerprint) throw new ExperienceError("CONFLICT", "video idempotency key was reused");
       return Object.freeze({
-        artifactId: prior.artifactId, transition: prior.graph.transition, masterAssetId: prior.graph.masterAssetId,
+        artifactId: prior.artifactId,
+        transition: prior.transition,
+        masterAssetId: prior.masterAssetId,
+        ...(prior.visualReviewStatus === undefined ? {} : { visualReviewStatus: prior.visualReviewStatus }),
       });
     }
-
+    if (graph.transition === "hard_cut") {
+      const rendered = await this.renderer.render(graph, idempotencyKey);
+      if (!("mediaVerification" in rendered) || rendered.mediaVerification === undefined) {
+        throw new ExperienceError("POLICY_BLOCKED", "hard_cut rendering requires measured mediaVerification rather than fabricated quality scores");
+      }
+      validateHardCutVerification(rendered.mediaVerification);
+      const saved: VideoRenderRecord = {
+        fingerprint,
+        artifactId: rendered.artifactId,
+        transition: "hard_cut",
+        masterAssetId: graph.masterAssetId,
+        visualReviewStatus: rendered.mediaVerification.visualReviewStatus,
+      };
+      if (this.store) await this.store.set(idempotencyKey, saved);
+      else this.#memory.set(idempotencyKey, saved);
+      return Object.freeze({
+        artifactId: saved.artifactId,
+        transition: saved.transition,
+        masterAssetId: saved.masterAssetId,
+        visualReviewStatus: rendered.mediaVerification.visualReviewStatus,
+      });
+    }
+    const passesVideoQuality = (r: { identityScore: number; flicker: number; opticalFlow: number; cutShock: number }): boolean =>
+      r.identityScore >= 0.75 && r.identityScore <= 1
+      && r.flicker >= 0 && r.flicker <= 0.2
+      && r.opticalFlow >= 0 && r.opticalFlow <= 0.3
+      && r.cutShock >= 0 && r.cutShock <= 0.3;
     let rendered = await this.renderer.render(graph, idempotencyKey);
+    if (!("identityScore" in rendered) || rendered.identityScore === undefined) {
+      throw new ExperienceError("VALIDATION_FAILED", "interpolated/faded video requires measured transition metrics");
+    }
     let appliedGraph = graph;
     if (!passesVideoQuality(rendered)) {
-      appliedGraph = Object.freeze({ ...clone(graph), transition: "fade", cameraMotion: "none" });
+      appliedGraph = Object.freeze({ ...clone(graph), transition: "fade" as const, cameraMotion: "none" as const });
       rendered = await this.renderer.render(appliedGraph, `${idempotencyKey}:safe-fade`);
-      if (!passesVideoQuality(rendered)) {
+      if (!("identityScore" in rendered) || rendered.identityScore === undefined || !passesVideoQuality(rendered)) {
         throw new ExperienceError("POLICY_BLOCKED", "safe fade rendering still failed video quality gates");
       }
     }
-    this.#renders.set(idempotencyKey, { fingerprint, artifactId: rendered.artifactId, graph: appliedGraph });
+    const saved: VideoRenderRecord = {
+      fingerprint,
+      artifactId: rendered.artifactId,
+      transition: appliedGraph.transition,
+      masterAssetId: graph.masterAssetId,
+    };
+    if (this.store) await this.store.set(idempotencyKey, saved);
+    else this.#memory.set(idempotencyKey, saved);
     return Object.freeze({
-      artifactId: rendered.artifactId, transition: appliedGraph.transition, masterAssetId: graph.masterAssetId,
+      artifactId: saved.artifactId,
+      transition: saved.transition,
+      masterAssetId: saved.masterAssetId,
     });
   }
 }
