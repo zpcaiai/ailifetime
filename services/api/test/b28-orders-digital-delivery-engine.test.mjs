@@ -438,6 +438,43 @@ test("B28-R04, B28-R05, Constraint 3 & Negative Case 3: partial node failure wit
   assert.equal(rem.updatedOrder.state, "partial");
   assert.equal(rem.updatedOrder.refundedTotalMinor, 3_000);
 
+  // P0-1 Regression: Once item is 'remedied_settled', repeated partial_refund or grant_pro_rata_credits fails closed!
+  assert.throws(
+    () =>
+      evaluateB28PartialFailureAndItemRemedy({
+        order: rem.updatedOrder,
+        itemId: "item_combo",
+        remedyKind: "grant_pro_rata_credits",
+        failureCause: "platform_technical_fault",
+        reason: "Attempted double-compensation mint after partial refund",
+        nowIso: "2027-01-07T10:08:30.000Z",
+      }),
+    (err) => err.code === "VERSION_CONFLICT" && err.details?.reasonCode === "ITEM_REMEDY_ALREADY_SETTLED",
+  );
+
+  // P0-1 Regression: An order in 'processing' with 0 actual failed nodes CANNOT claim pro-rata credits!
+  const inFlightProcessing = evaluateB28VerifiedOrderEventTransition(order, {
+    eventId: "ev_p_started_only",
+    eventSource: "verified_generation_workflow",
+    sourceArtifactSha256: b28Sha256("wf_started"),
+    occurredAtIso: "2027-01-07T10:02:00.000Z",
+    eventKind: "workflow.started",
+    itemId: "item_combo",
+    generationJobId: "job_inflight_0",
+  }).nextOrder;
+  assert.throws(
+    () =>
+      evaluateB28PartialFailureAndItemRemedy({
+        order: inFlightProcessing,
+        itemId: "item_combo",
+        remedyKind: "grant_pro_rata_credits",
+        failureCause: "platform_technical_fault",
+        reason: "Premature credit claim while 0 nodes have failed",
+        nowIso: "2027-01-07T10:02:30.000Z",
+      }),
+    (err) => err.code === "VERSION_CONFLICT" && err.details?.reasonCode === "NO_PARTIAL_FAILURE_ON_ITEM",
+  );
+
   // B28-R05: Build complete receipt, license, AI disclosure, retention/deletion & support dossier
   const dossier = buildB28OrderReceiptAndLicenseDossier({
     order: rem.updatedOrder,
@@ -448,8 +485,74 @@ test("B28-R04, B28-R05, Constraint 3 & Negative Case 3: partial node failure wit
   assert.equal(dossier.invoiceAndPaymentSummary.grossTotalMinor, 12_000);
   assert.equal(dossier.invoiceAndPaymentSummary.refundedTotalMinor, 3_000);
   assert.equal(dossier.invoiceAndPaymentSummary.netPaidMinor, 9_000);
+  assert.equal(dossier.invoiceAndPaymentSummary.invoiceEligible, true);
   assert.equal(dossier.licenseCertificate.transferable, false);
   assert.equal(dossier.licenseCertificate.cloudRedownloadAllowed, true);
   assert.equal(dossier.aiLabelAndProvenanceNotice.illustrativeOnlyNotPredictive, true);
   assert.equal(dossier.customerSupportEntrypoint.partialFailureRemediesCount, 1);
+
+  // P0-3 Regression: B27 credit-settled order rejects underpaid creditUnits=1, blocks fiat partial_refund, and reports netPaidMinor=0 & invoiceEligible=false!
+  let creditOrd = validateAndBuildB28OrderSnapshot({
+    orderId: "ord_b28_credit_p03",
+    tenantId: "tenant_b28_unit",
+    buyerActorId: "buyer_carol",
+    consentVerified: true,
+    consentEvidenceSha256: b28Sha256("carol_consent"),
+    nowIso: "2027-01-07T11:00:00.000Z",
+    items: [
+      {
+        itemId: "item_crd_1",
+        quoteId: "qt_crd_1",
+        sku: "SKU_4K_VIDEO",
+        skuVersion: 1,
+        priceVersion: 1,
+        subtotalMinor: 12_000,
+        taxMinor: 0,
+        totalMinor: 12_000,
+        currency: "CNY",
+        entitlement: SAMPLE_ENTITLEMENT,
+        templateId: "tpl_cinema",
+        templateVersion: "v1",
+        participantIds: ["part_carol"],
+        deliveryPromise: { slaTargetMinutes: 15, summary: "10 nodes + video" },
+        quoteSnapshotSha256: quoteSha,
+        expectedNodeCount: 10,
+        companionVideoRequired: true,
+      },
+    ],
+  });
+  assert.throws(
+    () =>
+      evaluateB28VerifiedOrderEventTransition(creditOrd, {
+        eventId: "ev_crd_underpay",
+        eventSource: "verified_payment_ledger",
+        sourceArtifactSha256: b28Sha256("crd_1"),
+        occurredAtIso: "2027-01-07T11:01:00.000Z",
+        eventKind: "payment.settled",
+        paymentId: "crd_consume_1",
+        settlementKind: "b27_credits",
+        settledCreditUnits: 1,
+      }),
+    (err) => err.details?.reasonCode === "CLIENT_CREDIT_PRICE_OVERRIDE_FORBIDDEN",
+  );
+  creditOrd = evaluateB28VerifiedOrderEventTransition(creditOrd, {
+    eventId: "ev_crd_exact_12",
+    eventSource: "verified_payment_ledger",
+    sourceArtifactSha256: b28Sha256("crd_12"),
+    occurredAtIso: "2027-01-07T11:01:00.000Z",
+    eventKind: "payment.settled",
+    paymentId: "crd_consume_12",
+    settlementKind: "b27_credits",
+    settledCreditUnits: 12,
+  }).nextOrder;
+  const creditReceipt = buildB28OrderReceiptAndLicenseDossier({
+    order: creditOrd,
+    assets: [],
+    remediesCount: 0,
+    nowIso: "2027-01-07T11:02:00.000Z",
+  });
+  assert.equal(creditReceipt.invoiceAndPaymentSummary.netPaidMinor, 0);
+  assert.equal(creditReceipt.invoiceAndPaymentSummary.settledCreditUnits, 12);
+  assert.equal(creditReceipt.invoiceAndPaymentSummary.catalogReferenceTotalMinor, 12_000);
+  assert.equal(creditReceipt.invoiceAndPaymentSummary.invoiceEligible, false);
 });

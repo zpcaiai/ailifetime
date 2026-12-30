@@ -219,6 +219,7 @@ export interface B28OrderRecord {
   readonly totalMinor: number;
   readonly refundedTotalMinor: number;
   readonly creditedTotalUnits: number;
+  readonly settledCreditUnits: number;
   readonly paymentId: string | null;
   readonly settlementKind: "b26_payment" | "b27_credits" | null;
   readonly settlementVerified: boolean;
@@ -312,6 +313,7 @@ export interface B28VerifiedOrderEventInput {
   readonly paymentId?: string;
   readonly settlementKind?: "b26_payment" | "b27_credits";
   readonly settledAmountMinor?: number;
+  readonly settledCreditUnits?: number;
   readonly settledCurrency?: string;
   readonly itemId?: string;
   readonly generationJobId?: string;
@@ -365,8 +367,10 @@ export interface B28OrderReceiptAndLicenseDossier {
     readonly subtotalMinor: number;
     readonly taxMinor: number;
     readonly grossTotalMinor: number;
+    readonly catalogReferenceTotalMinor: number;
     readonly refundedTotalMinor: number;
     readonly netPaidMinor: number;
+    readonly settledCreditUnits: number;
     readonly creditedRemediesUnits: number;
     readonly paidAt: string | null;
     readonly invoiceEligible: boolean;
@@ -973,6 +977,7 @@ export function validateAndBuildB28OrderSnapshot(input: {
     totalMinor,
     refundedTotalMinor: 0,
     creditedTotalUnits: 0,
+    settledCreditUnits: 0,
     paymentId: null,
     settlementKind: null,
     settlementVerified: false,
@@ -1047,6 +1052,15 @@ function deriveAggregateDeliveryOrderState(
     }
   }
   return "processing";
+}
+
+export function computeB28AuthoritativeOrderCreditCost(
+  order: Pick<B28OrderRecord, "items">,
+): number {
+  return order.items.reduce(
+    (sum, it) => sum + Math.max(1, it.expectedNodeCount) + (it.companionVideoRequired ? 2 : 0),
+    0,
+  );
 }
 
 export function evaluateB28VerifiedOrderEventTransition(
@@ -1140,15 +1154,37 @@ export function evaluateB28VerifiedOrderEventTransition(
     if (settlementKind !== "b26_payment" && settlementKind !== "b27_credits") {
       throw new DomainError("VALIDATION_FAILED", "Invalid settlementKind");
     }
-    if (
-      rawEvent.settledAmountMinor !== currentOrder.totalMinor ||
-      validateCurrencyCode(rawEvent.settledCurrency, "settledCurrency") !== currentOrder.currency
-    ) {
-      throw new DomainError(
-        "VERSION_CONFLICT",
-        "Verified payment amount or currency does not match immutable order snapshot total",
-        { details: { reasonCode: "PAYMENT_AMOUNT_MISMATCH" } },
-      );
+    let settledCreditUnits = 0;
+    if (settlementKind === "b26_payment") {
+      if (
+        rawEvent.settledAmountMinor !== currentOrder.totalMinor ||
+        validateCurrencyCode(rawEvent.settledCurrency, "settledCurrency") !== currentOrder.currency
+      ) {
+        throw new DomainError(
+          "VERSION_CONFLICT",
+          "Verified payment amount or currency does not match immutable order snapshot total",
+          { details: { reasonCode: "PAYMENT_AMOUNT_MISMATCH" } },
+        );
+      }
+    } else {
+      const requiredCredits = computeB28AuthoritativeOrderCreditCost(currentOrder);
+      if (
+        !Number.isSafeInteger(rawEvent.settledCreditUnits) ||
+        rawEvent.settledCreditUnits !== requiredCredits
+      ) {
+        throw new DomainError(
+          "PROCESSING_RESTRICTED",
+          `B27 credit settlement requires exact server-authoritative credit cost (${requiredCredits} units); client override is forbidden`,
+          {
+            httpStatus: 422,
+            details: {
+              reasonCode: "CLIENT_CREDIT_PRICE_OVERRIDE_FORBIDDEN",
+              requiredCreditUnits: requiredCredits,
+            },
+          },
+        );
+      }
+      settledCreditUnits = requiredCredits;
     }
     if (currentOrder.paymentId !== null && currentOrder.paymentId !== paymentId) {
       throw new DomainError(
@@ -1182,6 +1218,7 @@ export function evaluateB28VerifiedOrderEventTransition(
         ...currentOrder,
         paymentId,
         settlementKind,
+        settledCreditUnits,
         settlementVerified: true,
         paidAt: nowIso,
         processedEventIds: nextProcessedEvents,
@@ -1202,6 +1239,7 @@ export function evaluateB28VerifiedOrderEventTransition(
       state: "paid",
       paymentId,
       settlementKind,
+      settledCreditUnits,
       settlementVerified: true,
       paidAt: currentOrder.paidAt ?? nowIso,
       processedEventIds: nextProcessedEvents,
@@ -1566,6 +1604,50 @@ export function evaluateB28VerifiedOrderEventTransition(
         { httpStatus: 422, details: { reasonCode: "UNVERIFIED_ORDER_EVENT_SOURCE" } },
       );
     }
+
+    if (currentOrder.settlementKind === "b27_credits") {
+      if (rawEvent.refundAmountMinor !== undefined && rawEvent.refundAmountMinor !== 0) {
+        throw new DomainError(
+          "PROCESSING_RESTRICTED",
+          "Fiat monetary refundAmountMinor is forbidden on a B27 credit-settled order",
+          { httpStatus: 422, details: { reasonCode: "FIAT_REFUND_FORBIDDEN_ON_CREDIT_SETTLED_ORDER" } },
+        );
+      }
+      assertLegalOrderTransition(currentOrder.state, "refunded");
+      const statutoryFaultRetain =
+        rawEvent.refundCause === "platform_technical_fault" &&
+        ["CN", "EU", "UK", "AU"].includes(currentOrder.jurisdictionRegion.toUpperCase());
+      const nextPolicy: B28PostRefundPolicy = statutoryFaultRetain
+        ? "revoke_cloud_and_statutory_fault_retain_downloaded_personal_copy"
+        : "revoke_all_and_delete_local_copies";
+      const nextOrder: B28OrderRecord = Object.freeze({
+        ...currentOrder,
+        state: "refunded",
+        refundedTotalMinor: 0,
+        creditedTotalUnits: Math.max(currentOrder.creditedTotalUnits, currentOrder.settledCreditUnits),
+        postRefundPolicy: nextPolicy,
+        licenseGrantVersion: currentOrder.licenseGrantVersion + 1,
+        items: Object.freeze(
+          currentOrder.items.map((it) =>
+            Object.freeze({
+              ...it,
+              itemState: "refunded" as const,
+            }),
+          ),
+        ),
+        processedEventIds: nextProcessedEvents,
+        updatedAt: nowIso,
+      });
+      return Object.freeze({
+        deduplicated: false,
+        stateChanged: currentOrder.state !== "refunded",
+        previousState: currentOrder.state,
+        nextState: "refunded",
+        nextOrder,
+        revokeCloudDeliveryAndShares: true,
+      });
+    }
+
     const refundAmt =
       rawEvent.refundAmountMinor ?? currentOrder.totalMinor - currentOrder.refundedTotalMinor;
     if (
@@ -1980,26 +2062,50 @@ export function evaluateB28PartialFailureAndItemRemedy(input: {
       `Order item '${itemId}' is already '${item.itemState}'`,
     );
   }
+  if (
+    item.itemState === "remedied_settled" &&
+    input.remedyKind !== "deliver_available_partial"
+  ) {
+    throw new DomainError(
+      "VERSION_CONFLICT",
+      `Order item '${itemId}' has already been compensated and settled ('remedied_settled')`,
+      { details: { reasonCode: "ITEM_REMEDY_ALREADY_SETTLED" } },
+    );
+  }
 
   const videoWeight = item.companionVideoRequired ? 2 : 0;
   const totalDeliverableWeight = item.expectedNodeCount + videoWeight;
   const deliveredWeight =
     item.deliveredNodeCount + (item.companionVideoRequired && item.companionVideoDelivered ? 2 : 0);
-  const failedWeight = Math.max(0, totalDeliverableWeight - deliveredWeight);
+
+  // P0-1: In 'processing' state before outcome evaluation, pending unrun nodes are NOT failed!
+  // Only actual recorded failedNodeIds count in 'processing'; full undelivered shortfall counts only once itemState === 'partial'.
+  const actualFailedWeight =
+    item.itemState === "partial"
+      ? Math.max(0, totalDeliverableWeight - deliveredWeight)
+      : item.failedNodeIds.length;
+
+  const alreadyCompensatedWeight =
+    item.creditedUnits +
+    (item.totalMinor > 0
+      ? Math.round((item.refundedMinor * totalDeliverableWeight) / item.totalMinor)
+      : 0);
+  const remainingUncompensatedWeight = Math.max(0, actualFailedWeight - alreadyCompensatedWeight);
+
   const proRataFailedShareMinor =
     totalDeliverableWeight > 0
-      ? Math.round((item.totalMinor * failedWeight) / totalDeliverableWeight)
+      ? Math.round((item.totalMinor * remainingUncompensatedWeight) / totalDeliverableWeight)
       : 0;
   const remainingRefundableMinor = Math.max(0, item.totalMinor - item.refundedMinor);
 
   if (
     input.remedyKind !== "redo_failed_nodes" &&
-    failedWeight === 0 &&
+    actualFailedWeight === 0 &&
     item.failedNodeIds.length === 0
   ) {
     throw new DomainError(
       "VERSION_CONFLICT",
-      `Order item '${itemId}' has zero failed nodes/units; partial-failure compensation is not applicable`,
+      `Order item '${itemId}' has zero verified failed nodes/units; partial-failure compensation is not applicable`,
       { details: { reasonCode: "NO_PARTIAL_FAILURE_ON_ITEM" } },
     );
   }
@@ -2019,7 +2125,7 @@ export function evaluateB28PartialFailureAndItemRemedy(input: {
       );
     }
     // Keep itemState as 'partial' so failed nodes are never disguised as 'fulfilled'!
-    nextItemState = "partial";
+    nextItemState = item.itemState === "remedied_settled" ? "remedied_settled" : "partial";
   } else if (input.remedyKind === "redo_failed_nodes") {
     if (input.failureCause === "customer_voluntary_redo") {
       if (item.voluntaryRedoUsedCount >= item.entitlement.redoCount) {
@@ -2033,14 +2139,45 @@ export function evaluateB28PartialFailureAndItemRemedy(input: {
     }
     nextItemState = "processing";
   } else if (input.remedyKind === "grant_pro_rata_credits") {
-    const defaultCredits = Math.max(1, failedWeight);
+    if (remainingUncompensatedWeight <= 0) {
+      throw new DomainError(
+        "VERSION_CONFLICT",
+        `Order item '${itemId}' has no remaining uncompensated failed deliverable units`,
+        { details: { reasonCode: "ITEM_REMEDY_ALREADY_SETTLED" } },
+      );
+    }
+    const maxAllowedCredits = Math.max(1, totalDeliverableWeight - alreadyCompensatedWeight);
     creditUnitsGranted =
-      input.requestedCreditUnits === undefined ? defaultCredits : input.requestedCreditUnits;
-    if (!Number.isSafeInteger(creditUnitsGranted) || creditUnitsGranted < 1 || creditUnitsGranted > 1000) {
-      throw new DomainError("VALIDATION_FAILED", "creditUnitsGranted must be an integer 1..1000");
+      input.requestedCreditUnits === undefined
+        ? remainingUncompensatedWeight
+        : input.requestedCreditUnits;
+    if (
+      !Number.isSafeInteger(creditUnitsGranted) ||
+      creditUnitsGranted < 1 ||
+      creditUnitsGranted > maxAllowedCredits
+    ) {
+      throw new DomainError(
+        "VALIDATION_FAILED",
+        `creditUnitsGranted (${creditUnitsGranted}) must be 1..${maxAllowedCredits}`,
+        { details: { reasonCode: "REMEDY_CREDITS_EXCEED_ITEM_WEIGHT" } },
+      );
     }
     nextItemState = "remedied_settled";
   } else if (input.remedyKind === "partial_refund") {
+    if (input.order.settlementKind === "b27_credits") {
+      throw new DomainError(
+        "PROCESSING_RESTRICTED",
+        "Fiat partial_refund is forbidden on a B27 credit-settled order; use grant_pro_rata_credits or redo_failed_nodes",
+        { httpStatus: 422, details: { reasonCode: "FIAT_REFUND_FORBIDDEN_ON_CREDIT_SETTLED_ORDER" } },
+      );
+    }
+    if (remainingUncompensatedWeight <= 0 && input.requestedRefundAmountMinor === undefined) {
+      throw new DomainError(
+        "VERSION_CONFLICT",
+        `Order item '${itemId}' has no remaining uncompensated failed deliverable share`,
+        { details: { reasonCode: "ITEM_REMEDY_ALREADY_SETTLED" } },
+      );
+    }
     const defaultRefund = Math.min(
       remainingRefundableMinor,
       Math.max(1, proRataFailedShareMinor),
@@ -2083,7 +2220,10 @@ export function evaluateB28PartialFailureAndItemRemedy(input: {
   const allItemsRefunded = nextItems.every((it) => it.itemState === "refunded");
 
   let nextOrderState: B28OrderState = input.order.state;
-  if (allItemsRefunded || nextRefundedTotal === input.order.totalMinor) {
+  if (
+    input.order.settlementKind !== "b27_credits" &&
+    (allItemsRefunded || (input.order.totalMinor > 0 && nextRefundedTotal === input.order.totalMinor))
+  ) {
     assertLegalOrderTransition(input.order.state, "refunded");
     nextOrderState = "refunded";
   } else if (input.remedyKind === "redo_failed_nodes") {
@@ -2106,8 +2246,11 @@ export function evaluateB28PartialFailureAndItemRemedy(input: {
     updatedAt: nowIso,
   });
 
+  const deterministicRemedyKey = b28Sha256(
+    `${input.order.orderId}:${itemId}:${input.remedyKind}:${item.creditedUnits}:${item.refundedMinor}:${item.voluntaryRedoUsedCount}:${item.technicalFaultRedoCount}`,
+  ).slice(0, 24);
   const remedyEntry: B28RemedyLedgerEntry = Object.freeze({
-    remedyId: `b28rem_${randomUUID().replace(/-/g, "").slice(0, 20)}`,
+    remedyId: `b28rem_${deterministicRemedyKey}`,
     orderId: input.order.orderId,
     itemId,
     remedyKind: input.remedyKind,
@@ -2144,7 +2287,13 @@ export function buildB28OrderReceiptAndLicenseDossier(input: {
 }): B28OrderReceiptAndLicenseDossier {
   const nowIso = requireB28UtcIso(input.nowIso, "nowIso");
   const { order } = input;
-  const netPaidMinor = Math.max(0, order.totalMinor - order.refundedTotalMinor);
+  const isCreditSettled = order.settlementKind === "b27_credits";
+  const fiatSubtotalMinor = isCreditSettled ? 0 : order.subtotalMinor;
+  const fiatTaxMinor = isCreditSettled ? 0 : order.taxMinor;
+  const fiatGrossTotalMinor = isCreditSettled ? 0 : order.totalMinor;
+  const netPaidMinor = isCreditSettled
+    ? 0
+    : Math.max(0, order.totalMinor - order.refundedTotalMinor);
 
   const cloudRedownloadAllowed =
     order.settlementVerified &&
@@ -2200,14 +2349,16 @@ export function buildB28OrderReceiptAndLicenseDossier(input: {
       paymentId: order.paymentId,
       settlementKind: order.settlementKind,
       currency: order.currency,
-      subtotalMinor: order.subtotalMinor,
-      taxMinor: order.taxMinor,
-      grossTotalMinor: order.totalMinor,
-      refundedTotalMinor: order.refundedTotalMinor,
+      subtotalMinor: fiatSubtotalMinor,
+      taxMinor: fiatTaxMinor,
+      grossTotalMinor: fiatGrossTotalMinor,
+      catalogReferenceTotalMinor: order.totalMinor,
+      refundedTotalMinor: isCreditSettled ? 0 : order.refundedTotalMinor,
       netPaidMinor,
+      settledCreditUnits: order.settledCreditUnits,
       creditedRemediesUnits: order.creditedTotalUnits,
       paidAt: order.paidAt,
-      invoiceEligible: order.settlementVerified && netPaidMinor > 0,
+      invoiceEligible: !isCreditSettled && order.settlementVerified && netPaidMinor > 0,
       invoiceRequestPath: `/v1/finance/invoices?orderId=${encodeURIComponent(order.orderId)}`,
     }),
     licenseCertificate: Object.freeze({
