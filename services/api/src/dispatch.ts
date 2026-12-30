@@ -47,6 +47,7 @@ const SERVER_MANAGED_MUTATION_COLLECTIONS = new Set<string>([
   "media.quality-decisions",
   "media.safety-certificates",
   "security.baselines",
+  "operations.service-objectives",
   "operations.recovery-drills",
   "release.promotions",
   "family.annual-rituals",
@@ -681,6 +682,7 @@ export async function dispatchQuery(
           !ev.aggregateType.startsWith("future-dialogue.b23-") &&
           !ev.aggregateType.startsWith("rituals.b24-") &&
           !ev.aggregateType.startsWith("compliance.b44-") &&
+          !ev.aggregateType.startsWith("observability.b45-") &&
           !ev.aggregateType.endsWith("-tenant-secrets") &&
           !ev.aggregateType.endsWith("-keyring"),
       );
@@ -838,6 +840,12 @@ function callerMutableCollection(value: unknown): string {
       "B44 privacy engineering, security baseline, and compliance control ledgers are server-managed; use /v1/compliance/b44",
     );
   }
+  if (collection.startsWith("observability.b45-")) {
+    throw new DomainError(
+      "AUTH_FORBIDDEN",
+      "B45 observability, SLO, alert, and capacity state is server-managed; use /v1/observability/b45",
+    );
+  }
   if (collection.startsWith("media.quality-") || collection.startsWith("media.qsample.")) {
     throw new DomainError("AUTH_FORBIDDEN", "Quality state is server-managed");
   }
@@ -934,6 +942,12 @@ function callerReadableCollection(value: unknown): string {
     throw new DomainError(
       "AUTH_FORBIDDEN",
       "Use the governed B44 privacy, security baseline, and compliance control API (/v1/compliance/b44)",
+    );
+  }
+  if (collection.startsWith("observability.b45-")) {
+    throw new DomainError(
+      "AUTH_FORBIDDEN",
+      "Use the governed B45 observability, partner-isolated SLO, and FinOps API (/v1/observability/b45)",
     );
   }
   if ((collection.startsWith("media.quality-") && collection !== "media.quality-decisions") || collection.startsWith("media.qsample.")) {

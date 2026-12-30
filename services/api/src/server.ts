@@ -92,6 +92,7 @@ import {
   handleB24PublicUnsubscribeRequest,
 } from "./b24-annual-archive-rituals-api.js";
 import { handleB44PrivacySecurityComplianceRequest } from "./b44-privacy-security-compliance-api.js";
+import { handleB45ObservabilitySloCostRequest } from "./b45-observability-slo-cost-api.js";
 import { handleB87DoubleEntryLedgerRequest } from "./b87-double-entry-ledger-api.js";
 import { TimelineDeliveryService } from "./timeline-delivery.js";
 import type { TimelinePhotoQualityService } from "./timeline-photo-quality.js";
@@ -1753,6 +1754,33 @@ async function handleRequest(
           {
             "cache-control": "private, no-store, must-revalidate",
             ...(handledB44.headers ?? {}),
+          },
+        );
+        return;
+      }
+    }
+
+    if (path === "/v1/observability/b45" || path.startsWith("/v1/observability/b45/")) {
+      const b45Context = await authenticate(options, request, requestId, "product_operation");
+      const b45IdempotencyKey = headerValue(request, "idempotency-key")?.trim();
+      const handledB45 = await handleB45ObservabilitySloCostRequest({
+        method,
+        path,
+        url,
+        context: b45Context,
+        ...(b45IdempotencyKey === undefined ? {} : { idempotencyKey: b45IdempotencyKey }),
+        readBody: () => readJsonBody(request, bodyLimit),
+        runtime: options.runtime,
+        ...(options.clock === undefined ? {} : { now: options.clock }),
+      });
+      if (handledB45 !== undefined) {
+        sendJsonWithHeaders(
+          response,
+          handledB45.status,
+          { data: handledB45.data, meta: { requestId } },
+          {
+            "cache-control": "private, no-store, must-revalidate",
+            ...(handledB45.headers ?? {}),
           },
         );
         return;
