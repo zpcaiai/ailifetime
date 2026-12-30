@@ -1,0 +1,4 @@
+interface:
+  display_name: "合成与验收"
+  short_description: "合成三十秒 MP4 并检查字幕、帧数和音视频编码 · AI Life Time Machine"
+  default_prompt: "使用 $spring-film-render 处理 30 秒春节短片，并注明验证范围。"

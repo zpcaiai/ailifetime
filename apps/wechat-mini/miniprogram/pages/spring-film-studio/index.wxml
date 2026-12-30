@@ -1,0 +1,73 @@
+<view class="page">
+  <view class="film-cover">
+    <view class="studio-badge">AI 生成 · 独立春节短片工坊</view>
+    <view class="page-title">30 秒羊毛毡春节短片</view>
+    <view class="muted">人物左、小羊右，24 fps 硬切 720 帧。成片与预览全程保留显著 AI 生成标识。</view>
+  </view>
+
+  <view wx:if="{{errorMessage}}" class="status error" aria-role="alert">{{errorMessage}}</view>
+
+  <view class="card">
+    <view class="section-title">1 · 独立用途授权与画幅选择</view>
+    <view class="guide">{{policyText}}（版本：{{policyVersion}}）。不复用年龄变换授权，A 定妆完成后立即销毁原图。</view>
+    <button class="button secondary" bindtap="toggleAdultConsent">
+      {{adultSingleConfirmed ? '✓ 已确认本人或已获授权的单人成年人照片及独立用途授权' : '确认本人或已获授权的单人成年人照片及独立用途授权'}}
+    </button>
+    <picker range="{{formats}}" value="{{format}}" data-field="format" bindchange="chooseOption">
+      <view class="choice">画幅 <text>{{formats[format]}}　›</text></view>
+    </picker>
+    <picker range="{{motifs}}" value="{{motif}}" data-field="motif" bindchange="chooseOption">
+      <view class="choice">帽檐刺绣 <text>{{motifs[motif]}}　›</text></view>
+    </picker>
+    <input class="field" maxlength="20" value="{{greeting}}" placeholder="{{defaultGreeting}}" bindinput="editGreeting" aria-label="片尾祝福，最多 20 字"/>
+    <view class="row">
+      <button class="button secondary grow" bindtap="pickPhoto">选择单人照片</button>
+      <button class="button secondary grow" bindtap="fetchQuote">获取服务端报价</button>
+    </view>
+    <view wx:if="{{sourceFile}}" class="field-hint">已通过本地预检：{{sourceFile.width}} × {{sourceFile.height}}（SHA-256 已计算）</view>
+    <view wx:if="{{quote}}" class="field-hint">
+      服务端报价上限：{{quote.maxCostMinor}} 分（{{quote.currency}}）· 计费视频秒数 {{quote.billedVideoSeconds}}s
+    </view>
+    <button class="button" bindtap="startFilm">提交预留并生成四张定妆图 A–D</button>
+  </view>
+
+  <view wx:if="{{jobId}}" class="card">
+    <view class="section-head">
+      <view class="section-title">2 · 任务进度（{{stage}}）</view>
+      <button class="button compact secondary" bindtap="refreshStatus">刷新进度</button>
+    </view>
+    <view class="muted">全部图像与视频均由 AI 生成。版本号 ETag：{{revision}}</view>
+
+    <block wx:if="{{castSheets.length}}">
+      <view class="cast-grid">
+        <view wx:for="{{castSheets}}" wx:key="nodeId" class="cast-item">
+          <view class="section-title">{{item.nodeId}} · {{item.label}}</view>
+          <view class="hint">AI 生成定妆参考</view>
+        </view>
+      </view>
+      <button wx:if="{{stage === 'WAIT_CAST_REVIEW'}}" class="button secondary" bindtap="toggleCastChecklist">
+        {{castChecklistConfirmed ? '✓ 已核对四张定妆图（羊额三卷、双角、胸铃、背云、人物左羊右）' : '核对四张定妆图角色特征与站位'}}
+      </button>
+      <button wx:if="{{stage === 'WAIT_CAST_REVIEW'}}" class="button" bindtap="approveCast">确认定妆并继续生成七镜</button>
+    </block>
+
+    <block wx:if="{{shots.length}}">
+      <view wx:for="{{shots}}" wx:key="shotNumber" class="shot-row">
+        <text>第 {{item.shotNumber}} 镜 · {{item.status}}</text>
+        <button wx:if="{{item.status === 'FAILED'}}" class="button compact secondary" data-shot="{{item.shotNumber}}" bindtap="retryFailedShot">单镜重试</button>
+      </view>
+    </block>
+
+    <view wx:if="{{delivery}}" class="card">
+      <view class="studio-badge">{{delivery.aiGeneratedLabel}}</view>
+      <view class="guide">30 秒硬切母带已通过服务端核验，仅支持受控 HTTPS 下载，不自动公开发布。</view>
+      <button class="button" bindtap="downloadMaster">下载 AI 生成成片 MP4</button>
+    </view>
+
+    <view class="row">
+      <button class="button secondary grow" bindtap="loadDelivery">获取成片凭证</button>
+      <button class="button secondary grow" bindtap="cancelJob">取消任务</button>
+      <button class="button secondary grow" bindtap="deleteJob">删除素材与记录</button>
+    </view>
+  </view>
+</view>

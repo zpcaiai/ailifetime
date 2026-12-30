@@ -12,8 +12,30 @@
     "pages/privacy/index"
   ],
   "subpackages": [
-    { "root": "pages/wardrobe", "pages": ["index"] },
-    { "root": "pages/wardrobe-cinema", "pages": ["index"] }
+    {
+      "root": "pages/wardrobe",
+      "pages": [
+        "index"
+      ]
+    },
+    {
+      "root": "pages/wardrobe-cinema",
+      "pages": [
+        "index"
+      ]
+    },
+    {
+      "root": "pages/spring-film",
+      "pages": [
+        "index"
+      ]
+    },
+    {
+      "root": "pages/spring-film-studio",
+      "pages": [
+        "index"
+      ]
+    }
   ],
   "resizable": true,
   "window": {
@@ -29,13 +51,29 @@
     "selectedColor": "#26384a",
     "backgroundColor": "#fffdfa",
     "list": [
-      { "pagePath": "pages/home/index", "text": "时光" },
-      { "pagePath": "pages/capture/index", "text": "创作" },
-      { "pagePath": "pages/library/index", "text": "相册" },
-      { "pagePath": "pages/account/index", "text": "我的" }
+      {
+        "pagePath": "pages/home/index",
+        "text": "时光"
+      },
+      {
+        "pagePath": "pages/capture/index",
+        "text": "创作"
+      },
+      {
+        "pagePath": "pages/library/index",
+        "text": "相册"
+      },
+      {
+        "pagePath": "pages/account/index",
+        "text": "我的"
+      }
     ]
   },
-  "networkTimeout": { "request": 15000, "uploadFile": 30000, "downloadFile": 30000 },
+  "networkTimeout": {
+    "request": 15000,
+    "uploadFile": 30000,
+    "downloadFile": 30000
+  },
   "lazyCodeLoading": "requiredComponents",
   "sitemapLocation": "sitemap.json"
 }

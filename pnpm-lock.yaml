@@ -110,6 +110,9 @@ importers:
       '@ltm/data-intelligence':
         specifier: workspace:*
         version: link:../data-intelligence
+      '@ltm/experience-platform':
+        specifier: workspace:*
+        version: link:../experience-platform
       '@ltm/growth-operations-platform':
         specifier: workspace:*
         version: link:../growth-operations-platform
