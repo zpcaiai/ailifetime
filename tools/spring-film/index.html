@@ -1,0 +1,139 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>年年都在一起 · 春节短片工作室</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f7f3ec;color:#26384a;font:16px/1.75 system-ui,"PingFang SC",sans-serif}
+main{max-width:850px;margin:auto;padding:24px 15px}header,section{padding:clamp(18px,4vw,34px);border-radius:18px;margin-bottom:16px}
+header{background:linear-gradient(120deg,#632735,#9b3927);color:#fff3d8}h1,h2,p{margin:0 0 10px}h1{font:700 clamp(30px,6vw,45px)/1.5 serif}
+h2{font-size:20px}section{background:#fffdfa;border:1px solid #eadfce}small{display:block;font-size:14px}
+button,a,input,select{font:inherit;color:inherit;border-radius:8px}button,a{border:none;cursor:pointer;background:#26384a;color:#fff;text-decoration:none;padding:10px 15px;display:inline-block;margin:6px 5px 0 0}
+button:disabled{opacity:.5;cursor:default}button.light{background:#f3eae1;color:#762e23}
+label{display:block;margin:12px 0}fieldset{padding:0;margin:0;border:0;min-width:0}
+input:not([type=checkbox]),select{display:block;width:100%;padding:10px;border:1px solid #dfd5c5;background:#fff}
+input[type=checkbox]{width:18px;height:18px;vertical-align:middle}
+#gallery,.row{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
+img,video{display:block;width:100%;border-radius:10px;background:#f6eee3}figure{margin:0}
+#message{color:#963627;white-space:pre-line}progress{width:100%;accent-color:#8f342b}
+[hidden]{display:none!important}#code{overflow-wrap:anywhere;color:#6e645a}
+</style>
+<main>
+<header><small>人生时光机　 /　 羊毛毡定格动画</small><h1>年年都在一起</h1>一张成人照片 · 七个镜头 · 30 秒春节短片</header>
+<section><h2>01　设计你的角色</h2>
+<fieldset id="settings">
+<label>本人或已授权的单人成人照片<input id="photo" type="file" accept="image/jpeg,image/png"></label>
+<small>JPEG / PNG，两边至少 512 像素，不超过 10 MiB。请使用无遮挡的正面照。</small>
+<div class="row"><label>画幅<select id="aspect"><option value="16:9">横屏 16:9</option><option value="9:16">竖屏 9:16</option></select></label>
+<label>帽檐刺绣<select id="motif"><option>白色五瓣梅花</option><option>白色小雪花</option><option>米白色小星星</option></select></label></div>
+<label>片尾祝福<input id="wish" maxlength="20" placeholder="愿我们年年都在一起"></label>
+</fieldset>
+<p>照片将由本机处理后发送至 Google Cloud 的全球图片端点，视频首帧发送至美国中部。首次生成 4 张定妆图，确认后再生成 7 张首帧和 7 段视频。模型服务按实际用量计费。</p>
+<label><input type="checkbox" id="consent"> 我已获本人授权，确认仅含一位成年人，同意上述处理、跨境传输和模型费用。</label>
+<button id="start">生成四张定妆图</button>
+<button id="resume" class="light" hidden>恢复本机任务</button>
+</section>
+<section><h2>02　确认人物和小羊</h2>
+<progress id="bar" value="0" max="19"></progress>
+<p id="message" role="status">等待选择照片。离开页面会暂停后续提交。</p>
+<small id="code"></small>
+<div id="gallery"></div>
+<div id="approval" hidden><label><input type="checkbox" id="review"> 我已核对脸型、帽花、羊角、身高比例与衣背图案，同意继续生成。</label>
+<button id="finish">生成七段视频并合成 MP4</button></div>
+<button id="pause" class="light" hidden>当前步骤后暂停</button>
+</section>
+<section id="delivery" hidden><h2>03　预览与下载</h2>
+<video controls playsinline id="player"></video>
+<a id="download" download="spring.mp4">下载 30 秒 MP4</a><a id="captions" download="spring.srt">下载字幕</a>
+<p>已烧录字幕和 AI 标识，默认静音。分享前请逐镜检查人物、手部和小羊动作。</p></section>
+<section><small>仅限本机单人使用。当前任务编号只保留在本标签页。下载后请清理本机素材。暂停或删除无法撤回已发送的请求或取消已有费用。</small>
+<button id="remove" class="light" hidden>删除本机任务和成片</button></section>
+</main>
+<script>
+const el=id=>document.getElementById(id);
+let job=sessionStorage.getItem("spring30"),busy=false,stop=false;
+const say=text=>el("message").textContent=text;
+const base=()=>"/job/"+job;
+function controls(active){
+  busy=active;
+  el("settings").disabled=active||!!job;
+  el("start").hidden=!!job;
+  el("start").disabled=active;
+  el("resume").hidden=!job||active;
+  el("pause").hidden=!active;
+  el("remove").hidden=!job||active;
+  el("finish").disabled=active;
+  el("code").textContent=job?"本机任务 "+job:"";
+}
+async function send(path,options={}){
+  const res=await fetch(path,{method:"POST",body:options.body,headers:{"X-Film":"spring30",...options.headers}});
+  if(!res.ok)throw Object.assign(new Error((await res.json()).detail||"请求失败"),{status:res.status});
+  return res.json();
+}
+function display(state){
+  const count=state.count;
+  el("bar").value=state.done?19:count;
+  if(count>=4&&!el("gallery").children.length){
+    ["A 人物","B 小羊","C 同框比例","D 背影"].forEach(label=>{
+      const item=document.createElement("figure"),img=new Image(),caption=document.createElement("figcaption");
+      img.src="/file/"+job+"/"+label[0]+".jpg";img.alt=label;caption.textContent=label;
+      item.append(img,caption);el("gallery").append(item);
+    });
+  }
+  el("approval").hidden=count<4||state.done;
+  if(state.done){
+    const path="/file/"+job+"/";
+    el("download").href=el("player").src=path+"final.mp4";
+    el("captions").href=path+"spring.srt";
+    el("delivery").hidden=false;say("合成完成，已检查 30 秒、720 帧和音视频解码。");
+  }else say("已完成 "+count+" / 18 个生成步骤。下一步为 "+state.next+"。");
+}
+async function run(mode){
+  if(busy)return;
+  stop=false;controls(true);
+  try{
+    let state;
+    if(mode==="start"){
+      const file=el("photo").files[0];
+      if(!file||file.size>10485760)throw Error("请选择 10 MiB 内的照片。");
+      if(!el("consent").checked)throw Error("请先确认照片授权和费用。");
+      job=crypto.randomUUID().replaceAll("-","");
+      const wish=Array.from(new TextEncoder().encode(el("wish").value),v=>v.toString(16).padStart(2,"0")).join("");
+      sessionStorage.setItem("spring30",job);
+      try{
+        state=await send(base()+"?consent=true&aspect="+el("aspect").value+"&motif="+el("motif").selectedIndex,{body:file,headers:{"X-Greeting":wish}});
+      }catch(error){
+        if(error.status>=400&&error.status<500){job=null;sessionStorage.removeItem("spring30");}
+        throw error;
+      }
+      el("photo").value="";controls(true);
+    }else state=await send(base()+"/status");
+    display(state);
+    const deadline=Date.now()+45*60*1000;
+    while(!state.done&&!stop&&el("consent").checked){
+      if(state.count>=4&&(mode!=="finish"||!el("review").checked)){
+        say("定妆图已就绪。确认后将继续余下步骤。");break;
+      }
+      if(Date.now()>deadline)throw Error("已暂停。点击恢复可查询已有任务。");
+      say("正在处理 "+state.next+" · 已完成 "+state.count+" / 18 个生成步骤。");
+      state=await send(base()+"/next?consent=true&review="+el("review").checked);
+      display(state);
+      if(state.count>=11&&state.count<18)await new Promise(resolve=>setTimeout(resolve,10000));
+    }
+    if(!state.done&&(stop||!el("consent").checked))say("已暂停。确认授权后可继续。");
+  }catch(error){say(error.message);}
+  finally{controls(false);}
+}
+el("start").onclick=()=>run("start");
+el("resume").onclick=()=>run("resume");
+el("finish").onclick=()=>run("finish");
+el("pause").onclick=()=>{stop=true;say("当前步骤完成后暂停。");};
+el("remove").onclick=async()=>{
+  if(busy||!confirm("永久删除本机任务、全部中间素材和成片？"))return;
+  try{await send(base()+"/delete");}catch(e){if(e.status!==404){say(e.message);return;}}
+  sessionStorage.removeItem("spring30");location.reload();
+};
+controls(false);
+if(job)say("检测到本机任务。先恢复查看进度，继续生成前需重新确认授权。");
+</script>
+</html>

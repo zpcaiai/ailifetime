@@ -1,0 +1,4 @@
+interface:
+  display_name: "春节短片总控"
+  short_description: "协调上传授权、预算、断点恢复与七镜制片验收 · AI Life Time Machine"
+  default_prompt: "使用 $spring-film-orchestrator 处理 30 秒春节短片，并注明验证范围。"

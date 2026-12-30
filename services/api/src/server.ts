@@ -96,6 +96,9 @@ import { WardrobeService } from "./wardrobe.js";
 import { PHOTO_PRODUCTS, PHOTO_PRICE_VERSION } from "./photo-catalog.js";
 import { PhotoPurchaseService, PHOTO_PURCHASE_COLLECTION } from "./photo-purchases.js";
 import { FileTimelineArtifactStore, type TimelineArtifactReader } from "./timeline-artifacts.js";
+import { handleSpringFilmHttpRoutes } from "./spring-film-http.js";
+import type { SpringFilmScopedMediaVault } from "./spring-film-media.js";
+import type { SpringFilmService } from "./spring-film.js";
 import {
   COMMANDS,
   QUERIES,
@@ -134,6 +137,10 @@ export interface ApiServerOptions {
   readonly metricsTokenSha256?: string;
   readonly clientIntegrations?: ClientIntegrationPorts;
   readonly timelineArtifacts?: TimelineArtifactReader;
+  readonly springFilm?: {
+    readonly service: SpringFilmService;
+    readonly vault: SpringFilmScopedMediaVault;
+  };
   readonly photoQuality?: TimelinePhotoQualityService;
   readonly seedream?: TimelineSeedreamService;
   readonly seedreamReadiness?: () => Promise<boolean>;
@@ -533,6 +540,21 @@ async function handleRequest(
         count: capabilities.length,
         requestId,
       });
+      return;
+    }
+
+    if (
+      await handleSpringFilmHttpRoutes({
+        method,
+        url,
+        request,
+        response,
+        requestId,
+        authenticateRequest: () => authenticate(options, request, requestId),
+        service: options.springFilm?.service,
+        vault: options.springFilm?.vault,
+      })
+    ) {
       return;
     }
 
