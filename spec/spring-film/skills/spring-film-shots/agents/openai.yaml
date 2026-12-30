@@ -1,0 +1,4 @@
+interface:
+  display_name: "七镜生成"
+  short_description: "生成七段图生视频并逐镜检查动作与角色连续性 · AI Life Time Machine"
+  default_prompt: "使用 $spring-film-shots 处理 30 秒春节短片，并注明验证范围。"

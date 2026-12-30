@@ -1,0 +1,19 @@
+{
+  "schema": 1,
+  "pinned": {
+    ".github/workflows/agent-governance.yml": "sha256:73dfcbf2a4cc743e9517517674b95ed2ac63de418058e96a2ab48b5d2c4318f8",
+    "certification/governance-human-allowed-signers": "sha256:80e81102babbbc9d70129e90cad5ea30d8fd47855887b5c1b5a810c1ca8f54a2",
+    "certification/strict_zero_fake_industrial_evaluator.py": "sha256:4d92d97340eef9003d069dfe0c1a66b4d8ca19b14335e0f2e77df0a34371e4dd",
+    "docs/agent-governance-bootstrap.md": "sha256:831a389cb1dd300f0132c1366c457cc6c1bd03e29367a64f3079fc83b3b30fcb",
+    "scripts/agent_governance/check_governance.py": "sha256:c617ded509e244fd4c9c2d4dbf5ea0914908a46da98df18cd0f709d1c4b0b1fd",
+    "scripts/agent_governance/human_approval.py": "sha256:d0a75af9c7e06433bc32ba98509a74ccf9cffb2fc82fadb66da9709c1e7bdb42",
+    "scripts/agent_governance/maintenance_ci.py": "sha256:430438bb9e8917d57969e547fa333bf2d5004597e70c97a2cebda8fd4e47b1a9",
+    "scripts/agent_governance/parse_jsx.cjs": "sha256:c0ffa84f1228899641bab7ed3d851e52e3b40c7fa1c9203b952961083d8d2246",
+    "scripts/agent_governance/project.json": "sha256:b740162ffd02834522521cfeeb4323b4019f30630ba6b1c1d2c08daa81c0a909",
+    "scripts/agent_governance/project_scope.py": "sha256:c6060f1702a16323abce5ea384889dda4c939510dab60e6ce68d1fdd6980ee09",
+    "scripts/agent_governance/test_bootstrap.py": "sha256:76577bafd997be55b4ea10575e906461e96a540a72884ff0db84813d368d6403",
+    "scripts/agent_governance/test_project_scope.py": "sha256:5c1c3ce9418e1f9321438d63f645b2abb6ad06a209266d8eab9c940e400254d2",
+    "scripts/agent_governance/vendor/BABEL-LICENSE": "sha256:2e97627cb278aa7556fb9e8817368302301a595b6c7582512b8d74c57b773652",
+    "scripts/agent_governance/vendor/babel-parser.cjs": "sha256:ed7898f47b44af2eea53787c6e71182d9414594961f7aff60e333f4c5c6a3226"
+  }
+}
