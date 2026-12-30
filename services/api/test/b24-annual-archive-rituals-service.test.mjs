@@ -11,7 +11,10 @@ import {
   signExternalEvidence,
 } from "@ltm/core";
 import { B11_ASSETS_COLLECTION } from "../dist/b11-family-library-service.js";
+import { B19_FREEZES_COLLECTION } from "../dist/b19-family-graph-service.js";
 import { B20_SCENES_COLLECTION, B20_WITHDRAWALS_COLLECTION } from "../dist/b20-multi-person-scenes-service.js";
+import { B21_ESCALATIONS_COLLECTION } from "../dist/b21-child-safeguards-service.js";
+import { B22_NARRATIVES_COLLECTION } from "../dist/b22-future-self-narrative-service.js";
 import { B23_SESSIONS_COLLECTION, B23_TURNS_COLLECTION } from "../dist/b23-future-self-dialogue-service.js";
 import {
   B24_DELIVERABLES_COLLECTION,
@@ -473,6 +476,36 @@ test("B24-R02, B24-R03 & Negative Cases 2..3: non-medical annual comparison, cyc
     const statuses = [jobA.value.billingStatus, jobB.value.billingStatus].sort();
     assert.deepEqual(statuses, ["charged_once", "deduplicated_zero_additional_charge"]);
 
+    // P1-2: Idempotent replay of the deduplicated caller preserves chargedCredits === 0
+    const dedupIdem =
+      jobA.value.billingStatus === "deduplicated_zero_additional_charge"
+        ? "idem_b24_refresh_concurrent_a"
+        : "idem_b24_refresh_concurrent_b";
+    const dedupNote =
+      dedupIdem === "idem_b24_refresh_concurrent_a"
+        ? "今年一家人在院子里合影，笑容比去年艺术时间轴更灿烂"
+        : "重复点击同年度同素材生成任务";
+    const dedupPayload = {
+      cycleYear: 2027,
+      previousAssetId: "asset_2026_ok",
+      currentAssetId: "asset_2027_ok",
+      previousArtisticWorkId: "work_2026_art",
+      userReflectionNote: dedupNote,
+      ...(dedupIdem === "idem_b24_refresh_concurrent_a"
+        ? { observedVisualHighlights: ["银发造型温暖自然"] }
+        : {}),
+      unitCostCredits: 15,
+    };
+    const replayedDedup = await b24.createAnnualRefreshJob(
+      owner,
+      "rit_family_year",
+      dedupPayload,
+      dedupIdem,
+    );
+    assert.equal(replayedDedup.replayed, true);
+    assert.equal(replayedDedup.value.chargedCredits, 0);
+    assert.equal(replayedDedup.value.billingStatus, "deduplicated_zero_additional_charge");
+
     // Negative Case 2: Referencing a withdrawn/deleted photo in annual refresh fails closed
     await runtime.createRecord(svcActor, {
       collection: "media.deletion-receipts",
@@ -827,6 +860,536 @@ test("B24-R05 & Constraints 2..3: minor reaching majority reconfirmation gate, s
       assert.deepEqual(
         stewardExport.value.archivePackage.includedItems.map((i) => i.itemId),
         ["deliv_growth_paid_perm"],
+      );
+    },
+  );
+});
+
+test("B24 Pass-1 Adversarial Hardening (P0-1..P0-3, P1-1..P1-5, P2-1..P2-3): majority authority & direct B04 promotion gate, cross-actor B22/B11 hijack & group-photo participant union, subject-wide bereavement lock, colon-ID unsub, B21/B19 freeze cutoff, and reminder controls", async () => {
+  await withB24Harness(
+    async ({
+      runtime,
+      svcActor,
+      b24,
+      registerAdult,
+      registerMinor,
+      promoteParticipantToAdultInB04,
+      clock,
+      advanceMs,
+    }) => {
+      const guardian = makeActor("oidc:guardian:1");
+      const adultChild = makeActor("oidc:child_18:1", { guardianVerified: false, roles: ["consumer"] });
+      const intruder = makeActor("u_intruder", { guardianVerified: false, roles: ["consumer"] });
+      const spouse = makeActor("u_estranged_spouse", { guardianVerified: false, roles: ["consumer"] });
+
+      await registerAdult("p_guardian_2", guardian);
+      await registerAdult("p_pure_adult", intruder);
+      await registerAdult("p_estranged_spouse", spouse);
+      await registerMinor("p_minor_auto", guardian, "auth_minor_auto_1");
+
+      // P0-1a: Unrelated tenant actor cannot trigger recordMinorMajorityTransition on someone else's minor
+      await assert.rejects(
+        () =>
+          b24.recordMinorMajorityTransition(
+            intruder,
+            { participantId: "p_minor_auto", reachedMajorityAt: clock().toISOString() },
+            "idem_b24_p0_1_intruder",
+          ),
+        (err) =>
+          err.code === "AUTH_FORBIDDEN" &&
+          err.details?.reasonCode === "UNAUTHORIZED_MAJORITY_TRANSITION_ACTOR",
+      );
+
+      // P0-1b: Pure adult with zero minor history cannot be frozen via recordMinorMajorityTransition
+      await assert.rejects(
+        () =>
+          b24.recordMinorMajorityTransition(
+            intruder,
+            { participantId: "p_pure_adult", reachedMajorityAt: clock().toISOString() },
+            "idem_b24_p0_1_pure_adult",
+          ),
+        (err) =>
+          err.code === "VALIDATION_FAILED" &&
+          err.details?.reasonCode === "PARTICIPANT_NOT_ELIGIBLE_FOR_MAJORITY_TRANSITION",
+      );
+
+      // Create ritual with minor + colon-containing ritualId and actorId (P1-3)
+      const colonRitual = await b24.createRitualSubscription(
+        guardian,
+        {
+          ritualId: "ritual:colon:growth:1",
+          title: "成长档案年度仪式",
+          theme: "birthday",
+          scheduleSource: "user_selected",
+          selectedMonth: 5,
+          selectedDay: 20,
+          participantIds: ["p_guardian_2", "p_minor_auto"],
+          reminderChannels: ["email"],
+          longTermArchiveOptIn: true,
+          reminderOptIn: true,
+        },
+        "idem_b24_colon_ritual",
+      );
+      assert.ok(colonRitual.value.oneClickUnsubscribeToken.startsWith("b24unsub."));
+
+      // P0-3: Promote p_minor_auto directly to "adult" in B04 WITHOUT calling recordMinorMajorityTransition
+      await promoteParticipantToAdultInB04("p_minor_auto", adultChild, 1);
+
+      // Former guardian's minor-era consent must NOT satisfy annual refresh after B04 adult promotion!
+      await assert.rejects(
+        () =>
+          b24.createAnnualRefreshJob(
+            guardian,
+            "ritual:colon:growth:1",
+            {
+              cycleYear: 2027,
+              previousAssetId: "asset_g_2026",
+              currentAssetId: "asset_g_2027",
+              userReflectionNote: "温馨家庭艺术回顾",
+              unitCostCredits: 10,
+            },
+            "idem_b24_p0_3_auto_block",
+          ),
+        (err) =>
+          err.code === "CONSENT_REQUIRED" &&
+          err.details?.reasonCode === "ADULT_MAJORITY_RECONFIRMATION_REQUIRED",
+      );
+
+      // Adult child grants direct 'self' B04 consent and calls reconfirmAdultMajorityPermissions directly (without prior transition record!)
+      const exp = new Date(clock().getTime() + 180 * 24 * 3600_000).toISOString();
+      await runtime.grantConsent(
+        { ...adultChild, purpose: "annual_archive" },
+        {
+          participantId: "p_minor_auto",
+          grantorCapacity: "self",
+          purpose: "annual_archive",
+          scope: { resource: "privacy.subject:p_minor_auto", actions: ["process", "share"] },
+          policyVersion: "2026-12",
+          evidenceHash: sha256Of("adult-self-p_minor_auto"),
+          expiresAt: exp,
+          idempotencyKey: "c_adult_self_p_minor_auto",
+        },
+      );
+      const directReconfirm = await b24.reconfirmAdultMajorityPermissions(
+        adultChild,
+        { participantId: "p_minor_auto", reconfirmDataAndWorks: true },
+        "idem_b24_p0_3_direct_reconfirm",
+      );
+      assert.equal(directReconfirm.value.status, "adult_self_reconfirmed");
+
+      // P0-1c: Former guardian cannot re-freeze an already adult_self_reconfirmed participant!
+      await assert.rejects(
+        () =>
+          b24.recordMinorMajorityTransition(
+            adultChild,
+            { participantId: "p_minor_auto", reachedMajorityAt: clock().toISOString() },
+            "idem_b24_p0_1_refreeze_reject",
+          ),
+        (err) =>
+          err.code === "VERSION_CONFLICT" &&
+          err.details?.reasonCode === "ADULT_MAJORITY_ALREADY_RECONFIRMED",
+      );
+
+      // P1-3: 1-click HMAC unsubscribe succeeds with colon-containing actorId and ritualId
+      const colonUnsub = await b24.oneClickUnsubscribeByToken(
+        colonRitual.value.oneClickUnsubscribeToken,
+      );
+      assert.equal(colonUnsub.unsubscribed, true);
+      assert.equal(colonUnsub.ritualId, "ritual:colon:growth:1");
+
+      // P0-2: Solo ritual attempting to hijack another user's private B22 narrative or B11 asset, or smuggle an unconsented group-photo subject
+      await b24.createRitualSubscription(
+        guardian,
+        {
+          ritualId: "rit_solo_g2",
+          title: "个人档案静默纪念",
+          theme: "annual_review",
+          scheduleSource: "user_selected",
+          selectedMonth: 8,
+          selectedDay: 8,
+          participantIds: ["p_guardian_2"],
+          reminderChannels: [],
+          longTermArchiveOptIn: true,
+          reminderOptIn: false,
+        },
+        "idem_b24_solo_archive_only",
+      );
+
+      // Seed intruder's private B22 narrative & B11 asset, plus guardian's group photo with unconsented guest
+      await runtime.createRecord({ ...svcActor, purpose: "future_self_narrative" }, {
+        collection: B22_NARRATIVES_COLLECTION,
+        id: "b22_intruder_private_letter",
+        processingPurpose: "future_self_narrative",
+        ownerActorId: intruder.actorId,
+        participantIds: [],
+        data: {
+          narrativeId: "b22_intruder_private_letter",
+          ownerActorId: intruder.actorId,
+          participantId: "p_pure_adult",
+          visibility: "private_owner_only",
+          status: "active",
+        },
+        idempotencyKey: "seed_b22_intruder_priv",
+      });
+      await runtime.createRecord({ ...svcActor, purpose: "family_library" }, {
+        collection: B11_ASSETS_COLLECTION,
+        id: "b11_intruder_photo",
+        processingPurpose: "family_library",
+        ownerActorId: intruder.actorId,
+        participantIds: [],
+        data: {
+          ownerActorId: intruder.actorId,
+          participantIds: ["p_pure_adult"],
+          lifecycleState: "active",
+        },
+        idempotencyKey: "seed_b11_intruder_photo",
+      });
+      await runtime.createRecord({ ...svcActor, purpose: "family_library" }, {
+        collection: B11_ASSETS_COLLECTION,
+        id: "b11_group_photo_with_guest",
+        processingPurpose: "family_library",
+        ownerActorId: guardian.actorId,
+        participantIds: [],
+        data: {
+          ownerActorId: guardian.actorId,
+          participantIds: ["p_guardian_2", "p_unconsented_guest"],
+          lifecycleState: "active",
+        },
+        idempotencyKey: "seed_b11_group_guest",
+      });
+
+      await assert.rejects(
+        () =>
+          b24.createDeliverableOrGiftReorder(
+            guardian,
+            "rit_solo_g2",
+            {
+              deliverableKind: "retirement_letter",
+              title: "尝试引用他人私密未来信",
+              referencedB22NarrativeId: "b22_intruder_private_letter",
+            },
+            "idem_b24_p0_2_b22_hijack",
+          ),
+        (err) =>
+          err.code === "AUTH_FORBIDDEN" &&
+          err.details?.reasonCode === "CROSS_USER_PRIVATE_B22_NARRATIVE_FORBIDDEN",
+      );
+
+      await assert.rejects(
+        () =>
+          b24.createAnnualRefreshJob(
+            guardian,
+            "rit_solo_g2",
+            {
+              cycleYear: 2027,
+              previousAssetId: "b11_intruder_photo",
+              currentAssetId: "asset_own_2027",
+              userReflectionNote: "引用他人照片",
+            },
+            "idem_b24_p0_2_b11_hijack",
+          ),
+        (err) =>
+          err.code === "AUTH_FORBIDDEN" &&
+          err.details?.reasonCode === "CROSS_ACTOR_RESOURCE_REFERENCE_FORBIDDEN",
+      );
+
+      await assert.rejects(
+        () =>
+          b24.createAnnualRefreshJob(
+            guardian,
+            "rit_solo_g2",
+            {
+              cycleYear: 2027,
+              previousAssetId: "b11_group_photo_with_guest",
+              currentAssetId: "asset_own_2027",
+              userReflectionNote: "尝试将未授权合影成员混入单人档案刷新",
+            },
+            "idem_b24_p0_2_group_smuggle",
+          ),
+        (err) => err.code === "CONSENT_REQUIRED",
+      );
+
+      // P1-5 & P2-2: Manipulative deliverable title rejected; duplicate deliverableId & unpaid reorder escalation rejected
+      await assert.rejects(
+        () =>
+          b24.createDeliverableOrGiftReorder(
+            guardian,
+            "rit_solo_g2",
+            {
+              deliverableKind: "family_yearbook",
+              title: "Don't miss the future Family Yearbook",
+            },
+            "idem_b24_p1_5_bad_title",
+          ),
+        (err) =>
+          err.code === "PROCESSING_RESTRICTED" &&
+          err.details?.reasonCode === "MANIPULATIVE_SHAME_FEAR_OR_FOMO_COPY_FORBIDDEN",
+      );
+
+      const unpaidParent = await b24.createDeliverableOrGiftReorder(
+        guardian,
+        "rit_solo_g2",
+        {
+          deliverableId: "deliv_unpaid_preview_1",
+          deliverableKind: "family_yearbook",
+          title: "2027 家庭年鉴预览草稿",
+          paidPermanentEntitlement: false,
+        },
+        "idem_b24_unpaid_parent",
+      );
+      assert.equal(unpaidParent.value.paidPermanentEntitlement, false);
+
+      await assert.rejects(
+        () =>
+          b24.createDeliverableOrGiftReorder(
+            guardian,
+            "rit_solo_g2",
+            {
+              deliverableId: "deliv_unpaid_preview_1",
+              deliverableKind: "family_yearbook",
+              title: "重复 deliverableId 冲突检查",
+              paidPermanentEntitlement: false,
+            },
+            "idem_b24_dup_deliv_id",
+          ),
+        (err) => err.code === "VERSION_CONFLICT",
+      );
+
+      await assert.rejects(
+        () =>
+          b24.createDeliverableOrGiftReorder(
+            guardian,
+            "rit_solo_g2",
+            {
+              parentDeliverableId: "deliv_unpaid_preview_1",
+              deliverableKind: "physical_gift_reorder",
+              paidPermanentEntitlement: true,
+            },
+            "idem_b24_escalate_paid_reject",
+          ),
+        (err) =>
+          err.code === "AUTH_FORBIDDEN" &&
+          err.details?.reasonCode === "REORDER_ENTITLEMENT_ESCALATION_FORBIDDEN",
+      );
+
+      // P1-1 & P2-3: Subject-wide estranged cutoff across another owner's ritual + re-enable lock + reminder controls
+      await b24.createRitualSubscription(
+        guardian,
+        {
+          ritualId: "rit_couple_controls",
+          title: "家庭纪念日提醒控制测试",
+          theme: "anniversary",
+          scheduleSource: "user_selected",
+          selectedMonth: 11,
+          selectedDay: 11,
+          utcOffsetMinutes: 480,
+          participantIds: ["p_guardian_2", "p_estranged_spouse"],
+          reminderChannels: ["in_app"],
+          longTermArchiveOptIn: true,
+          reminderOptIn: true,
+          frequency: "annual_once",
+        },
+        "idem_b24_couple_controls",
+      );
+
+      // Reject malformed pausedUntilIso (P2-2)
+      await assert.rejects(
+        () =>
+          b24.updateReminderControls(
+            guardian,
+            "rit_couple_controls",
+            { pausedUntilIso: "2027-02-30-not-utc" },
+            "idem_b24_bad_snooze_iso",
+          ),
+        (err) => err.code === "VALIDATION_FAILED",
+      );
+
+      // Snooze until future timestamp -> REMINDER_SNOOZED_UNTIL_FUTURE_TIMESTAMP
+      const futureSnoozeIso = new Date(clock().getTime() + 7 * 24 * 3600_000).toISOString();
+      await b24.updateReminderControls(
+        guardian,
+        "rit_couple_controls",
+        { pausedUntilIso: futureSnoozeIso },
+        "idem_b24_snooze_set",
+      );
+      const snoozedEval = await b24.evaluateAndDispatchRitualReminder(
+        guardian,
+        "rit_couple_controls",
+        {},
+        "idem_b24_eval_snoozed",
+      );
+      assert.equal(snoozedEval.value.dispatched, false);
+      assert.ok(
+        snoozedEval.value.decision.suppressionReasons.includes(
+          "REMINDER_SNOOZED_UNTIL_FUTURE_TIMESTAMP",
+        ),
+      );
+
+      // Clear snooze, mute p_estranged_spouse -> MEMBER_LEVEL_SHIELD_ACTIVE
+      await b24.updateReminderControls(
+        guardian,
+        "rit_couple_controls",
+        { pausedUntilIso: null, mutedParticipantIds: ["p_estranged_spouse"] },
+        "idem_b24_shield_set",
+      );
+      const shieldEval = await b24.evaluateAndDispatchRitualReminder(
+        guardian,
+        "rit_couple_controls",
+        {},
+        "idem_b24_eval_shield",
+      );
+      assert.equal(shieldEval.value.dispatched, false);
+      assert.ok(
+        shieldEval.value.decision.suppressionReasons.includes("MEMBER_LEVEL_SHIELD_ACTIVE"),
+      );
+
+      // Clear shield -> dispatch once, then immediate second dispatch hits REMINDER_FREQUENCY_CAP_NOT_ELAPSED
+      await b24.updateReminderControls(
+        guardian,
+        "rit_couple_controls",
+        { mutedParticipantIds: [] },
+        "idem_b24_shield_clear",
+      );
+      const firstOk = await b24.evaluateAndDispatchRitualReminder(
+        guardian,
+        "rit_couple_controls",
+        {},
+        "idem_b24_eval_first_ok",
+      );
+      assert.equal(firstOk.value.dispatched, true);
+
+      advanceMs(60_000);
+      const capEval = await b24.evaluateAndDispatchRitualReminder(
+        guardian,
+        "rit_couple_controls",
+        {},
+        "idem_b24_eval_freq_cap",
+      );
+      assert.equal(capEval.value.dispatched, false);
+      assert.ok(
+        capEval.value.decision.suppressionReasons.includes("REMINDER_FREQUENCY_CAP_NOT_ELAPSED"),
+      );
+
+      // Estranged spouse subject sets estranged_immediate_cutoff -> halts guardian's ritual across the tenant!
+      const spouseCutoff = await b24.setMemberSensitivityMode(
+        spouse,
+        {
+          participantId: "p_estranged_spouse",
+          sensitivityMode: "estranged_immediate_cutoff",
+          reasonNote: "关系疏远，本人要求停止所有涉及我的纪念日推送",
+        },
+        "idem_b24_spouse_subject_cutoff",
+      );
+      assert.equal(spouseCutoff.value.subjectScopedPropagation, true);
+      assert.ok(spouseCutoff.value.affectedRitualIds.includes("rit_couple_controls"));
+
+      // Guardian attempting to re-enable reminderOptIn: true or paused: false while estranged cutoff is active fails closed!
+      await assert.rejects(
+        () =>
+          b24.updateReminderControls(
+            guardian,
+            "rit_couple_controls",
+            { paused: false, reminderOptIn: true },
+            "idem_b24_reenable_during_cutoff_reject",
+          ),
+        (err) =>
+          err.code === "PROCESSING_RESTRICTED" &&
+          err.details?.reasonCode === "SENSITIVE_MEMBER_REMINDER_CUTOFF_ACTIVE",
+      );
+
+      // P2-1: B11 paid permanent work in deletion_conflict_frozen is excluded from open-format archive export
+      await runtime.createRecord({ ...svcActor, purpose: "family_library" }, {
+        collection: B11_ASSETS_COLLECTION,
+        id: "b11_paid_frozen_conflict",
+        processingPurpose: "family_library",
+        ownerActorId: guardian.actorId,
+        participantIds: [],
+        data: {
+          ownerActorId: guardian.actorId,
+          participantIds: ["p_guardian_2"],
+          displayTitle: "存在删除争议冻结的已购作品",
+          paidOrderStatus: "paid",
+          lifecycleState: "deletion_conflict_frozen",
+          contentSha256: sha256Of("b11:frozen-paid"),
+        },
+        idempotencyKey: "seed_b11_paid_frozen",
+      });
+      const expBeforeFreeze = await b24.exportOpenFormatFamilyArchive(
+        guardian,
+        {},
+        "idem_b24_export_exclude_frozen_b11",
+      );
+      assert.ok(
+        expBeforeFreeze.value.archivePackage.excludedRevokedOrUnconfirmedItemIds.includes(
+          "b11_paid_frozen_conflict",
+        ),
+      );
+      assert.ok(
+        !expBeforeFreeze.value.archivePackage.includedItems.some(
+          (i) => i.itemId === "b11_paid_frozen_conflict",
+        ),
+      );
+
+      // P1-4: Upstream B21 open safety escalation / B19 active dispute freeze blocks B24 refresh & deliverables
+      await runtime.createRecord({ ...svcActor, purpose: "child_safeguarding" }, {
+        collection: B21_ESCALATIONS_COLLECTION,
+        id: "b21_esc_open_1",
+        processingPurpose: "child_safeguarding",
+        ownerActorId: guardian.actorId,
+        participantIds: [],
+        data: {
+          escalationId: "b21_esc_open_1",
+          participantId: "p_minor_auto",
+          status: "open",
+        },
+        idempotencyKey: "seed_b21_esc_open",
+      });
+      await assert.rejects(
+        () =>
+          b24.createAnnualRefreshJob(
+            guardian,
+            "ritual:colon:growth:1",
+            {
+              cycleYear: 2028,
+              previousAssetId: "asset_g_2027",
+              currentAssetId: "asset_g_2028",
+              userReflectionNote: "温馨家庭艺术回顾",
+            },
+            "idem_b24_b21_freeze_block",
+          ),
+        (err) =>
+          err.code === "PROCESSING_RESTRICTED" &&
+          err.details?.reasonCode === "UPSTREAM_B21_OR_B19_SAFETY_FREEZE_ACTIVE",
+      );
+
+      await runtime.createRecord({ ...svcActor, purpose: "family_graph" }, {
+        collection: B19_FREEZES_COLLECTION,
+        id: "b19_freeze_active_1",
+        processingPurpose: "family_graph",
+        ownerActorId: guardian.actorId,
+        participantIds: [],
+        data: {
+          freezeId: "b19_freeze_active_1",
+          targetParticipantId: "p_guardian_2",
+          status: "active_frozen",
+          resolution: null,
+        },
+        idempotencyKey: "seed_b19_freeze_open",
+      });
+      await assert.rejects(
+        () =>
+          b24.createDeliverableOrGiftReorder(
+            guardian,
+            "rit_solo_g2",
+            {
+              deliverableKind: "family_yearbook",
+              title: "争议冻结期间尝试生成年鉴",
+            },
+            "idem_b24_b19_freeze_block",
+          ),
+        (err) =>
+          err.code === "CONSENT_WITHDRAWN" ||
+          err.code === "PROCESSING_RESTRICTED",
       );
     },
   );

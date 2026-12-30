@@ -13,15 +13,24 @@ import {
 import {
   B11_ASSETS_COLLECTION,
   B11_DELETION_CONFLICTS_COLLECTION,
+  B11_HOUSEHOLDS_COLLECTION,
 } from "./b11-family-library-service.js";
 import {
   B17_CERTIFICATES_COLLECTION,
   B17_RISK_CIRCUITS_COLLECTION,
 } from "./b17-safety-provenance-service.js";
 import {
+  B19_FREEZES_COLLECTION,
+  B19_GRAPHS_COLLECTION,
+} from "./b19-family-graph-service.js";
+import {
   B20_SCENES_COLLECTION,
   B20_WITHDRAWALS_COLLECTION,
 } from "./b20-multi-person-scenes-service.js";
+import {
+  B21_ESCALATIONS_COLLECTION,
+  B21_PROJECTS_COLLECTION,
+} from "./b21-child-safeguards-service.js";
 import { B22_NARRATIVES_COLLECTION } from "./b22-future-self-narrative-service.js";
 import {
   B24_CLOSURE_DIRECTIVES,
@@ -43,6 +52,7 @@ import {
   evaluateB24DeliverableAndReorderInheritance,
   evaluateB24ReminderControlsAndDispatch,
   evaluateB24SubscriptionExpiryRetention,
+  extractB24UnsubscribeTokenTenantId,
   mintB24OneClickUnsubscribeToken,
   parseB24PolicyVersion,
   requireB24IdempotencyKey,
@@ -50,6 +60,7 @@ import {
   requireB24SafeText,
   requireB24Sha256,
   requireB24StrictBoolean,
+  requireB24UtcIso,
   validateAndNormalizeB24RitualSchedule,
   validateB24LegacyContactAndClosurePlan,
   verifyB24OneClickUnsubscribeToken,
@@ -90,6 +101,13 @@ const PAID_PERMANENT_ORDER_STATUSES: ReadonlySet<string> = new Set([
   "reprint_window",
   "completed",
 ]);
+
+const SENSITIVITY_PRECEDENCE: Readonly<Record<B24MemberSensitivityMode, number>> = Object.freeze({
+  standard: 0,
+  sensitive_gentle_archive_only: 1,
+  estranged_immediate_cutoff: 2,
+  deceased_immediate_cutoff: 3,
+});
 
 export const B24_MANAGED_COLLECTIONS: ReadonlySet<string> = new Set([
   B24_TENANT_SECRETS_COLLECTION,
@@ -181,6 +199,7 @@ export interface B24MemberSensitivityRecord {
   readonly ownerActorId: string;
   readonly participantId: string;
   readonly sensitivityMode: B24MemberSensitivityMode;
+  readonly subjectScopedPropagation: boolean;
   readonly reasonNote: string | null;
   readonly affectedRitualIds: readonly string[];
   readonly immediatePushCutoffApplied: boolean;
@@ -225,7 +244,7 @@ interface StoredB24BillingDedupRecord {
   readonly refreshJobId: string;
   readonly chargedCredits: number;
   readonly claimedByNonce: string;
-  readonly status: "claiming" | "settled";
+  readonly status: "claiming" | "settled" | "failed";
   readonly createdAt: string;
   readonly updatedAt: string;
 }
@@ -338,7 +357,10 @@ function actorHasPermission(
   const perms = Array.isArray(actor.permissions) ? actor.permissions : [];
   if (perms.includes("*")) return true;
   if (perms.includes(requiredPerm)) return true;
-  if (requiredPerm === "record:create" && (perms.includes("record:write") || perms.includes("record:*"))) {
+  if (
+    requiredPerm === "record:create" &&
+    (perms.includes("record:write") || perms.includes("record:*"))
+  ) {
     return true;
   }
   if (requiredPerm === "record:read" && perms.includes("record:*")) {
@@ -753,7 +775,8 @@ export class B24AnnualArchiveRitualsService {
 
   // =========================================================================
   // Live Cross-Batch Verification: B04 Participant/Consent/DSR, B05 Media,
-  // B11 Library/Paid-Permanent, B17 Safety, B20 Scenes, B21 Majority, B22
+  // B11 Library/Household/Paid-Permanent, B17 Safety, B19 Freezes, B20 Scenes,
+  // B21 Child Escalation Freezes & Majority History, B22 Private Ownership
   // =========================================================================
 
   private async probeLiveB04ParticipantState(
@@ -903,12 +926,13 @@ export class B24AnnualArchiveRitualsService {
           err.code === "GUARDIAN_VERIFICATION_REQUIRED" ||
           err.code === "CONSENT_REQUIRED" ||
           err.code === "RESOURCE_NOT_FOUND" ||
-          err.code === "AUTH_FORBIDDEN"
+          err.code === "AUTH_FORBIDDEN" ||
+          (err.code === "VALIDATION_FAILED" && err.message.includes("isMinor does not match"))
         ) {
           return false;
         }
         if (
-          (err.code === "VALIDATION_FAILED" && !err.message.includes("isMinor does not match")) ||
+          err.code === "VALIDATION_FAILED" ||
           err.code === "DEPENDENCY_UNAVAILABLE" ||
           err.code === "CONFIGURATION_INVALID"
         ) {
@@ -1033,6 +1057,135 @@ export class B24AnnualArchiveRitualsService {
     return blocked;
   }
 
+  private async getUpstreamB21AndB19FrozenParticipantSet(
+    sys: ActorContext,
+    participantIds: readonly string[],
+  ): Promise<ReadonlySet<string>> {
+    const frozen = new Set<string>();
+    if (participantIds.length === 0) return frozen;
+    const pidSet = new Set(participantIds);
+
+    // 1. B21 minor projects frozen or purged
+    const b21Projs = await this.scanAllInCollection<Record<string, unknown>>(
+      sys,
+      B21_PROJECTS_COLLECTION,
+      (d) =>
+        typeof d.participantId === "string" &&
+        pidSet.has(d.participantId) &&
+        (d.status === "frozen_escalation" || d.status === "purged_by_guardian"),
+    );
+    for (const p of b21Projs) {
+      frozen.add(String(p.data.participantId));
+    }
+
+    // 2. B21 open safety escalations
+    const b21Escs = await this.scanAllInCollection<Record<string, unknown>>(
+      sys,
+      B21_ESCALATIONS_COLLECTION,
+      (d) =>
+        typeof d.participantId === "string" &&
+        pidSet.has(d.participantId) &&
+        d.status === "open",
+    );
+    for (const e of b21Escs) {
+      frozen.add(String(e.data.participantId));
+    }
+
+    // 3. B19 family dispute / guardianship freezes
+    const b19Freezes = await this.scanAllInCollection<Record<string, unknown>>(
+      sys,
+      B19_FREEZES_COLLECTION,
+      (d) => d.status === "active_frozen" || d.resolution === null,
+    );
+    if (b19Freezes.length > 0) {
+      const frozenGraphIds = new Set<string>();
+      for (const f of b19Freezes) {
+        if (typeof f.data.targetParticipantId === "string" && pidSet.has(f.data.targetParticipantId)) {
+          frozen.add(f.data.targetParticipantId);
+        }
+        if (Array.isArray(f.data.affectedParticipantIds)) {
+          for (const ap of f.data.affectedParticipantIds) {
+            if (typeof ap === "string" && pidSet.has(ap)) frozen.add(ap);
+          }
+        }
+        if (typeof f.data.graphId === "string") {
+          frozenGraphIds.add(f.data.graphId);
+        }
+      }
+      if (frozenGraphIds.size > 0) {
+        for (const gid of frozenGraphIds) {
+          const gEnv = await tryGetRecord<JsonObject>(
+            this.runtime,
+            sys,
+            B19_GRAPHS_COLLECTION,
+            gid,
+          );
+          if (gEnv !== undefined && Array.isArray(gEnv.data.participants)) {
+            for (const node of gEnv.data.participants) {
+              if (
+                node !== null &&
+                typeof node === "object" &&
+                typeof (node as Record<string, unknown>).participantId === "string"
+              ) {
+                const npid = String((node as Record<string, unknown>).participantId);
+                if (pidSet.has(npid)) frozen.add(npid);
+              }
+            }
+          }
+        }
+      }
+    }
+
+    // 4. Direct B19 high_risk_frozen graphs
+    const b19FrozenGraphs = await this.scanAllInCollection<Record<string, unknown>>(
+      sys,
+      B19_GRAPHS_COLLECTION,
+      (d) => d.status === "high_risk_frozen",
+    );
+    for (const g of b19FrozenGraphs) {
+      if (Array.isArray(g.data.participants)) {
+        for (const node of g.data.participants) {
+          if (
+            node !== null &&
+            typeof node === "object" &&
+            typeof (node as Record<string, unknown>).participantId === "string"
+          ) {
+            const npid = String((node as Record<string, unknown>).participantId);
+            if (pidSet.has(npid)) frozen.add(npid);
+          }
+        }
+      }
+    }
+
+    return frozen;
+  }
+
+  private async participantHasMinorHistory(
+    sys: ActorContext,
+    participantId: string,
+    preloadedConsents?: readonly ConsentRecord[],
+  ): Promise<boolean> {
+    const consents =
+      preloadedConsents ??
+      (await this.runtime.listConsents({ ...sys, purpose: "annual_archive" }, participantId));
+    if (consents.some((c) => c.isMinor === true || c.grantorCapacity === "guardian")) {
+      return true;
+    }
+    const b21Projs = await this.scanAllInCollection<Record<string, unknown>>(
+      sys,
+      B21_PROJECTS_COLLECTION,
+      (d) => d.participantId === participantId,
+    );
+    if (b21Projs.length > 0) return true;
+    const majEnv = await tryGetRecord<JsonObject>(
+      this.runtime,
+      sys,
+      B24_MAJORITY_TRANSITIONS_COLLECTION,
+      participantId,
+    );
+    return majEnv !== undefined;
+  }
+
   private consentMatchesB24Resource(c: ConsentRecord, participantId: string): boolean {
     const res = typeof c.scope?.resource === "string" ? c.scope.resource : "";
     return (
@@ -1048,28 +1201,6 @@ export class B24AnnualArchiveRitualsService {
     );
   }
 
-  private async getUnconfirmedCameOfAgeParticipantIds(
-    sys: ActorContext,
-    participantIds: readonly string[],
-  ): Promise<readonly string[]> {
-    const unconfirmed: string[] = [];
-    for (const pid of participantIds) {
-      const env = await tryGetRecord<JsonObject>(
-        this.runtime,
-        sys,
-        B24_MAJORITY_TRANSITIONS_COLLECTION,
-        pid,
-      );
-      if (env !== undefined) {
-        const rec = env.data as unknown as B24MajorityTransitionRecord;
-        if (rec.status !== "adult_self_reconfirmed") {
-          unconfirmed.push(pid);
-        }
-      }
-    }
-    return unconfirmed;
-  }
-
   private async evaluateParticipantsAuthorization(params: {
     readonly sys: ActorContext;
     readonly participantIds: readonly string[];
@@ -1083,31 +1214,29 @@ export class B24AnnualArchiveRitualsService {
   }> {
     let containsMinor = false;
     const activeAuthorized: string[] = [];
-    const unconfirmedMajority = await this.getUnconfirmedCameOfAgeParticipantIds(
-      params.sys,
-      params.participantIds,
-    );
-    const unconfirmedSet = new Set(unconfirmedMajority);
+    const unconfirmedCameOfAge = new Set<string>();
+
     const dsrBlockedSet = await this.getBlockingRightsRequestParticipantSet(
       params.sys,
       params.participantIds,
       params.acceptedPurposes,
     );
+    const upstreamFrozenSet = await this.getUpstreamB21AndB19FrozenParticipantSet(
+      params.sys,
+      params.participantIds,
+    );
 
     const nowMs = Date.parse(params.nowIso);
 
     for (const pid of params.participantIds) {
-      if (unconfirmedSet.has(pid)) {
+      if (upstreamFrozenSet.has(pid)) {
         if (params.throwOnFailure) {
           throw new DomainError(
-            "CONSENT_REQUIRED",
-            `B24 Constraint 2: Participant '${pid}' has reached legal majority and must directly reconfirm adult self-consent before ritual refresh, deliverable reorder, or archive use`,
+            "PROCESSING_RESTRICTED",
+            `B24 processing for participant '${pid}' is blocked by an active B21 child-safety escalation or B19 family dispute freeze`,
             {
-              httpStatus: 403,
-              details: {
-                reasonCode: "ADULT_MAJORITY_RECONFIRMATION_REQUIRED",
-                participantId: pid,
-              },
+              httpStatus: 422,
+              details: { reasonCode: "UPSTREAM_B21_OR_B19_SAFETY_FREEZE_ACTIVE", participantId: pid },
             },
           );
         }
@@ -1128,6 +1257,36 @@ export class B24AnnualArchiveRitualsService {
         continue;
       }
 
+      const majorityEnv = await tryGetRecord<JsonObject>(
+        this.runtime,
+        params.sys,
+        B24_MAJORITY_TRANSITIONS_COLLECTION,
+        pid,
+      );
+      const majorityRec =
+        majorityEnv === undefined
+          ? null
+          : (majorityEnv.data as unknown as B24MajorityTransitionRecord);
+      const hasConfirmedAdultTransition = majorityRec?.status === "adult_self_reconfirmed";
+
+      if (majorityRec !== null && !hasConfirmedAdultTransition) {
+        unconfirmedCameOfAge.add(pid);
+        if (params.throwOnFailure) {
+          throw new DomainError(
+            "CONSENT_REQUIRED",
+            `B24 Constraint 2: Participant '${pid}' has reached legal majority and must directly reconfirm adult self-consent before ritual refresh, deliverable reorder, or archive use`,
+            {
+              httpStatus: 403,
+              details: {
+                reasonCode: "ADULT_MAJORITY_RECONFIRMATION_REQUIRED",
+                participantId: pid,
+              },
+            },
+          );
+        }
+        continue;
+      }
+
       const probe = await this.probeLiveB04ParticipantState(params.sys, pid, params.nowIso);
       if (!probe.participantKnown || !probe.participantActive) {
         if (params.throwOnFailure) {
@@ -1140,33 +1299,48 @@ export class B24AnnualArchiveRitualsService {
         continue;
       }
 
-      const majorityEnv = await tryGetRecord<JsonObject>(
-        this.runtime,
-        params.sys,
-        B24_MAJORITY_TRANSITIONS_COLLECTION,
+      const consents = await this.runtime.listConsents(
+        { ...params.sys, purpose: "annual_archive" },
         pid,
       );
-      const hasConfirmedAdultTransition =
-        majorityEnv !== undefined &&
-        (majorityEnv.data as unknown as B24MajorityTransitionRecord).status ===
-          "adult_self_reconfirmed";
+
+      // P0-3: If B04 has promoted a former minor to adult ("adult"), require explicit adult self-reconfirmation
+      // even if recordMinorMajorityTransition was never manually called!
+      if (probe.minorStatus === "adult" && !hasConfirmedAdultTransition) {
+        const hadMinorHistory = await this.participantHasMinorHistory(params.sys, pid, consents);
+        if (hadMinorHistory) {
+          unconfirmedCameOfAge.add(pid);
+          if (params.throwOnFailure) {
+            throw new DomainError(
+              "CONSENT_REQUIRED",
+              `B24 Constraint 2: Former minor participant '${pid}' is now registered as an adult in B04 and must directly reconfirm adult self-consent`,
+              {
+                httpStatus: 403,
+                details: {
+                  reasonCode: "ADULT_MAJORITY_RECONFIRMATION_REQUIRED",
+                  participantId: pid,
+                },
+              },
+            );
+          }
+          continue;
+        }
+      }
 
       const isMinor = !hasConfirmedAdultTransition && probe.minorStatus === "minor";
       if (isMinor) {
         containsMinor = true;
       }
 
-      const consents = await this.runtime.listConsents(
-        { ...params.sys, purpose: "annual_archive" },
-        pid,
-      );
       const candidates = consents.filter((c) => {
         if (!params.acceptedPurposes.includes(c.purpose)) return false;
         if (!this.consentMatchesB24Resource(c, pid)) return false;
         if (c.status !== "active" || c.withdrawnAt !== null) return false;
         if (c.expiresAt !== null && Date.parse(c.expiresAt) <= nowMs) return false;
-        // Constraint 2: if participant reached majority, prior guardian consent is no longer valid!
-        if (hasConfirmedAdultTransition && c.grantorCapacity !== "self") return false;
+        // P0-3 + Constraint 2: Any adult participant (whether promoted from minor or always adult) MUST use adult 'self' consent, never minor/guardian consent!
+        if (!isMinor && (c.grantorCapacity !== "self" || c.isMinor === true)) {
+          return false;
+        }
         return true;
       });
 
@@ -1232,18 +1406,66 @@ export class B24AnnualArchiveRitualsService {
     return Object.freeze({
       containsMinor,
       activeAuthorizedParticipantIds: Object.freeze(activeAuthorized),
-      unconfirmedCameOfAgeParticipantIds: Object.freeze(unconfirmedMajority),
+      unconfirmedCameOfAgeParticipantIds: Object.freeze(Array.from(unconfirmedCameOfAge)),
     });
   }
 
-  private async findWithdrawnOrDeletedAssetsAndUpstreamRefs(params: {
+  private async buildSharedHouseholdCoMemberActors(
+    sys: ActorContext,
+    ownerActorId: string,
+  ): Promise<ReadonlySet<string>> {
+    const allowedOwners = new Set<string>([ownerActorId]);
+    const households = await this.scanAllInCollection<Record<string, unknown>>(
+      sys,
+      B11_HOUSEHOLDS_COLLECTION,
+      (d) =>
+        d.status === "active" &&
+        Array.isArray(d.members) &&
+        d.members.some(
+          (m) =>
+            m !== null &&
+            typeof m === "object" &&
+            (m as Record<string, unknown>).actorId === ownerActorId,
+        ),
+    );
+    for (const h of households) {
+      if (Array.isArray(h.data.members)) {
+        for (const m of h.data.members) {
+          if (
+            m !== null &&
+            typeof m === "object" &&
+            typeof (m as Record<string, unknown>).actorId === "string"
+          ) {
+            allowedOwners.add(String((m as Record<string, unknown>).actorId));
+          }
+        }
+      }
+    }
+    return allowedOwners;
+  }
+
+  /**
+   * P0-2 & Negative Case 2:
+   * - Verifies cross-actor ownership/household boundaries on referenced B22 narratives (strict owner-only!),
+   *   B20 scenes, B11 library assets, B05 media intakes, and B17 work certificates.
+   * - Unions all participantIds discovered on referenced records so group-photo subjects cannot be smuggled
+   *   into a 1-person ritual without consent/majority checks.
+   * - Returns all withdrawn/deleted/quarantined/frozen asset/work/scene/narrative IDs.
+   */
+  private async inspectReferencedAssetsOwnershipParticipantsAndRevocations(params: {
     readonly sys: ActorContext;
+    readonly ritualOwnerActorId: string;
+    readonly ritualParticipantIds: readonly string[];
     readonly assetIds: readonly string[];
     readonly workIds?: readonly string[];
     readonly b20SceneId?: string | null;
     readonly b22NarrativeId?: string | null;
+    readonly enforceOwnershipThrow: boolean;
     readonly throwOnOpenSafetyCircuit?: boolean;
-  }): Promise<readonly string[]> {
+  }): Promise<{
+    readonly revokedOrUnauthorizedRefIds: readonly string[];
+    readonly discoveredParticipantIds: readonly string[];
+  }> {
     const openCircuits = await this.scanAllInCollection<Record<string, unknown>>(
       params.sys,
       B17_RISK_CIRCUITS_COLLECTION,
@@ -1257,9 +1479,62 @@ export class B24AnnualArchiveRitualsService {
       );
     }
 
-    const revokedAssetIds = new Set<string>();
-    const assetSet = new Set(params.assetIds);
+    const allowedHouseholdOwners = await this.buildSharedHouseholdCoMemberActors(
+      params.sys,
+      params.ritualOwnerActorId,
+    );
+    const ritualPidsSet = new Set(params.ritualParticipantIds);
+    const discoveredPids = new Set<string>();
+    const revokedIds = new Set<string>();
 
+    const recordPidsFrom = (data: Record<string, unknown>, env: RecordEnvelope<JsonObject>): void => {
+      if (typeof data.participantId === "string") discoveredPids.add(data.participantId);
+      if (Array.isArray(data.participantIds)) {
+        for (const p of data.participantIds) {
+          if (typeof p === "string") discoveredPids.add(p);
+        }
+      }
+      for (const p of env.participantIds) {
+        if (typeof p === "string") discoveredPids.add(p);
+      }
+    };
+
+    const verifySharedOrOwnedRecord = (
+      refId: string,
+      label: string,
+      data: Record<string, unknown>,
+      env: RecordEnvelope<JsonObject>,
+    ): boolean => {
+      const recOwner =
+        typeof data.ownerActorId === "string"
+          ? data.ownerActorId
+          : typeof env.ownerActorId === "string"
+            ? env.ownerActorId
+            : null;
+      if (recOwner === null || allowedHouseholdOwners.has(recOwner)) {
+        return true;
+      }
+      // Also allow if the record explicitly belongs to a participant in the ritual AND is not a private-owner-only B22 narrative
+      const recPids: string[] = [];
+      if (typeof data.participantId === "string") recPids.push(data.participantId);
+      if (Array.isArray(data.participantIds)) {
+        for (const p of data.participantIds) if (typeof p === "string") recPids.push(p);
+      }
+      if (recPids.length > 0 && recPids.every((p) => ritualPidsSet.has(p))) {
+        return true;
+      }
+      if (params.enforceOwnershipThrow) {
+        throw new DomainError(
+          "AUTH_FORBIDDEN",
+          `Cross-actor reference to ${label} '${refId}' owned by another user is forbidden`,
+          { details: { reasonCode: "CROSS_ACTOR_RESOURCE_REFERENCE_FORBIDDEN", refId } },
+        );
+      }
+      revokedIds.add(refId);
+      return false;
+    };
+
+    const assetSet = new Set(params.assetIds);
     if (assetSet.size > 0) {
       // 1. B05 media.deletion-receipts
       const delReceipts = await this.scanAllInCollection<Record<string, unknown>>(
@@ -1277,10 +1552,10 @@ export class B24AnnualArchiveRitualsService {
             : typeof r.data.mediaAssetId === "string"
               ? r.data.mediaAssetId
               : r.id;
-        revokedAssetIds.add(aid);
+        revokedIds.add(aid);
       }
 
-      // 2. B05 media.intake-results withdrawn/deleted/quarantined
+      // 2. B05 media.intake-results
       const intakes = await this.scanAllInCollection<Record<string, unknown>>(
         params.sys,
         MEDIA_INTAKE_RESULTS_COLLECTION,
@@ -1288,6 +1563,9 @@ export class B24AnnualArchiveRitualsService {
           (typeof d.assetId === "string" && assetSet.has(d.assetId)) || assetSet.has(env.id),
       );
       for (const intake of intakes) {
+        const aid = typeof intake.data.assetId === "string" ? intake.data.assetId : intake.id;
+        verifySharedOrOwnedRecord(aid, "media intake asset", intake.data, intake);
+        recordPidsFrom(intake.data, intake);
         const st = intake.data.status;
         if (
           st === "deleted" ||
@@ -1296,8 +1574,7 @@ export class B24AnnualArchiveRitualsService {
           st === "rejected" ||
           intake.data.withdrawn === true
         ) {
-          const aid = typeof intake.data.assetId === "string" ? intake.data.assetId : intake.id;
-          revokedAssetIds.add(aid);
+          revokedIds.add(aid);
         }
       }
 
@@ -1310,13 +1587,11 @@ export class B24AnnualArchiveRitualsService {
           aid,
         );
         if (b11Env !== undefined) {
+          verifySharedOrOwnedRecord(aid, "B11 library asset", b11Env.data, b11Env);
+          recordPidsFrom(b11Env.data, b11Env);
           const ls = b11Env.data.lifecycleState;
-          if (
-            ls === "deleted" ||
-            ls === "pending_erasure" ||
-            ls === "deletion_conflict_frozen"
-          ) {
-            revokedAssetIds.add(aid);
+          if (ls === "deleted" || ls === "pending_erasure" || ls === "deletion_conflict_frozen") {
+            revokedIds.add(aid);
           }
         }
       }
@@ -1326,9 +1601,12 @@ export class B24AnnualArchiveRitualsService {
         (d) => typeof d.upstreamRefId === "string" && assetSet.has(d.upstreamRefId),
       );
       for (const env of b11MatchingUpstream) {
+        const aid = String(env.data.upstreamRefId);
+        verifySharedOrOwnedRecord(aid, "B11 library upstream asset", env.data, env);
+        recordPidsFrom(env.data, env);
         const ls = env.data.lifecycleState;
         if (ls === "deleted" || ls === "pending_erasure" || ls === "deletion_conflict_frozen") {
-          revokedAssetIds.add(String(env.data.upstreamRefId));
+          revokedIds.add(aid);
         }
       }
 
@@ -1341,7 +1619,7 @@ export class B24AnnualArchiveRitualsService {
           d.status !== "resolved_retained",
       );
       for (const c of b11Conflicts) {
-        revokedAssetIds.add(String(c.data.assetId));
+        revokedIds.add(String(c.data.assetId));
       }
     }
 
@@ -1354,18 +1632,21 @@ export class B24AnnualArchiveRitualsService {
         (d, env) => (typeof d.workId === "string" && workSet.has(d.workId)) || workSet.has(env.id),
       );
       for (const cEnv of certs) {
+        const wid = String(cEnv.data.workId ?? cEnv.id);
+        verifySharedOrOwnedRecord(wid, "B17 certified work", cEnv.data, cEnv);
+        recordPidsFrom(cEnv.data, cEnv);
         const ls = cEnv.data.lifecycleStatus;
         const st = cEnv.data.status;
         if (
           (typeof ls === "string" && ls !== "certified_active") ||
           (typeof st === "string" && st !== "certified_active" && st !== "active")
         ) {
-          revokedAssetIds.add(String(cEnv.data.workId ?? cEnv.id));
+          revokedIds.add(wid);
         }
       }
     }
 
-    // 5. B20 multi-person family scene withdrawals
+    // 5. B20 multi-person family scene ownership, participant union & withdrawals
     if (params.b20SceneId) {
       const sceneEnv = await tryGetRecord<JsonObject>(
         this.runtime,
@@ -1374,14 +1655,16 @@ export class B24AnnualArchiveRitualsService {
         params.b20SceneId,
       );
       if (sceneEnv === undefined) {
-        revokedAssetIds.add(params.b20SceneId);
+        revokedIds.add(params.b20SceneId);
       } else {
+        verifySharedOrOwnedRecord(params.b20SceneId, "B20 multi-person scene", sceneEnv.data, sceneEnv);
+        recordPidsFrom(sceneEnv.data, sceneEnv);
         const st = sceneEnv.data.status;
         const withdrawnPids = Array.isArray(sceneEnv.data.withdrawnParticipantIds)
           ? sceneEnv.data.withdrawnParticipantIds
           : [];
         if (st !== "active" || withdrawnPids.length > 0) {
-          revokedAssetIds.add(params.b20SceneId);
+          revokedIds.add(params.b20SceneId);
         }
         const rootSceneId =
           typeof sceneEnv.data.rootSceneId === "string"
@@ -1393,12 +1676,12 @@ export class B24AnnualArchiveRitualsService {
           (d) => d.rootSceneId === rootSceneId || d.targetSceneId === params.b20SceneId,
         );
         if (b20Withdrawals.length > 0) {
-          revokedAssetIds.add(params.b20SceneId);
+          revokedIds.add(params.b20SceneId);
         }
       }
     }
 
-    // 6. B22 future-self narrative purged check
+    // 6. B22 future-self narrative: STRICT private_owner_only check (sharedWithFamilyByDefault === false)!
     if (params.b22NarrativeId) {
       const narEnv = await tryGetRecord<JsonObject>(
         this.runtime,
@@ -1406,12 +1689,40 @@ export class B24AnnualArchiveRitualsService {
         B22_NARRATIVES_COLLECTION,
         params.b22NarrativeId,
       );
-      if (narEnv === undefined || narEnv.data.status === "purged_by_owner") {
-        revokedAssetIds.add(params.b22NarrativeId);
+      if (narEnv === undefined) {
+        revokedIds.add(params.b22NarrativeId);
+      } else {
+        const narOwner =
+          typeof narEnv.data.ownerActorId === "string"
+            ? narEnv.data.ownerActorId
+            : narEnv.ownerActorId;
+        if (narOwner !== params.ritualOwnerActorId) {
+          if (params.enforceOwnershipThrow) {
+            throw new DomainError(
+              "AUTH_FORBIDDEN",
+              `B22 future-self narratives are private_owner_only; referencing narrative '${params.b22NarrativeId}' owned by another user is forbidden`,
+              {
+                details: {
+                  reasonCode: "CROSS_USER_PRIVATE_B22_NARRATIVE_FORBIDDEN",
+                  narrativeId: params.b22NarrativeId,
+                },
+              },
+            );
+          }
+          revokedIds.add(params.b22NarrativeId);
+        } else {
+          recordPidsFrom(narEnv.data, narEnv);
+          if (narEnv.data.status === "purged_by_owner") {
+            revokedIds.add(params.b22NarrativeId);
+          }
+        }
       }
     }
 
-    return Object.freeze(Array.from(revokedAssetIds));
+    return Object.freeze({
+      revokedOrUnauthorizedRefIds: Object.freeze(Array.from(revokedIds)),
+      discoveredParticipantIds: Object.freeze(Array.from(discoveredPids)),
+    });
   }
 
   private assertOwnerOrPrivilegedReader(
@@ -1431,6 +1742,57 @@ export class B24AnnualArchiveRitualsService {
       "AUTH_FORBIDDEN",
       "Caller is not the owner of this B24 family ritual or archive resource",
     );
+  }
+
+  private async actorIsSubjectOrGuardianOfParticipant(
+    sys: ActorContext,
+    actor: ActorContext,
+    participantId: string,
+    nowIso: string,
+  ): Promise<{
+    readonly authorizedForSubjectWideControl: boolean;
+    readonly probe: {
+      readonly participantKnown: boolean;
+      readonly participantActive: boolean;
+      readonly minorStatus: "adult" | "minor" | "unknown";
+    };
+  }> {
+    const probe = await this.probeLiveB04ParticipantState(sys, participantId, nowIso);
+    const roles = Array.isArray(actor.roles) ? actor.roles : [];
+    if (
+      actor.identityKind === "service_account" ||
+      (actor.stepUp === true &&
+        (roles.includes("platform_admin") || roles.includes("privacy_officer")))
+    ) {
+      return { authorizedForSubjectWideControl: true, probe };
+    }
+    if (!probe.participantKnown) {
+      return { authorizedForSubjectWideControl: false, probe };
+    }
+    if (probe.minorStatus === "adult") {
+      const isSelf = await this.probeLiveB04AdultSelfOwnership(sys, participantId, actor.actorId);
+      if (isSelf) return { authorizedForSubjectWideControl: true, probe };
+    } else if (probe.minorStatus === "minor") {
+      const isLiveGuardian = await this.probeLiveB04GuardianAuthorityForScope(
+        sys,
+        participantId,
+        actor.actorId,
+        { resource: `privacy.subject:${participantId}`, actions: ["process"] },
+      );
+      if (isLiveGuardian) {
+        return { authorizedForSubjectWideControl: true, probe };
+      }
+    }
+    const consents = await this.runtime.listConsents(
+      { ...sys, purpose: "annual_archive" },
+      participantId,
+    );
+    const wasRecordedGuardianOrSelf = consents.some(
+      (c) =>
+        c.grantorActorId === actor.actorId &&
+        (c.grantorCapacity === "guardian" || c.grantorCapacity === "self"),
+    );
+    return { authorizedForSubjectWideControl: wasRecordedGuardianOrSelf, probe };
   }
 
   // =========================================================================
@@ -1468,9 +1830,7 @@ export class B24AnnualArchiveRitualsService {
     );
 
     const requestedRitualId =
-      obj.ritualId === undefined
-        ? null
-        : requireB24Identifier(obj.ritualId, "ritualId");
+      obj.ritualId === undefined ? null : requireB24Identifier(obj.ritualId, "ritualId");
 
     return this.runClaimedIdempotentAction({
       sys,
@@ -1537,7 +1897,8 @@ export class B24AnnualArchiveRitualsService {
           );
         }
 
-        const ritualId = requestedRitualId ?? `b24rit_${randomUUID().replace(/-/g, "").slice(0, 20)}`;
+        const ritualId =
+          requestedRitualId ?? `b24rit_${randomUUID().replace(/-/g, "").slice(0, 20)}`;
         const existing = await tryGetRecord<JsonObject>(
           this.runtime,
           sys,
@@ -1551,20 +1912,14 @@ export class B24AnnualArchiveRitualsService {
           );
         }
 
-        // Check if any member already has deceased/estranged cutoff active
         const sensitivityModes = await this.loadMemberSensitivityMap(
           sys,
           actor.actorId,
           schedule.participantIds,
         );
-        const autoPausedForBereavement = schedule.participantIds.some((pid) => {
-          const mode = sensitivityModes[pid];
-          return (
-            mode === "deceased_immediate_cutoff" ||
-            mode === "estranged_immediate_cutoff" ||
-            mode === "sensitive_gentle_archive_only"
-          );
-        });
+        const autoPausedForBereavement = schedule.participantIds.some(
+          (pid) => (sensitivityModes[pid] ?? "standard") !== "standard",
+        );
 
         const hmacHex = await this.ensureTenantUnsubHmacHex(sys, nowIso);
         const oneClickUnsubscribeToken = mintB24OneClickUnsubscribeToken({
@@ -1688,16 +2043,26 @@ export class B24AnnualArchiveRitualsService {
   ): Promise<Readonly<Record<string, B24MemberSensitivityMode>>> {
     const out: Record<string, B24MemberSensitivityMode> = {};
     for (const pid of participantIds) {
-      const sid = b24Sha256(`${ownerActorId}:${pid}`).slice(0, 32);
-      const env = await tryGetRecord<JsonObject>(
-        this.runtime,
-        sys,
-        B24_MEMBER_SENSITIVITY_COLLECTION,
-        sid,
-      );
-      if (env !== undefined) {
-        const rec = env.data as unknown as B24MemberSensitivityRecord;
-        out[pid] = rec.sensitivityMode;
+      const ownerKey = b24Sha256(`${ownerActorId}\n${pid}`).slice(0, 32);
+      const subjectKey = `subj_${b24Sha256(`subject\n${pid}`).slice(0, 27)}`;
+      let effective: B24MemberSensitivityMode = "standard";
+
+      for (const key of [ownerKey, subjectKey]) {
+        const env = await tryGetRecord<JsonObject>(
+          this.runtime,
+          sys,
+          B24_MEMBER_SENSITIVITY_COLLECTION,
+          key,
+        );
+        if (env !== undefined) {
+          const rec = env.data as unknown as B24MemberSensitivityRecord;
+          if (SENSITIVITY_PRECEDENCE[rec.sensitivityMode] > SENSITIVITY_PRECEDENCE[effective]) {
+            effective = rec.sensitivityMode;
+          }
+        }
+      }
+      if (effective !== "standard") {
+        out[pid] = effective;
       }
     }
     return out;
@@ -1758,18 +2123,32 @@ export class B24AnnualArchiveRitualsService {
               ? prev.pausedUntilIso
               : obj.pausedUntilIso === null
                 ? null
-                : (() => {
-                    const s = String(obj.pausedUntilIso);
-                    if (!Number.isFinite(Date.parse(s))) {
-                      throw new DomainError("VALIDATION_FAILED", "pausedUntilIso must be UTC ISO");
-                    }
-                    return s;
-                  })();
+                : requireB24UtcIso(obj.pausedUntilIso, "pausedUntilIso");
 
           const reminderOptIn =
             obj.reminderOptIn === undefined
               ? prev.reminderOptIn
               : requireB24StrictBoolean(obj.reminderOptIn, "reminderOptIn");
+
+          // P1-1: Refuse re-enabling proactive reminders or unpausing while any member has active bereavement/estranged sensitivity cutoff!
+          const sensitivityMap = await this.loadMemberSensitivityMap(
+            sys,
+            prev.ownerActorId,
+            prev.participantIds,
+          );
+          const hasSensitiveCutoff = prev.participantIds.some(
+            (pid) => (sensitivityMap[pid] ?? "standard") !== "standard",
+          );
+          if (hasSensitiveCutoff && (obj.reminderOptIn === true || obj.paused === false)) {
+            throw new DomainError(
+              "PROCESSING_RESTRICTED",
+              "B24 Constraint 1: Proactive reminders cannot be re-enabled or unpaused while a ritual member has active deceased/estranged sensitivity cutoff; reset member sensitivity to 'standard' first",
+              {
+                httpStatus: 422,
+                details: { reasonCode: "SENSITIVE_MEMBER_REMINDER_CUTOFF_ACTIVE" },
+              },
+            );
+          }
 
           const frequency =
             obj.frequency === undefined
@@ -1780,7 +2159,10 @@ export class B24AnnualArchiveRitualsService {
                     throw new DomainError(
                       "PROCESSING_RESTRICTED",
                       `Unsupported or addictive reminder frequency '${f}'`,
-                      { httpStatus: 422, details: { reasonCode: "ADDICTIVE_REMINDER_FREQUENCY_FORBIDDEN" } },
+                      {
+                        httpStatus: 422,
+                        details: { reasonCode: "ADDICTIVE_REMINDER_FREQUENCY_FORBIDDEN" },
+                      },
                     );
                   }
                   return f as B24ReminderFrequency;
@@ -1802,7 +2184,10 @@ export class B24AnnualArchiveRitualsService {
             quietEnd < 0 ||
             quietEnd > 1439
           ) {
-            throw new DomainError("VALIDATION_FAILED", "quietHoursStartMinute/EndMinute must be 0..1439");
+            throw new DomainError(
+              "VALIDATION_FAILED",
+              "quietHoursStartMinute/EndMinute must be 0..1439",
+            );
           }
 
           let mutedParticipantIds = prev.mutedParticipantIds;
@@ -1831,7 +2216,10 @@ export class B24AnnualArchiveRitualsService {
                     typeof c !== "string" ||
                     !(B24_REMINDER_CHANNELS as readonly string[]).includes(c)
                   ) {
-                    throw new DomainError("VALIDATION_FAILED", `Invalid reminderChannel '${String(c)}'`);
+                    throw new DomainError(
+                      "VALIDATION_FAILED",
+                      `Invalid reminderChannel '${String(c)}'`,
+                    );
                   }
                   return c as B24ReminderChannel;
                 }),
@@ -1851,7 +2239,10 @@ export class B24AnnualArchiveRitualsService {
               : requireB24SafeText(obj.customReminderMessage, "customReminderMessage", 300);
 
           assertB24NonManipulativeReminderCopy([customReminderMessage], "updateReminderControls");
-          assertB24NonMedicalIllustrativeComparison([customReminderMessage], "updateReminderControls");
+          assertB24NonMedicalIllustrativeComparison(
+            [customReminderMessage],
+            "updateReminderControls",
+          );
 
           const next: B24RitualSubscriptionRecord = Object.freeze({
             ...prev,
@@ -1932,7 +2323,7 @@ export class B24AnnualArchiveRitualsService {
         ? null
         : requireB24SafeText(obj.reasonNote, "reasonNote", 240);
 
-    const sensitivityId = b24Sha256(`${actor.actorId}:${participantId}`).slice(0, 32);
+    const ownerSensitivityId = b24Sha256(`${actor.actorId}\n${participantId}`).slice(0, 32);
 
     return this.runClaimedIdempotentAction({
       sys,
@@ -1940,12 +2331,12 @@ export class B24AnnualArchiveRitualsService {
       actionName: "b24.setMemberSensitivityMode",
       idempotencyKeyRaw,
       fingerprintPayload: obj as JsonObject,
-      onReplay: async () => {
+      onReplay: async (stored) => {
         const env = await tryGetRecord<JsonObject>(
           this.runtime,
           sys,
           B24_MEMBER_SENSITIVITY_COLLECTION,
-          sensitivityId,
+          String(stored.refId),
         );
         if (env === undefined) {
           throw new DomainError("RESOURCE_NOT_FOUND", "Sensitivity record not found on replay");
@@ -1954,41 +2345,73 @@ export class B24AnnualArchiveRitualsService {
       },
       onExecute: async (_actionId, nowIso) => {
         const immediatePushCutoffApplied = sensitivityMode !== "standard";
+        const subjectCheck = await this.actorIsSubjectOrGuardianOfParticipant(
+          sys,
+          actor,
+          participantId,
+          nowIso,
+        );
+        const subjectScopedPropagation = subjectCheck.authorizedForSubjectWideControl;
 
-        // Immediately propagate push cutoff across all rituals owned by actor containing participantId
+        // P1-1: If caller is the subject/guardian of participantId, propagate cutoff across ALL rituals in the tenant
+        // containing participantId; otherwise propagate across rituals owned by caller.
         const matchingRituals = await this.scanAllInCollection<B24RitualSubscriptionRecord>(
           sys,
           B24_RITUALS_COLLECTION,
-          (d) => d.ownerActorId === actor.actorId && d.participantIds.includes(participantId),
+          (d) =>
+            d.participantIds.includes(participantId) &&
+            (subjectScopedPropagation || d.ownerActorId === actor.actorId),
         );
-        const affectedRitualIds: string[] = [];
 
+        const affectedRitualIds: string[] = [];
         for (const rEnv of matchingRituals) {
-          const prev = rEnv.data as unknown as B24RitualSubscriptionRecord;
-          affectedRitualIds.push(prev.ritualId);
-          if (immediatePushCutoffApplied && (!prev.paused || prev.reminderOptIn)) {
-            const halted: B24RitualSubscriptionRecord = Object.freeze({
-              ...prev,
-              paused: true,
-              reminderOptIn: false,
-              updatedAt: nowIso,
-            });
-            await this.runtime.updateRecord(sys, {
-              collection: B24_RITUALS_COLLECTION,
-              id: prev.ritualId,
-              expectedVersion: rEnv.version,
-              data: halted as unknown as JsonObject,
-              idempotencyKey: `b24-sens-halt:${prev.ritualId}:v${rEnv.version}:${nowIso}`,
-            });
+          const rId = (rEnv.data as unknown as B24RitualSubscriptionRecord).ritualId;
+          affectedRitualIds.push(rId);
+          if (immediatePushCutoffApplied) {
+            for (let cas = 0; cas < MAX_CAS_RETRIES; cas += 1) {
+              const curEnv = await tryGetRecord<JsonObject>(
+                this.runtime,
+                sys,
+                B24_RITUALS_COLLECTION,
+                rId,
+              );
+              if (curEnv === undefined) break;
+              const prev = curEnv.data as unknown as B24RitualSubscriptionRecord;
+              if (prev.paused && !prev.reminderOptIn) break;
+              const halted: B24RitualSubscriptionRecord = Object.freeze({
+                ...prev,
+                paused: true,
+                reminderOptIn: false,
+                updatedAt: nowIso,
+              });
+              try {
+                await this.runtime.updateRecord(sys, {
+                  collection: B24_RITUALS_COLLECTION,
+                  id: prev.ritualId,
+                  expectedVersion: curEnv.version,
+                  data: halted as unknown as JsonObject,
+                  idempotencyKey: `b24-sens-halt:${prev.ritualId}:v${curEnv.version}:${nowIso}`,
+                });
+                break;
+              } catch (err) {
+                if (err instanceof DomainError && err.code === "VERSION_CONFLICT") continue;
+                throw err;
+              }
+            }
           }
         }
 
+        const primaryId = subjectScopedPropagation
+          ? `subj_${b24Sha256(`subject\n${participantId}`).slice(0, 27)}`
+          : ownerSensitivityId;
+
         const record: B24MemberSensitivityRecord = Object.freeze({
-          sensitivityId,
+          sensitivityId: primaryId,
           tenantId: actor.tenantId,
           ownerActorId: actor.actorId,
           participantId,
           sensitivityMode,
+          subjectScopedPropagation,
           reasonNote,
           affectedRitualIds: Object.freeze(affectedRitualIds.sort()),
           immediatePushCutoffApplied,
@@ -1996,39 +2419,55 @@ export class B24AnnualArchiveRitualsService {
           updatedAt: nowIso,
         });
 
-        const existing = await tryGetRecord<JsonObject>(
-          this.runtime,
-          sys,
-          B24_MEMBER_SENSITIVITY_COLLECTION,
-          sensitivityId,
-        );
-        if (existing === undefined) {
-          await this.runtime.createRecord(sys, {
-            collection: B24_MEMBER_SENSITIVITY_COLLECTION,
-            id: sensitivityId,
-            processingPurpose: "annual_archive",
-            ownerActorId: actor.actorId,
-            participantIds: [],
-            data: record as unknown as JsonObject,
-            idempotencyKey: `b24-sens-create:${sensitivityId}`,
-          });
-        } else {
-          await this.runtime.updateRecord(sys, {
-            collection: B24_MEMBER_SENSITIVITY_COLLECTION,
-            id: sensitivityId,
-            expectedVersion: existing.version,
-            data: record as unknown as JsonObject,
-            idempotencyKey: `b24-sens-upd:${sensitivityId}:v${existing.version}`,
-          });
+        const upsertSens = async (id: string, rec: B24MemberSensitivityRecord): Promise<void> => {
+          for (let cas = 0; cas < MAX_CAS_RETRIES; cas += 1) {
+            const existing = await tryGetRecord<JsonObject>(
+              this.runtime,
+              sys,
+              B24_MEMBER_SENSITIVITY_COLLECTION,
+              id,
+            );
+            try {
+              if (existing === undefined) {
+                await this.runtime.createRecord(sys, {
+                  collection: B24_MEMBER_SENSITIVITY_COLLECTION,
+                  id,
+                  processingPurpose: "annual_archive",
+                  ownerActorId: actor.actorId,
+                  participantIds: [],
+                  data: { ...rec, sensitivityId: id } as unknown as JsonObject,
+                  idempotencyKey: `b24-sens-create:${id}`,
+                });
+              } else {
+                await this.runtime.updateRecord(sys, {
+                  collection: B24_MEMBER_SENSITIVITY_COLLECTION,
+                  id,
+                  expectedVersion: existing.version,
+                  data: { ...rec, sensitivityId: id } as unknown as JsonObject,
+                  idempotencyKey: `b24-sens-upd:${id}:v${existing.version}`,
+                });
+              }
+              return;
+            } catch (err) {
+              if (err instanceof DomainError && err.code === "VERSION_CONFLICT") continue;
+              throw err;
+            }
+          }
+        };
+
+        await upsertSens(primaryId, record);
+        if (subjectScopedPropagation && primaryId !== ownerSensitivityId) {
+          await upsertSens(ownerSensitivityId, record);
         }
 
         await this.runtime.appendAudit(sys, {
           action: "b24.member.sensitivity.updated",
           resourceType: B24_MEMBER_SENSITIVITY_COLLECTION,
-          resourceId: sensitivityId,
+          resourceId: primaryId,
           details: {
             participantId,
             sensitivityMode,
+            subjectScopedPropagation,
             immediatePushCutoffApplied,
             affectedRitualCount: affectedRitualIds.length,
           },
@@ -2037,7 +2476,7 @@ export class B24AnnualArchiveRitualsService {
         return {
           result: record,
           resultKind: "sensitivity_ref",
-          refId: sensitivityId,
+          refId: primaryId,
         };
       },
     });
@@ -2066,144 +2505,143 @@ export class B24AnnualArchiveRitualsService {
       fingerprintPayload: { ritualId, ...(obj as JsonObject) },
       onReplay: async (stored) => stored.metadata as unknown as B24ReminderEvaluationReceipt,
       onExecute: async (_actionId, nowIso) => {
-        const env = await tryGetRecord<JsonObject>(
-          this.runtime,
-          sys,
-          B24_RITUALS_COLLECTION,
-          ritualId,
-        );
-        if (env === undefined) {
-          throw new DomainError("RESOURCE_NOT_FOUND", `B24 ritual '${ritualId}' was not found`);
-        }
-        const ritual = env.data as unknown as B24RitualSubscriptionRecord;
-        this.assertOwnerOrPrivilegedReader(actor, ritual.ownerActorId, false);
+        for (let cas = 0; cas < MAX_CAS_RETRIES; cas += 1) {
+          const env = await tryGetRecord<JsonObject>(
+            this.runtime,
+            sys,
+            B24_RITUALS_COLLECTION,
+            ritualId,
+          );
+          if (env === undefined) {
+            throw new DomainError("RESOURCE_NOT_FOUND", `B24 ritual '${ritualId}' was not found`);
+          }
+          const ritual = env.data as unknown as B24RitualSubscriptionRecord;
+          this.assertOwnerOrPrivilegedReader(actor, ritual.ownerActorId, false);
 
-        const copyToEvaluate =
-          obj.candidateReminderCopy === undefined
-            ? ritual.customReminderMessage
-            : requireB24SafeText(obj.candidateReminderCopy, "candidateReminderCopy", 300);
+          const copyToEvaluate =
+            obj.candidateReminderCopy === undefined
+              ? ritual.customReminderMessage
+              : requireB24SafeText(obj.candidateReminderCopy, "candidateReminderCopy", 300);
 
-        const sensitivityModes = await this.loadMemberSensitivityMap(
-          sys,
-          ritual.ownerActorId,
-          ritual.participantIds,
-        );
-        const unconfirmedMajority = await this.getUnconfirmedCameOfAgeParticipantIds(
-          sys,
-          ritual.participantIds,
-        );
+          const sensitivityModes = await this.loadMemberSensitivityMap(
+            sys,
+            ritual.ownerActorId,
+            ritual.participantIds,
+          );
 
-        // Also check live consent / DSR status for every participant before dispatching a push!
-        const authEval = await this.evaluateParticipantsAuthorization({
-          sys,
-          participantIds: ritual.participantIds,
-          acceptedPurposes: ["annual_archive", "family_library", "age_transformation"],
-          nowIso,
-          throwOnFailure: false,
-        });
-        const unauthorizedPids = ritual.participantIds.filter(
-          (pid) => !authEval.activeAuthorizedParticipantIds.includes(pid),
-        );
-
-        const baseDecision = evaluateB24ReminderControlsAndDispatch({
-          nowIso,
-          utcOffsetMinutes: ritual.utcOffsetMinutes,
-          reminderOptIn: ritual.reminderOptIn,
-          unsubscribedAt: ritual.unsubscribedAt,
-          subscriptionExpired: ritual.subscriptionStatus !== "active",
-          paused: ritual.paused,
-          pausedUntilIso: ritual.pausedUntilIso,
-          frequency: ritual.frequency,
-          lastDispatchedAtIso: ritual.lastDispatchedAtIso,
-          quietHoursStartMinute: ritual.quietHoursStartMinute,
-          quietHoursEndMinute: ritual.quietHoursEndMinute,
-          ritualParticipantIds: ritual.participantIds,
-          mutedParticipantIds: ritual.mutedParticipantIds,
-          memberSensitivityModes: sensitivityModes,
-          unconfirmedCameOfAgeParticipantIds: unconfirmedMajority,
-          reminderCopyText: copyToEvaluate,
-        });
-
-        const extraReasons = [...baseDecision.suppressionReasons];
-        if (unauthorizedPids.length > 0 && !extraReasons.includes("PARTICIPANT_CONSENT_MISSING_OR_WITHDRAWN")) {
-          extraReasons.push("PARTICIPANT_CONSENT_MISSING_OR_WITHDRAWN");
-        }
-        const finalDecision: B24ReminderDispatchDecision = Object.freeze({
-          ...baseDecision,
-          dispatchAllowed: extraReasons.length === 0,
-          suppressionReasons: Object.freeze(extraReasons),
-        });
-
-        let updatedDispatchCount = ritual.dispatchCount;
-        if (finalDecision.dispatchAllowed) {
-          updatedDispatchCount = ritual.dispatchCount + 1;
-          const updatedRitual: B24RitualSubscriptionRecord = Object.freeze({
-            ...ritual,
-            lastDispatchedAtIso: nowIso,
-            dispatchCount: updatedDispatchCount,
-            updatedAt: nowIso,
+          const authEval = await this.evaluateParticipantsAuthorization({
+            sys,
+            participantIds: ritual.participantIds,
+            acceptedPurposes: ["annual_archive", "family_library", "age_transformation"],
+            nowIso,
+            throwOnFailure: false,
           });
-          await this.runtime.updateRecord(sys, {
-            collection: B24_RITUALS_COLLECTION,
-            id: ritualId,
-            expectedVersion: env.version,
-            data: updatedRitual as unknown as JsonObject,
-            idempotencyKey: `b24-rit-disp:${ritualId}:v${env.version}`,
-          });
-        }
+          const unauthorizedPids = ritual.participantIds.filter(
+            (pid) =>
+              !authEval.activeAuthorizedParticipantIds.includes(pid) &&
+              !authEval.unconfirmedCameOfAgeParticipantIds.includes(pid),
+          );
 
-        await this.runtime.appendAudit(sys, {
-          action: finalDecision.dispatchAllowed
-            ? "b24.reminder.dispatched"
-            : "b24.reminder.suppressed",
-          resourceType: B24_RITUALS_COLLECTION,
-          resourceId: ritualId,
-          details: {
+          const baseDecision = evaluateB24ReminderControlsAndDispatch({
+            nowIso,
+            utcOffsetMinutes: ritual.utcOffsetMinutes,
+            reminderOptIn: ritual.reminderOptIn,
+            unsubscribedAt: ritual.unsubscribedAt,
+            subscriptionExpired: ritual.subscriptionStatus !== "active",
+            paused: ritual.paused,
+            pausedUntilIso: ritual.pausedUntilIso,
+            frequency: ritual.frequency,
+            lastDispatchedAtIso: ritual.lastDispatchedAtIso,
+            quietHoursStartMinute: ritual.quietHoursStartMinute,
+            quietHoursEndMinute: ritual.quietHoursEndMinute,
+            ritualParticipantIds: ritual.participantIds,
+            mutedParticipantIds: ritual.mutedParticipantIds,
+            memberSensitivityModes: sensitivityModes,
+            unconfirmedCameOfAgeParticipantIds: authEval.unconfirmedCameOfAgeParticipantIds,
+            reminderCopyText: copyToEvaluate,
+          });
+
+          const extraReasons = [...baseDecision.suppressionReasons];
+          if (
+            unauthorizedPids.length > 0 &&
+            !extraReasons.includes("PARTICIPANT_CONSENT_MISSING_OR_WITHDRAWN")
+          ) {
+            extraReasons.push("PARTICIPANT_CONSENT_MISSING_OR_WITHDRAWN");
+          }
+          const finalDecision: B24ReminderDispatchDecision = Object.freeze({
+            ...baseDecision,
+            dispatchAllowed: extraReasons.length === 0,
+            suppressionReasons: Object.freeze(extraReasons),
+          });
+
+          let updatedDispatchCount = ritual.dispatchCount;
+          if (finalDecision.dispatchAllowed) {
+            updatedDispatchCount = ritual.dispatchCount + 1;
+            const updatedRitual: B24RitualSubscriptionRecord = Object.freeze({
+              ...ritual,
+              lastDispatchedAtIso: nowIso,
+              dispatchCount: updatedDispatchCount,
+              updatedAt: nowIso,
+            });
+            try {
+              await this.runtime.updateRecord(sys, {
+                collection: B24_RITUALS_COLLECTION,
+                id: ritualId,
+                expectedVersion: env.version,
+                data: updatedRitual as unknown as JsonObject,
+                idempotencyKey: `b24-rit-disp:${ritualId}:v${env.version}`,
+              });
+            } catch (err) {
+              if (err instanceof DomainError && err.code === "VERSION_CONFLICT") continue;
+              throw err;
+            }
+          }
+
+          await this.runtime.appendAudit(sys, {
+            action: finalDecision.dispatchAllowed
+              ? "b24.reminder.dispatched"
+              : "b24.reminder.suppressed",
+            resourceType: B24_RITUALS_COLLECTION,
+            resourceId: ritualId,
+            details: {
+              dispatched: finalDecision.dispatchAllowed,
+              suppressionReasons: [...finalDecision.suppressionReasons],
+              sensitiveModeActive: finalDecision.sensitiveModeActive,
+              harmfulAnniversaryPushBlocked: finalDecision.harmfulAnniversaryPushBlocked,
+            },
+          });
+
+          const receipt: B24ReminderEvaluationReceipt = Object.freeze({
+            ritualId,
+            evaluatedAt: nowIso,
+            decision: finalDecision,
             dispatched: finalDecision.dispatchAllowed,
-            suppressionReasons: [...finalDecision.suppressionReasons],
-            sensitiveModeActive: finalDecision.sensitiveModeActive,
-            harmfulAnniversaryPushBlocked: finalDecision.harmfulAnniversaryPushBlocked,
-          },
-        });
+            updatedDispatchCount,
+            oneClickUnsubscribeUrlPath: `/v1/public/rituals/b24/unsubscribe?token=${encodeURIComponent(
+              ritual.oneClickUnsubscribeToken,
+            )}`,
+          });
 
-        const receipt: B24ReminderEvaluationReceipt = Object.freeze({
-          ritualId,
-          evaluatedAt: nowIso,
-          decision: finalDecision,
-          dispatched: finalDecision.dispatchAllowed,
-          updatedDispatchCount,
-          oneClickUnsubscribeUrlPath: `/v1/public/rituals/b24/unsubscribe?token=${encodeURIComponent(
-            ritual.oneClickUnsubscribeToken,
-          )}`,
-        });
-
-        return {
-          result: receipt,
-          resultKind: "reminder_eval_json",
-          refId: ritualId,
-          metadata: receipt as unknown as JsonObject,
-        };
+          return {
+            result: receipt,
+            resultKind: "reminder_eval_json",
+            refId: ritualId,
+            metadata: receipt as unknown as JsonObject,
+          };
+        }
+        throw new DomainError(
+          "VERSION_CONFLICT",
+          "Concurrent reminder dispatch conflict; retry",
+          { retryable: true },
+        );
       },
     });
   }
 
   async oneClickUnsubscribeByToken(rawToken: unknown): Promise<B24OneClickUnsubscribeReceipt> {
-    if (typeof rawToken !== "string" || !rawToken.startsWith("b24unsub.")) {
-      throw new DomainError("AUTH_FORBIDDEN", "Invalid one-click unsubscribe token");
-    }
-    const parts = rawToken.split(".");
-    if (parts.length !== 3 || !parts[1]) {
-      throw new DomainError("AUTH_FORBIDDEN", "Malformed one-click unsubscribe token");
-    }
-    let candidateTenantId = "";
-    try {
-      const decoded = Buffer.from(parts[1], "base64url").toString("utf8");
-      candidateTenantId = decoded.split(":")[0] ?? "";
-    } catch {
-      throw new DomainError("AUTH_FORBIDDEN", "Malformed one-click unsubscribe token payload");
-    }
+    const candidateTenantId = extractB24UnsubscribeTokenTenantId(rawToken);
     if (!candidateTenantId) {
-      throw new DomainError("AUTH_FORBIDDEN", "Invalid tenant binding in unsubscribe token");
+      throw new DomainError("AUTH_FORBIDDEN", "Invalid or malformed one-click unsubscribe token");
     }
 
     const sys = systemActor(candidateTenantId);
@@ -2223,7 +2661,10 @@ export class B24AnnualArchiveRitualsService {
       resolveTenantSecretHex: (tid) => (tid === candidateTenantId ? secretHex : null),
     });
     if (!verified.valid || !verified.ritualId || !verified.ownerActorId) {
-      throw new DomainError("AUTH_FORBIDDEN", "One-click unsubscribe token signature verification failed");
+      throw new DomainError(
+        "AUTH_FORBIDDEN",
+        "One-click unsubscribe token signature verification failed",
+      );
     }
 
     const nowIso = this.clock().toISOString();
@@ -2306,10 +2747,7 @@ export class B24AnnualArchiveRitualsService {
     const reachedMajorityAt =
       obj.reachedMajorityAt === undefined
         ? this.clock().toISOString()
-        : String(obj.reachedMajorityAt);
-    if (!Number.isFinite(Date.parse(reachedMajorityAt))) {
-      throw new DomainError("VALIDATION_FAILED", "reachedMajorityAt must be a valid UTC ISO timestamp");
-    }
+        : requireB24UtcIso(obj.reachedMajorityAt, "reachedMajorityAt");
 
     return this.runClaimedIdempotentAction({
       sys,
@@ -2330,6 +2768,56 @@ export class B24AnnualArchiveRitualsService {
         return env.data as unknown as B24MajorityTransitionRecord;
       },
       onExecute: async (_actionId, nowIso) => {
+        // P0-1: Verify caller is an authorized guardian/self/admin for participantId, verify minor/former-minor eligibility,
+        // and refuse re-freezing once adult_self_reconfirmed!
+        const authCheck = await this.actorIsSubjectOrGuardianOfParticipant(
+          sys,
+          actor,
+          participantId,
+          nowIso,
+        );
+        if (!authCheck.probe.participantKnown) {
+          throw new DomainError(
+            "RESOURCE_NOT_FOUND",
+            `Participant '${participantId}' is not registered in B04`,
+          );
+        }
+        if (!authCheck.authorizedForSubjectWideControl) {
+          throw new DomainError(
+            "AUTH_FORBIDDEN",
+            `Caller '${actor.actorId}' is not an authorized guardian, adult subject, or governance officer for participant '${participantId}'`,
+            { details: { reasonCode: "UNAUTHORIZED_MAJORITY_TRANSITION_ACTOR" } },
+          );
+        }
+
+        const isEligibleMinorOrFormerMinor =
+          authCheck.probe.minorStatus === "minor" ||
+          (await this.participantHasMinorHistory(sys, participantId));
+        if (!isEligibleMinorOrFormerMinor) {
+          throw new DomainError(
+            "VALIDATION_FAILED",
+            `Participant '${participantId}' has no minor status or minor/guardian consent history eligible for a minor-to-adult majority transition`,
+            { details: { reasonCode: "PARTICIPANT_NOT_ELIGIBLE_FOR_MAJORITY_TRANSITION" } },
+          );
+        }
+
+        const existing = await tryGetRecord<JsonObject>(
+          this.runtime,
+          sys,
+          B24_MAJORITY_TRANSITIONS_COLLECTION,
+          participantId,
+        );
+        if (existing !== undefined) {
+          const prev = existing.data as unknown as B24MajorityTransitionRecord;
+          if (prev.status === "adult_self_reconfirmed") {
+            throw new DomainError(
+              "VERSION_CONFLICT",
+              `Participant '${participantId}' has already completed adult self-reconfirmation and cannot be re-frozen into minor transition state`,
+              { details: { reasonCode: "ADULT_MAJORITY_ALREADY_RECONFIRMED" } },
+            );
+          }
+        }
+
         const record: B24MajorityTransitionRecord = Object.freeze({
           participantId,
           tenantId: actor.tenantId,
@@ -2341,12 +2829,6 @@ export class B24AnnualArchiveRitualsService {
           updatedAt: nowIso,
         });
 
-        const existing = await tryGetRecord<JsonObject>(
-          this.runtime,
-          sys,
-          B24_MAJORITY_TRANSITIONS_COLLECTION,
-          participantId,
-        );
         if (existing === undefined) {
           await this.runtime.createRecord(sys, {
             collection: B24_MAJORITY_TRANSITIONS_COLLECTION,
@@ -2426,19 +2908,6 @@ export class B24AnnualArchiveRitualsService {
         return env.data as unknown as B24MajorityTransitionRecord;
       },
       onExecute: async (_actionId, nowIso) => {
-        const existing = await tryGetRecord<JsonObject>(
-          this.runtime,
-          sys,
-          B24_MAJORITY_TRANSITIONS_COLLECTION,
-          participantId,
-        );
-        if (existing === undefined) {
-          throw new DomainError(
-            "RESOURCE_NOT_FOUND",
-            `No pending majority transition found for participant '${participantId}'`,
-          );
-        }
-
         // Verify caller is the actual adult self-owner in B04 and holds active adult self-consent!
         const isAdultSelfOwner = await this.probeLiveB04AdultSelfOwnership(
           sys,
@@ -2465,6 +2934,7 @@ export class B24AnnualArchiveRitualsService {
               c.purpose === "age_transformation") &&
             c.grantorCapacity === "self" &&
             c.grantorActorId === actor.actorId &&
+            c.isMinor !== true &&
             c.status === "active" &&
             c.withdrawnAt === null &&
             (c.expiresAt === null || Date.parse(c.expiresAt) > nowMs),
@@ -2475,6 +2945,57 @@ export class B24AnnualArchiveRitualsService {
             `Came-of-age participant '${participantId}' must grant direct 'self' B04 consent before reconfirming adult permissions`,
             { details: { reasonCode: "ADULT_SELF_B04_CONSENT_REQUIRED" } },
           );
+        }
+
+        // P0-3: Allow upsert even if recordMinorMajorityTransition was not manually invoked first!
+        const existing = await tryGetRecord<JsonObject>(
+          this.runtime,
+          sys,
+          B24_MAJORITY_TRANSITIONS_COLLECTION,
+          participantId,
+        );
+        if (existing === undefined) {
+          const hadMinorHistory = await this.participantHasMinorHistory(
+            sys,
+            participantId,
+            consents,
+          );
+          if (!hadMinorHistory) {
+            throw new DomainError(
+              "RESOURCE_NOT_FOUND",
+              `No pending majority transition or former-minor consent history found for participant '${participantId}'`,
+            );
+          }
+          const createdConfirmed: B24MajorityTransitionRecord = Object.freeze({
+            participantId,
+            tenantId: actor.tenantId,
+            recordedByActorId: actor.actorId,
+            reachedMajorityAt: nowIso,
+            status: "adult_self_reconfirmed",
+            reconfirmedByAdultActorId: actor.actorId,
+            reconfirmedAt: nowIso,
+            updatedAt: nowIso,
+          });
+          await this.runtime.createRecord(sys, {
+            collection: B24_MAJORITY_TRANSITIONS_COLLECTION,
+            id: participantId,
+            processingPurpose: "annual_archive",
+            ownerActorId: actor.actorId,
+            participantIds: [],
+            data: createdConfirmed as unknown as JsonObject,
+            idempotencyKey: `b24-maj-direct-confirm:${participantId}`,
+          });
+          await this.runtime.appendAudit(sys, {
+            action: "b24.majority.adult_self_reconfirmed",
+            resourceType: B24_MAJORITY_TRANSITIONS_COLLECTION,
+            resourceId: participantId,
+            details: { reconfirmedByAdultActorId: actor.actorId, directFromB04Promotion: true },
+          });
+          return {
+            result: createdConfirmed,
+            resultKind: "majority_ref",
+            refId: participantId,
+          };
         }
 
         const prev = existing.data as unknown as B24MajorityTransitionRecord;
@@ -2555,7 +3076,16 @@ export class B24AnnualArchiveRitualsService {
         if (env === undefined) {
           throw new DomainError("RESOURCE_NOT_FOUND", "Annual refresh job not found on replay");
         }
-        return env.data as unknown as B24AnnualRefreshJobRecord;
+        const orig = env.data as unknown as B24AnnualRefreshJobRecord;
+        // P1-2: Preserve zero-charge deduplicated projection on idempotent replay!
+        if (stored.metadata.deduplicatedZeroCharge === true) {
+          return Object.freeze({
+            ...orig,
+            chargedCredits: 0,
+            billingStatus: "deduplicated_zero_additional_charge",
+          });
+        }
+        return orig;
       },
       onExecute: async (_actionId, nowIso) => {
         const ritEnv = await tryGetRecord<JsonObject>(
@@ -2578,17 +3108,49 @@ export class B24AnnualArchiveRitualsService {
           );
         }
 
+        const prelimPreviousAssetId = requireB24Identifier(obj.previousAssetId, "previousAssetId");
+        const prelimCurrentAssetId = requireB24Identifier(obj.currentAssetId, "currentAssetId");
+        const prelimWorkId =
+          obj.previousArtisticWorkId === undefined || obj.previousArtisticWorkId === null
+            ? null
+            : requireB24Identifier(obj.previousArtisticWorkId, "previousArtisticWorkId");
+
+        // P0-2 + Negative Case 2: Inspect ownership, discover any group-photo participantIds on referenced assets/works,
+        // and detect withdrawn/deleted/quarantined photos BEFORE charging!
+        const refInspection =
+          await this.inspectReferencedAssetsOwnershipParticipantsAndRevocations({
+            sys,
+            ritualOwnerActorId: ritual.ownerActorId,
+            ritualParticipantIds: ritual.participantIds,
+            assetIds: [prelimPreviousAssetId, prelimCurrentAssetId],
+            ...(prelimWorkId ? { workIds: [prelimWorkId] } : {}),
+            enforceOwnershipThrow: true,
+          });
+        if (refInspection.revokedOrUnauthorizedRefIds.length > 0) {
+          throw new DomainError(
+            "CONSENT_WITHDRAWN",
+            `B24 Negative Case 2: Annual refresh job references withdrawn, deleted, or quarantined photo/work (${refInspection.revokedOrUnauthorizedRefIds.join(", ")})`,
+            {
+              details: {
+                reasonCode: "REFERENCED_ASSET_WITHDRAWN_OR_DELETED",
+                revokedAssetIds: [...refInspection.revokedOrUnauthorizedRefIds],
+              },
+            },
+          );
+        }
+
+        const allRefreshParticipantIds = Array.from(
+          new Set([...ritual.participantIds, ...refInspection.discoveredParticipantIds]),
+        );
+
         const comparison = evaluateB24AnnualComparisonSummary({
           tenantId: actor.tenantId,
           ritualId,
           cycleYear: obj.cycleYear as number,
-          participantIds: ritual.participantIds,
-          previousAssetId: obj.previousAssetId as string,
-          currentAssetId: obj.currentAssetId as string,
-          previousArtisticWorkId:
-            obj.previousArtisticWorkId === undefined
-              ? null
-              : (obj.previousArtisticWorkId as string | null),
+          participantIds: allRefreshParticipantIds,
+          previousAssetId: prelimPreviousAssetId,
+          currentAssetId: prelimCurrentAssetId,
+          previousArtisticWorkId: prelimWorkId,
           userReflectionNote: obj.userReflectionNote as string,
           ...(obj.observedVisualHighlights === undefined
             ? {}
@@ -2597,10 +3159,10 @@ export class B24AnnualArchiveRitualsService {
             obj.unitCostCredits === undefined ? 10 : (obj.unitCostCredits as number),
         });
 
-        // Live per-participant authorization + Constraint 2 majority check
+        // Live per-participant authorization (including group-photo subjects!) + Constraint 2 majority check
         const authEval = await this.evaluateParticipantsAuthorization({
           sys,
-          participantIds: ritual.participantIds,
+          participantIds: allRefreshParticipantIds,
           acceptedPurposes: ["annual_archive", "age_transformation", "family_library"],
           nowIso,
           throwOnFailure: true,
@@ -2612,74 +3174,130 @@ export class B24AnnualArchiveRitualsService {
           );
         }
 
-        // Negative Case 2: Annual refresh referencing a withdrawn/deleted photo or certificate MUST fail closed!
-        const revokedRefs = await this.findWithdrawnOrDeletedAssetsAndUpstreamRefs({
-          sys,
-          assetIds: [comparison.previousAssetId, comparison.currentAssetId],
-          ...(comparison.previousArtisticWorkId
-            ? { workIds: [comparison.previousArtisticWorkId] }
-            : {}),
-        });
-        if (revokedRefs.length > 0) {
-          throw new DomainError(
-            "CONSENT_WITHDRAWN",
-            `B24 Negative Case 2: Annual refresh job references withdrawn, deleted, or quarantined photo/work (${revokedRefs.join(", ")})`,
-            {
-              details: {
-                reasonCode: "REFERENCED_ASSET_WITHDRAWN_OR_DELETED",
-                revokedAssetIds: [...revokedRefs],
-              },
-            },
-          );
-        }
-
         const outputContentSha256 =
           obj.outputContentSha256 === undefined
             ? b24Sha256(`${comparison.dedupCycleKey}:${nowIso}`)
             : requireB24Sha256(obj.outputContentSha256, "outputContentSha256");
 
-        // Negative Case 3: Cycle-scoped atomic single-charge dedup ledger across distinct Idempotency-Keys!
-        const claimNonce = randomUUID();
-        let existingDedupEnv = await tryGetRecord<JsonObject>(
-          this.runtime,
-          sys,
-          B24_BILLING_DEDUP_LEDGER_COLLECTION,
-          comparison.dedupCycleKey,
-        );
-
+        // P1-2 + Negative Case 3: Zero-fallthrough CAS single-charge dedup ledger!
         let isFirstChargeOwner = false;
         let claimedDedupVersion = 1;
+        let claimNonce = "";
         const candidateJobId = `b24ref_${randomUUID().replace(/-/g, "").slice(0, 20)}`;
 
-        if (existingDedupEnv === undefined) {
-          const initialDedup: StoredB24BillingDedupRecord = Object.freeze({
-            dedupCycleKey: comparison.dedupCycleKey,
-            tenantId: actor.tenantId,
-            ritualId,
-            cycleYear: comparison.cycleYear,
+        for (let attempt = 0; attempt < 10; attempt += 1) {
+          claimNonce = randomUUID();
+          const curDedupEnv = await tryGetRecord<JsonObject>(
+            this.runtime,
+            sys,
+            B24_BILLING_DEDUP_LEDGER_COLLECTION,
+            comparison.dedupCycleKey,
+          );
+
+          if (curDedupEnv === undefined) {
+            const initialDedup: StoredB24BillingDedupRecord = Object.freeze({
+              dedupCycleKey: comparison.dedupCycleKey,
+              tenantId: actor.tenantId,
+              ritualId,
+              cycleYear: comparison.cycleYear,
+              refreshJobId: candidateJobId,
+              chargedCredits: comparison.unitCostCredits,
+              claimedByNonce: claimNonce,
+              status: "claiming",
+              createdAt: nowIso,
+              updatedAt: nowIso,
+            });
+            try {
+              const createdDedup = await this.runtime.createRecord(sys, {
+                collection: B24_BILLING_DEDUP_LEDGER_COLLECTION,
+                id: comparison.dedupCycleKey,
+                processingPurpose: "annual_archive",
+                ownerActorId: actor.actorId,
+                participantIds: [],
+                data: initialDedup as unknown as JsonObject,
+                idempotencyKey: `b24-dedup-claim:${comparison.dedupCycleKey}:${claimNonce}`,
+              });
+              if (!createdDedup.replayed && createdDedup.value.data.claimedByNonce === claimNonce) {
+                isFirstChargeOwner = true;
+                claimedDedupVersion = createdDedup.value.version;
+                break;
+              }
+            } catch (err) {
+              if (
+                !(
+                  err instanceof DomainError &&
+                  (err.code === "VERSION_CONFLICT" || err.code === "IDEMPOTENCY_CONFLICT")
+                )
+              ) {
+                throw err;
+              }
+            }
+            await delay(20);
+            continue;
+          }
+
+          const storedDedup = curDedupEnv.data as unknown as StoredB24BillingDedupRecord;
+          if (storedDedup.status === "settled") {
+            const origJobEnv = await tryGetRecord<JsonObject>(
+              this.runtime,
+              sys,
+              B24_REFRESH_JOBS_COLLECTION,
+              storedDedup.refreshJobId,
+            );
+            if (origJobEnv !== undefined) {
+              const origJob = origJobEnv.data as unknown as B24AnnualRefreshJobRecord;
+              const dedupView: B24AnnualRefreshJobRecord = Object.freeze({
+                ...origJob,
+                chargedCredits: 0,
+                billingStatus: "deduplicated_zero_additional_charge",
+              });
+              await this.runtime.appendAudit(sys, {
+                action: "b24.annual_refresh.duplicate_charge_prevented",
+                resourceType: B24_REFRESH_JOBS_COLLECTION,
+                resourceId: origJob.refreshJobId,
+                details: {
+                  dedupCycleKey: comparison.dedupCycleKey,
+                  additionalCreditsCharged: 0,
+                },
+              });
+              return {
+                result: dedupView,
+                resultKind: "refresh_job_ref",
+                refId: origJob.refreshJobId,
+                metadata: { deduplicatedZeroCharge: true },
+              };
+            }
+          }
+
+          if (storedDedup.status === "claiming") {
+            const ageMs = this.clock().getTime() - Date.parse(storedDedup.updatedAt);
+            if (Number.isFinite(ageMs) && ageMs < STALE_CLAIM_TTL_MS) {
+              await delay(25);
+              continue;
+            }
+          }
+
+          // Reclaim failed or stale (> STALE_CLAIM_TTL_MS) dedup entry via CAS updateRecord
+          const reclaimDedup: StoredB24BillingDedupRecord = Object.freeze({
+            ...storedDedup,
             refreshJobId: candidateJobId,
             chargedCredits: comparison.unitCostCredits,
             claimedByNonce: claimNonce,
             status: "claiming",
-            createdAt: nowIso,
-            updatedAt: nowIso,
+            updatedAt: this.clock().toISOString(),
           });
           try {
-            const createdDedup = await this.runtime.createRecord(sys, {
+            const updatedDedup = await this.runtime.updateRecord(sys, {
               collection: B24_BILLING_DEDUP_LEDGER_COLLECTION,
               id: comparison.dedupCycleKey,
-              processingPurpose: "annual_archive",
-              ownerActorId: actor.actorId,
-              participantIds: [],
-              data: initialDedup as unknown as JsonObject,
-              idempotencyKey: `b24-dedup-claim:${comparison.dedupCycleKey}`,
+              expectedVersion: curDedupEnv.version,
+              data: reclaimDedup as unknown as JsonObject,
+              idempotencyKey: `b24-dedup-reclaim:${comparison.dedupCycleKey}:v${curDedupEnv.version}:${claimNonce}`,
             });
-            if (
-              !createdDedup.replayed &&
-              createdDedup.value.data.claimedByNonce === claimNonce
-            ) {
+            if (!updatedDedup.replayed && updatedDedup.value.data.claimedByNonce === claimNonce) {
               isFirstChargeOwner = true;
-              claimedDedupVersion = createdDedup.value.version;
+              claimedDedupVersion = updatedDedup.value.version;
+              break;
             }
           } catch (err) {
             if (
@@ -2691,90 +3309,46 @@ export class B24AnnualArchiveRitualsService {
               throw err;
             }
           }
-          if (!isFirstChargeOwner) {
-            existingDedupEnv = await tryGetRecord<JsonObject>(
-              this.runtime,
-              sys,
-              B24_BILLING_DEDUP_LEDGER_COLLECTION,
-              comparison.dedupCycleKey,
-            );
-          }
+          await delay(20);
         }
 
-        if (!isFirstChargeOwner && existingDedupEnv !== undefined) {
-          // Wait briefly if the winning concurrent request is still writing the job record
-          let settledDedup = existingDedupEnv.data as unknown as StoredB24BillingDedupRecord;
-          for (let wait = 0; wait < 10 && settledDedup.status === "claiming"; wait += 1) {
-            await delay(20);
-            const polled = await tryGetRecord<JsonObject>(
-              this.runtime,
-              sys,
-              B24_BILLING_DEDUP_LEDGER_COLLECTION,
-              comparison.dedupCycleKey,
-            );
-            if (polled !== undefined) {
-              settledDedup = polled.data as unknown as StoredB24BillingDedupRecord;
-            }
-          }
-          const origJobEnv = await tryGetRecord<JsonObject>(
-            this.runtime,
-            sys,
-            B24_REFRESH_JOBS_COLLECTION,
-            settledDedup.refreshJobId,
+        if (!isFirstChargeOwner) {
+          throw new DomainError(
+            "VERSION_CONFLICT",
+            "Concurrent annual refresh billing claim for this cycle is still settling; retry",
+            { retryable: true },
           );
-          if (origJobEnv !== undefined) {
-            const origJob = origJobEnv.data as unknown as B24AnnualRefreshJobRecord;
-            const dedupView: B24AnnualRefreshJobRecord = Object.freeze({
-              ...origJob,
-              chargedCredits: 0,
-              billingStatus: "deduplicated_zero_additional_charge",
-            });
-            await this.runtime.appendAudit(sys, {
-              action: "b24.annual_refresh.duplicate_charge_prevented",
-              resourceType: B24_REFRESH_JOBS_COLLECTION,
-              resourceId: origJob.refreshJobId,
-              details: {
-                dedupCycleKey: comparison.dedupCycleKey,
-                additionalCreditsCharged: 0,
-              },
-            });
-            return {
-              result: dedupView,
-              resultKind: "refresh_job_ref",
-              refId: origJob.refreshJobId,
-            };
-          }
         }
 
-        const jobRecord: B24AnnualRefreshJobRecord = Object.freeze({
-          refreshJobId: candidateJobId,
-          ritualId,
-          tenantId: actor.tenantId,
-          ownerActorId: actor.actorId,
-          dedupCycleKey: comparison.dedupCycleKey,
-          cycleYear: comparison.cycleYear,
-          participantIds: ritual.participantIds,
-          comparison,
-          chargedCredits: comparison.unitCostCredits,
-          billingStatus: "charged_once",
-          outputWorkId: `b24work_${candidateJobId}`,
-          outputContentSha256,
-          visibleAiLabel: B24_ILLUSTRATIVE_COMPARISON_DISCLOSURE,
-          status: "completed",
-          createdAt: nowIso,
-        });
+        try {
+          const jobRecord: B24AnnualRefreshJobRecord = Object.freeze({
+            refreshJobId: candidateJobId,
+            ritualId,
+            tenantId: actor.tenantId,
+            ownerActorId: actor.actorId,
+            dedupCycleKey: comparison.dedupCycleKey,
+            cycleYear: comparison.cycleYear,
+            participantIds: Object.freeze(allRefreshParticipantIds),
+            comparison,
+            chargedCredits: comparison.unitCostCredits,
+            billingStatus: "charged_once",
+            outputWorkId: `b24work_${candidateJobId}`,
+            outputContentSha256,
+            visibleAiLabel: B24_ILLUSTRATIVE_COMPARISON_DISCLOSURE,
+            status: "completed",
+            createdAt: nowIso,
+          });
 
-        await this.runtime.createRecord(sys, {
-          collection: B24_REFRESH_JOBS_COLLECTION,
-          id: candidateJobId,
-          processingPurpose: "annual_archive",
-          ownerActorId: actor.actorId,
-          participantIds: [],
-          data: jobRecord as unknown as JsonObject,
-          idempotencyKey: `b24-job-create:${candidateJobId}`,
-        });
+          await this.runtime.createRecord(sys, {
+            collection: B24_REFRESH_JOBS_COLLECTION,
+            id: candidateJobId,
+            processingPurpose: "annual_archive",
+            ownerActorId: actor.actorId,
+            participantIds: [],
+            data: jobRecord as unknown as JsonObject,
+            idempotencyKey: `b24-job-create:${candidateJobId}`,
+          });
 
-        if (isFirstChargeOwner) {
           const settledDedup: StoredB24BillingDedupRecord = Object.freeze({
             dedupCycleKey: comparison.dedupCycleKey,
             tenantId: actor.tenantId,
@@ -2785,7 +3359,7 @@ export class B24AnnualArchiveRitualsService {
             claimedByNonce: claimNonce,
             status: "settled",
             createdAt: nowIso,
-            updatedAt: nowIso,
+            updatedAt: this.clock().toISOString(),
           });
           await this.runtime.updateRecord(sys, {
             collection: B24_BILLING_DEDUP_LEDGER_COLLECTION,
@@ -2794,26 +3368,53 @@ export class B24AnnualArchiveRitualsService {
             data: settledDedup as unknown as JsonObject,
             idempotencyKey: `b24-dedup-settle:${comparison.dedupCycleKey}:v${claimedDedupVersion}`,
           });
+
+          await this.runtime.appendAudit(sys, {
+            action: "b24.annual_refresh.completed",
+            resourceType: B24_REFRESH_JOBS_COLLECTION,
+            resourceId: candidateJobId,
+            details: {
+              ritualId,
+              cycleYear: comparison.cycleYear,
+              dedupCycleKey: comparison.dedupCycleKey,
+              chargedCredits: comparison.unitCostCredits,
+              medicalOrBiologicalDiagnosisApplied: false,
+            },
+          });
+
+          return {
+            result: jobRecord,
+            resultKind: "refresh_job_ref",
+            refId: candidateJobId,
+            metadata: { deduplicatedZeroCharge: false },
+          };
+        } catch (err) {
+          // Release dedup claim on failure so retries don't stall
+          const curDedup = await tryGetRecord<JsonObject>(
+            this.runtime,
+            sys,
+            B24_BILLING_DEDUP_LEDGER_COLLECTION,
+            comparison.dedupCycleKey,
+          );
+          if (curDedup !== undefined && curDedup.data.claimedByNonce === claimNonce) {
+            try {
+              await this.runtime.updateRecord(sys, {
+                collection: B24_BILLING_DEDUP_LEDGER_COLLECTION,
+                id: comparison.dedupCycleKey,
+                expectedVersion: curDedup.version,
+                data: {
+                  ...(curDedup.data as unknown as StoredB24BillingDedupRecord),
+                  status: "failed",
+                  updatedAt: this.clock().toISOString(),
+                } as unknown as JsonObject,
+                idempotencyKey: `b24-dedup-fail:${comparison.dedupCycleKey}:v${curDedup.version}`,
+              });
+            } catch {
+              // Best-effort release
+            }
+          }
+          throw err;
         }
-
-        await this.runtime.appendAudit(sys, {
-          action: "b24.annual_refresh.completed",
-          resourceType: B24_REFRESH_JOBS_COLLECTION,
-          resourceId: candidateJobId,
-          details: {
-            ritualId,
-            cycleYear: comparison.cycleYear,
-            dedupCycleKey: comparison.dedupCycleKey,
-            chargedCredits: comparison.unitCostCredits,
-            medicalOrBiologicalDiagnosisApplied: false,
-          },
-        });
-
-        return {
-          result: jobRecord,
-          resultKind: "refresh_job_ref",
-          refId: candidateJobId,
-        };
       },
     });
   }
@@ -2885,6 +3486,25 @@ export class B24AnnualArchiveRitualsService {
         }
         const ritual = ritEnv.data as unknown as B24RitualSubscriptionRecord;
         this.assertOwnerOrPrivilegedReader(actor, ritual.ownerActorId, false);
+
+        const deliverableId =
+          obj.deliverableId !== undefined
+            ? requireB24Identifier(obj.deliverableId, "deliverableId")
+            : `b24deliv_${randomUUID().replace(/-/g, "").slice(0, 20)}`;
+
+        // P2-2: Explicit duplicate deliverableId check before creation
+        const existingDeliv = await tryGetRecord<JsonObject>(
+          this.runtime,
+          sys,
+          B24_DELIVERABLES_COLLECTION,
+          deliverableId,
+        );
+        if (existingDeliv !== undefined) {
+          throw new DomainError(
+            "VERSION_CONFLICT",
+            `B24 deliverable '${deliverableId}' already exists`,
+          );
+        }
 
         const parentDeliverableId =
           obj.parentDeliverableId === undefined || obj.parentDeliverableId === null
@@ -2959,34 +3579,24 @@ export class B24AnnualArchiveRitualsService {
               : requireB24Identifier(obj.referencedB22NarrativeId, "referencedB22NarrativeId")
             : (parentRec?.referencedB22NarrativeId ?? null);
 
-        // Build complete required participant union from ritual + parent + referenced B20 scene + B22 narrative
+        // P0-2: Inspect cross-actor ownership on B22/B20/B11/B05/B17 AND union all discovered group-photo participantIds!
+        const refInspection =
+          await this.inspectReferencedAssetsOwnershipParticipantsAndRevocations({
+            sys,
+            ritualOwnerActorId: ritual.ownerActorId,
+            ritualParticipantIds: ritual.participantIds,
+            assetIds: referencedAssetIds,
+            b20SceneId: referencedB20SceneId,
+            b22NarrativeId: referencedB22NarrativeId,
+            enforceOwnershipThrow: true,
+          });
+
         const requiredParticipantSet = new Set<string>(ritual.participantIds);
         if (parentRec) {
           for (const pid of parentRec.participantIds) requiredParticipantSet.add(pid);
         }
-        if (referencedB20SceneId) {
-          const sEnv = await tryGetRecord<JsonObject>(
-            this.runtime,
-            sys,
-            B20_SCENES_COLLECTION,
-            referencedB20SceneId,
-          );
-          if (sEnv !== undefined && Array.isArray(sEnv.data.participantIds)) {
-            for (const pid of sEnv.data.participantIds) {
-              if (typeof pid === "string") requiredParticipantSet.add(pid);
-            }
-          }
-        }
-        if (referencedB22NarrativeId) {
-          const nEnv = await tryGetRecord<JsonObject>(
-            this.runtime,
-            sys,
-            B22_NARRATIVES_COLLECTION,
-            referencedB22NarrativeId,
-          );
-          if (nEnv !== undefined && typeof nEnv.data.participantId === "string") {
-            requiredParticipantSet.add(nEnv.data.participantId);
-          }
+        for (const pid of refInspection.discoveredParticipantIds) {
+          requiredParticipantSet.add(pid);
         }
         const requiredParticipantIds = Array.from(requiredParticipantSet);
 
@@ -3010,13 +3620,6 @@ export class B24AnnualArchiveRitualsService {
           );
         }
 
-        const withdrawnOrDeletedAssetIds = await this.findWithdrawnOrDeletedAssetsAndUpstreamRefs({
-          sys,
-          assetIds: referencedAssetIds,
-          b20SceneId: referencedB20SceneId,
-          b22NarrativeId: referencedB22NarrativeId,
-        });
-
         const sensitivityMap = await this.loadMemberSensitivityMap(
           sys,
           ritual.ownerActorId,
@@ -3038,8 +3641,26 @@ export class B24AnnualArchiveRitualsService {
           ? B24_MEMORIAL_VIDEO_AI_DISCLOSURE
           : B24_ILLUSTRATIVE_COMPARISON_DISCLOSURE;
 
+        // P2-2: Reorders inherit parent's paidPermanentEntitlement rather than escalating unpaid parent deliverables
+        const requestedPaidPermanent =
+          obj.paidPermanentEntitlement === undefined
+            ? (parentRec?.paidPermanentEntitlement ?? true)
+            : requireB24StrictBoolean(obj.paidPermanentEntitlement, "paidPermanentEntitlement");
+        if (
+          parentRec !== null &&
+          !parentRec.paidPermanentEntitlement &&
+          requestedPaidPermanent
+        ) {
+          throw new DomainError(
+            "AUTH_FORBIDDEN",
+            "Reorder cannot escalate paidPermanentEntitlement above an unpaid parent deliverable",
+            { details: { reasonCode: "REORDER_ENTITLEMENT_ESCALATION_FORBIDDEN" } },
+          );
+        }
+
         const inheritance = evaluateB24DeliverableAndReorderInheritance({
           deliverableKind,
+          title,
           sourceArtifactVersion: String(
             parentRec?.inheritedArtifactVersion ?? obj.sourceArtifactVersion ?? "artifact.v1",
           ),
@@ -3060,12 +3681,9 @@ export class B24AnnualArchiveRitualsService {
           containsMemorialDeceasedSubject,
           requiredParticipantIds,
           activeAuthorizedParticipantIds: authEval.activeAuthorizedParticipantIds,
-          withdrawnOrDeletedAssetIds,
+          withdrawnOrDeletedAssetIds: refInspection.revokedOrUnauthorizedRefIds,
           unconfirmedCameOfAgeParticipantIds: authEval.unconfirmedCameOfAgeParticipantIds,
-          paidPermanentEntitlement:
-            obj.paidPermanentEntitlement === undefined
-              ? (parentRec?.paidPermanentEntitlement ?? true)
-              : requireB24StrictBoolean(obj.paidPermanentEntitlement, "paidPermanentEntitlement"),
+          paidPermanentEntitlement: requestedPaidPermanent,
           dedicationNote,
         });
 
@@ -3091,15 +3709,10 @@ export class B24AnnualArchiveRitualsService {
           );
         }
 
-        const deliverableId =
-          obj.deliverableId !== undefined
-            ? requireB24Identifier(obj.deliverableId, "deliverableId")
-            : `b24deliv_${randomUUID().replace(/-/g, "").slice(0, 20)}`;
-
         const contentSha256 =
           obj.contentSha256 !== undefined
             ? requireB24Sha256(obj.contentSha256, "contentSha256")
-            : parentRec?.contentSha256 ?? b24Sha256(`content:${deliverableId}:${nowIso}`);
+            : (parentRec?.contentSha256 ?? b24Sha256(`content:${deliverableId}:${nowIso}`));
 
         const record: B24DeliverableRecord = Object.freeze({
           deliverableId,
@@ -3344,7 +3957,6 @@ export class B24AnnualArchiveRitualsService {
         const ritual = ritEnv.data as unknown as B24RitualSubscriptionRecord;
         this.assertOwnerOrPrivilegedReader(actor, ritual.ownerActorId, false);
 
-        // Collect all paid permanent B24 deliverables + B11 paid permanent works owned by ritual owner
         const b24Delivs = await this.scanAllInCollection<B24DeliverableRecord>(
           sys,
           B24_DELIVERABLES_COLLECTION,
@@ -3497,9 +4109,23 @@ export class B24AnnualArchiveRitualsService {
           ) {
             continue;
           }
+          const refInspection =
+            await this.inspectReferencedAssetsOwnershipParticipantsAndRevocations({
+              sys,
+              ritualOwnerActorId: targetOwnerActorId,
+              ritualParticipantIds: d.participantIds,
+              assetIds: d.referencedAssetIds,
+              b20SceneId: d.referencedB20SceneId,
+              b22NarrativeId: d.referencedB22NarrativeId,
+              enforceOwnershipThrow: false,
+              throwOnOpenSafetyCircuit: false,
+            });
+          const unionPids = Array.from(
+            new Set([...d.participantIds, ...refInspection.discoveredParticipantIds]),
+          );
           const authEval = await this.evaluateParticipantsAuthorization({
             sys,
-            participantIds: d.participantIds,
+            participantIds: unionPids,
             acceptedPurposes: [
               "annual_archive",
               "family_library",
@@ -3510,16 +4136,9 @@ export class B24AnnualArchiveRitualsService {
             nowIso,
             throwOnFailure: false,
           });
-          const revokedRefs = await this.findWithdrawnOrDeletedAssetsAndUpstreamRefs({
-            sys,
-            assetIds: d.referencedAssetIds,
-            b20SceneId: d.referencedB20SceneId,
-            b22NarrativeId: d.referencedB22NarrativeId,
-            throwOnOpenSafetyCircuit: false,
-          });
           const allAuthorized =
-            authEval.activeAuthorizedParticipantIds.length === d.participantIds.length &&
-            revokedRefs.length === 0;
+            authEval.activeAuthorizedParticipantIds.length === unionPids.length &&
+            refInspection.revokedOrUnauthorizedRefIds.length === 0;
 
           const openFormat: B24OpenArchiveItemInput["openMediaFormat"] =
             d.deliverableKind === "memorial_video"
@@ -3540,7 +4159,7 @@ export class B24AnnualArchiveRitualsService {
             visibleAiLabel: d.visibleAiLabel,
             provenanceManifestSha256: d.inheritedProvenanceSha256,
             paidPermanent: d.paidPermanentEntitlement,
-            participantIds: d.participantIds,
+            participantIds: unionPids,
             activeAuthorized: allAuthorized,
             containsUnconfirmedCameOfAgeSubject:
               authEval.unconfirmedCameOfAgeParticipantIds.length > 0,
@@ -3555,20 +4174,27 @@ export class B24AnnualArchiveRitualsService {
           );
           for (const jEnv of refreshJobs) {
             const j = jEnv.data as unknown as B24AnnualRefreshJobRecord;
+            const refInspection =
+              await this.inspectReferencedAssetsOwnershipParticipantsAndRevocations({
+                sys,
+                ritualOwnerActorId: targetOwnerActorId,
+                ritualParticipantIds: j.participantIds,
+                assetIds: [j.comparison.previousAssetId, j.comparison.currentAssetId],
+                ...(j.comparison.previousArtisticWorkId
+                  ? { workIds: [j.comparison.previousArtisticWorkId] }
+                  : {}),
+                enforceOwnershipThrow: false,
+                throwOnOpenSafetyCircuit: false,
+              });
+            const unionPids = Array.from(
+              new Set([...j.participantIds, ...refInspection.discoveredParticipantIds]),
+            );
             const authEval = await this.evaluateParticipantsAuthorization({
               sys,
-              participantIds: j.participantIds,
+              participantIds: unionPids,
               acceptedPurposes: ["annual_archive", "age_transformation", "family_library"],
               nowIso,
               throwOnFailure: false,
-            });
-            const revokedRefs = await this.findWithdrawnOrDeletedAssetsAndUpstreamRefs({
-              sys,
-              assetIds: [j.comparison.previousAssetId, j.comparison.currentAssetId],
-              ...(j.comparison.previousArtisticWorkId
-                ? { workIds: [j.comparison.previousArtisticWorkId] }
-                : {}),
-              throwOnOpenSafetyCircuit: false,
             });
             items.push({
               itemId: j.refreshJobId,
@@ -3580,15 +4206,16 @@ export class B24AnnualArchiveRitualsService {
               visibleAiLabel: j.visibleAiLabel,
               provenanceManifestSha256: null,
               paidPermanent: false,
-              participantIds: j.participantIds,
+              participantIds: unionPids,
               activeAuthorized:
-                authEval.activeAuthorizedParticipantIds.length === j.participantIds.length &&
-                revokedRefs.length === 0,
+                authEval.activeAuthorizedParticipantIds.length === unionPids.length &&
+                refInspection.revokedOrUnauthorizedRefIds.length === 0,
               containsUnconfirmedCameOfAgeSubject:
                 authEval.unconfirmedCameOfAgeParticipantIds.length > 0,
             });
           }
 
+          // P2-1: Scan B11 paid permanent works AND exclude deletion_conflict_frozen / deletion-receipt-revoked works!
           const b11PaidAssets = await this.scanAllInCollection<Record<string, unknown>>(
             sys,
             B11_ASSETS_COLLECTION,
@@ -3603,28 +4230,46 @@ export class B24AnnualArchiveRitualsService {
             const pids = Array.isArray(aEnv.data.participantIds)
               ? (aEnv.data.participantIds as string[])
               : [...aEnv.participantIds];
+            const upstreamRefIds = [
+              aEnv.id,
+              ...(typeof aEnv.data.upstreamRefId === "string" ? [aEnv.data.upstreamRefId] : []),
+            ];
+            const refInspection =
+              await this.inspectReferencedAssetsOwnershipParticipantsAndRevocations({
+                sys,
+                ritualOwnerActorId: targetOwnerActorId,
+                ritualParticipantIds: pids,
+                assetIds: upstreamRefIds,
+                enforceOwnershipThrow: false,
+                throwOnOpenSafetyCircuit: false,
+              });
+            const unionPids = Array.from(
+              new Set([...pids, ...refInspection.discoveredParticipantIds]),
+            );
             const authEval =
-              pids.length === 0
+              unionPids.length === 0
                 ? {
                     activeAuthorizedParticipantIds: [],
                     unconfirmedCameOfAgeParticipantIds: [] as readonly string[],
                   }
                 : await this.evaluateParticipantsAuthorization({
                     sys,
-                    participantIds: pids,
+                    participantIds: unionPids,
                     acceptedPurposes: ["family_library", "age_transformation", "annual_archive"],
                     nowIso,
                     throwOnFailure: false,
                   });
             const sha =
-              typeof aEnv.data.contentSha256 === "string" && /^[a-f0-9]{64}$/.test(aEnv.data.contentSha256)
+              typeof aEnv.data.contentSha256 === "string" &&
+              /^[a-f0-9]{64}$/.test(aEnv.data.contentSha256)
                 ? aEnv.data.contentSha256
                 : b24Sha256(`b11-paid:${aEnv.id}`);
             items.push({
               itemId: aEnv.id,
               itemKind: "permanent_paid_work",
               title:
-                typeof aEnv.data.displayTitle === "string" && aEnv.data.displayTitle.trim().length > 0
+                typeof aEnv.data.displayTitle === "string" &&
+                aEnv.data.displayTitle.trim().length > 0
                   ? aEnv.data.displayTitle
                   : `Paid Permanent Work ${aEnv.id}`,
               openMediaFormat: "PNG",
@@ -3633,8 +4278,10 @@ export class B24AnnualArchiveRitualsService {
               visibleAiLabel: B24_ILLUSTRATIVE_COMPARISON_DISCLOSURE,
               provenanceManifestSha256: null,
               paidPermanent: true,
-              participantIds: pids,
-              activeAuthorized: authEval.activeAuthorizedParticipantIds.length === pids.length,
+              participantIds: unionPids,
+              activeAuthorized:
+                authEval.activeAuthorizedParticipantIds.length === unionPids.length &&
+                refInspection.revokedOrUnauthorizedRefIds.length === 0,
               containsUnconfirmedCameOfAgeSubject:
                 authEval.unconfirmedCameOfAgeParticipantIds.length > 0,
             });
