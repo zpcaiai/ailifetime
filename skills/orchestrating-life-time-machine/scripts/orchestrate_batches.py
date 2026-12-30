@@ -20,7 +20,7 @@ TRUSTED_EXECUTION_PATH = Path(__file__).resolve().parents[2] / "certifying-life-
 if str(TRUSTED_EXECUTION_PATH) not in sys.path:
     sys.path.insert(0, str(TRUSTED_EXECUTION_PATH))
 
-from trusted_execution import (  # noqa: E402
+from trusted_execution import (
     BUNDLE_SCHEMA,
     ENVIRONMENT_POLICY,
     RECEIPT_SCHEMA,

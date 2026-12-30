@@ -72,6 +72,9 @@ export function authorityScopeCoversConsent(authority: ConsentScope, consent: Co
     normalizedConsent.actions.every((entry) => normalizedAuthority.actions.includes(entry));
 }
 
+export const SPRING_FILM_PURPOSE = "spring_film" as const;
+export const SPRING_FILM_POLICY_VERSION = "spring-film-consent-v1" as const;
+
 export type RecordConsentAccess = "create" | "read" | "update" | "delete";
 
 function boundResource(prefix: string, value: unknown, label: string): string {
@@ -102,6 +105,18 @@ export function deriveRecordConsentRequirementScope(
     return {
       resource: boundResource("media.asset", data.sourceAssetId, "source media consent resource"),
       action: access === "delete" ? "delete" : "transform",
+    };
+  }
+  if (collection === "media.spring-film-intakes") {
+    return {
+      resource: boundResource("media.asset", data.assetId ?? id, "spring film media asset consent resource"),
+      action: access === "create" ? "ingest" : access === "delete" ? "delete" : "spring_film",
+    };
+  }
+  if (collection === "generation.spring-films") {
+    return {
+      resource: boundResource("media.asset", data.sourceAssetId, "spring film source media consent resource"),
+      action: access === "delete" ? "delete" : "spring_film",
     };
   }
   if (collection === "sharing.export-commands") {

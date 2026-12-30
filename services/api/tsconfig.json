@@ -2,7 +2,9 @@
   "extends": "../../tsconfig.base.json",
   "compilerOptions": {
     "target": "ES2024",
-    "lib": ["ES2024"],
+    "lib": [
+      "ES2024"
+    ],
     "rootDir": "src",
     "outDir": "dist",
     "composite": true,
@@ -10,16 +12,37 @@
     "noImplicitReturns": true,
     "noUnusedLocals": true,
     "noUnusedParameters": true,
-    "types": ["node"]
+    "types": [
+      "node"
+    ]
   },
-  "include": ["src/**/*.ts"],
+  "include": [
+    "src/**/*.ts"
+  ],
   "references": [
-    { "path": "../../packages/core" },
-    { "path": "../../packages/capabilities" },
-    { "path": "../commerce-platform" },
-    { "path": "../data-intelligence" },
-    { "path": "../growth-operations-platform" },
-    { "path": "../orchestration-platform" },
-    { "path": "../partner-channel-platform" }
+    {
+      "path": "../../packages/core"
+    },
+    {
+      "path": "../../packages/capabilities"
+    },
+    {
+      "path": "../commerce-platform"
+    },
+    {
+      "path": "../data-intelligence"
+    },
+    {
+      "path": "../growth-operations-platform"
+    },
+    {
+      "path": "../orchestration-platform"
+    },
+    {
+      "path": "../partner-channel-platform"
+    },
+    {
+      "path": "../experience-platform"
+    }
   ]
 }
