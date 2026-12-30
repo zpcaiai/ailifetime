@@ -42,7 +42,7 @@ test("B45-R01, Constraint 1 & Negative Case 2: unified correlation IDs, zero-sen
       provider_id: "prov_new_overflow",
       region: "cn-east-1",
       user_id: "usr_high_card_999999",
-      session_uuid: "550e8400-e29b-41d4-a716-446655440000",
+      session_uuid: "550e8400-e29b-41d4-a716-446655440002",
       error_code: "req_987654321_dynamic",
     },
     maxDistinctValuesPerTagKey: 3,

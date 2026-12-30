@@ -146,7 +146,7 @@ const PEM_KEY_BLOCK_RE = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/i;
 const SECRET_TOKEN_VALUE_RE =
   /\b(?:sk_live_[A-Za-z0-9]{12,}|rk_live_[A-Za-z0-9]{12,}|whsec_[A-Za-z0-9]{12,}|ltm_at_[A-Za-z0-9_-]{20,}|Bearer\s+[A-Za-z0-9._~+/-]{16,})\b/;
 const BASE64_BLOB_RE = /^[A-Za-z0-9+/]{160,}={0,2}$/;
-const CANDIDATE_CARD_DIGITS_RE = /(?:\d[ -]*?){13,19}/g;
+const CANDIDATE_CARD_DIGITS_RE = /(?<![A-Za-z0-9])(?:\d[ -]?){12,18}\d(?![A-Za-z0-9])/g;
 
 const FORBIDDEN_UNSAFE_DEGRADATION_KEYS = new Set<string>([
   "disableSafetyModeration",
