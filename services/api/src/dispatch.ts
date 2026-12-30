@@ -672,7 +672,10 @@ export async function dispatchQuery(
       return events.filter(
         (ev) =>
           !ev.aggregateType.startsWith("future-self.b22-") &&
-          !ev.aggregateType.endsWith("-tenant-secrets"),
+          !ev.aggregateType.startsWith("child-safety.b21-") &&
+          !ev.aggregateType.startsWith("future-dialogue.b23-") &&
+          !ev.aggregateType.endsWith("-tenant-secrets") &&
+          !ev.aggregateType.endsWith("-keyring"),
       );
     }
     case "audit.list":
@@ -798,6 +801,18 @@ function callerMutableCollection(value: unknown): string {
       "B22 future-self profiles, narratives, time-capsules, and narrative memories are server-managed; use /v1/future-self/b22",
     );
   }
+  if (collection.startsWith("child-safety.b21-")) {
+    throw new DomainError(
+      "AUTH_FORBIDDEN",
+      "B21 child and youth safeguards, Guardian Center ledgers, restricted shares, and review leases are server-managed; use /v1/child-safety/b21",
+    );
+  }
+  if (collection.startsWith("future-dialogue.b23-")) {
+    throw new DomainError(
+      "AUTH_FORBIDDEN",
+      "B23 future-self dialogue sessions, encrypted turns, memory controls, crisis escalations, and minor pilot reviews are server-managed; use /v1/future-dialogue/b23",
+    );
+  }
   if (collection.startsWith("media.quality-") || collection.startsWith("media.qsample.")) {
     throw new DomainError("AUTH_FORBIDDEN", "Quality state is server-managed");
   }
@@ -864,6 +879,18 @@ function callerReadableCollection(value: unknown): string {
     throw new DomainError(
       "AUTH_FORBIDDEN",
       "Use the governed B22 future-self narrative, time-capsule, and memory API (/v1/future-self/b22)",
+    );
+  }
+  if (collection.startsWith("child-safety.b21-")) {
+    throw new DomainError(
+      "AUTH_FORBIDDEN",
+      "Use the governed B21 child safeguards and Guardian Center API (/v1/child-safety/b21)",
+    );
+  }
+  if (collection.startsWith("future-dialogue.b23-")) {
+    throw new DomainError(
+      "AUTH_FORBIDDEN",
+      "Use the governed B23 future-self dialogue and anthropomorphic interaction safety API (/v1/future-dialogue/b23)",
     );
   }
   if ((collection.startsWith("media.quality-") && collection !== "media.quality-decisions") || collection.startsWith("media.qsample.")) {
