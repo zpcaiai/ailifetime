@@ -1,0 +1,89 @@
+<template name="prompt">
+  <view class="card">
+    <view class="section-head">
+      <view class="section-title grow">{{prompt.title}}</view>
+      <button class="button compact secondary" data-group="{{group}}" data-index="{{i}}" bindtap="copy" aria-label="复制{{prompt.title}}">复制</button>
+    </view>
+    <view wx:if="{{prompt.hint}}" class="hint">{{prompt.hint}}</view>
+    <text class="script" user-select>{{prompt.text}}</text>
+  </view>
+</template>
+<view class="page">
+  <view class="film-cover">
+    <view class="film-kicker">羊年春节　 /　 7 镜　 /　 30 秒</view>
+    <view class="page-title">年年都在一起</view>
+    <view>一声爆竹，小羊躲到你身后。等烟花开了，它却自己靠了过来。</view>
+  </view>
+  <view class="muted">这里提供脚本和提示词。请在外部 AI 工具中制作图像和视频，本页不上传照片、不扣点。</view>
+  <navigator class="button secondary" url="/pages/spring-film-studio/index">进入云端春节短片工坊（独立授权）</navigator>
+  <view class="steps">
+    <button wx:for="{{tabs}}" wx:key="*this" class="step {{tab === index ? 'active' : ''}}" data-tab="{{index}}" bindtap="switchTab">{{index + 1}} · {{item}}</button>
+  </view>
+  <view wx:if="{{failed}}" class="status error" aria-role="alert">复制失败，请长按文字手动复制。</view>
+  <block wx:if="{{tab === 0}}">
+    <view class="card">
+      <view class="section-title">先定画幅和帽檐刺绣</view>
+      <picker range="{{formats}}" value="{{format}}" data-field="format" bindchange="choose">
+        <view class="choice">画幅 <text>{{formats[format]}}　›</text></view>
+      </picker>
+      <picker range="{{motifs}}" value="{{motif}}" data-field="motif" bindchange="choose">
+        <view class="choice">帽檐 <text>{{motifs[motif]}}　›</text></view>
+      </picker>
+      <view class="field-hint">更改会更新提示词，并清空分镜核对进度。设置和进度仅在本页保留。</view>
+    </view>
+    <view class="guide">用本人或已获授权的成人照片，在支持参考图的生图工具中依次制作 A 至 D，分别保存。脸部光线要均匀。每次换景都用同一组定妆图，避免上一镜的细小偏差累积。</view>
+    <block wx:for="{{sheets}}" wx:key="title">
+      <template is="prompt" data="{{prompt: item, i: index, group: 'sheets'}}"/>
+    </block>
+    <button class="button" bindtap="switchTab" data-tab="1">查看七个镜头</button>
+  </block>
+  <block wx:elif="{{tab === 1}}">
+    <view class="guide">先试第 2、5、7 镜，检查接触、正脸与背影。先用参考图和首帧词出图，再把首帧交给图生视频工具，粘贴动作词。有尾帧时可一并加入。</view>
+    <view class="section-head"><text>{{formats[format]}} · {{motifs[motif]}}</text><text>已核对 {{count}} / 7</text></view>
+    <view class="timeline">
+      <button wx:for="{{timeline}}" wx:key="number" class="shot {{item.number === scene.number ? 'active' : ''}}" data-index="{{index}}" bindtap="selectScene">
+        {{item.checked ? '✓' : item.number}}　{{item.title}}<text>{{item.time}}</text>
+      </button>
+    </view>
+    <view class="page-header" id="scene-detail">
+      <view class="eyebrow">第 {{scene.number}} 镜　/　{{scene.time}}</view>
+      <view class="page-title">{{scene.title}}</view>
+      <view>{{scene.camera}}</view>
+      <view class="hint">参考图　{{scene.refs}}</view>
+    </view>
+    <block wx:for="{{scene.prompts}}" wx:key="title">
+      <template is="prompt" data="{{prompt: item, i: index, group: 'prompts'}}"/>
+    </block>
+    <view class="card">
+      <view class="section-title">剪辑节奏</view><view class="guide">{{scene.cut}}</view>
+      <view class="section-title">动作变形时</view><view class="guide">{{scene.retry}}</view>
+      <view class="muted">对照定妆图检查开头、中间、结尾和接触帧。确认脸型、帽檐、三团额卷、一对羊角及身高比例。</view>
+      <button class="button secondary" bindtap="review">{{scene.checked ? '撤销本镜核对' : '本镜已核对'}}</button>
+    </view>
+    <view class="row">
+      <button wx:if="{{index > 0}}" class="button secondary grow" data-index="{{index - 1}}" bindtap="selectScene">上一镜</button>
+      <button wx:if="{{index + 1 !== timeline.length}}" class="button grow" data-index="{{index + 1}}" bindtap="selectScene">下一镜</button>
+      <button wx:else class="button grow" bindtap="switchTab" data-tab="2">剪辑与字幕</button>
+    </view>
+  </block>
+  <block wx:else>
+    <view class="card">
+      <view class="section-title">片尾祝福</view>
+      <input class="field" maxlength="20" value="{{greeting}}" placeholder="{{defaultGreeting}}" bindinput="editGreeting" aria-label="片尾祝福，最多 20 字"/>
+      <view class="field-hint">最多 20 字。留空使用默认祝福。</view>
+      <text class="script subtitles" user-select>{{srt}}</text>
+      <button class="button" bindtap="copy" data-group="srt">复制 SRT 字幕</button>
+      <view class="field-hint">粘贴到纯文本文件，保存为 UTF-8 编码的 spring.srt，导入剪辑软件并对齐 0 秒。</view>
+    </view>
+    <view class="card">
+      <view class="section-title">把 30 秒剪在一起</view>
+      <view class="guide">选 {{formats[format]}}，在 0、4、8、12、16、20、24、30 秒切分。长片段剪去多余停顿，保留完整动作。春联和片尾文字在后期叠加。</view>
+      <view class="guide">静音各段自带配乐，铺一条有使用许可的音乐。让铃声串起第 1、5、6 镜。最后一秒停在背影上。</view>
+      <view class="muted">导出 MP4 · H.264 · {{format === 0 ? '1920 × 1080' : '1080 × 1920'}}，帧率与素材统一。发布时注明 AI 生成。</view>
+    </view>
+    <view class="guide">首帧有误可用下列提示词局部修改。若动作中途才变形，缩小转头幅度或改为固定机位。固定种子也无法保证换景后完全一致。</view>
+    <block wx:for="{{fixes}}" wx:key="title">
+      <template is="prompt" data="{{prompt: item, i: index, group: 'fixes'}}"/>
+    </block>
+  </block>
+</view>
