@@ -1,0 +1,87 @@
+name: Agent Governance
+
+# Base-owned workflow and verifier. Candidate bytes are inert data; no candidate code is executed.
+on:
+  pull_request_target:
+    types: [opened, reopened, synchronize]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pull-requests: read
+
+concurrency:
+  group: agent-governance-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  governance:
+    name: Agent Governance
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      PYTHONDONTWRITEBYTECODE: '1'
+    steps:
+      - name: Admit server event and immutable refs before checkout
+        id: refs
+        shell: bash
+        run: |
+          python3 - <<'REFS'
+          import json, os, re
+          from pathlib import Path
+          def require(condition, reason):
+              if not condition:
+                  raise ValueError(reason)
+          event = json.loads(Path(os.environ['GITHUB_EVENT_PATH']).read_text())
+          name, repository = os.environ['GITHUB_EVENT_NAME'], os.environ['GITHUB_REPOSITORY']
+          require(event['repository']['full_name'] == repository, 'REPOSITORY_MISMATCH')
+          if name == 'pull_request_target':
+              pr = event['pull_request']
+              require(pr['base']['ref'] == 'main', 'MAIN_BASE_REQUIRED')
+              require(pr['base']['repo']['full_name'] == pr['head']['repo']['full_name'] == repository, 'FORK_REFUSED')
+              candidate, trusted = pr['head']['sha'], pr['base']['sha']
+              require(trusted == os.environ['GITHUB_SHA'], 'EXACT_BASE_WORKFLOW_REQUIRED')
+          elif name == 'push':
+              require(os.environ['GITHUB_REF'] == 'refs/heads/main', 'MAIN_PUSH_ONLY')
+              candidate, trusted = event['after'], event['before']
+          elif name == 'workflow_dispatch':
+              require(os.environ['GITHUB_REF'] == 'refs/heads/main', 'MAIN_MANUAL_ONLY')
+              candidate = trusted = os.environ['GITHUB_SHA']
+          else:
+              raise ValueError('EVENT_NOT_SUPPORTED')
+          require(all(isinstance(v,str) and re.fullmatch('[0-9a-f]{40}',v) and v != '0'*40 for v in (candidate,trusted)), 'EXACT_NONZERO_SHA_REQUIRED')
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
+              output.write('candidate='+candidate+'\ntrusted='+trusted+'\n')
+          REFS
+      - name: Check out inert candidate revision
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          path: candidate
+          ref: ${{ steps.refs.outputs.candidate }}
+          lfs: false
+          fetch-depth: 2
+      - name: Check out trusted base revision (verifier source)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ steps.refs.outputs.trusted }}
+          path: trusted
+          lfs: false
+          fetch-depth: 2
+      - name: Set up Python
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.12"
+      - name: Run base-owned full governance gate
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          VERIFIER=trusted/scripts/agent_governance/check_governance.py
+          test -f "$VERIFIER"
+          python "$VERIFIER" integrity --candidate trusted --trusted trusted
+          python trusted/scripts/agent_governance/maintenance_ci.py --candidate candidate --trusted trusted
