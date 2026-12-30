@@ -211,6 +211,18 @@ export async function dispatchCapability(
       "B16 video/audio/caption render pipeline is server-managed; use /v1/media/b16/render-jobs",
     );
   }
+  if (batchId === "B17") {
+    throw new DomainError(
+      "AUTH_FORBIDDEN",
+      "B17 safety, provenance, and synthetic AI labeling is server-managed; use /v1/safety/b17",
+    );
+  }
+  if (batchId === "B18") {
+    throw new DomainError(
+      "AUTH_FORBIDDEN",
+      "B18 cost estimation, multi-level quota, and safe cache are server-managed; use /v1/cost/b18",
+    );
+  }
   if (batchId === "B87") {
     assertNotB87ReservedLedgerNamespace(
       input.sourceType,
@@ -744,6 +756,18 @@ function callerMutableCollection(value: unknown): string {
       "B16 video/audio/caption pipeline state is server-managed; use /v1/media/b16",
     );
   }
+  if (collection.startsWith("media.b17-")) {
+    throw new DomainError(
+      "AUTH_FORBIDDEN",
+      "B17 safety, provenance, and moderation state is server-managed; use /v1/safety/b17",
+    );
+  }
+  if (collection.startsWith("media.b18-")) {
+    throw new DomainError(
+      "AUTH_FORBIDDEN",
+      "B18 cost, quota, and safe cache state is server-managed; use /v1/cost/b18",
+    );
+  }
   if (collection.startsWith("media.quality-") || collection.startsWith("media.qsample.")) {
     throw new DomainError("AUTH_FORBIDDEN", "Quality state is server-managed");
   }
@@ -774,6 +798,18 @@ function callerReadableCollection(value: unknown): string {
     throw new DomainError(
       "AUTH_FORBIDDEN",
       "Use the governed B16 video/audio/caption pipeline API (/v1/media/b16)",
+    );
+  }
+  if (collection.startsWith("media.b17-")) {
+    throw new DomainError(
+      "AUTH_FORBIDDEN",
+      "Use the governed B17 safety and provenance API (/v1/safety/b17)",
+    );
+  }
+  if (collection.startsWith("media.b18-")) {
+    throw new DomainError(
+      "AUTH_FORBIDDEN",
+      "Use the governed B18 cost, quota, and safe cache API (/v1/cost/b18)",
     );
   }
   if ((collection.startsWith("media.quality-") && collection !== "media.quality-decisions") || collection.startsWith("media.qsample.")) {
