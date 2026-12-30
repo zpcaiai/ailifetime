@@ -145,6 +145,7 @@ test("B45-R01, Constraint 1 & Negative Case 2: unified correlation IDs, zero-sen
   for (const badMedia of [
     "data:image/jpeg;charset=utf-8;base64,/9j/4AAQSkZJRgABAQAAAQABAAD/",
     "data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg'></svg>",
+    "frame_payload=iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
     `img_b64:${"A".repeat(130)}==`,
   ]) {
     assert.throws(

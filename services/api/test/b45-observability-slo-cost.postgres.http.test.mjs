@@ -7,7 +7,10 @@ import { createCapabilityRegistry } from "@ltm/capabilities";
 import { PostgresLifeTimeMachineRuntime } from "@ltm/core";
 import { B15_REMEDIATIONS_COLLECTION } from "../dist/b15-quality-remediation-gate.js";
 import { B17_RISK_CIRCUITS_COLLECTION } from "../dist/b17-safety-provenance-service.js";
-import { B18_SETTLEMENTS_COLLECTION } from "../dist/b18-cost-quota-cache-service.js";
+import {
+  B18_RESERVATIONS_COLLECTION,
+  B18_SETTLEMENTS_COLLECTION,
+} from "../dist/b18-cost-quota-cache-service.js";
 import { B44_RELEASE_DECISIONS_COLLECTION } from "../dist/b44-privacy-security-compliance-service.js";
 import { B45_OVERFLOW_TAG_BUCKET } from "../dist/b45-observability-slo-cost-engine.js";
 import { GENERATION_JOBS_COLLECTION } from "../dist/generation-job-api.js";
@@ -338,6 +341,83 @@ test(
     });
     assert.equal(panRej.status, 422);
 
+    // P0-3 Adversarial Scrubber Checks over HTTP: RFC 2397 parameterized data: URI, prefixed base64 blob, compound key llmPrompt, and query-param runbookUrl
+    const rfc2397ParamMediaRej = await callHttp("POST", "/v1/observability/b45/telemetry/events", {
+      idem: "idem_pg_b45_rfc2397_rej",
+      body: {
+        signalKind: "log",
+        journey: "upload",
+        operationName: "upload.param_uri",
+        occurredAtIso: clock().toISOString(),
+        correlation: { trace_id: "trc_bad_5", tenant_id: tenantA },
+        outcome: "ok",
+        durationMs: 35,
+        attributes: {
+          preview: "data:image/jpeg;charset=utf-8;base64,/9j/4AAQSkZJRgABAQAAAQABAAD/",
+        },
+      },
+    });
+    assert.equal(rfc2397ParamMediaRej.status, 422);
+    assert.equal(
+      rfc2397ParamMediaRej.json.error.details?.reasonCode,
+      "SENSITIVE_TELEMETRY_MEDIA_FORBIDDEN",
+    );
+
+    const prefixedB64Rej = await callHttp("POST", "/v1/observability/b45/telemetry/events", {
+      idem: "idem_pg_b45_prefixed_b64_rej",
+      body: {
+        signalKind: "log",
+        journey: "upload",
+        operationName: "upload.prefixed_blob",
+        occurredAtIso: clock().toISOString(),
+        correlation: { trace_id: "trc_bad_6", tenant_id: tenantA },
+        outcome: "ok",
+        durationMs: 35,
+        summaryMessage:
+          "frame_payload=iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+      },
+    });
+    assert.equal(prefixedB64Rej.status, 422);
+    assert.equal(
+      prefixedB64Rej.json.error.details?.reasonCode,
+      "SENSITIVE_TELEMETRY_MEDIA_FORBIDDEN",
+    );
+
+    const compoundKeyRej = await callHttp("POST", "/v1/observability/b45/telemetry/events", {
+      idem: "idem_pg_b45_compound_key_rej",
+      body: {
+        signalKind: "log",
+        journey: "generation",
+        operationName: "gen.llm",
+        occurredAtIso: clock().toISOString(),
+        correlation: { trace_id: "trc_bad_7", tenant_id: tenantA },
+        outcome: "ok",
+        durationMs: 35,
+        attributes: { llmPrompt: "Hidden user family memoir text" },
+      },
+    });
+    assert.equal(compoundKeyRej.status, 422);
+    assert.equal(
+      compoundKeyRej.json.error.details?.reasonCode,
+      "SENSITIVE_TELEMETRY_PAYLOAD_FORBIDDEN",
+    );
+
+    const queryUrlRunbookRej = await callHttp("POST", "/v1/observability/b45/ops-catalog", {
+      idem: "idem_pg_b45_rb_query_rej",
+      body: {
+        runbook: {
+          runbookId: "rb_pg_bad_query",
+          journey: "generation",
+          title: "Runbook With Query Param",
+          runbookUrl: "https://runbooks.internal.ltm/b45/gen?token=secret123",
+          onCallTeam: "sre-ai-media-pipeline",
+        },
+        reason: "Verify runbookUrl query-string rejection",
+        caseTicketId: "PG-B45-099",
+      },
+    });
+    assert.equal(queryUrlRunbookRej.status, 422);
+
     // Negative Case 1: Activate telemetry backend outage (maxSpoolCapacity = 4)
     const setOutage = await callHttp("POST", "/v1/observability/b45/backend-health", {
       idem: "idem_pg_b45_outage_on",
@@ -513,6 +593,40 @@ test(
     );
     assert.equal(crossContractReportRej.status, 403);
 
+    // P0-2 #2: Partner Beta emits telemetry on an UN-SPECCED contract_id ('contract_pg_beta_unspecced');
+    // Partner Alpha probing that un-specced contract_id MUST still fail closed with 403!
+    const pbUnspeccedEv = await callHttp("POST", "/v1/observability/b45/telemetry/events", {
+      token: TOKENS.partnerBetaAdmin,
+      purpose: "partner_control",
+      idem: "idem_pg_b45_pb_unspecced_1",
+      body: {
+        signalKind: "metric",
+        journey: "upload",
+        operationName: "partner.upload.asset",
+        occurredAtIso: clock().toISOString(),
+        correlation: {
+          trace_id: "trc_pg_pb_unspecced_1",
+          tenant_id: tenantA,
+          partner_id: "partner_kiosk_beta",
+          contract_id: "contract_pg_beta_unspecced",
+        },
+        outcome: "ok",
+        durationMs: 140,
+      },
+    });
+    assert.equal(pbUnspeccedEv.status, 201);
+
+    const crossUnspeccedContractRej = await callHttp(
+      "GET",
+      "/v1/observability/b45/slo/report?contractId=contract_pg_beta_unspecced",
+      { token: TOKENS.partnerAlphaAdmin, purpose: "partner_control" },
+    );
+    assert.equal(crossUnspeccedContractRej.status, 403);
+    assert.equal(
+      crossUnspeccedContractRej.json.error.details?.reasonCode,
+      "CROSS_PARTNER_CONTRACT_SLO_FORBIDDEN",
+    );
+
     const paSloReport = await callHttp(
       "GET",
       "/v1/observability/b45/slo/report?contractId=contract_pg_alpha",
@@ -593,15 +707,42 @@ test(
       },
       idempotencyKey: "seed_pg_b09_q",
     });
+    // P2-1: Terminal user 'failed' B09 job MUST NOT count as poison deadLetterCount
+    await runtime.createRecord(svcSeeder, {
+      collection: GENERATION_JOBS_COLLECTION,
+      id: "pg_b09_failed_hist_1",
+      processingPurpose: "product_operation",
+      ownerActorId: "u_1",
+      participantIds: [],
+      data: {
+        job: {
+          jobId: "pg_b09_failed_hist_1",
+          state: "failed",
+          createdAt: "2027-01-06T08:40:00.000Z",
+        },
+      },
+      idempotencyKey: "seed_pg_b09_failed_hist",
+    });
+    // P0-1 #4: Real B15RemediationCaseRecord schema uses `state` ('awaiting_human_review' open vs 'passed_ready' closed)
     await runtime.createRecord(svcSeeder, {
       collection: B15_REMEDIATIONS_COLLECTION,
       id: "pg_b15_rem_open_1",
       processingPurpose: "product_operation",
       ownerActorId: "svc",
       participantIds: [],
-      data: { caseId: "pg_b15_rem_open_1", status: "open" },
-      idempotencyKey: "seed_pg_b15_rem",
+      data: { caseId: "pg_b15_rem_open_1", state: "awaiting_human_review" },
+      idempotencyKey: "seed_pg_b15_rem_open",
     });
+    await runtime.createRecord(svcSeeder, {
+      collection: B15_REMEDIATIONS_COLLECTION,
+      id: "pg_b15_rem_closed_1",
+      processingPurpose: "product_operation",
+      ownerActorId: "svc",
+      participantIds: [],
+      data: { caseId: "pg_b15_rem_closed_1", state: "passed_ready" },
+      idempotencyKey: "seed_pg_b15_rem_closed",
+    });
+    // P0-2 #1: Real B17RiskCircuitRecord scoped to partner_kiosk_beta (must NOT leak onto Partner Alpha dashboard!)
     await runtime.createRecord(
       { ...svcSeeder, purpose: "age_transformation" },
       {
@@ -610,8 +751,31 @@ test(
         processingPurpose: "age_transformation",
         ownerActorId: "svc",
         participantIds: [],
-        data: { circuitId: "pg_b17_circ_1", status: "open" },
+        data: {
+          circuitKey: "partner:partner_kiosk_beta",
+          scopeKind: "partner",
+          scopeId: "partner_kiosk_beta",
+          status: "open_tripped",
+        },
         idempotencyKey: "seed_pg_b17_circ",
+      },
+    );
+    // P0-1 #2 & #3: Real B18ReservationRecord ('active_reserved' > 30m) + loss-making B18SettlementRecord (reconciliation.*)
+    await runtime.createRecord(
+      { ...svcSeeder, purpose: "finance_operations" },
+      {
+        collection: B18_RESERVATIONS_COLLECTION,
+        id: "pg_b18_res_1",
+        processingPurpose: "finance_operations",
+        ownerActorId: "svc",
+        participantIds: [],
+        data: {
+          reservationId: "pg_b18_res_1",
+          status: "active_reserved",
+          createdAt: "2027-01-06T08:15:00.000Z",
+          debitedScopes: [{ scopeKind: "partner", scopeId: "partner_kiosk_beta" }],
+        },
+        idempotencyKey: "seed_pg_b18_res",
       },
     );
     await runtime.createRecord(
@@ -623,23 +787,37 @@ test(
         ownerActorId: "svc",
         participantIds: [],
         data: {
-          actualTotalCostMinor: 3_600,
-          recognizedRevenueMinor: 15_000,
-          costDriftMinor: 750,
-          anomalyFlagged: true,
+          settlementId: "pg_b18_settle_1",
+          reservationId: "pg_b18_res_1",
+          orderId: "ord_pg_loss_1",
+          reconciliation: {
+            actualTotalCostMinor: 12_000,
+            grossOrderRevenueMinor: 8_000,
+            refundedAmountMinor: 0,
+            netRecognizedRevenueMinor: 8_000,
+            estimationVarianceMinor: 750,
+            lossMakingAlert: true,
+          },
+          refundAdjustments: [],
         },
         idempotencyKey: "seed_pg_b18_settle",
       },
     );
+    // P0-1 #5: Real PhotoPurchaseService schema (paymentState + scope.amountMinor)
     await runtime.createRecord(svcSeeder, {
       collection: PHOTO_PURCHASE_COLLECTION,
       id: "pg_purchase_refund_1",
       processingPurpose: "product_operation",
       ownerActorId: "u_1",
       participantIds: [],
-      data: { status: "refunded", amountMinor: 2_900 },
+      data: {
+        kind: "photo_purchase.v1",
+        paymentState: "refunded",
+        scope: { sku: "timeline_hd", amountMinor: 2_900, priceVersion: "v1" },
+      },
       idempotencyKey: "seed_pg_refund",
     });
+    // P0-1 #6: Real B44ReleaseDecisionRecord schema (decision.passed + decision.evaluatedAt)
     await runtime.createRecord(
       { ...svcSeeder, purpose: "compliance_audit" },
       {
@@ -648,7 +826,15 @@ test(
         processingPurpose: "compliance_audit",
         ownerActorId: "svc",
         participantIds: [],
-        data: { releaseAllowed: true, evaluatedAt: "2027-01-06T08:50:00.000Z" },
+        data: {
+          decisionId: "pg_b44_dec_1",
+          decision: {
+            passed: true,
+            gateStatus: "approved",
+            evaluatedAt: "2027-01-06T08:50:00.000Z",
+          },
+          createdAt: "2027-01-06T08:50:00.000Z",
+        },
         idempotencyKey: "seed_pg_b44_dec",
       },
     );
@@ -662,10 +848,28 @@ test(
     assert.equal(adminDash.json.data.qualityFailures.openB15RemediationsCount, 1);
     assert.equal(adminDash.json.data.providerErrors.openB17SafetyCircuitsCount, 1);
     assert.equal(adminDash.json.data.queueBacklog.queuedJobsCount, 1);
+    assert.equal(adminDash.json.data.queueBacklog.deadLetterCount, 0);
     assert.equal(adminDash.json.data.refunds.refundCount, 1);
     assert.ok(adminDash.json.data.costPerGeneration.avgCostPerGenerationMinor > 0);
+    // P0-1 #1: Loss-making settlement (cost 12,400 > net revenue 8,000) reports genuine negative gross margin (< 0 bps)!
+    assert.ok(
+      adminDash.json.data.costPerGeneration.estimatedGrossMarginBps < 0,
+      `Expected negative gross margin bps, got ${adminDash.json.data.costPerGeneration.estimatedGrossMarginBps}`,
+    );
+    assert.equal(adminDash.json.data.settlementAnomalies.unreconciledSettlementsCount, 1);
     assert.equal(adminDash.json.data.settlementAnomalies.totalCostDriftMinor, 750);
+    assert.equal(adminDash.json.data.settlementAnomalies.partnerAnomalyCount, 1);
     assert.equal(adminDash.json.data.latestB44ComplianceGatePassed, true);
+
+    // P0-2 #1: Partner Alpha's dashboard is completely isolated from Partner Beta's tripped B17 circuit and loss-making settlement!
+    const paDashIsolated = await callHttp("GET", "/v1/observability/b45/dashboard", {
+      token: TOKENS.partnerAlphaAdmin,
+      purpose: "partner_control",
+    });
+    assert.equal(paDashIsolated.status, 200);
+    assert.equal(paDashIsolated.json.data.providerErrors.openB17SafetyCircuitsCount, 0);
+    assert.equal(paDashIsolated.json.data.settlementAnomalies.partnerAnomalyCount, 0);
+    assert.equal(paDashIsolated.json.data.overallHealth, "healthy");
 
     // 6. B45-R04: High-priority alert fails closed without runbook + deployment, then fires, deduplicates, suppresses & escalates
     const alertMissingRb = await callHttp("POST", "/v1/observability/b45/alerts/evaluate", {
@@ -744,7 +948,8 @@ test(
       },
     });
     assert.equal(alertEval1.status, 200);
-    assert.equal(alertEval1.json.data.firedOrEscalatedCount, 3); // auto partner_api burn + auto generation silent quality drop + escalated GPU alert
+    // Fires: platform partner_api burn + partner_kiosk_beta contract partner_api burn + generation silent quality drop + escalated GPU alert = 4
+    assert.equal(alertEval1.json.data.firedOrEscalatedCount, 4);
     assert.equal(alertEval1.json.data.suppressedCount, 1);
 
     const autoQualityAlert = alertEval1.json.data.decisions.find(
@@ -755,12 +960,48 @@ test(
     assert.equal(autoQualityAlert.runbookId, "rb_pg_gen_quality");
     assert.equal(autoQualityAlert.linkedRecentDeployment.deploymentId, "dep_pg_wave17_01");
 
+    const autoPartnerBetaAlert = alertEval1.json.data.decisions.find(
+      (d) =>
+        d.partnerId === "partner_kiosk_beta" &&
+        d.alertCode === "SLO_PARTNER_BUDGET_BURN_PARTNER_API",
+    );
+    assert.ok(autoPartnerBetaAlert, "Partner Beta contract SLO breach must auto-synthesize alert");
+    assert.equal(autoPartnerBetaAlert.disposition, "fired");
+
     const alertEval2 = await callHttp("POST", "/v1/observability/b45/alerts/evaluate", {
       idem: "idem_pg_b45_alert_eval_2",
       body: {},
     });
     assert.equal(alertEval2.status, 200);
-    assert.equal(alertEval2.json.data.deduplicatedCount, 2);
+    assert.equal(alertEval2.json.data.deduplicatedCount, 3);
+
+    // P1-1: Advance clock 31 minutes (> 30m unacknowledged, still inside 60m rolling SLO window) -> auto-escalates to Tier 3, then resolve Partner Beta alert!
+    currentMs += 31 * 60_000;
+    const alertEval3 = await callHttp("POST", "/v1/observability/b45/alerts/evaluate", {
+      idem: "idem_pg_b45_alert_eval_3",
+      body: {},
+    });
+    assert.equal(alertEval3.status, 200);
+    const pbEscalated = alertEval3.json.data.decisions.find(
+      (d) =>
+        d.partnerId === "partner_kiosk_beta" &&
+        d.alertCode === "SLO_PARTNER_BUDGET_BURN_PARTNER_API",
+    );
+    assert.ok(pbEscalated);
+    assert.equal(pbEscalated.disposition, "escalated");
+    assert.equal(pbEscalated.escalationTier, 3);
+
+    const resolvePbAlert = await callHttp("POST", "/v1/observability/b45/alerts/resolve", {
+      idem: "idem_pg_b45_alert_resolve_pb",
+      body: {
+        dedupFingerprintSha256: pbEscalated.dedupFingerprintSha256,
+        resolutionNote: "Partner Beta upstream kiosk gateway failover verified",
+        reason: "Acknowledge and resolve Partner Beta contract SLO alert",
+        caseTicketId: "PG-B45-303",
+      },
+    });
+    assert.equal(resolvePbAlert.status, 200);
+    assert.equal(resolvePbAlert.json.data.status, "resolved");
 
     // 7. B45-R05 + Constraint 3: 6-Domain capacity model & non-bypassable safety/consent/AI-label degradation guard
     const unsafeCapRej = await callHttp("POST", "/v1/observability/b45/capacity-plans", {
@@ -897,5 +1138,17 @@ test(
     );
     assert.equal(genAfterRestart.totalRequests, 10);
     assert.equal(genAfterRestart.silentQualityDegradationDetected, true);
+
+    // P1-1: Advance clock another 35 minutes (total +66m > 60m rolling evaluationWindowMinutes) -> aged telemetry rotates out of rolling SLO window
+    currentMs += 35 * 60_000;
+    const pbAgedSlo = await callHttp(
+      "GET",
+      "/v1/observability/b45/slo/report?contractId=contract_pg_beta",
+      { token: TOKENS.partnerBetaAdmin, purpose: "partner_control" },
+    );
+    assert.equal(pbAgedSlo.status, 200);
+    const pbApiAged = pbAgedSlo.json.data.evaluations.find((e) => e.journey === "partner_api");
+    assert.equal(pbApiAged.totalRequests, 0);
+    assert.equal(pbApiAged.sloBreached, false);
   },
 );

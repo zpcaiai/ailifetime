@@ -233,9 +233,13 @@ function isProhibitedSensitiveKeyName(rawKey: string): boolean {
   return false;
 }
 
-// RFC 2397 media/binary data URIs (with or without ;charset=..., ;name=..., ;utf8, or ;base64,) + unanchored base64/base64url binary chunks (P0-3)
+// RFC 2397 media/binary data URIs (with or without ;charset=..., ;name=..., ;utf8, or ;base64,) + media magic-byte & unanchored base64/base64url binary chunks (P0-3)
 const INLINE_MEDIA_DATA_URI_RE =
   /data:\s*(?:(?:image|video|audio|application\/octet-stream|multipart)\/[a-z0-9.+-]+(?:\s*;\s*[a-z0-9._+-]+(?:=[^;,\s]+)?)*\s*,|[^,\s]{0,120};\s*base64\s*,)/i;
+const BINARY_MEDIA_BASE64_MAGIC_RE =
+  /(?:iVBORw0KGgo|\/9j\/4AA|_9j_4AA|R0lGOD(?:dh|lh)|UklGR[A-Za-z0-9+/_-]{4,16}WEB|AAAA[A-Za-z0-9+/_-]{2,8}ftyp)[A-Za-z0-9+/_-]{12,}={0,2}/;
+const PADDED_BASE64_CHUNK_RE =
+  /(?<![A-Za-z0-9+/])[A-Za-z0-9+/]{64,}={1,2}(?![A-Za-z0-9+/=])/;
 const PEM_KEY_BLOCK_RE = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/i;
 const SECRET_TOKEN_VALUE_RE =
   /\b(?:sk_live_[A-Za-z0-9]{12,}|sk_test_[A-Za-z0-9]{12,}|rk_live_[A-Za-z0-9]{12,}|whsec_[A-Za-z0-9]{12,}|ltm_at_[A-Za-z0-9_-]{20,}|Bearer\s+[A-Za-z0-9._~+/-]{16,})\b/i;
@@ -800,7 +804,12 @@ export function assertB45NoSensitiveTelemetryContent(
   }
   if (typeof value === "string") {
     const trimmed = value.trim();
-    if (INLINE_MEDIA_DATA_URI_RE.test(trimmed) || UNANCHORED_BASE64_BLOB_RE.test(trimmed)) {
+    if (
+      INLINE_MEDIA_DATA_URI_RE.test(trimmed) ||
+      BINARY_MEDIA_BASE64_MAGIC_RE.test(trimmed) ||
+      PADDED_BASE64_CHUNK_RE.test(trimmed) ||
+      UNANCHORED_BASE64_BLOB_RE.test(trimmed)
+    ) {
       throw new DomainError(
         "PROCESSING_RESTRICTED",
         `B45 Constraint 1: ${contextLabel} embeds inline media data URI or base64 binary payload`,
