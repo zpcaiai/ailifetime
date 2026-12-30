@@ -287,6 +287,18 @@ test("B28-R01, B28-R02, B28-R03, B28-R05, Constraints 1..3 & Negative Cases 1..2
       (err) => err.code === "CONSENT_REQUIRED",
     );
 
+    // P2-1: Unprivileged caller probing /lifecycle 'refund' on nonexistent orderId receives AUTH_FORBIDDEN (never NOT_FOUND existence oracle!)
+    await assert.rejects(
+      () =>
+        b28.applyLifecycleGovernanceTransition(
+          mallory,
+          "ord_nonexistent_probe_001",
+          { action: "refund", reason: "Probe whether order exists" },
+          "idem_b28_probe_oracle",
+        ),
+      (err) => err.code === "AUTH_FORBIDDEN",
+    );
+
     // 2. Settle B26 payment while still unconsented -> marks settlementVerified, remains 'awaiting-consent'
     const settledPreConsent = await b28.settleOrderFromVerifiedPaymentOrCredits(
       alice,
@@ -296,6 +308,36 @@ test("B28-R01, B28-R02, B28-R03, B28-R05, Constraints 1..3 & Negative Cases 1..2
     );
     assert.equal(settledPreConsent.value.order.state, "awaiting-consent");
     assert.equal(settledPreConsent.value.order.settlementVerified, true);
+
+    // P0-2: Attempting to double-spend the same B26 paymentId on a second order fails closed!
+    await b28.createOrder(
+      alice,
+      {
+        orderId: "ord_svc_001_double_spend",
+        jurisdictionRegion: "CN",
+        items: [
+          {
+            itemId: "item_ds_1",
+            quoteId: quote.id,
+            participantIds: ["buyer_alice"],
+            companionVideoRequired: true,
+          },
+        ],
+      },
+      "idem_b28_create_ds",
+    );
+    await assert.rejects(
+      () =>
+        b28.settleOrderFromVerifiedPaymentOrCredits(
+          alice,
+          "ord_svc_001_double_spend",
+          { settlementKind: "b26_payment", paymentId },
+          "idem_b28_settle_ds",
+        ),
+      (err) =>
+        err.code === "VERSION_CONFLICT" &&
+        err.details?.reasonCode === "PAYMENT_ALREADY_BOUND_TO_ANOTHER_ORDER",
+    );
 
     // 3. Alice grants live B04 consent -> verifying consent transitions awaiting-consent -> paid!
     const consentRec = await registerAndConsentAdult(alice, "idem_alice_consent_1");
@@ -379,6 +421,70 @@ test("B28-R01, B28-R02, B28-R03, B28-R05, Constraints 1..3 & Negative Cases 1..2
       "idem_b28_wf_start_1",
     );
     assert.equal(wfStart.value.order.state, "processing");
+
+    // P1-1: Attempting to link another user's B10 exportId or shareId onto Alice's order fails closed!
+    await runtime.createRecord(
+      { ...sysSeeder, purpose: "sharing" },
+      {
+        collection: B10_EXPORTS_COLLECTION,
+        id: "exp_b10_mallory_1",
+        processingPurpose: "sharing",
+        ownerActorId: "buyer_mallory",
+        participantIds: [],
+        data: { exportId: "exp_b10_mallory_1", status: "active" },
+        idempotencyKey: "seed_b10_exp_mallory_1",
+      },
+    );
+    await runtime.createRecord(
+      { ...sysSeeder, purpose: "sharing" },
+      {
+        collection: B10_SHARES_COLLECTION,
+        id: "shr_b10_mallory_1",
+        processingPurpose: "sharing",
+        ownerActorId: "buyer_mallory",
+        participantIds: [],
+        data: { shareId: "shr_b10_mallory_1", status: "active", revokedAt: null },
+        idempotencyKey: "seed_b10_shr_mallory_1",
+      },
+    );
+    await assert.rejects(
+      () =>
+        b28.applyVerifiedWorkflowProgressAndDeliverables(
+          admin(),
+          "ord_svc_001",
+          {
+            eventId: "ev_wf_cross_exp",
+            phase: "outcome",
+            itemId: "item_1",
+            generationJobId: "job_b09_full_1",
+            companionVideoDelivered: true,
+            exportId: "exp_b10_mallory_1",
+          },
+          "idem_b28_wf_cross_exp",
+        ),
+      (err) =>
+        err.code === "AUTH_FORBIDDEN" &&
+        err.details?.reasonCode === "CROSS_OWNER_B10_EXPORT_LINK_FORBIDDEN",
+    );
+    await assert.rejects(
+      () =>
+        b28.applyVerifiedWorkflowProgressAndDeliverables(
+          admin(),
+          "ord_svc_001",
+          {
+            eventId: "ev_wf_cross_shr",
+            phase: "outcome",
+            itemId: "item_1",
+            generationJobId: "job_b09_full_1",
+            companionVideoDelivered: true,
+            shareId: "shr_b10_mallory_1",
+          },
+          "idem_b28_wf_cross_shr",
+        ),
+      (err) =>
+        err.code === "AUTH_FORBIDDEN" &&
+        err.details?.reasonCode === "CROSS_OWNER_B10_SHARE_LINK_FORBIDDEN",
+    );
 
     const artSha = b28Sha256("4k-timeline-bundle-bytes");
     const wfOut1 = await b28.applyVerifiedWorkflowProgressAndDeliverables(
@@ -510,6 +616,17 @@ test("B28-R01, B28-R02, B28-R03, B28-R05, Constraints 1..3 & Negative Cases 1..2
     assert.equal(refGov.value.revokedAssetsCount, 1);
     assert.equal(refGov.value.revokedB10SharesCount, 1);
 
+    // P1-1: Refund executed through PaymentLedgerService appends balanced double-entry refund journal!
+    const hasRefundJournal = await commerceRepo.read("tenant_b28_svc", (s) =>
+      s.journals.some(
+        (j) =>
+          j.sourceType === "refund" &&
+          j.lines.some((l) => l.account === "refund_expense" && l.debitMinor === 9_600) &&
+          j.lines.some((l) => l.account === "cash" && l.creditMinor === 9_600),
+      ),
+    );
+    assert.equal(hasRefundJournal, true);
+
     // Linked B10 share is now 'revoked' in durable runtime
     const b10ShareAfter = await runtime.getRecord(
       { ...sysSeeder, purpose: "sharing" },
@@ -595,17 +712,33 @@ test("B28-R04, Negative Case 3 & B27 Credit Bridge: partial B09 node failure wit
     );
     assert.equal(created.value.consentVerified, true);
 
-    // Settle using B27 credits (10 units) -> transitions directly to 'paid'
+    // P0-3: Client attempting to override B27 credit price with creditUnits=1 fails closed!
+    await assert.rejects(
+      () =>
+        b28.settleOrderFromVerifiedPaymentOrCredits(
+          bob,
+          "ord_bob_partial",
+          { settlementKind: "b27_credits", creditUnits: 1 },
+          "idem_bob_settle_underpay",
+        ),
+      (err) =>
+        err.code === "PROCESSING_RESTRICTED" &&
+        err.details?.reasonCode === "CLIENT_CREDIT_PRICE_OVERRIDE_FORBIDDEN" &&
+        err.details?.requiredCreditUnits === 12,
+    );
+
+    // Settle using authoritative B27 credit cost (10 nodes + 2 video weight = 12 units) -> transitions directly to 'paid'
     const settled = await b28.settleOrderFromVerifiedPaymentOrCredits(
       bob,
       "ord_bob_partial",
-      { settlementKind: "b27_credits", creditUnits: 10 },
+      { settlementKind: "b27_credits", creditUnits: 12 },
       "idem_bob_settle_crd",
     );
     assert.equal(settled.value.order.state, "paid");
+    assert.equal(settled.value.order.settledCreditUnits, 12);
 
     await subCreditSvc.hydrateFromRepository(commerceRepo, "tenant_b28_svc");
-    assert.equal(subCreditSvc.balance("buyer_bob"), 20);
+    assert.equal(subCreditSvc.balance("buyer_bob"), 18);
 
     // Seed B09 job with 6 delivered nodes + 4 failed nodes ('partial')
     const mixedNodes = Array.from({ length: 10 }, (_, idx) =>
@@ -631,6 +764,35 @@ test("B28-R04, Negative Case 3 & B27 Credit Bridge: partial B09 node failure wit
         },
         idempotencyKey: "seed_b09_bob_partial",
       },
+    );
+
+    // P0-1: Start workflow ('processing', 0 failed nodes recorded yet) -> premature grant_pro_rata_credits fails closed!
+    await b28.applyVerifiedWorkflowProgressAndDeliverables(
+      admin(),
+      "ord_bob_partial",
+      {
+        phase: "started",
+        itemId: "item_combo",
+        generationJobId: "job_b09_partial_bob",
+      },
+      "idem_bob_wf_started",
+    );
+    await assert.rejects(
+      () =>
+        b28.executePartialFailureItemRemedy(
+          bob,
+          "ord_bob_partial",
+          {
+            itemId: "item_combo",
+            remedyKind: "grant_pro_rata_credits",
+            failureCause: "platform_technical_fault",
+            reason: "Attempt premature credit claim before any node fails",
+          },
+          "idem_bob_premature_remedy",
+        ),
+      (err) =>
+        err.code === "VERSION_CONFLICT" &&
+        err.details?.reasonCode === "NO_PARTIAL_FAILURE_ON_ITEM",
     );
 
     // Negative Case 3: Video succeeded, 4 nodes failed -> attempting explicitTargetState='fulfilled' fails closed!
@@ -680,7 +842,26 @@ test("B28-R04, Negative Case 3 & B27 Credit Bridge: partial B09 node failure wit
     );
     assert.equal(truthPartial.value.order.state, "partial");
 
-    // Grant pro-rata credits for the 4 failed nodes -> credits Bob's B27 balance 20 -> 24, while keeping order 'partial' and video downloadable!
+    // P0-3: Fiat partial_refund on a B27 credit-settled order fails closed!
+    await assert.rejects(
+      () =>
+        b28.executePartialFailureItemRemedy(
+          admin(),
+          "ord_bob_partial",
+          {
+            itemId: "item_combo",
+            remedyKind: "partial_refund",
+            failureCause: "platform_technical_fault",
+            reason: "Attempt fiat partial refund on credit-settled order",
+          },
+          "idem_bob_fiat_refund_on_credits",
+        ),
+      (err) =>
+        err.code === "PROCESSING_RESTRICTED" &&
+        err.details?.reasonCode === "FIAT_REFUND_FORBIDDEN_ON_CREDIT_SETTLED_ORDER",
+    );
+
+    // Grant pro-rata credits for the 4 failed nodes -> credits Bob's B27 balance 18 -> 22, while keeping order 'partial' and video downloadable!
     const remCredits = await b28.executePartialFailureItemRemedy(
       bob,
       "ord_bob_partial",
@@ -695,11 +876,39 @@ test("B28-R04, Negative Case 3 & B27 Credit Bridge: partial B09 node failure wit
     assert.equal(remCredits.value.remedy.creditUnitsGranted, 4);
     assert.equal(remCredits.value.order.state, "partial");
 
+    // P0-1: Repeat remedy with a new idempotency key on 'remedied_settled' item fails closed (no infinite credit minting)!
+    await assert.rejects(
+      () =>
+        b28.executePartialFailureItemRemedy(
+          bob,
+          "ord_bob_partial",
+          {
+            itemId: "item_combo",
+            remedyKind: "grant_pro_rata_credits",
+            failureCause: "platform_technical_fault",
+            reason: "Second attempt to mint credits on already remedied item",
+          },
+          "idem_bob_rem_credits_repeat_attack",
+        ),
+      (err) =>
+        err.code === "VERSION_CONFLICT" &&
+        err.details?.reasonCode === "ITEM_REMEDY_ALREADY_SETTLED",
+    );
+
     const freshCreditSvc = new SubscriptionCreditGiftService(
       commerceSha256(`ltm-b27-gift-pepper-v1:${TEST_PEPPER_SECRET}`),
       clock,
     );
     await freshCreditSvc.hydrateFromRepository(commerceRepo, "tenant_b28_svc");
-    assert.equal(freshCreditSvc.balance("buyer_bob"), 24);
+    assert.equal(freshCreditSvc.balance("buyer_bob"), 22);
+
+    // P0-3: Credit-settled order receipt reports zero fiat netPaidMinor, settledCreditUnits=12, and invoiceEligible=false!
+    const bobReceipt = await b28.getOrderReceiptAndLicenseDossier(bob, "ord_bob_partial");
+    assert.equal(bobReceipt.invoiceAndPaymentSummary.netPaidMinor, 0);
+    assert.equal(bobReceipt.invoiceAndPaymentSummary.grossTotalMinor, 0);
+    assert.equal(bobReceipt.invoiceAndPaymentSummary.catalogReferenceTotalMinor, 12_000);
+    assert.equal(bobReceipt.invoiceAndPaymentSummary.settledCreditUnits, 12);
+    assert.equal(bobReceipt.invoiceAndPaymentSummary.creditedRemediesUnits, 4);
+    assert.equal(bobReceipt.invoiceAndPaymentSummary.invoiceEligible, false);
   });
 });

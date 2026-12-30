@@ -1135,9 +1135,15 @@ async function handleRequest(
         readBody: () => readJsonBody(request, bodyLimit),
         runtime: options.runtime,
         commerceRepository: b28CommerceRepo,
+        ...(options.paymentAdapter === undefined
+          ? {}
+          : { paymentAdapter: options.paymentAdapter }),
         ...(options.paymentWebhookSecret === undefined
           ? {}
-          : { giftPepperSecret: options.paymentWebhookSecret }),
+          : {
+              paymentWebhookSecret: options.paymentWebhookSecret,
+              giftPepperSecret: options.paymentWebhookSecret,
+            }),
         ...(options.appEnvironment === undefined
           ? {}
           : { appEnvironment: options.appEnvironment }),
