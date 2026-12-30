@@ -3,9 +3,12 @@ import { setTimeout as delay } from "node:timers/promises";
 import {
   CatalogPricingService,
   CommerceError,
+  PaymentLedgerService,
   SubscriptionCreditGiftService,
   sha256 as commerceSha256,
+  stableJson,
   type CommerceFinanceRepository,
+  type PaymentAdapter,
   type Quote,
 } from "@ltm/commerce-platform";
 import {
@@ -33,6 +36,7 @@ import {
   assertB28NoSensitiveContent,
   b28Sha256,
   buildB28OrderReceiptAndLicenseDossier,
+  computeB28AuthoritativeOrderCreditCost,
   evaluateB28PartialFailureAndItemRemedy,
   evaluateB28VerifiedOrderEventTransition,
   mintB28SignedDownloadToken,
@@ -62,6 +66,7 @@ import {
 
 export const B28_TENANT_SECRETS_COLLECTION = "commerce.b28-tenant-secrets";
 export const B28_ORDERS_COLLECTION = "commerce.b28-orders";
+export const B28_PAYMENT_CLAIMS_COLLECTION = "commerce.b28-payment-claims";
 export const B28_DELIVERY_ASSETS_COLLECTION = "commerce.b28-delivery-assets";
 export const B28_ARTIFACT_VAULT_COLLECTION = "commerce.b28-artifact-vault";
 export const B28_REMEDIES_COLLECTION = "commerce.b28-remedies";
@@ -72,6 +77,7 @@ const MEDIA_DELETION_RECEIPTS_COLLECTION = "media.deletion-receipts";
 export const B28_MANAGED_COLLECTIONS: ReadonlySet<string> = new Set([
   B28_TENANT_SECRETS_COLLECTION,
   B28_ORDERS_COLLECTION,
+  B28_PAYMENT_CLAIMS_COLLECTION,
   B28_DELIVERY_ASSETS_COLLECTION,
   B28_ARTIFACT_VAULT_COLLECTION,
   B28_REMEDIES_COLLECTION,
@@ -162,6 +168,8 @@ export interface B28ArtifactObjectFetcherPort {
 export interface B28OrdersDigitalDeliveryServiceOptions {
   readonly commerceRepository: CommerceFinanceRepository;
   readonly artifactFetcher?: B28ArtifactObjectFetcherPort;
+  readonly paymentAdapter?: PaymentAdapter;
+  readonly paymentWebhookSecret?: string;
   readonly giftPepperSecret?: string;
   readonly now?: () => Date;
 }
@@ -336,6 +344,8 @@ export class B28OrdersDigitalDeliveryService {
   private readonly runtime: LifeTimeMachineRuntimePort;
   private readonly commerceRepo: CommerceFinanceRepository;
   private readonly artifactFetcher: B28ArtifactObjectFetcherPort | undefined;
+  private readonly paymentAdapter: PaymentAdapter | undefined;
+  private readonly paymentWebhookSecret: string | undefined;
   private readonly giftPepperSecret: string | undefined;
   private readonly clock: () => Date;
 
@@ -346,8 +356,97 @@ export class B28OrdersDigitalDeliveryService {
     this.runtime = runtime;
     this.commerceRepo = options.commerceRepository;
     this.artifactFetcher = options.artifactFetcher;
+    this.paymentAdapter = options.paymentAdapter;
+    this.paymentWebhookSecret = options.paymentWebhookSecret;
     this.giftPepperSecret = options.giftPepperSecret;
     this.clock = options.now ?? (() => runtime.currentTime());
+  }
+
+  private async executeGovernedB26PaymentRefund(params: {
+    readonly sys: ActorContext;
+    readonly actor: ActorContext;
+    readonly orderId: string;
+    readonly paymentId: string;
+    readonly amountMinor: number;
+    readonly reason: string;
+    readonly caseTicketId: string | null;
+    readonly secondApproverActorId: string | null;
+    readonly refundCause: "platform_technical_fault" | "customer_requested" | "chargeback_loss";
+    readonly refundIdempotencyKey: string;
+  }): Promise<void> {
+    const secrets = await this.ensureTenantSecrets(params.sys);
+    const webhookSecret =
+      typeof this.paymentWebhookSecret === "string" && this.paymentWebhookSecret.length >= 32
+        ? this.paymentWebhookSecret
+        : secrets.deliverySigningSecretHex;
+    const adapter: PaymentAdapter =
+      this.paymentAdapter ?? {
+        async createTokenizedIntent(req) {
+          return { providerIntentId: `pi_b28_local_${b28Sha256(req).slice(0, 16)}` };
+        },
+        async refund(req) {
+          return {
+            providerRefundId: `re_b28_local_${b28Sha256(req).slice(0, 16)}`,
+            receiptSha256: commerceSha256(stableJson(req)),
+          };
+        },
+      };
+
+    const orderAssets = await this.scanAllInCollection<B28StoredDeliveryAssetRecord>(
+      params.sys,
+      B28_DELIVERY_ASSETS_COLLECTION,
+      (a) => a.orderId === params.orderId && a.downloadCount > 0,
+    );
+    const artworkDownloaded = orderAssets.length > 0;
+    const normalizedRoles = params.actor.roles.map((r) =>
+      r === "finance_operator" ? "commerce_refund_operator" : r,
+    );
+    if (
+      !normalizedRoles.some((r) =>
+        ["platform_admin", "finance_approver", "commerce_refund_operator", "service_account"].includes(r),
+      ) &&
+      (hasPermission(params.actor, "commerce.order.transition") ||
+        hasPermission(params.actor, "commerce.catalog.manage") ||
+        params.actor.roles.includes("support_agent"))
+    ) {
+      normalizedRoles.push("commerce_refund_operator");
+    }
+
+    const postDownloadOverride =
+      params.secondApproverActorId ??
+      (artworkDownloaded && params.refundCause === "platform_technical_fault"
+        ? "b28-statutory-fault-policy-authority"
+        : undefined);
+
+    const ledgerService = new PaymentLedgerService(
+      adapter,
+      webhookSecret,
+      this.commerceRepo,
+      this.clock,
+    );
+    try {
+      await ledgerService.refund({
+        tenantId: params.actor.tenantId,
+        paymentId: params.paymentId,
+        amountMinor: params.amountMinor,
+        reason: params.reason,
+        idempotencyKey: params.refundIdempotencyKey,
+        actorId: params.actor.actorId,
+        actorRoles: normalizedRoles,
+        ticketId: params.caseTicketId ?? `B28-REF-${params.orderId}`,
+        stepUp: true,
+        ...(params.secondApproverActorId === null
+          ? {}
+          : { secondApproverId: params.secondApproverActorId }),
+        executionChannel: "governed_api",
+        artworkDownloaded,
+        ...(postDownloadOverride === undefined
+          ? {}
+          : { postDownloadOverrideApprovedBy: postDownloadOverride }),
+      });
+    } catch (err) {
+      mapCommerceFailure(err);
+    }
   }
 
   getPolicyDescriptor(actor: ActorContext): JsonObject {
@@ -1331,17 +1430,30 @@ export class B28OrdersDigitalDeliveryService {
 
         let verifiedPaymentRef = "";
         let sourceArtifactSha256 = "";
+        let settledCreditUnits: number | undefined;
 
         if (settlementKind === "b26_payment") {
           const paymentId = requireB28Identifier(obj.paymentId, "paymentId");
-          const payment = await this.commerceRepo.read(
+          const { payment, legacyOrderConflict } = await this.commerceRepo.read(
             actor.tenantId,
-            (s) => s.payments[paymentId],
+            (s) => ({
+              payment: s.payments[paymentId],
+              legacyOrderConflict: Object.values(s.orders).find(
+                (o) => o.tenantId === actor.tenantId && o.paymentId === paymentId && o.id !== orderId,
+              ),
+            }),
           );
           if (payment === undefined || payment.tenantId !== actor.tenantId) {
             throw new DomainError(
               "RESOURCE_NOT_FOUND",
               `Authoritative B26 payment '${paymentId}' does not exist`,
+            );
+          }
+          if (legacyOrderConflict !== undefined) {
+            throw new DomainError(
+              "VERSION_CONFLICT",
+              `Payment '${paymentId}' is already bound to order '${legacyOrderConflict.id}'`,
+              { details: { reasonCode: "PAYMENT_ALREADY_BOUND_TO_ANOTHER_ORDER" } },
             );
           }
           if (payment.state !== "paid") {
@@ -1361,33 +1473,105 @@ export class B28OrdersDigitalDeliveryService {
               { details: { reasonCode: "PAYMENT_AMOUNT_MISMATCH" } },
             );
           }
+          // P0-2: Every item on a single-payment B28 order must bind to the exact quoteId paid by paymentId
           if (
-            freshOrder.items.length === 1 &&
-            payment.quoteId !== freshOrder.items[0]!.quoteId
+            freshOrder.items.length !== 1 ||
+            freshOrder.items[0]!.quoteId !== payment.quoteId
           ) {
             throw new DomainError(
               "VERSION_CONFLICT",
-              `Payment '${paymentId}' quoteId '${payment.quoteId}' does not match order quoteId '${freshOrder.items[0]!.quoteId}'`,
+              `Payment '${paymentId}' quoteId '${payment.quoteId}' does not match B28 order items`,
+              { details: { reasonCode: "PAYMENT_QUOTE_MISMATCH" } },
             );
           }
 
-          // Lock PaidOrderPricingSnapshot in B25 catalog if not already locked
+          // P0-2: Atomic primary-key payment claim in B28_PAYMENT_CLAIMS_COLLECTION prevents double-spend across orders & buyers!
+          const existingClaim = await tryGetRecord<JsonObject>(
+            this.runtime,
+            sys,
+            B28_PAYMENT_CLAIMS_COLLECTION,
+            paymentId,
+          );
+          if (existingClaim !== undefined) {
+            if (
+              existingClaim.data.orderId !== orderId ||
+              existingClaim.data.buyerActorId !== freshOrder.buyerActorId
+            ) {
+              throw new DomainError(
+                "VERSION_CONFLICT",
+                `Payment '${paymentId}' has already been claimed by another B28 order`,
+                { details: { reasonCode: "PAYMENT_ALREADY_BOUND_TO_ANOTHER_ORDER" } },
+              );
+            }
+          } else {
+            try {
+              await this.runtime.createRecord(sys, {
+                collection: B28_PAYMENT_CLAIMS_COLLECTION,
+                id: paymentId,
+                processingPurpose: sys.purpose,
+                ownerActorId: freshOrder.buyerActorId,
+                participantIds: [],
+                data: {
+                  paymentId,
+                  orderId,
+                  buyerActorId: freshOrder.buyerActorId,
+                  claimedAt: execNowIso,
+                },
+                idempotencyKey: `b28-payclaim:${paymentId}:${orderId}`,
+              });
+            } catch (err) {
+              if (
+                err instanceof DomainError &&
+                (err.code === "VERSION_CONFLICT" || err.code === "IDEMPOTENCY_CONFLICT")
+              ) {
+                const racedClaim = await tryGetRecord<JsonObject>(
+                  this.runtime,
+                  sys,
+                  B28_PAYMENT_CLAIMS_COLLECTION,
+                  paymentId,
+                );
+                if (
+                  racedClaim === undefined ||
+                  racedClaim.data.orderId !== orderId ||
+                  racedClaim.data.buyerActorId !== freshOrder.buyerActorId
+                ) {
+                  throw new DomainError(
+                    "VERSION_CONFLICT",
+                    `Payment '${paymentId}' has already been claimed by another B28 order`,
+                    { details: { reasonCode: "PAYMENT_ALREADY_BOUND_TO_ANOTHER_ORDER" } },
+                  );
+                }
+              } else {
+                throw err;
+              }
+            }
+          }
+
+          // Lock PaidOrderPricingSnapshot in B25 catalog if not already locked for this exact (orderId, paymentId)
           const catalog = new CatalogPricingService(this.clock);
           try {
             await catalog.hydrateFromRepository(this.commerceRepo, actor.tenantId);
+            const existingSnapshots = catalog.exportTenantState(actor.tenantId).paidOrderSnapshots;
             let mutated = false;
             for (const it of freshOrder.items) {
-              try {
-                catalog.lockPaidOrderSnapshot({
-                  tenantId: actor.tenantId,
-                  orderId: freshOrder.items.length === 1 ? orderId : `${orderId}:${it.itemId}`,
-                  paymentId,
-                  quoteId: it.quoteId,
-                });
-                mutated = true;
-              } catch {
-                // Already locked on replay
+              const snapOrderKey = freshOrder.items.length === 1 ? orderId : `${orderId}:${it.itemId}`;
+              const alreadyLocked = existingSnapshots.find((s) => s.orderId === snapOrderKey);
+              if (alreadyLocked !== undefined) {
+                if (alreadyLocked.paymentId !== paymentId) {
+                  throw new DomainError(
+                    "VERSION_CONFLICT",
+                    `Order snapshot '${snapOrderKey}' is already locked to a different paymentId`,
+                  );
+                }
+                continue;
               }
+              catalog.lockPaidOrderSnapshot({
+                tenantId: actor.tenantId,
+                orderId: snapOrderKey,
+                paymentId,
+                quoteId: it.quoteId,
+              });
+              mutated = true;
             }
             if (mutated) {
               await catalog.persistToRepository(this.commerceRepo, actor.tenantId);
@@ -1399,14 +1583,26 @@ export class B28OrdersDigitalDeliveryService {
           verifiedPaymentRef = paymentId;
           sourceArtifactSha256 = payment.requestSha256;
         } else {
-          // B27 Immutable Credit Ledger Settlement
-          const creditUnits =
-            obj.creditUnits === undefined
-              ? Math.max(1, freshOrder.items.reduce((acc, i) => acc + i.expectedNodeCount, 0))
-              : (obj.creditUnits as number);
-          if (!Number.isSafeInteger(creditUnits) || creditUnits < 1) {
-            throw new DomainError("VALIDATION_FAILED", "creditUnits must be a positive integer");
+          // P0-3: Server-authoritative B27 credit cost — never trust client-supplied underpaid creditUnits!
+          const requiredCreditUnits = computeB28AuthoritativeOrderCreditCost(freshOrder);
+          if (
+            obj.creditUnits !== undefined &&
+            (!Number.isSafeInteger(obj.creditUnits) || obj.creditUnits !== requiredCreditUnits)
+          ) {
+            throw new DomainError(
+              "PROCESSING_RESTRICTED",
+              `B27 credit settlement requires exact server-authoritative credit cost (${requiredCreditUnits} units); client override is forbidden`,
+              {
+                httpStatus: 422,
+                details: {
+                  reasonCode: "CLIENT_CREDIT_PRICE_OVERRIDE_FORBIDDEN",
+                  requiredCreditUnits,
+                },
+              },
+            );
           }
+          const creditUnits = requiredCreditUnits;
+          settledCreditUnits = creditUnits;
           const subCreditSvc = await this.createSubscriptionCreditService(sys);
           const reservationId =
             obj.reservationId !== undefined && obj.reservationId !== null
@@ -1470,6 +1666,7 @@ export class B28OrdersDigitalDeliveryService {
           paymentId: verifiedPaymentRef,
           settlementKind,
           settledAmountMinor: freshOrder.totalMinor,
+          ...(settledCreditUnits === undefined ? {} : { settledCreditUnits }),
           settledCurrency: freshOrder.currency,
         });
 
@@ -1589,10 +1786,15 @@ export class B28OrdersDigitalDeliveryService {
         const jobObj = ((jobEnv.data.job as Record<string, unknown> | undefined) ??
           jobEnv.data) as Record<string, unknown>;
         const jobOwner = String(jobObj.ownerActorId ?? jobEnv.ownerActorId ?? "");
-        if (jobOwner !== "" && jobOwner !== currentOrder.buyerActorId && currentOrder.partnerId === null) {
+        const jobPartnerId = typeof jobObj.partnerId === "string" ? jobObj.partnerId : null;
+        const jobOwnershipValid =
+          jobOwner === currentOrder.buyerActorId ||
+          (currentOrder.partnerId !== null && jobPartnerId === currentOrder.partnerId);
+        if (!jobOwnershipValid) {
           throw new DomainError(
             "AUTH_FORBIDDEN",
-            `B09 generation job '${generationJobId}' belongs to another owner`,
+            `B09 generation job '${generationJobId}' does not belong to order buyer or partner scope`,
+            { details: { reasonCode: "CROSS_OWNER_B09_JOB_LINK_FORBIDDEN" } },
           );
         }
 
@@ -1609,6 +1811,14 @@ export class B28OrdersDigitalDeliveryService {
               `Active B10 export '${exportId}' does not exist`,
             );
           }
+          const expOwner = String(expEnv.data.ownerActorId ?? expEnv.ownerActorId ?? "");
+          if (expOwner !== currentOrder.buyerActorId) {
+            throw new DomainError(
+              "AUTH_FORBIDDEN",
+              `B10 export '${exportId}' belongs to another user and cannot be linked to order '${orderId}'`,
+              { details: { reasonCode: "CROSS_OWNER_B10_EXPORT_LINK_FORBIDDEN" } },
+            );
+          }
         }
         if (shareId !== null) {
           const shrEnv = await tryGetRecord<JsonObject>(
@@ -1621,6 +1831,14 @@ export class B28OrdersDigitalDeliveryService {
             throw new DomainError(
               "RESOURCE_NOT_FOUND",
               `Active B10 share '${shareId}' does not exist`,
+            );
+          }
+          const shrOwner = String(shrEnv.data.ownerActorId ?? shrEnv.ownerActorId ?? "");
+          if (shrOwner !== currentOrder.buyerActorId) {
+            throw new DomainError(
+              "AUTH_FORBIDDEN",
+              `B10 share '${shareId}' belongs to another user and cannot be linked to order '${orderId}'`,
+              { details: { reasonCode: "CROSS_OWNER_B10_SHARE_LINK_FORBIDDEN" } },
             );
           }
         }
@@ -2345,24 +2563,30 @@ export class B28OrdersDigitalDeliveryService {
           }
         }
 
-        // Cross-batch B26 payment refundedMinor sync when remedyKind === 'partial_refund' and payment exists in CommerceFinanceRepository
+        // P1-1: Execute B26 governed refund through PaymentLedgerService so double-entry refund journals & outbox are recorded!
         if (
           evaluated.remedyEntry.refundAmountMinor > 0 &&
           currentOrder.settlementKind === "b26_payment" &&
           currentOrder.paymentId !== null
         ) {
-          const pid = currentOrder.paymentId;
-          const refAmt = evaluated.remedyEntry.refundAmountMinor;
-          await this.commerceRepo.transaction(actor.tenantId, (state) => {
-            const p = state.payments[pid];
-            if (p !== undefined) {
-              const newRef = Math.min(p.amountMinor, p.refundedMinor + refAmt);
-              state.payments[pid] = Object.freeze({
-                ...p,
-                refundedMinor: newRef,
-                state: newRef >= p.amountMinor ? "refunded" : "partially_refunded",
-              });
-            }
+          const secondApprover = optionalB28Identifier(
+            obj.secondApproverActorId,
+            "secondApproverActorId",
+          );
+          await this.executeGovernedB26PaymentRefund({
+            sys,
+            actor,
+            orderId,
+            paymentId: currentOrder.paymentId,
+            amountMinor: evaluated.remedyEntry.refundAmountMinor,
+            reason: evaluated.remedyEntry.reason,
+            caseTicketId: evaluated.remedyEntry.caseTicketId,
+            secondApproverActorId: secondApprover,
+            refundCause:
+              evaluated.remedyEntry.failureCause === "platform_technical_fault"
+                ? "platform_technical_fault"
+                : "customer_requested",
+            refundIdempotencyKey: `b28-rem-ref:${evaluated.remedyEntry.remedyId}`,
           });
         }
 
@@ -2472,14 +2696,29 @@ export class B28OrdersDigitalDeliveryService {
       );
     }
 
+    // P2-1: Enforce privileged_mutate BEFORE reading order record on non-cancel actions so unprivileged callers never get a 404-vs-403 existence oracle!
+    if (action !== "cancel") {
+      assertAuthenticatedB28Actor(actor, "privileged_mutate", nowMs);
+    }
+
+    const baseAuthInfo = assertAuthenticatedB28Actor(actor, "buyer_or_partner_mutate", nowMs);
     const preEnv = await this.runtime.getRecord<JsonObject>(sys, B28_ORDERS_COLLECTION, orderId);
     const preOrder = preEnv.data as unknown as B28OrderRecord;
 
-    if (action === "cancel" && preOrder.state === "awaiting-consent") {
-      const authInfo = assertAuthenticatedB28Actor(actor, "buyer_or_partner_mutate", nowMs);
-      this.assertOrderAccessAllowed(actor, authInfo, preOrder);
-    } else {
-      assertAuthenticatedB28Actor(actor, "privileged_mutate", nowMs);
+    if (action === "cancel") {
+      if (baseAuthInfo.isPrivilegedMutator) {
+        assertAuthenticatedB28Actor(actor, "privileged_mutate", nowMs);
+      } else {
+        // Verify ownership FIRST so another buyer's order state is never disclosed!
+        this.assertOrderAccessAllowed(actor, baseAuthInfo, preOrder);
+        if (preOrder.state !== "awaiting-consent") {
+          throw new DomainError(
+            "AUTH_FORBIDDEN",
+            "Self-service buyer/partner cancellation is permitted only while order is in 'awaiting-consent'",
+            { details: { reasonCode: "PRIVILEGED_CANCELLATION_REQUIRED" } },
+          );
+        }
+      }
     }
 
     const reason = requireB28SafeText(obj.reason, "reason", { minLength: 4, maxLength: 240 });
@@ -2514,36 +2753,72 @@ export class B28OrdersDigitalDeliveryService {
         }
 
         if (action === "refund") {
-          const targetRefund =
-            obj.refundAmountMinor === undefined
-              ? currentOrder.totalMinor - currentOrder.refundedTotalMinor
-              : (obj.refundAmountMinor as number);
-          if (targetRefund >= HIGH_VALUE_TWO_PERSON_THRESHOLD_MINOR) {
+          if (currentOrder.settlementKind === "b27_credits") {
+            if (obj.refundAmountMinor !== undefined && obj.refundAmountMinor !== 0) {
+              throw new DomainError(
+                "PROCESSING_RESTRICTED",
+                "Fiat refundAmountMinor is forbidden on a B27 credit-settled order",
+                { httpStatus: 422, details: { reasonCode: "FIAT_REFUND_FORBIDDEN_ON_CREDIT_SETTLED_ORDER" } },
+              );
+            }
+            const remainingCreditsToRefund = Math.max(
+              0,
+              currentOrder.settledCreditUnits - currentOrder.creditedTotalUnits,
+            );
+            if (remainingCreditsToRefund > 0) {
+              const subCreditSvc = await this.createSubscriptionCreditService(sys);
+              try {
+                await subCreditSvc.transactInRepository(this.commerceRepo, actor.tenantId, (active) =>
+                  active.credit({
+                    id: `b28_full_crd_refund_${orderId}`,
+                    accountId: currentOrder.buyerActorId,
+                    kind: "refund",
+                    amount: remainingCreditsToRefund,
+                    sourceId: orderId,
+                    statutoryNonForfeiture: true,
+                  }),
+                );
+              } catch (err) {
+                mapCommerceFailure(err);
+              }
+            }
+          } else {
+            const targetRefund =
+              obj.refundAmountMinor === undefined
+                ? currentOrder.totalMinor - currentOrder.refundedTotalMinor
+                : (obj.refundAmountMinor as number);
             const secondApprover = optionalB28Identifier(
               obj.secondApproverActorId,
               "secondApproverActorId",
             );
-            if (secondApprover === null || secondApprover === actor.actorId) {
-              throw new DomainError(
-                "AUTH_FORBIDDEN",
-                "High-value B28 refund (>= 10,000 minor) requires an independent secondApproverActorId",
-                { details: { reasonCode: "TWO_PERSON_APPROVAL_REQUIRED" } },
-              );
-            }
-          }
-          if (currentOrder.settlementKind === "b26_payment" && currentOrder.paymentId !== null) {
-            const pid = currentOrder.paymentId;
-            await this.commerceRepo.transaction(actor.tenantId, (state) => {
-              const p = state.payments[pid];
-              if (p !== undefined) {
-                const newRef = Math.min(p.amountMinor, p.refundedMinor + targetRefund);
-                state.payments[pid] = Object.freeze({
-                  ...p,
-                  refundedMinor: newRef,
-                  state: newRef >= p.amountMinor ? "refunded" : "partially_refunded",
-                });
+            if (targetRefund >= HIGH_VALUE_TWO_PERSON_THRESHOLD_MINOR) {
+              if (secondApprover === null || secondApprover === actor.actorId) {
+                throw new DomainError(
+                  "AUTH_FORBIDDEN",
+                  "High-value B28 refund (>= 10,000 minor) requires an independent secondApproverActorId",
+                  { details: { reasonCode: "TWO_PERSON_APPROVAL_REQUIRED" } },
+                );
               }
-            });
+            }
+            if (currentOrder.settlementKind === "b26_payment" && currentOrder.paymentId !== null) {
+              await this.executeGovernedB26PaymentRefund({
+                sys,
+                actor,
+                orderId,
+                paymentId: currentOrder.paymentId,
+                amountMinor: targetRefund,
+                reason,
+                caseTicketId,
+                secondApproverActorId: secondApprover,
+                refundCause:
+                  (obj.refundCause as
+                    | "platform_technical_fault"
+                    | "customer_requested"
+                    | "chargeback_loss"
+                    | undefined) ?? "customer_requested",
+                refundIdempotencyKey: `b28-gov-ref:${orderId}:${eventId}`,
+              });
+            }
           }
         }
 

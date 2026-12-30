@@ -1,4 +1,7 @@
-import type { CommerceFinanceRepository } from "@ltm/commerce-platform";
+import type {
+  CommerceFinanceRepository,
+  PaymentAdapter,
+} from "@ltm/commerce-platform";
 import {
   DomainError,
   type ActorContext,
@@ -25,6 +28,8 @@ export interface B28OrdersDigitalDeliveryHttpInput {
   readonly runtime: LifeTimeMachineRuntimePort;
   readonly commerceRepository: CommerceFinanceRepository;
   readonly artifactFetcher?: B28ArtifactObjectFetcherPort;
+  readonly paymentAdapter?: PaymentAdapter;
+  readonly paymentWebhookSecret?: string;
   readonly giftPepperSecret?: string;
   readonly appEnvironment?: string;
   readonly now?: () => Date;
@@ -103,6 +108,10 @@ export async function handleB28OrdersDigitalDeliveryRequest(
   const service = new B28OrdersDigitalDeliveryService(input.runtime, {
     commerceRepository: input.commerceRepository,
     ...(input.artifactFetcher === undefined ? {} : { artifactFetcher: input.artifactFetcher }),
+    ...(input.paymentAdapter === undefined ? {} : { paymentAdapter: input.paymentAdapter }),
+    ...(input.paymentWebhookSecret === undefined
+      ? {}
+      : { paymentWebhookSecret: input.paymentWebhookSecret }),
     ...(input.giftPepperSecret === undefined ? {} : { giftPepperSecret: input.giftPepperSecret }),
     ...(input.now === undefined ? {} : { now: input.now }),
   });

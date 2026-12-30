@@ -685,6 +685,7 @@ export async function dispatchQuery(
           !ev.aggregateType.startsWith("compliance.b44-") &&
           !ev.aggregateType.startsWith("observability.b45-") &&
           !ev.aggregateType.startsWith("commerce.b28-") &&
+          ev.aggregateType !== "commerce.orders" &&
           !ev.aggregateType.endsWith("-tenant-secrets") &&
           !ev.aggregateType.endsWith("-keyring"),
       );
@@ -958,7 +959,7 @@ function callerReadableCollection(value: unknown): string {
       "Use the governed B45 observability, partner-isolated SLO, and FinOps API (/v1/observability/b45)",
     );
   }
-  if (collection.startsWith("commerce.b28-")) {
+  if (collection.startsWith("commerce.b28-") || collection === "commerce.orders") {
     throw new DomainError(
       "AUTH_FORBIDDEN",
       "Use the governed B28 orders, digital delivery, and licensing API (/v1/commerce/b28)",
