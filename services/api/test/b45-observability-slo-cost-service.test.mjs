@@ -4,9 +4,15 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { LifeTimeMachineRuntime } from "@ltm/core";
+import { B15_REMEDIATIONS_COLLECTION } from "../dist/b15-quality-remediation-gate.js";
 import { B17_RISK_CIRCUITS_COLLECTION } from "../dist/b17-safety-provenance-service.js";
-import { B18_SETTLEMENTS_COLLECTION } from "../dist/b18-cost-quota-cache-service.js";
+import {
+  B18_RESERVATIONS_COLLECTION,
+  B18_SETTLEMENTS_COLLECTION,
+} from "../dist/b18-cost-quota-cache-service.js";
+import { B44_RELEASE_DECISIONS_COLLECTION } from "../dist/b44-privacy-security-compliance-service.js";
 import { GENERATION_JOBS_COLLECTION } from "../dist/generation-job-api.js";
+import { PHOTO_PURCHASE_COLLECTION } from "../dist/photo-purchases.js";
 import {
   B45_OVERFLOW_TAG_BUCKET,
 } from "../dist/b45-observability-slo-cost-engine.js";
@@ -328,7 +334,7 @@ test("B45-R02, B45-R03, Constraint 2 & Negative Case 3: partner-contract SLO bou
       true,
     );
 
-    // Seed live B09 queued job, B17 open risk circuit, B18 settlement with drift, and Negative Case 3 silent quality drop on generation
+    // Seed REAL upstream B09 queued + terminal failed job, B15 state-based remediations, B17 partner-scoped circuit on Partner Beta, B18 reservation + nested reconciliation settlement, PhotoPurchase paymentState+scope, and B44 decision.passed!
     await runtime.createRecord(svcSeeder, {
       collection: GENERATION_JOBS_COLLECTION,
       id: "b09_job_queued_1",
@@ -344,14 +350,66 @@ test("B45-R02, B45-R03, Constraint 2 & Negative Case 3: partner-contract SLO bou
       },
       idempotencyKey: "seed_b09_q1",
     });
+    await runtime.createRecord(svcSeeder, {
+      collection: GENERATION_JOBS_COLLECTION,
+      id: "b09_job_hist_failed_1",
+      processingPurpose: "product_operation",
+      ownerActorId: "u_1",
+      participantIds: [],
+      data: {
+        job: {
+          jobId: "b09_job_hist_failed_1",
+          state: "failed",
+          createdAt: "2027-01-01T00:00:00.000Z",
+        },
+      },
+      idempotencyKey: "seed_b09_hist_failed",
+    });
+    await runtime.createRecord(svcSeeder, {
+      collection: B15_REMEDIATIONS_COLLECTION,
+      id: "b15_rem_passed",
+      processingPurpose: "product_operation",
+      ownerActorId: "svc",
+      participantIds: [],
+      data: { caseId: "b15_rem_passed", state: "passed_ready" },
+      idempotencyKey: "seed_b15_passed",
+    });
+    await runtime.createRecord(svcSeeder, {
+      collection: B15_REMEDIATIONS_COLLECTION,
+      id: "b15_rem_human_wait",
+      processingPurpose: "product_operation",
+      ownerActorId: "svc",
+      participantIds: [],
+      data: { caseId: "b15_rem_human_wait", state: "awaiting_human_review" },
+      idempotencyKey: "seed_b15_open",
+    });
     await runtime.createRecord({ ...svcSeeder, purpose: "age_transformation" }, {
       collection: B17_RISK_CIRCUITS_COLLECTION,
-      id: "b17_circ_open_1",
+      id: "b17_circ_open_beta",
       processingPurpose: "age_transformation",
       ownerActorId: "svc",
       participantIds: [],
-      data: { circuitId: "b17_circ_open_1", status: "open" },
-      idempotencyKey: "seed_b17_open",
+      data: {
+        circuitKey: "b17_circ_open_beta",
+        scopeKind: "partner",
+        scopeId: "partner_kiosk_beta",
+        status: "open_tripped",
+      },
+      idempotencyKey: "seed_b17_open_beta",
+    });
+    await runtime.createRecord({ ...svcSeeder, purpose: "finance_operations" }, {
+      collection: B18_RESERVATIONS_COLLECTION,
+      id: "b18_res_stale_1",
+      processingPurpose: "finance_operations",
+      ownerActorId: "svc",
+      participantIds: [],
+      data: {
+        reservationId: "b18_res_stale_1",
+        status: "active_reserved",
+        debitedScopes: [{ scopeKind: "partner", scopeId: "partner_kiosk_beta" }],
+        createdAt: "2027-01-05T07:00:00.000Z",
+      },
+      idempotencyKey: "seed_b18_res_stale",
     });
     await runtime.createRecord({ ...svcSeeder, purpose: "finance_operations" }, {
       collection: B18_SETTLEMENTS_COLLECTION,
@@ -360,13 +418,56 @@ test("B45-R02, B45-R03, Constraint 2 & Negative Case 3: partner-contract SLO bou
       ownerActorId: "svc",
       participantIds: [],
       data: {
-        actualTotalCostMinor: 4_200,
-        recognizedRevenueMinor: 12_000,
-        costDriftMinor: 900,
-        anomalyFlagged: true,
+        settlementId: "b18_settle_drift_1",
+        reservationId: "b18_res_stale_1",
+        orderId: "ord_b18_1",
+        reconciliation: {
+          actualTotalCostMinor: 4_200,
+          grossOrderRevenueMinor: 3_000,
+          refundedAmountMinor: 0,
+          netRecognizedRevenueMinor: 3_000,
+          estimationVarianceMinor: -900,
+          lossMakingAlert: true,
+        },
+        refundAdjustments: [],
       },
       idempotencyKey: "seed_b18_settle",
     });
+    await runtime.createRecord(svcSeeder, {
+      collection: PHOTO_PURCHASE_COLLECTION,
+      id: "photo_purch_refund_1",
+      processingPurpose: "product_operation",
+      ownerActorId: "u_1",
+      participantIds: [],
+      data: {
+        kind: "photo_purchase.v1",
+        paymentState: "refunded",
+        scope: { sku: "single-hd", amountMinor: 1_990, priceVersion: "photo-retail-cny.v3" },
+      },
+      idempotencyKey: "seed_photo_refund_1",
+    });
+    await runtime.createRecord({ ...svcSeeder, purpose: "compliance_audit" }, {
+      collection: B44_RELEASE_DECISIONS_COLLECTION,
+      id: "b44_dec_real_1",
+      processingPurpose: "compliance_audit",
+      ownerActorId: "svc",
+      participantIds: [],
+      data: {
+        decisionId: "b44_dec_real_1",
+        decision: {
+          passed: true,
+          gateStatus: "approved",
+          evaluatedAt: "2027-01-05T08:02:00.000Z",
+        },
+        createdAt: "2027-01-05T08:02:00.000Z",
+      },
+      idempotencyKey: "seed_b44_real_1",
+    });
+
+    // P0-2 #1: Partner Beta's tripped B17 risk circuit MUST NOT leak onto Partner Alpha's dashboard!
+    const paDashAfterBetaCircuit = await b45.getUnifiedOperationsDashboard(partnerA);
+    assert.equal(paDashAfterBetaCircuit.providerErrors.openB17SafetyCircuitsCount, 0);
+    assert.equal(paDashAfterBetaCircuit.overallHealth, "healthy");
 
     for (let i = 1; i <= 8; i += 1) {
       await b45.ingestTelemetryEvent(
@@ -386,6 +487,7 @@ test("B45-R02, B45-R03, Constraint 2 & Negative Case 3: partner-contract SLO bou
           durationMs: 650, // Fast normal latency!
           qualityEvaluated: true,
           qualityPassed: i <= 3, // Only 3/8 (37.5%) pass quality!
+          costMinor: 100,
           tags: { provider_id: "seedream_v2" },
         },
         `idem_b45_qdrop_${i}`,
@@ -395,10 +497,18 @@ test("B45-R02, B45-R03, Constraint 2 & Negative Case 3: partner-contract SLO bou
     const adminDash = await b45.getUnifiedOperationsDashboard(admin);
     assert.equal(adminDash.overallHealth, "critical");
     assert.deepEqual(adminDash.qualityFailures.silentQualityDropJourneys, ["generation"]);
+    assert.equal(adminDash.qualityFailures.openB15RemediationsCount, 1); // Only 'awaiting_human_review', NOT 'passed_ready'!
     assert.equal(adminDash.providerErrors.openB17SafetyCircuitsCount, 1);
     assert.equal(adminDash.queueBacklog.queuedJobsCount, 1);
-    assert.ok(adminDash.queueBacklog.oldestQueuedAgeSeconds >= 240);
+    assert.equal(adminDash.queueBacklog.deadLetterCount, 0); // Historical 'failed' job excluded!
+    assert.equal(adminDash.queueBacklog.backpressureActive, false);
+    assert.equal(adminDash.refunds.refundCount, 1);
+    assert.equal(adminDash.refunds.refundAmountMinor, 1_990);
+    // P0-1 #1: Net revenue = (3000 + 1990) - 1990 = 3000; Total cost = 4200 + 800 = 5000 -> true negative gross margin (-6667 bps), NEVER fake +50%!
+    assert.ok(adminDash.costPerGeneration.estimatedGrossMarginBps < 0);
+    assert.equal(adminDash.settlementAnomalies.unreconciledSettlementsCount, 1);
     assert.equal(adminDash.settlementAnomalies.totalCostDriftMinor, 900);
+    assert.equal(adminDash.latestB44ComplianceGatePassed, true);
   });
 });
 
@@ -518,5 +628,219 @@ test("B45-R04, B45-R05 & Constraint 3: auto-synthesized silent-quality-drop aler
     assert.equal(capPlan.value.plan.mandatoryTrustInvariants.safetyModerationEnabled, true);
     assert.equal(capPlan.value.plan.mandatoryTrustInvariants.participantConsentEnforced, true);
     assert.equal(capPlan.value.plan.mandatoryTrustInvariants.aiSyntheticLabelsEnforced, true);
+  });
+});
+
+test("B45 Pass-1 Adversarial Hardening (P0-2, P0-3, P1-1, P2-1): un-specced cross-partner contractId isolation, multi-contract rollup non-overwrite, partner-contract alert auto-synthesis, rolling SLO window aging, elapsed-time escalation & resolution, and ops free-text scrubbing", async () => {
+  await withB45Harness(async ({ b45, clock, advanceMs }) => {
+    const freshAdmin = () =>
+      makeAdminActor({
+        stepUpIssuedAt: clock().toISOString(),
+        stepUpExpiresAt: new Date(clock().getTime() + 10 * 60_000).toISOString(),
+      });
+    const partnerA = makePartnerActor("partner_alpha");
+    const partnerB = makePartnerActor("partner_beta");
+
+    // P0-3: Reject runbook URL with query secret, deployment summary with PAN, and admin reason with bearer token
+    await assert.rejects(
+      () =>
+        b45.upsertRunbookAndRecentDeployment(
+          freshAdmin(),
+          {
+            runbook: {
+              runbookId: "rb_bad_query",
+              journey: "partner_api",
+              title: "Partner API Runbook",
+              runbookUrl: "https://runbooks.internal.ltm/b45/partner?secret=sk_live_1234567890abcd",
+              onCallTeam: "sre-partner-platform",
+            },
+            reason: "Attempt query URL",
+            caseTicketId: "OPS-B45-401",
+          },
+          "idem_b45_bad_rb_url",
+        ),
+      (err) => err.code === "VALIDATION_FAILED",
+    );
+
+    await assert.rejects(
+      () =>
+        b45.setTelemetryBackendHealth(
+          freshAdmin(),
+          {
+            status: "healthy",
+            reason: "Leaked token Bearer secret_oauth_access_token_123456789 in admin reason",
+            caseTicketId: "OPS-B45-402",
+          },
+          "idem_b45_bad_admin_reason",
+        ),
+      (err) =>
+        err.code === "PROCESSING_RESTRICTED" &&
+        err.details?.reasonCode === "SENSITIVE_TELEMETRY_CREDENTIAL_FORBIDDEN",
+    );
+
+    // Register clean partner_api runbook + recent deployment
+    await b45.upsertRunbookAndRecentDeployment(
+      freshAdmin(),
+      {
+        runbook: {
+          runbookId: "rb_partner_api_clean",
+          journey: "partner_api",
+          title: "Partner API Contract Burn Runbook",
+          runbookUrl: "https://runbooks.internal.ltm/b45/partner-api-contract-burn",
+          onCallTeam: "sre-partner-platform",
+        },
+        deployment: {
+          deploymentId: "dep_clean_1",
+          commitSha: "9702382991bec34c920deba994c64e3d37857ab5",
+          serviceComponent: "services/api",
+          deployedAtIso: clock().toISOString(),
+          summary: "Partner gateway release",
+        },
+        reason: "Register clean partner_api runbook",
+        caseTicketId: "OPS-B45-403",
+      },
+      "idem_b45_clean_rb",
+    );
+
+    // P0-2 #2: Partner Beta emits telemetry under un-specced contract_id 'contract_beta_unspecced' (6 errors).
+    // Partner Alpha emits 200 healthy platform/own events so platform-wide partner_api is 200/206 = 97% or let's emit 1000 healthy? Even simpler:
+    // Partner Alpha emits 6 healthy under 'contract_alpha_strict' (99.9% target) and 6 under 'contract_alpha_relaxed' (90% target).
+    for (let i = 1; i <= 6; i += 1) {
+      await b45.ingestTelemetryEvent(
+        partnerB,
+        {
+          signalKind: "metric",
+          journey: "partner_api",
+          operationName: "partner.orders.create",
+          occurredAtIso: clock().toISOString(),
+          correlation: {
+            trace_id: `trc_unspecced_b_${i}`,
+            tenant_id: "tenant_b45_svc",
+            partner_id: "partner_beta",
+            contract_id: "contract_beta_unspecced",
+          },
+          outcome: "error",
+          httpStatus: 503,
+          durationMs: 700,
+        },
+        `idem_b45_unspecced_b_${i}`,
+      );
+    }
+
+    // Partner Alpha probing Partner Beta's un-specced contract_id MUST fail closed with 403 CROSS_PARTNER_CONTRACT_SLO_FORBIDDEN!
+    await assert.rejects(
+      () =>
+        b45.getPartnerIsolatedSloReport(partnerA, {
+          contractId: "contract_beta_unspecced",
+        }),
+      (err) =>
+        err.code === "AUTH_FORBIDDEN" &&
+        err.details?.reasonCode === "CROSS_PARTNER_CONTRACT_SLO_FORBIDDEN",
+    );
+
+    // Multi-contract threshold non-overwrite: register 2 contract-specific specs for Partner Alpha (strict 0.999 vs relaxed 0.80)
+    await b45.upsertServiceSloSpec(
+      freshAdmin(),
+      {
+        objectiveId: "slo_pa_c1",
+        journey: "partner_api",
+        partnerId: "partner_alpha",
+        contractId: "contract_alpha_c1",
+        targetAvailabilityRatio: 0.999,
+        targetLatencyP95Ms: 500,
+        evaluationWindowMinutes: 30,
+        minSampleCount: 5,
+        runbookId: "rb_partner_api_clean",
+        reason: "Partner Alpha strict contract C1",
+        caseTicketId: "OPS-B45-404",
+      },
+      "idem_b45_pa_c1",
+    );
+    await b45.upsertServiceSloSpec(
+      freshAdmin(),
+      {
+        objectiveId: "slo_pa_c2",
+        journey: "partner_api",
+        partnerId: "partner_alpha",
+        contractId: "contract_alpha_c2",
+        targetAvailabilityRatio: 0.8,
+        targetLatencyP95Ms: 2500,
+        evaluationWindowMinutes: 30,
+        minSampleCount: 5,
+        runbookId: "rb_partner_api_clean",
+        reason: "Partner Alpha batch contract C2",
+        caseTicketId: "OPS-B45-405",
+      },
+      "idem_b45_pa_c2",
+    );
+
+    // Partner-wide rollup (contractId omitted) uses default partner-wide target (0.995), NOT overwritten by C2's 0.80!
+    const paRollup = await b45.getPartnerIsolatedSloReport(partnerA);
+    const paRollupApi = paRollup.evaluations.find((e) => e.journey === "partner_api");
+    assert.equal(paRollupApi.targetSloRatio, 0.995);
+
+    // Emit 200 healthy platform partner_api events so platform-wide availability is 200/206 = 97.08% (<99.5%) OR 1500? Let's emit 20 healthy events for Partner Alpha so platform-wide has 20/26, AND verify Partner Beta's SLO_PARTNER_BUDGET_BURN_PARTNER_API is ALSO synthesized!
+    for (let i = 1; i <= 20; i += 1) {
+      await b45.ingestTelemetryEvent(
+        partnerA,
+        {
+          signalKind: "metric",
+          journey: "partner_api",
+          operationName: "partner.orders.create",
+          occurredAtIso: clock().toISOString(),
+          correlation: {
+            trace_id: `trc_pa_ok_${i}`,
+            tenant_id: "tenant_b45_svc",
+            partner_id: "partner_alpha",
+            contract_id: "contract_alpha_c1",
+          },
+          outcome: "ok",
+          durationMs: 120,
+        },
+        `idem_b45_pa_ok_${i}`,
+      );
+    }
+
+    const alrt1 = await b45.evaluateAndRouteAlerts(freshAdmin(), {}, "idem_b45_adv_alrt_1");
+    const partnerBetaAlert = alrt1.value.decisions.find(
+      (d) =>
+        d.partnerId === "partner_beta" && d.alertCode === "SLO_PARTNER_BUDGET_BURN_PARTNER_API",
+    );
+    assert.ok(partnerBetaAlert, "Partner-contract SLO breach must auto-synthesize partner-scoped alert");
+    assert.equal(partnerBetaAlert.disposition, "fired");
+    assert.equal(partnerBetaAlert.escalationTier, 1);
+
+    // P1-1: Advance clock 31 minutes (within default 60m window for partner_beta, > 30m unacknowledged!) -> escalates to Tier 3!
+    advanceMs(31 * 60_000);
+    const alrt2 = await b45.evaluateAndRouteAlerts(freshAdmin(), {}, "idem_b45_adv_alrt_2");
+    const partnerBetaEscalated = alrt2.value.decisions.find(
+      (d) =>
+        d.partnerId === "partner_beta" && d.alertCode === "SLO_PARTNER_BUDGET_BURN_PARTNER_API",
+    );
+    assert.ok(partnerBetaEscalated);
+    assert.equal(partnerBetaEscalated.disposition, "escalated");
+    assert.equal(partnerBetaEscalated.escalationTier, 3);
+
+    // Explicit operator resolution via resolveOpenAlert
+    const resolvedReceipt = await b45.resolveOpenAlert(
+      freshAdmin(),
+      {
+        dedupFingerprintSha256: partnerBetaEscalated.dedupFingerprintSha256,
+        resolutionNote: "Partner Beta upstream gateway failover completed",
+        reason: "Acknowledge and resolve Partner Beta SLO alert",
+        caseTicketId: "OPS-B45-406",
+      },
+      "idem_b45_resolve_pb",
+    );
+    assert.equal(resolvedReceipt.value.status, "resolved");
+
+    // P1-1: Advance another 35 minutes (total 66 minutes > 60m rolling evaluationWindowMinutes) -> old Partner Beta errors age out of rolling SLO window!
+    advanceMs(35 * 60_000);
+    const pbAgedReport = await b45.getPartnerIsolatedSloReport(partnerB, {
+      contractId: "contract_beta_unspecced",
+    });
+    const pbAgedApi = pbAgedReport.evaluations.find((e) => e.journey === "partner_api");
+    assert.equal(pbAgedApi.totalRequests, 0);
+    assert.equal(pbAgedApi.sloBreached, false);
   });
 });

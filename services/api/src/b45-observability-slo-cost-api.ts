@@ -213,6 +213,18 @@ export async function handleB45ObservabilitySloCostRequest(
     });
   }
 
+  if (method === "POST" && path === "/v1/observability/b45/alerts/resolve") {
+    assertAllowedQueryParams(url, [], "POST /v1/observability/b45/alerts/resolve");
+    const idem = requireIdempotencyHeader(input.idempotencyKey);
+    const body = await input.readBody();
+    const res = await service.resolveOpenAlert(context, body, idem);
+    return Object.freeze({
+      status: 200,
+      data: res.value,
+      headers: withB45Headers({ "x-idempotency-replayed": String(res.replayed) }),
+    });
+  }
+
   // 10. 6-Domain capacity modeling & safe degradation plan (B45-R05 + Constraint 3)
   if (method === "POST" && path === "/v1/observability/b45/capacity-plans") {
     assertAllowedQueryParams(url, [], "POST /v1/observability/b45/capacity-plans");

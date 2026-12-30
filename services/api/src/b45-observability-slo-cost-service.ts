@@ -41,7 +41,9 @@ import {
   requireB45Sha256,
   requireB45StrictBoolean,
   requireB45UtcIso,
+  scrubB45OperationalText,
   validateAndScrubB45TelemetryEnvelope,
+  validateB45HttpsRunbookUrl,
   type B45AlertCandidateInput,
   type B45CapacityAndDegradationPlan,
   type B45RecentDeploymentDescriptor,
@@ -212,6 +214,16 @@ export interface B45AlertEvaluationReceipt {
   readonly firedOrEscalatedCount: number;
   readonly deduplicatedCount: number;
   readonly suppressedCount: number;
+  readonly autoResolvedCount: number;
+}
+
+export interface B45AlertResolutionReceipt {
+  readonly alertId: string;
+  readonly dedupFingerprintSha256: string;
+  readonly status: "resolved";
+  readonly resolutionNote: string;
+  readonly resolvedByActorId: string;
+  readonly resolvedAtIso: string;
 }
 
 export interface B45CapacityPlanRecord {
@@ -235,6 +247,7 @@ interface StoredB45SpoolOverflowCounters {
   readonly qualityPassedCount: number;
   readonly providerErrorCount: number;
   readonly totalCostMinor: number;
+  readonly lastUpdatedAtIso?: string;
 }
 
 interface StoredB45ActionEnvelope {
@@ -385,25 +398,24 @@ function requireAdminReasonAndTicket(
   const rawReason = obj.reason;
   const rawTicket = obj.caseTicketId;
   if (actor.identityKind === "service_account") {
+    const scrubbedReason =
+      typeof rawReason === "string" && rawReason.trim().length >= 4
+        ? scrubB45OperationalText(rawReason, "reason", { minLength: 4, maxLength: 240 })
+        : `Automated ${label}`;
     return {
-      reason:
-        typeof rawReason === "string" && rawReason.trim().length >= 4
-          ? rawReason.trim().slice(0, 240)
-          : `Automated ${label}`,
+      reason: scrubbedReason,
       caseTicketId:
         typeof rawTicket === "string" && rawTicket.trim().length > 0
           ? requireB45Identifier(rawTicket, "caseTicketId")
           : "SVC-AUTO-B45",
     };
   }
-  if (typeof rawReason !== "string" || rawReason.trim().length < 6 || rawReason.trim().length > 240) {
-    throw new DomainError(
-      "VALIDATION_FAILED",
-      `Privileged B45 mutation '${label}' requires a reason (6..240 chars)`,
-    );
-  }
+  const reason = scrubB45OperationalText(rawReason, "reason", {
+    minLength: 6,
+    maxLength: 240,
+  });
   const caseTicketId = requireB45Identifier(rawTicket, "caseTicketId");
-  return { reason: rawReason.trim(), caseTicketId };
+  return { reason, caseTicketId };
 }
 
 async function tryGetRecord<T extends JsonObject>(
@@ -940,6 +952,7 @@ export class B45ObservabilitySloCostService {
           prev.qualityPassedCount + (evicted.qualityEvaluated && evicted.qualityPassed ? 1 : 0),
         providerErrorCount: prev.providerErrorCount + (evicted.providerError ? 1 : 0),
         totalCostMinor: prev.totalCostMinor + evicted.costMinor,
+        lastUpdatedAtIso: evicted.occurredAtIso,
       });
       try {
         if (existing === undefined) {
@@ -1053,6 +1066,29 @@ export class B45ObservabilitySloCostService {
             );
           }
           effectivePartnerId = authInfo.boundPartnerId;
+        }
+
+        const effectiveContractId = optionalB45Identifier(
+          rawCorr.contract_id,
+          "correlation.contract_id",
+        );
+        if (effectiveContractId !== null) {
+          if (effectivePartnerId === null) {
+            throw new DomainError(
+              "VALIDATION_FAILED",
+              "correlation.contract_id requires an explicit correlation.partner_id",
+            );
+          }
+          const boundOwners = await this.discoverBoundPartnersForContract(sys, effectiveContractId);
+          for (const existingOwner of boundOwners) {
+            if (existingOwner !== effectivePartnerId) {
+              throw new DomainError(
+                "AUTH_FORBIDDEN",
+                `B45 Constraint 2: contract_id '${effectiveContractId}' is bound to another partner boundary`,
+                { details: { reasonCode: "CROSS_PARTNER_CONTRACT_BINDING_CONFLICT" } },
+              );
+            }
+          }
         }
 
         const maxDistinct =
@@ -1482,6 +1518,59 @@ export class B45ObservabilitySloCostService {
     });
   }
 
+  private async discoverBoundPartnersForContract(
+    sys: ActorContext,
+    contractId: string,
+  ): Promise<ReadonlySet<string>> {
+    const owners = new Set<string>();
+    const specs = await this.scanAllInCollection<B45ServiceSloSpec>(
+      sys,
+      B45_SLO_SPECS_COLLECTION,
+      (d) => d.contractId === contractId && typeof d.partnerId === "string",
+    );
+    for (const s of specs) {
+      owners.add(String((s.data as unknown as B45ServiceSloSpec).partnerId));
+    }
+    const primaryEvs = await this.scanAllInCollection<B45ValidatedTelemetryEnvelope>(
+      sys,
+      B45_TELEMETRY_EVENTS_COLLECTION,
+      (d) =>
+        d.correlation?.contract_id === contractId &&
+        typeof d.correlation?.partner_id === "string",
+    );
+    for (const ev of primaryEvs) {
+      owners.add(String((ev.data as unknown as B45ValidatedTelemetryEnvelope).correlation.partner_id));
+    }
+    const spoolEvs = await this.scanAllInCollection<{
+      readonly event: B45ValidatedTelemetryEnvelope;
+      readonly flushed: boolean;
+    }>(
+      sys,
+      B45_OUTAGE_SPOOL_COLLECTION,
+      (d) =>
+        d.flushed !== true &&
+        d.event?.correlation?.contract_id === contractId &&
+        typeof d.event?.correlation?.partner_id === "string",
+    );
+    for (const sEv of spoolEvs) {
+      owners.add(
+        String(
+          (sEv.data as unknown as { event: B45ValidatedTelemetryEnvelope }).event.correlation
+            .partner_id,
+        ),
+      );
+    }
+    const ovfEvs = await this.scanAllInCollection<StoredB45SpoolOverflowCounters>(
+      sys,
+      B45_SPOOL_OVERFLOW_COUNTERS_COLLECTION,
+      (d) => d.contractId === contractId && typeof d.partnerId === "string",
+    );
+    for (const ovf of ovfEvs) {
+      owners.add(String((ovf.data as unknown as StoredB45SpoolOverflowCounters).partnerId));
+    }
+    return owners;
+  }
+
   private async resolveEffectivePartnerAndContractScope(
     sys: ActorContext,
     authInfo: { readonly isPartnerScoped: boolean; readonly boundPartnerId: string | null },
@@ -1504,22 +1593,18 @@ export class B45ObservabilitySloCostService {
     }
 
     if (reqContractId !== null) {
-      const matchingSpecs = await this.scanAllInCollection<B45ServiceSloSpec>(
-        sys,
-        B45_SLO_SPECS_COLLECTION,
-        (d) => d.contractId === reqContractId,
-      );
-      for (const sEnv of matchingSpecs) {
-        const s = sEnv.data as unknown as B45ServiceSloSpec;
-        if (effectivePartnerId !== null && s.partnerId !== effectivePartnerId) {
+      // P0-2: Check contract ownership across SLO specs, primary telemetry, outage spool, AND overflow counters!
+      const boundOwners = await this.discoverBoundPartnersForContract(sys, reqContractId);
+      for (const ownerPartnerId of boundOwners) {
+        if (effectivePartnerId !== null && ownerPartnerId !== effectivePartnerId) {
           throw new DomainError(
             "AUTH_FORBIDDEN",
             `B45 Constraint 2: Contract '${reqContractId}' belongs to a different partner contract boundary`,
             { details: { reasonCode: "CROSS_PARTNER_CONTRACT_SLO_FORBIDDEN" } },
           );
         }
-        if (effectivePartnerId === null && s.partnerId !== null) {
-          effectivePartnerId = s.partnerId;
+        if (effectivePartnerId === null) {
+          effectivePartnerId = ownerPartnerId;
         }
       }
     }
@@ -1604,24 +1689,29 @@ export class B45ObservabilitySloCostService {
     readonly bufferedOutageEventsCount: number;
     readonly overflowBuckets: readonly StoredB45SpoolOverflowCounters[];
   }> {
+    const nowMs = this.clock().getTime();
     const collected = await this.collectAllTelemetryEventsAndOverflow(sys, partnerId, contractId);
     const storedSpecs = await this.scanAllInCollection<B45ServiceSloSpec>(
       sys,
       B45_SLO_SPECS_COLLECTION,
       (d) => {
-        if (partnerId === null) return d.partnerId === null;
-        if (d.partnerId !== partnerId && d.partnerId !== null) return false;
-        if (contractId !== null && d.contractId !== null && d.contractId !== contractId) {
-          return false;
+        // P0-2: Never match contract-specific specs (d.contractId !== null) when contractId === null,
+        // preventing arbitrary cross-contract threshold overwrite on partner-wide rollups!
+        if (partnerId === null) {
+          return d.partnerId === null && d.contractId === null;
         }
-        return true;
+        if (d.partnerId !== partnerId && d.partnerId !== null) return false;
+        if (contractId === null) {
+          return d.contractId === null;
+        }
+        return d.contractId === null || d.contractId === contractId;
       },
     );
 
     // Also include live B15 quality gate rejections (`media.quality-decisions`) when platform-wide!
     let upstreamB15QualityTotal = 0;
     let upstreamB15QualityPassed = 0;
-    if (partnerId === null) {
+    if (partnerId === null && contractId === null) {
       const b15Decisions = await this.scanAllInCollection<Record<string, unknown>>(
         sys,
         "media.quality-decisions",
@@ -1640,25 +1730,22 @@ export class B45ObservabilitySloCostService {
     for (const sEnv of storedSpecs) {
       const s = sEnv.data as unknown as B45ServiceSloSpec;
       const prev = specByJourney.get(s.journey);
-      // More specific contractId > partnerId > platform default
       const specificity = (x: B45ServiceSloSpec) =>
         (x.contractId !== null ? 2 : 0) + (x.partnerId !== null ? 1 : 0);
-      if (!prev || specificity(s) >= specificity(prev)) {
+      if (!prev || specificity(s) > specificity(prev)) {
         specByJourney.set(s.journey, s);
       }
     }
 
-    const journeysToEvaluate: readonly B45ServiceJourney[] =
-      partnerId !== null
-        ? B45_SERVICE_JOURNEYS
-        : B45_SERVICE_JOURNEYS;
-
     const evaluations: B45SloEvaluationResult[] = [];
-    for (const journey of journeysToEvaluate) {
+    const windowFilteredEvents: B45ValidatedTelemetryEnvelope[] = [];
+    const windowFilteredOverflows: StoredB45SpoolOverflowCounters[] = [];
+
+    for (const journey of B45_SERVICE_JOURNEYS) {
       const defaults = DEFAULT_JOURNEY_SLO_TARGETS[journey];
       const spec: B45ServiceSloSpec =
         specByJourney.get(journey) ?? {
-          objectiveId: `slo_default_${journey}_${partnerId ?? "platform"}`,
+          objectiveId: `slo_default_${journey}_${partnerId ?? "platform"}_${contractId ?? "all"}`,
           journey,
           partnerId,
           contractId,
@@ -1673,8 +1760,33 @@ export class B45ObservabilitySloCostService {
           policyVersion: "ltm.b45.ops.v1",
         };
 
-      const jEvents = collected.events.filter((e) => e.journey === journey);
-      const jOverflow = collected.overflowBuckets.filter((o) => o.journey === journey);
+      // P1-1: Enforce rolling evaluationWindowMinutes AND compute real short-window burn rate!
+      const windowMs = Math.max(1, spec.evaluationWindowMinutes) * 60_000;
+      const shortWindowMinutes = Math.max(
+        1,
+        Math.min(5, Math.floor(spec.evaluationWindowMinutes / 12) || 5),
+      );
+      const shortWindowMs = shortWindowMinutes * 60_000;
+
+      const jEvents = collected.events.filter((e) => {
+        if (e.journey !== journey) return false;
+        const t = Date.parse(e.occurredAtIso);
+        return Number.isFinite(t) && t >= nowMs - windowMs && t <= nowMs + 60_000;
+      });
+      for (const e of jEvents) windowFilteredEvents.push(e);
+
+      const jShortEvents = jEvents.filter((e) => {
+        const t = Date.parse(e.occurredAtIso);
+        return t >= nowMs - shortWindowMs;
+      });
+
+      const jOverflow = collected.overflowBuckets.filter((o) => {
+        if (o.journey !== journey) return false;
+        if (!o.lastUpdatedAtIso) return true;
+        const t = Date.parse(o.lastUpdatedAtIso);
+        return !Number.isFinite(t) || (t >= nowMs - windowMs && t <= nowMs + 60_000);
+      });
+      for (const o of jOverflow) windowFilteredOverflows.push(o);
 
       let totalRequests = jEvents.length;
       let successfulRequests = jEvents.filter((e) => e.outcome !== "error").length;
@@ -1687,15 +1799,42 @@ export class B45ObservabilitySloCostService {
         (e) => e.qualityEvaluated && e.qualityPassed,
       ).length;
 
+      let shortWindowTotalRequests = jShortEvents.length;
+      let shortWindowEffectiveGoodRequests = jShortEvents.filter(
+        (e) =>
+          e.outcome !== "error" &&
+          e.durationMs <= spec.targetLatencyP95Ms &&
+          (!e.qualityEvaluated || e.qualityPassed),
+      ).length;
+
       for (const ovf of jOverflow) {
         totalRequests += ovf.totalRequests;
         successfulRequests += ovf.successfulRequests;
         latencyGoodRequests += ovf.latencyGoodRequests;
         qualityEvaluatedCount += ovf.qualityEvaluatedCount;
         qualityPassedCount += ovf.qualityPassedCount;
+        if (
+          ovf.lastUpdatedAtIso &&
+          Date.parse(ovf.lastUpdatedAtIso) >= nowMs - shortWindowMs
+        ) {
+          shortWindowTotalRequests += ovf.totalRequests;
+          const ovfGood = Math.min(
+            ovf.successfulRequests,
+            ovf.latencyGoodRequests,
+            ovf.qualityEvaluatedCount > 0
+              ? ovf.totalRequests - (ovf.qualityEvaluatedCount - ovf.qualityPassedCount)
+              : ovf.totalRequests,
+          );
+          shortWindowEffectiveGoodRequests += Math.max(0, ovfGood);
+        }
       }
 
-      if (journey === "generation" && partnerId === null && upstreamB15QualityTotal > 0) {
+      if (
+        journey === "generation" &&
+        partnerId === null &&
+        contractId === null &&
+        upstreamB15QualityTotal > 0
+      ) {
         qualityEvaluatedCount += upstreamB15QualityTotal;
         qualityPassedCount += upstreamB15QualityPassed;
       }
@@ -1710,16 +1849,26 @@ export class B45ObservabilitySloCostService {
             latencySamplesMs,
             qualityEvaluatedCount,
             qualityPassedCount,
+            shortWindowTotalRequests,
+            shortWindowEffectiveGoodRequests,
           },
         }),
       );
     }
 
+    const activeWindowEventIds = new Set(windowFilteredEvents.map((e) => e.eventId));
+    const bufferedInWindow = collected.events.filter(
+      (e) => activeWindowEventIds.has(e.eventId),
+    ).length;
+
     return {
       evaluations: Object.freeze(evaluations),
-      events: collected.events,
-      bufferedOutageEventsCount: collected.bufferedOutageEventsCount,
-      overflowBuckets: collected.overflowBuckets,
+      events: Object.freeze(windowFilteredEvents),
+      bufferedOutageEventsCount: Math.min(
+        collected.bufferedOutageEventsCount,
+        bufferedInWindow,
+      ),
+      overflowBuckets: Object.freeze(windowFilteredOverflows),
     };
   }
 
@@ -1818,6 +1967,24 @@ export class B45ObservabilitySloCostService {
       }
     }
 
+    // P2-1: Fold outage spool overflow buckets into generation count, cost, and provider errors
+    for (const ovf of sloBundle.overflowBuckets) {
+      if (ovf.journey === "generation") {
+        telemetryGenCount += ovf.successfulRequests;
+      }
+      telemetryGenCostMinor += ovf.totalCostMinor;
+      if (ovf.providerErrorCount > 0) {
+        const cur = providerMap.get("spooled_overflow_providers") ?? {
+          totalCalls: 0,
+          errorCalls: 0,
+          totalLatencyMs: 0,
+        };
+        cur.totalCalls += Math.max(ovf.totalRequests, ovf.providerErrorCount);
+        cur.errorCalls += ovf.providerErrorCount;
+        providerMap.set("spooled_overflow_providers", cur);
+      }
+    }
+
     const providerCallStats = [...providerMap.entries()].map(([providerId, s]) => ({
       providerId,
       totalCalls: s.totalCalls,
@@ -1825,7 +1992,7 @@ export class B45ObservabilitySloCostService {
       avgLatencyMs: s.totalCalls > 0 ? s.totalLatencyMs / s.totalCalls : 0,
     }));
 
-    // Live cross-batch state scans (platform-scoped when partnerId === null, or partner-filtered when partnerId !== null)
+    // Live cross-batch state scans using REAL upstream schemas (P0-1, P0-2, P2-1)
     let queuedJobsCount = 0;
     let oldestQueuedAgeSeconds = 0;
     let deadLetterCount = 0;
@@ -1834,9 +2001,11 @@ export class B45ObservabilitySloCostService {
       sys,
       GENERATION_JOBS_COLLECTION,
       (d) => {
-        if (scope.partnerId === null) return true;
+        if (scope.partnerId === null && scope.contractId === null) return true;
         const jobObj = (d.job as Record<string, unknown> | undefined) ?? d;
-        return jobObj.partnerId === scope.partnerId;
+        if (scope.partnerId !== null && jobObj.partnerId !== scope.partnerId) return false;
+        if (scope.contractId !== null && jobObj.contractId !== scope.contractId) return false;
+        return true;
       },
     );
     for (const jEnv of b09Jobs) {
@@ -1850,98 +2019,174 @@ export class B45ObservabilitySloCostService {
           const ageSec = Math.floor((nowMs - createdMs) / 1000);
           if (ageSec > oldestQueuedAgeSeconds) oldestQueuedAgeSeconds = ageSec;
         }
-      } else if (st === "failed" || st === "dead_letter") {
+      } else if (st === "dead_letter") {
+        // P2-1: Only count poison dead_letter jobs (never historical terminal user 'failed' jobs!)
         deadLetterCount += 1;
       }
     }
 
+    // P0-1 #4: Real B15RemediationCaseRecord uses d.state ('passed_ready' and 'human_approved' are terminal passing states)
     const openB15Remediations =
-      scope.partnerId !== null
+      scope.partnerId !== null || scope.contractId !== null
         ? []
         : await this.scanAllInCollection<Record<string, unknown>>(
             sys,
             B15_REMEDIATIONS_COLLECTION,
-            (d) => d.status !== "resolved" && d.status !== "closed",
+            (d) =>
+              typeof d.state === "string" &&
+              d.state !== "passed_ready" &&
+              d.state !== "human_approved",
           );
 
+    // P0-2 #1: On partner-scoped dashboards, strictly filter B17 risk circuits to d.scopeKind === 'partner' && d.scopeId === scope.partnerId!
     const openB17Circuits = await this.scanAllInCollection<Record<string, unknown>>(
       sys,
       B17_RISK_CIRCUITS_COLLECTION,
-      (d) => typeof d.status === "string" && d.status !== "closed",
+      (d) => {
+        if (typeof d.status !== "string" || d.status === "closed") return false;
+        if (scope.partnerId === null) return true;
+        return d.scopeKind === "partner" && d.scopeId === scope.partnerId;
+      },
     );
 
-    // Live B18 cost settlements, reservations, and daily quota budgets
+    // P0-1 #2 & #3: Scan B18ReservationRecord ('active_reserved' | 'queued_backpressure') and map reservationId -> partner scope!
+    const allB18Reservations = await this.scanAllInCollection<Record<string, unknown>>(
+      sys,
+      B18_RESERVATIONS_COLLECTION,
+      () => true,
+    );
+    const reservationPartnerMap = new Map<string, string | null>();
+    let staleUnreconciledReservations = 0;
+
+    for (const rEnv of allB18Reservations) {
+      const d = rEnv.data;
+      let resPartnerId: string | null =
+        typeof d.partnerId === "string" ? d.partnerId : null;
+      if (resPartnerId === null && Array.isArray(d.debitedScopes)) {
+        for (const ds of d.debitedScopes) {
+          if (
+            ds !== null &&
+            typeof ds === "object" &&
+            (ds as Record<string, unknown>).scopeKind === "partner" &&
+            typeof (ds as Record<string, unknown>).scopeId === "string"
+          ) {
+            resPartnerId = String((ds as Record<string, unknown>).scopeId);
+            break;
+          }
+        }
+      }
+      reservationPartnerMap.set(rEnv.id, resPartnerId);
+      if (typeof d.reservationId === "string") {
+        reservationPartnerMap.set(d.reservationId, resPartnerId);
+      }
+
+      if (scope.partnerId !== null && resPartnerId !== scope.partnerId) continue;
+      if (scope.contractId !== null && d.contractId !== scope.contractId) continue;
+
+      if (d.status === "queued_backpressure") {
+        queuedJobsCount += 1;
+        const createdMs = Date.parse(String(d.createdAt ?? rEnv.createdAt));
+        if (Number.isFinite(createdMs) && nowMs > createdMs) {
+          const ageSec = Math.floor((nowMs - createdMs) / 1000);
+          if (ageSec > oldestQueuedAgeSeconds) oldestQueuedAgeSeconds = ageSec;
+        }
+      } else if (d.status === "active_reserved") {
+        const createdMs = Date.parse(String(d.createdAt ?? rEnv.createdAt));
+        if (!Number.isFinite(createdMs) || nowMs - createdMs >= 30 * 60_000) {
+          staleUnreconciledReservations += 1;
+        }
+      }
+    }
+
     const b18Settlements = await this.scanAllInCollection<Record<string, unknown>>(
       sys,
       B18_SETTLEMENTS_COLLECTION,
-      (d) => (scope.partnerId === null ? true : d.partnerId === scope.partnerId),
+      (d) => {
+        if (scope.partnerId === null && scope.contractId === null) return true;
+        const linkedPartner =
+          typeof d.partnerId === "string"
+            ? d.partnerId
+            : typeof d.reservationId === "string"
+              ? (reservationPartnerMap.get(d.reservationId) ?? null)
+              : null;
+        if (scope.partnerId !== null && linkedPartner !== scope.partnerId) return false;
+        if (scope.contractId !== null && d.contractId !== scope.contractId) return false;
+        return true;
+      },
     );
     let b18GenCount = 0;
     let b18ActualCostMinor = 0;
-    let b18RevenueMinor = 0;
+    let b18GrossRevenueMinor = 0;
+    let b18RefundCount = 0;
+    let b18RefundAmountMinor = 0;
     let b18CostDriftMinor = 0;
     let b18AnomalyCount = 0;
 
     for (const sEnv of b18Settlements) {
       b18GenCount += 1;
-      b18ActualCostMinor += Number(sEnv.data.actualTotalCostMinor ?? sEnv.data.actualCostMinor ?? 0);
-      b18RevenueMinor += Number(sEnv.data.recognizedRevenueMinor ?? sEnv.data.grossRevenueMinor ?? 0);
-      const drift = Math.abs(Number(sEnv.data.costDriftMinor ?? 0));
-      b18CostDriftMinor += drift;
-      if (sEnv.data.anomalyFlagged === true || sEnv.data.marginBreached === true) {
-        b18AnomalyCount += 1;
+      const recon =
+        sEnv.data.reconciliation !== null && typeof sEnv.data.reconciliation === "object"
+          ? (sEnv.data.reconciliation as Record<string, unknown>)
+          : null;
+      b18ActualCostMinor += Math.max(0, Number(recon?.actualTotalCostMinor ?? 0));
+      b18GrossRevenueMinor += Math.max(0, Number(recon?.grossOrderRevenueMinor ?? 0));
+      const settledRefund = Math.max(0, Number(recon?.refundedAmountMinor ?? 0));
+      if (settledRefund > 0) {
+        b18RefundCount += 1;
+        b18RefundAmountMinor += settledRefund;
       }
-    }
-
-    const b18OpenReservations = await this.scanAllInCollection<Record<string, unknown>>(
-      sys,
-      B18_RESERVATIONS_COLLECTION,
-      (d) =>
-        (scope.partnerId === null ? true : d.partnerId === scope.partnerId) &&
-        d.status === "reserved",
-    );
-    let staleUnreconciledReservations = 0;
-    for (const rEnv of b18OpenReservations) {
-      const createdMs = Date.parse(String(rEnv.data.createdAt ?? rEnv.createdAt));
-      if (!Number.isFinite(createdMs) || nowMs - createdMs >= 30 * 60_000) {
-        staleUnreconciledReservations += 1;
+      b18CostDriftMinor += Math.abs(Number(recon?.estimationVarianceMinor ?? 0));
+      if (recon?.lossMakingAlert === true) {
+        b18AnomalyCount += 1;
       }
     }
 
     const b18Policies = await this.scanAllInCollection<Record<string, unknown>>(
       sys,
       B18_QUOTA_POLICIES_COLLECTION,
-      (d) => d.scopeKind === "tenant" || (scope.partnerId !== null && d.scopeId === scope.partnerId),
+      (d) =>
+        scope.partnerId !== null
+          ? d.scopeKind === "partner" && d.scopeId === scope.partnerId
+          : d.scopeKind === "tenant",
     );
     let dailyBudgetMinor = 500_000;
     if (b18Policies.length > 0 && typeof b18Policies[0]!.data.dailyBudgetMinor === "number") {
       dailyBudgetMinor = Math.max(1, Number(b18Policies[0]!.data.dailyBudgetMinor));
     }
 
-    // Live photo purchase orders & refunds
+    // P0-1 #5: Real PhotoPurchaseService stores paymentState ('pending'|'paid'|'closed'|'refunded'|'failed') and scope.amountMinor
     const purchases = await this.scanAllInCollection<Record<string, unknown>>(
       sys,
       PHOTO_PURCHASE_COLLECTION,
-      (d) => (scope.partnerId === null ? true : d.partnerId === scope.partnerId),
+      (d) => {
+        if (scope.partnerId === null && scope.contractId === null) return true;
+        if (scope.partnerId !== null && d.partnerId !== scope.partnerId) return false;
+        if (scope.contractId !== null && d.contractId !== scope.contractId) return false;
+        return true;
+      },
     );
     let totalPaidOrdersCount = 0;
-    let refundCount = 0;
-    let refundAmountMinor = 0;
+    let purchaseRefundCount = 0;
+    let purchaseRefundAmountMinor = 0;
     let purchaseGrossRevenueMinor = 0;
     for (const pEnv of purchases) {
-      const st = String(pEnv.data.status ?? "");
-      const amt = Number(pEnv.data.amountMinor ?? pEnv.data.priceMinor ?? 0);
-      if (st === "paid" || st === "completed" || st === "refunded") {
+      const pState = String(pEnv.data.paymentState ?? "");
+      const pScope =
+        pEnv.data.scope !== null && typeof pEnv.data.scope === "object"
+          ? (pEnv.data.scope as Record<string, unknown>)
+          : null;
+      const amt = Math.max(0, Number(pScope?.amountMinor ?? 0));
+      if (pState === "paid" || pState === "refunded") {
         totalPaidOrdersCount += 1;
-        purchaseGrossRevenueMinor += Math.max(0, amt);
+        purchaseGrossRevenueMinor += amt;
       }
-      if (st === "refunded") {
-        refundCount += 1;
-        refundAmountMinor += Math.max(0, amt);
+      if (pState === "refunded") {
+        purchaseRefundCount += 1;
+        purchaseRefundAmountMinor += amt;
       }
     }
 
-    // Latest B44 compliance master release decision
+    // P0-1 #6: Real B44ReleaseDecisionRecord stores decision: { passed: boolean, evaluatedAt: string, ... }
     let latestB44ComplianceGatePassed: boolean | null = null;
     if (!authInfo.isPartnerScoped) {
       const b44Decisions = await this.scanAllInCollection<Record<string, unknown>>(
@@ -1950,22 +2195,24 @@ export class B45ObservabilitySloCostService {
         () => true,
       );
       if (b44Decisions.length > 0) {
-        const sorted = [...b44Decisions].sort((a, b) =>
-          String(b.data.evaluatedAt ?? b.updatedAt).localeCompare(
-            String(a.data.evaluatedAt ?? a.updatedAt),
-          ),
-        );
-        const top = sorted[0]!.data;
-        latestB44ComplianceGatePassed =
-          typeof top.releaseAllowed === "boolean"
-            ? top.releaseAllowed
-            : typeof (top.decision as Record<string, unknown> | undefined)?.releaseAllowed ===
-                "boolean"
-              ? Boolean((top.decision as Record<string, unknown>).releaseAllowed)
+        const getEvalTs = (env: RecordEnvelope<JsonObject>): string => {
+          const dec =
+            env.data.decision !== null && typeof env.data.decision === "object"
+              ? (env.data.decision as Record<string, unknown>)
               : null;
+          return String(dec?.evaluatedAt ?? env.data.createdAt ?? env.updatedAt);
+        };
+        const sorted = [...b44Decisions].sort((a, b) => getEvalTs(b).localeCompare(getEvalTs(a)));
+        const topDec =
+          sorted[0]!.data.decision !== null && typeof sorted[0]!.data.decision === "object"
+            ? (sorted[0]!.data.decision as Record<string, unknown>)
+            : null;
+        latestB44ComplianceGatePassed =
+          typeof topDec?.passed === "boolean" ? topDec.passed : null;
       }
     }
 
+    // P0-1 #1: Report 100% genuine gross revenue without any synthetic 2x cost floor!
     const fullDashboard = buildB45UnifiedOperationsDashboard({
       generatedAtIso: nowIso,
       tenantId: actor.tenantId,
@@ -1981,13 +2228,10 @@ export class B45ObservabilitySloCostService {
         maxSafeQueueDepth: 500,
       },
       commerceRefundStats: {
-        totalPaidOrdersCount: Math.max(totalPaidOrdersCount, b18GenCount),
-        refundCount,
-        refundAmountMinor,
-        grossRevenueMinor: Math.max(
-          purchaseGrossRevenueMinor + b18RevenueMinor,
-          (b18ActualCostMinor + telemetryGenCostMinor) * 2,
-        ),
+        totalPaidOrdersCount: totalPaidOrdersCount + b18GenCount,
+        refundCount: purchaseRefundCount + b18RefundCount,
+        refundAmountMinor: purchaseRefundAmountMinor + b18RefundAmountMinor,
+        grossRevenueMinor: purchaseGrossRevenueMinor + b18GrossRevenueMinor,
       },
       generationCostStats: {
         completedGenerationsCount: b18GenCount + telemetryGenCount,
@@ -2066,17 +2310,14 @@ export class B45ObservabilitySloCostService {
           );
           const runbookId = requireB45Identifier(rbObj.runbookId, "runbook.runbookId");
           const journey = parseB45ServiceJourney(rbObj.journey, "runbook.journey");
-          const title = String(rbObj.title ?? "").trim();
-          const runbookUrl = String(rbObj.runbookUrl ?? "").trim();
-          if (title.length < 4 || title.length > 160) {
-            throw new DomainError("VALIDATION_FAILED", "runbook.title must be 4..160 chars");
-          }
-          if (!/^https:\/\/[A-Za-z0-9.-]+(?:\/[A-Za-z0-9._~:/?#[\]@!$&'()*+,;=-]*)?$/.test(runbookUrl)) {
-            throw new DomainError(
-              "VALIDATION_FAILED",
-              "runbook.runbookUrl must be a valid https:// URL",
-            );
-          }
+          const title = scrubB45OperationalText(rbObj.title, "runbook.title", {
+            minLength: 4,
+            maxLength: 160,
+          });
+          const runbookUrl = validateB45HttpsRunbookUrl(
+            rbObj.runbookUrl,
+            "runbook.runbookUrl",
+          );
           const onCallTeam = requireB45Identifier(rbObj.onCallTeam, "runbook.onCallTeam");
           savedRunbook = Object.freeze({
             runbookId,
@@ -2110,19 +2351,15 @@ export class B45ObservabilitySloCostService {
             typeof depObj.commitSha === "string" && /^[a-f0-9]{7,64}$/.test(depObj.commitSha.trim())
               ? depObj.commitSha.trim()
               : requireB45Sha256(depObj.commitSha, "deployment.commitSha");
-          const serviceComponent = String(depObj.serviceComponent ?? "").trim();
-          const summary = String(depObj.summary ?? "").trim();
-          if (
-            serviceComponent.length === 0 ||
-            serviceComponent.length > 120 ||
-            summary.length < 4 ||
-            summary.length > 200
-          ) {
-            throw new DomainError(
-              "VALIDATION_FAILED",
-              "deployment.serviceComponent and deployment.summary must be non-empty",
-            );
-          }
+          const serviceComponent = scrubB45OperationalText(
+            depObj.serviceComponent,
+            "deployment.serviceComponent",
+            { minLength: 1, maxLength: 120 },
+          );
+          const summary = scrubB45OperationalText(depObj.summary, "deployment.summary", {
+            minLength: 4,
+            maxLength: 200,
+          });
           const deployedAtIso =
             depObj.deployedAtIso === undefined
               ? nowIso
@@ -2210,21 +2447,43 @@ export class B45ObservabilitySloCostService {
           (e) => e.data as unknown as B45RecentDeploymentDescriptor,
         );
 
+        const nowMs = Date.parse(nowIso);
         const openAlertEnvs = await this.scanAllInCollection<{
           readonly dedupFingerprintSha256: string;
           readonly occurrenceCount: number;
+          readonly firstFiredAtIso?: string;
+          readonly autoSynthesized?: boolean;
           readonly status: "open" | "resolved";
         }>(sys, B45_ALERTS_COLLECTION, (d) => d.status === "open");
+
         const existingOccurrences: Record<string, number> = {};
+        const openAlertByFingerprint = new Map<
+          string,
+          {
+            readonly env: RecordEnvelope<JsonObject>;
+            readonly firstFiredAtIso: string;
+            readonly autoSynthesized: boolean;
+          }
+        >();
+
         for (const aEnv of openAlertEnvs) {
           const d = aEnv.data as unknown as {
             dedupFingerprintSha256: string;
             occurrenceCount: number;
+            firstFiredAtIso?: string;
+            autoSynthesized?: boolean;
           };
           existingOccurrences[d.dedupFingerprintSha256] = d.occurrenceCount;
+          openAlertByFingerprint.set(d.dedupFingerprintSha256, {
+            env: aEnv,
+            firstFiredAtIso: d.firstFiredAtIso ?? aEnv.createdAt,
+            autoSynthesized: d.autoSynthesized === true,
+          });
         }
 
         const candidates: B45AlertCandidateInput[] = [];
+        const autoSynthesizedFingerprints = new Set<string>();
+
         if (Array.isArray(obj.candidates)) {
           for (let i = 0; i < obj.candidates.length; i += 1) {
             const cObj = assertB45ClosedObjectKeys(
@@ -2280,24 +2539,99 @@ export class B45ObservabilitySloCostService {
                 obj.autoSynthesizeFromSloBreaches,
                 "autoSynthesizeFromSloBreaches",
               );
+
         if (autoSynthesize) {
-          const sloBundle = await this.evaluateAllJourneySlosForScope(sys, null, null);
-          for (const ev of sloBundle.evaluations) {
-            if (!ev.sloBreached || ev.userImpactLevel === "none") continue;
-            const alertCode = ev.silentQualityDegradationDetected
-              ? `SLO_SILENT_QUALITY_DROP_${ev.journey.toUpperCase()}`
-              : `SLO_BUDGET_BURN_${ev.journey.toUpperCase()}`;
-            candidates.push({
-              candidateId: `auto_${ev.journey}_${alertCode.toLowerCase().slice(0, 32)}`,
-              journey: ev.journey,
-              alertCode,
-              severity: ev.userImpactLevel,
-              sampleCount: ev.totalRequests,
-              minActionableSamples: 5,
-              summary: `Auto-detected SLO breach on ${ev.journey}: reasons=${ev.breachReasons.join(",")}, qualitySli=${ev.qualityPassSli}, latencyP95Ms=${ev.latencyP95Ms}`,
-            });
+          // 1. Platform-wide SLO breaches
+          const scopesToCheck: Array<{ partnerId: string | null; contractId: string | null }> = [
+            { partnerId: null, contractId: null },
+          ];
+
+          // 2. P0-2 #3: Also evaluate every distinct partner/contract SLO boundary!
+          const seenScopeKeys = new Set<string>(["__platform__\0__all__"]);
+          const addScope = (pId: string | null, cId: string | null): void => {
+            if (pId === null) return;
+            const k = `${pId}\0${cId ?? "__all__"}`;
+            if (!seenScopeKeys.has(k)) {
+              seenScopeKeys.add(k);
+              scopesToCheck.push({ partnerId: pId, contractId: cId });
+            }
+          };
+
+          const partnerSpecs = await this.scanAllInCollection<B45ServiceSloSpec>(
+            sys,
+            B45_SLO_SPECS_COLLECTION,
+            (d) => d.partnerId !== null,
+          );
+          for (const ps of partnerSpecs) {
+            const s = ps.data as unknown as B45ServiceSloSpec;
+            addScope(s.partnerId, s.contractId);
+          }
+
+          const allTelemetry = await this.collectAllTelemetryEventsAndOverflow(sys, null, null);
+          for (const ev of allTelemetry.events) {
+            if (ev.correlation.partner_id !== null) {
+              addScope(ev.correlation.partner_id, ev.correlation.contract_id);
+            }
+          }
+          for (const ovf of allTelemetry.overflowBuckets) {
+            if (ovf.partnerId !== null) {
+              addScope(ovf.partnerId, ovf.contractId);
+            }
+          }
+
+          for (const sc of scopesToCheck) {
+            const sloBundle = await this.evaluateAllJourneySlosForScope(
+              sys,
+              sc.partnerId,
+              sc.contractId,
+            );
+            for (const ev of sloBundle.evaluations) {
+              if (!ev.sloBreached || ev.userImpactLevel === "none") continue;
+              const prefix = sc.partnerId !== null ? "SLO_PARTNER" : "SLO";
+              const alertCode = ev.silentQualityDegradationDetected
+                ? `${prefix}_SILENT_QUALITY_DROP_${ev.journey.toUpperCase()}`
+                : `${prefix}_BUDGET_BURN_${ev.journey.toUpperCase()}`;
+              const fp = b45Sha256({
+                tenantId: actor.tenantId,
+                journey: ev.journey,
+                alertCode,
+                partnerId: sc.partnerId ?? "__platform__",
+              });
+              if (autoSynthesizedFingerprints.has(fp)) continue;
+              autoSynthesizedFingerprints.add(fp);
+
+              candidates.push({
+                candidateId: `auto_${ev.journey}_${fp.slice(0, 12)}`,
+                journey: ev.journey,
+                alertCode,
+                severity: ev.userImpactLevel,
+                sampleCount: ev.totalRequests,
+                minActionableSamples: 5,
+                partnerId: sc.partnerId,
+                summary: `Auto-detected SLO breach on ${ev.journey}${sc.partnerId ? ` (partner=${sc.partnerId})` : ""}: reasons=${ev.breachReasons.join(",")}, qualitySli=${ev.qualityPassSli}, latencyP95Ms=${ev.latencyP95Ms}`,
+              });
+            }
           }
         }
+
+        // P1-1 #2: Compute elapsed unacknowledgedMinutes from firstFiredAtIso for all recurring open alerts!
+        const enrichedCandidates: B45AlertCandidateInput[] = candidates.map((c) => {
+          const fp = b45Sha256({
+            tenantId: actor.tenantId,
+            journey: c.journey,
+            alertCode: c.alertCode,
+            partnerId: optionalB45Identifier(c.partnerId, "partnerId") ?? "__platform__",
+          });
+          const priorOpen = openAlertByFingerprint.get(fp);
+          if (!priorOpen) return c;
+          const firstMs = Date.parse(priorOpen.firstFiredAtIso);
+          const elapsedMinutes =
+            Number.isFinite(firstMs) && nowMs > firstMs
+              ? Math.floor((nowMs - firstMs) / 60_000)
+              : 0;
+          const effectiveUnack = Math.max(c.unacknowledgedMinutes ?? 0, elapsedMinutes);
+          return { ...c, unacknowledgedMinutes: effectiveUnack };
+        });
 
         const parentCodes = Array.isArray(obj.activeParentIncidentCodes)
           ? obj.activeParentIncidentCodes.map((c, i) =>
@@ -2313,7 +2647,7 @@ export class B45ObservabilitySloCostService {
         const decisions = evaluateB45AlertRoutingAndSuppression({
           tenantId: actor.tenantId,
           evaluatedAtIso: nowIso,
-          candidates,
+          candidates: enrichedCandidates,
           runbooksById,
           recentDeployments,
           activeParentIncidentCodes: parentCodes,
@@ -2335,6 +2669,7 @@ export class B45ObservabilitySloCostService {
           }
 
           if (dec.actionable) {
+            const priorOpen = openAlertByFingerprint.get(dec.dedupFingerprintSha256);
             await this.upsertDurableRecord(
               sys,
               B45_ALERTS_COLLECTION,
@@ -2342,11 +2677,40 @@ export class B45ObservabilitySloCostService {
               actor.actorId,
               {
                 ...dec,
+                firstFiredAtIso: priorOpen?.firstFiredAtIso ?? nowIso,
+                autoSynthesized:
+                  autoSynthesizedFingerprints.has(dec.dedupFingerprintSha256) ||
+                  priorOpen?.autoSynthesized === true,
                 status: "open",
                 updatedAt: nowIso,
               } as unknown as JsonObject,
               "b45-alert",
             );
+          }
+        }
+
+        // Auto-resolve previously open auto-synthesized SLO alerts whose SLO has recovered!
+        let autoResolvedCount = 0;
+        if (autoSynthesize) {
+          for (const [fp, info] of openAlertByFingerprint.entries()) {
+            if (info.autoSynthesized && !autoSynthesizedFingerprints.has(fp)) {
+              await this.upsertDurableRecord(
+                sys,
+                B45_ALERTS_COLLECTION,
+                fp.slice(0, 32),
+                actor.actorId,
+                {
+                  ...(info.env.data as Record<string, unknown>),
+                  status: "resolved",
+                  resolutionNote: "Automatically resolved upon SLO recovery within rolling window",
+                  resolvedByActorId: "system:b45-auto-recovery",
+                  resolvedAtIso: nowIso,
+                  updatedAt: nowIso,
+                } as unknown as JsonObject,
+                "b45-alert-autoresolve",
+              );
+              autoResolvedCount += 1;
+            }
           }
         }
 
@@ -2356,10 +2720,11 @@ export class B45ObservabilitySloCostService {
           resourceType: B45_ALERTS_COLLECTION,
           resourceId: evaluationId,
           details: {
-            candidateCount: candidates.length,
+            candidateCount: enrichedCandidates.length,
             firedOrEscalatedCount,
             deduplicatedCount,
             suppressedCount,
+            autoResolvedCount,
           },
         });
 
@@ -2370,6 +2735,91 @@ export class B45ObservabilitySloCostService {
           firedOrEscalatedCount,
           deduplicatedCount,
           suppressedCount,
+          autoResolvedCount,
+        });
+      },
+    });
+  }
+
+  async resolveOpenAlert(
+    actor: ActorContext,
+    rawPayload: unknown,
+    idempotencyKeyRaw: unknown,
+  ): Promise<{ readonly value: B45AlertResolutionReceipt; readonly replayed: boolean }> {
+    assertAuthenticatedB45Actor(actor, "admin_mutate", this.clock().getTime());
+    const sys = systemActor(actor.tenantId, actor.requestId);
+    const obj = assertB45ClosedObjectKeys(
+      rawPayload,
+      ["dedupFingerprintSha256", "alertId", "resolutionNote", "reason", "caseTicketId"],
+      "resolveOpenAlert",
+    );
+    const gov = requireAdminReasonAndTicket(actor, obj, "resolveOpenAlert");
+    const resolutionNote =
+      obj.resolutionNote === undefined
+        ? gov.reason
+        : scrubB45OperationalText(obj.resolutionNote, "resolutionNote", {
+            minLength: 4,
+            maxLength: 240,
+          });
+
+    const alertRecordId =
+      obj.dedupFingerprintSha256 !== undefined
+        ? requireB45Sha256(obj.dedupFingerprintSha256, "dedupFingerprintSha256").slice(0, 32)
+        : requireB45Identifier(obj.alertId, "alertId").slice(0, 32);
+
+    return this.runClaimedIdempotentAction({
+      sys,
+      actor,
+      actionName: "b45.resolveOpenAlert",
+      idempotencyKeyRaw,
+      fingerprintPayload: obj as JsonObject,
+      onExecute: async (_actionId, nowIso) => {
+        const existing = await tryGetRecord<JsonObject>(
+          this.runtime,
+          sys,
+          B45_ALERTS_COLLECTION,
+          alertRecordId,
+        );
+        if (existing === undefined) {
+          throw new DomainError(
+            "RESOURCE_NOT_FOUND",
+            `B45 alert '${alertRecordId}' was not found`,
+          );
+        }
+        const fp = String(existing.data.dedupFingerprintSha256 ?? alertRecordId);
+        await this.upsertDurableRecord(
+          sys,
+          B45_ALERTS_COLLECTION,
+          alertRecordId,
+          actor.actorId,
+          {
+            ...(existing.data as Record<string, unknown>),
+            status: "resolved",
+            resolutionNote,
+            resolvedByActorId: actor.actorId,
+            resolvedAtIso: nowIso,
+            updatedAt: nowIso,
+          } as unknown as JsonObject,
+          "b45-alert-resolve",
+        );
+
+        await this.runtime.appendAudit(sys, {
+          action: "b45.alerts.resolved",
+          resourceType: B45_ALERTS_COLLECTION,
+          resourceId: alertRecordId,
+          details: {
+            dedupFingerprintSha256: fp,
+            caseTicketId: gov.caseTicketId,
+          },
+        });
+
+        return Object.freeze({
+          alertId: alertRecordId,
+          dedupFingerprintSha256: fp,
+          status: "resolved",
+          resolutionNote,
+          resolvedByActorId: actor.actorId,
+          resolvedAtIso: nowIso,
         });
       },
     });
