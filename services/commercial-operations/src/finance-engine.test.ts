@@ -1,7 +1,12 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { CommercialOperationsError, sha256, type JsonObject } from "./common.js";
-import type { FinanceOperationsEngine } from "./finance-engine.js";
+import {
+  currencyMinorExponent,
+  formatMinorToExactDecimal,
+  parseExactDecimalToMinor,
+  type FinanceOperationsEngine,
+} from "./finance-engine.js";
 import { commercialTestFixture, TEST_DIGEST, TEST_DIGEST_B } from "./test-fixtures.js";
 
 function expectCode(action: () => unknown, code: CommercialOperationsError["code"]): void {
@@ -64,6 +69,664 @@ test("B87 dedicated ledger engine satisfies five mandatory semantics", async (t)
     f.finance.setPeriodState(f.reviewer, { legalEntityId: "entity-cn", period: "2026-08", state: "hard_closed", approvals: ["a1", "a2"], checklistDigest: TEST_DIGEST, idempotencyKey: "b87-r05-close" });
     expectCode(() => f.finance.postJournal(f.actor, { entryId: "locked-entry", legalEntityId: "entity-cn", currency: "CNY", eventKind: "payment", amountMinor: 1, sourceReference: "locked-source", occurredAt: "2026-08-03T00:00:00Z", ruleVersion: "rule-v1", idempotencyKey: "b87-r05-post" }), "PERIOD_LOCKED");
   });
+  f.repository.close();
+});
+
+test("B87 industrial subledger: decimal minor-unit precision, compound splits, negative guards, lineage, and 1200-entry scale", async (t) => {
+  const f = commercialTestFixture();
+  const fullAccounts = [
+    { code: "1001", name: "Cash & Clearing", class: "asset" as const, normalSide: "debit" as const },
+    { code: "2201", name: "Deferred Revenue", class: "liability" as const, normalSide: "credit" as const },
+    { code: "2202", name: "Credit Liability", class: "liability" as const, normalSide: "credit" as const },
+    { code: "2203", name: "Gift Liability", class: "liability" as const, normalSide: "credit" as const },
+    { code: "2204", name: "Output Tax Payable", class: "liability" as const, normalSide: "credit" as const },
+    { code: "2205", name: "Partner Share Payable", class: "liability" as const, normalSide: "credit" as const },
+    { code: "5001", name: "Payment Channel Fee", class: "expense" as const, normalSide: "debit" as const },
+    { code: "5002", name: "Vendor Fulfillment Cost", class: "expense" as const, normalSide: "debit" as const },
+    { code: "5003", name: "Partner Commission Expense", class: "expense" as const, normalSide: "debit" as const },
+    { code: "6001", name: "Recognized Revenue", class: "revenue" as const, normalSide: "credit" as const },
+    { code: "6002", name: "Sales Refund Contra", class: "revenue" as const, normalSide: "debit" as const },
+  ];
+
+  await t.test("ISO-4217 currency minor-unit precision (0/2/3 decimals) and exact decimal conversion", () => {
+    assert.equal(currencyMinorExponent("JPY"), 0);
+    assert.equal(currencyMinorExponent("CNY"), 2);
+    assert.equal(currencyMinorExponent("KWD"), 3);
+    assert.equal(parseExactDecimalToMinor("2500", "JPY"), 2500);
+    assert.equal(parseExactDecimalToMinor("199.99", "CNY"), 19_999);
+    assert.equal(parseExactDecimalToMinor("12.345", "KWD"), 12_345);
+    assert.equal(formatMinorToExactDecimal(19_999, "CNY"), "199.99");
+    assert.equal(formatMinorToExactDecimal(12_345, "KWD"), "12.345");
+    assert.equal(formatMinorToExactDecimal(2500, "JPY"), "2500");
+
+    // Fractional minor units must fail closed
+    expectCode(() => parseExactDecimalToMinor("100.5", "JPY"), "VALIDATION_FAILED");
+    expectCode(() => parseExactDecimalToMinor("19.999", "CNY"), "VALIDATION_FAILED");
+    expectCode(() => parseExactDecimalToMinor("1.2345", "KWD"), "VALIDATION_FAILED");
+    expectCode(() => currencyMinorExponent("ZZZ"), "VALIDATION_FAILED");
+  });
+
+  await t.test("All 8 business event kinds via versioned compound and component rules", () => {
+    f.finance.configureLedger(f.reviewer, {
+      legalEntityId: "entity-cn",
+      currency: "CNY",
+      chartVersion: "chart-v2",
+      accounts: fullAccounts,
+      postingRules: [
+        {
+          eventKind: "payment",
+          version: "rule-v2",
+          splitLegs: [
+            { accountCode: "1001", direction: "debit", componentKey: "cashNet" },
+            { accountCode: "5001", direction: "debit", componentKey: "channelFee" },
+            { accountCode: "2201", direction: "credit", componentKey: "netDeferredRevenue" },
+            { accountCode: "2204", direction: "credit", componentKey: "taxAmount" },
+          ],
+          effectiveFrom: "2026-01-01T00:00:00Z",
+          effectiveUntil: null,
+        },
+        { eventKind: "refund", version: "rule-v2", debitAccount: "6002", creditAccount: "1001", effectiveFrom: "2026-01-01T00:00:00Z", effectiveUntil: null },
+        { eventKind: "credit", version: "rule-v2", debitAccount: "1001", creditAccount: "2202", effectiveFrom: "2026-01-01T00:00:00Z", effectiveUntil: null },
+        { eventKind: "gift", version: "rule-v2", debitAccount: "1001", creditAccount: "2203", effectiveFrom: "2026-01-01T00:00:00Z", effectiveUntil: null },
+        { eventKind: "tax", version: "rule-v2", debitAccount: "2201", creditAccount: "2204", effectiveFrom: "2026-01-01T00:00:00Z", effectiveUntil: null },
+        { eventKind: "fee", version: "rule-v2", debitAccount: "5001", creditAccount: "1001", effectiveFrom: "2026-01-01T00:00:00Z", effectiveUntil: null },
+        { eventKind: "partner_share", version: "rule-v2", debitAccount: "5003", creditAccount: "2205", effectiveFrom: "2026-01-01T00:00:00Z", effectiveUntil: null },
+        { eventKind: "vendor_cost", version: "rule-v2", debitAccount: "5002", creditAccount: "1001", effectiveFrom: "2026-01-01T00:00:00Z", effectiveUntil: null },
+      ],
+      idempotencyKey: "b87-v2-cfg",
+    });
+
+    // Negative Case 2: Refund arriving before settled payment callback MUST fail closed
+    expectCode(
+      () =>
+        f.finance.recordPaymentCallback(f.actor, {
+          callbackId: "cb-orphan-refund",
+          legalEntityId: "entity-cn",
+          provider: "wechatpay",
+          providerTransactionId: "wx-refund-orphan",
+          orderId: "ord-1001",
+          callbackType: "refund_settled",
+          parentPaymentReference: "wx-pay-1001",
+          currency: "CNY",
+          amountDecimal: "30.00",
+          occurredAt: "2026-08-05T10:00:00Z",
+          rawPayloadSha256: TEST_DIGEST,
+          idempotencyKey: "cb-orphan-refund-idem",
+        }),
+      "STATE_TRANSITION_INVALID",
+    );
+    expectCode(
+      () =>
+        f.finance.postJournal(f.actor, {
+          entryId: "jrnl-orphan-refund",
+          legalEntityId: "entity-cn",
+          currency: "CNY",
+          eventKind: "refund",
+          amountDecimal: "30.00",
+          sourceReference: "wx-refund-orphan",
+          orderId: "ord-1001",
+          paymentReference: "wx-pay-1001",
+          occurredAt: "2026-08-05T10:00:00Z",
+          ruleVersion: "rule-v2",
+          idempotencyKey: "jrnl-orphan-refund-idem",
+        }),
+      "STATE_TRANSITION_INVALID",
+    );
+
+    // Record immutable payment callback and verify finance admin CANNOT tamper with it (Constraint 2)
+    const callback = f.finance.recordPaymentCallback(f.actor, {
+      callbackId: "cb-pay-1001",
+      legalEntityId: "entity-cn",
+      provider: "wechatpay",
+      providerTransactionId: "wx-pay-1001",
+      orderId: "ord-1001",
+      callbackType: "payment_succeeded",
+      currency: "CNY",
+      amountDecimal: "106.00",
+      occurredAt: "2026-08-05T10:01:00Z",
+      rawPayloadSha256: TEST_DIGEST,
+      idempotencyKey: "cb-pay-1001-idem",
+    });
+    assert.equal(callback.amountMinor, 10_600);
+    expectCode(
+      () =>
+        f.finance.mutatePaymentCallback(f.reviewer, {
+          legalEntityId: "entity-cn",
+          callbackId: "cb-pay-1001",
+          patchedAmountMinor: 1_000,
+        }),
+      "POLICY_BLOCKED",
+    );
+    expectCode(
+      () =>
+        f.finance.recordPaymentCallback(f.reviewer, {
+          callbackId: "cb-pay-1001",
+          legalEntityId: "entity-cn",
+          provider: "wechatpay",
+          providerTransactionId: "wx-pay-1001",
+          orderId: "ord-1001",
+          callbackType: "payment_succeeded",
+          currency: "CNY",
+          amountDecimal: "999.00",
+          occurredAt: "2026-08-05T10:01:00Z",
+          rawPayloadSha256: TEST_DIGEST_B,
+          idempotencyKey: "cb-pay-1001-tamper",
+        }),
+      "POLICY_BLOCKED",
+    );
+
+    // Negative Case 1: Unbalanced compound component split MUST fail closed
+    expectCode(
+      () =>
+        f.finance.postJournal(f.actor, {
+          entryId: "jrnl-unbalanced",
+          legalEntityId: "entity-cn",
+          currency: "CNY",
+          eventKind: "payment",
+          componentAmountsDecimal: {
+            cashNet: "103.00",
+            channelFee: "2.00",
+            netDeferredRevenue: "100.00",
+            taxAmount: "6.00",
+          },
+          sourceReference: "wx-pay-unbalanced",
+          orderId: "ord-1001",
+          occurredAt: "2026-08-05T10:02:00Z",
+          ruleVersion: "rule-v2",
+          idempotencyKey: "jrnl-unbalanced-idem",
+        }),
+      "VALIDATION_FAILED",
+    );
+
+    // Constraint 3: Cross-currency explicit lines MUST fail closed via postManualBalancedJournal
+    expectCode(
+      () =>
+        f.finance.postManualBalancedJournal(f.reviewer, {
+          entryId: "jrnl-cross-ccy",
+          legalEntityId: "entity-cn",
+          currency: "CNY",
+          lines: [
+            { accountCode: "5001", debitDecimal: "10.00", currency: "CNY" },
+            { accountCode: "1001", creditDecimal: "10.00", currency: "USD" },
+          ],
+          sourceReference: "fx-illegal-1",
+          occurredAt: "2026-08-05T10:02:00Z",
+          idempotencyKey: "jrnl-cross-ccy-idem",
+        }),
+      "VALIDATION_FAILED",
+    );
+
+    // Unknown component keys or conflicting top-level amounts MUST fail closed (B87-F08)
+    expectCode(
+      () =>
+        f.finance.postJournal(f.actor, {
+          entryId: "jrnl-bad-comp-key",
+          legalEntityId: "entity-cn",
+          currency: "CNY",
+          eventKind: "payment",
+          componentAmountsDecimal: {
+            cashNet: "104.00",
+            channelFee: "2.00",
+            netDeferredRevenue: "100.00",
+            taxAmount: "6.00",
+            typoExtraKey: "5.00",
+          },
+          sourceReference: "wx-pay-bad-comp",
+          occurredAt: "2026-08-05T10:02:30Z",
+          ruleVersion: "rule-v2",
+          idempotencyKey: "jrnl-bad-comp-idem",
+        }),
+      "VALIDATION_FAILED",
+    );
+
+    // Raw callback alone (before payment journal is posted) CANNOT back a posted refund journal (B87-F03)
+    expectCode(
+      () =>
+        f.finance.postJournal(f.actor, {
+          entryId: "jrnl-ref-before-posted-pay",
+          legalEntityId: "entity-cn",
+          currency: "CNY",
+          eventKind: "refund",
+          amountDecimal: "10.00",
+          sourceReference: "wx-ref-before-posted-pay",
+          orderId: "ord-1001",
+          paymentReference: "wx-pay-1001",
+          occurredAt: "2026-08-05T10:02:45Z",
+          ruleVersion: "rule-v2",
+          idempotencyKey: "jrnl-ref-before-posted-pay-idem",
+        }),
+      "STATE_TRANSITION_INVALID",
+    );
+
+    // Post compound payment split + all remaining 7 business event kinds
+    const payEntry = f.finance.postJournal(f.actor, {
+      entryId: "jrnl-pay-1001",
+      legalEntityId: "entity-cn",
+      currency: "CNY",
+      eventKind: "payment",
+      componentAmountsDecimal: {
+        cashNet: "104.00",
+        channelFee: "2.00",
+        netDeferredRevenue: "100.00",
+        taxAmount: "6.00",
+      },
+      sourceReference: "wx-pay-1001",
+      orderId: "ord-1001",
+      paymentReference: "wx-pay-1001",
+      occurredAt: "2026-08-05T10:03:00Z",
+      ruleVersion: "rule-v2",
+      idempotencyKey: "jrnl-pay-1001-idem",
+    });
+    assert.equal(payEntry.lines.length, 4);
+    expectCode(() => f.finance.mutatePostedJournal(f.reviewer, "jrnl-pay-1001"), "POLICY_BLOCKED");
+
+    // Now refund against settled payment succeeds; over-refund fails closed
+    f.finance.recordPaymentCallback(f.actor, {
+      callbackId: "cb-ref-1001",
+      legalEntityId: "entity-cn",
+      provider: "wechatpay",
+      providerTransactionId: "wx-ref-1001",
+      orderId: "ord-1001",
+      callbackType: "refund_settled",
+      parentPaymentReference: "wx-pay-1001",
+      currency: "CNY",
+      amountDecimal: "26.50",
+      occurredAt: "2026-08-05T11:00:00Z",
+      rawPayloadSha256: TEST_DIGEST_B,
+      idempotencyKey: "cb-ref-1001-idem",
+    });
+    f.finance.postJournal(f.actor, {
+      entryId: "jrnl-ref-1001",
+      legalEntityId: "entity-cn",
+      currency: "CNY",
+      eventKind: "refund",
+      amountDecimal: "26.50",
+      sourceReference: "wx-ref-1001",
+      orderId: "ord-1001",
+      paymentReference: "wx-pay-1001",
+      occurredAt: "2026-08-05T11:01:00Z",
+      ruleVersion: "rule-v2",
+      idempotencyKey: "jrnl-ref-1001-idem",
+    });
+    expectCode(
+      () =>
+        f.finance.postJournal(f.actor, {
+          entryId: "jrnl-over-ref",
+          legalEntityId: "entity-cn",
+          currency: "CNY",
+          eventKind: "refund",
+          amountDecimal: "90.00",
+          sourceReference: "wx-ref-over",
+          orderId: "ord-1001",
+          paymentReference: "wx-pay-1001",
+          occurredAt: "2026-08-05T11:05:00Z",
+          ruleVersion: "rule-v2",
+          idempotencyKey: "jrnl-over-ref-idem",
+        }),
+      "CONFLICT",
+    );
+
+    // Remaining 6 event kinds
+    for (const [kind, amt, ref] of [
+      ["credit", "50.00", "cred-1001"],
+      ["gift", "88.00", "gift-1001"],
+      ["tax", "4.50", "tax-adj-1001"],
+      ["fee", "1.20", "fee-extra-1001"],
+      ["partner_share", "15.00", "partner-1001"],
+      ["vendor_cost", "22.00", "vendor-1001"],
+    ] as const) {
+      f.finance.postJournal(f.actor, {
+        entryId: `jrnl-${ref}`,
+        legalEntityId: "entity-cn",
+        currency: "CNY",
+        eventKind: kind,
+        amountDecimal: amt,
+        sourceReference: ref,
+        orderId: "ord-1001",
+        occurredAt: "2026-08-06T09:00:00Z",
+        ruleVersion: "rule-v2",
+        idempotencyKey: `idem-${ref}`,
+      });
+    }
+
+    // Constraint 1: Order lineage trace is 100% reconstructible independently of mutable order tables
+    const lineage = f.finance.traceTransactionLineage("tenant-a", "entity-cn", { orderId: "ord-1001" });
+    assert.equal(lineage.decoupledFromMutableOrderStatus, true);
+    assert.equal((lineage.callbacks as readonly JsonObject[]).length, 2);
+    assert.equal(lineage.entryCount, 8);
+
+    const cashBalance = f.finance.accountBalance("tenant-a", "entity-cn", "CNY", "1001");
+    assert.equal(cashBalance.normalSide, "debit");
+    assert.equal(cashBalance.normalBalanceMinor, 10_400 - 2_650 + 5_000 + 8_800 - 120 - 2_200);
+    assert.equal(cashBalance.normalBalanceDecimal, "192.30");
+  });
+
+  await t.test("Negative Case 3: Late event after period hard-close & two-person reopen control", () => {
+    f.finance.setPeriodState(f.reviewer, {
+      legalEntityId: "entity-cn",
+      period: "2026-07",
+      state: "hard_closed",
+      approvals: ["fin-approver-1", "fin-approver-2"],
+      checklistDigest: TEST_DIGEST,
+      idempotencyKey: "close-2026-07",
+    });
+
+    // Late July event without adjustmentPeriod MUST fail closed
+    expectCode(
+      () =>
+        f.finance.postJournal(f.actor, {
+          entryId: "jrnl-late-july-blocked",
+          legalEntityId: "entity-cn",
+          currency: "CNY",
+          eventKind: "vendor_cost",
+          amountDecimal: "12.00",
+          sourceReference: "vendor-late-july-1",
+          orderId: "ord-july-1",
+          occurredAt: "2026-07-31T23:59:00Z",
+          ruleVersion: "rule-v2",
+          idempotencyKey: "late-july-blocked-idem",
+        }),
+      "PERIOD_LOCKED",
+    );
+
+    // Routing late July event into open 2026-08 adjustmentPeriod posts a formal adjustment
+    const adjusted = f.finance.postJournal(f.actor, {
+      entryId: "jrnl-late-july-adj",
+      legalEntityId: "entity-cn",
+      currency: "CNY",
+      eventKind: "vendor_cost",
+      amountDecimal: "12.00",
+      sourceReference: "vendor-late-july-1",
+      orderId: "ord-july-1",
+      occurredAt: "2026-07-31T23:59:00Z",
+      adjustmentPeriod: "2026-08",
+      ruleVersion: "rule-v2",
+      idempotencyKey: "late-july-adj-idem",
+    });
+    assert.equal(adjusted.period, "2026-08");
+    assert.equal(adjusted.adjustmentOfPeriod, "2026-07");
+    assert.equal(adjusted.eventKind, "adjustment");
+    assert.equal(adjusted.businessEventKind, "vendor_cost");
+
+    // Two-person reopen transitions hard_closed -> soft_closed
+    const reopened = f.finance.reopenHardClosedPeriod(f.reviewer, {
+      legalEntityId: "entity-cn",
+      period: "2026-07",
+      approvals: ["cfo-1", "controller-2"],
+      reason: "late statutory carrier settlement batch",
+      ticketId: "FIN-CLOSE-2026-07",
+      idempotencyKey: "reopen-2026-07",
+    });
+    assert.equal(reopened.state, "soft_closed");
+    assert.ok(reopened.reopenedAt !== null);
+  });
+
+  await t.test("Adversarial regressions: reversed-payment refund block, multi-callback overflow, sibling fee paymentReference, non-destructive chart upgrade & soft-close reversal", () => {
+    // 1. Sibling fee/partner_share entries sharing paymentReference MUST NOT inflate cumulativeRefundedMinor
+    f.finance.postJournal(f.actor, {
+      entryId: "jrnl-fee-linked-1001",
+      legalEntityId: "entity-cn",
+      currency: "CNY",
+      eventKind: "partner_share",
+      amountDecimal: "60.00",
+      sourceReference: "partner-linked-1001",
+      orderId: "ord-1001",
+      paymentReference: "wx-pay-1001",
+      occurredAt: "2026-08-07T09:00:00Z",
+      ruleVersion: "rule-v2",
+      idempotencyKey: "idem-partner-linked-1001",
+    });
+    // Remaining refundable on wx-pay-1001 (106.00 - 26.50 = 79.50) still permits a 50.00 refund
+    f.finance.recordPaymentCallback(f.actor, {
+      callbackId: "cb-ref-1001-b",
+      legalEntityId: "entity-cn",
+      provider: "wechatpay",
+      providerTransactionId: "wx-ref-1001-b",
+      orderId: "ord-1001",
+      callbackType: "refund_settled",
+      parentPaymentReference: "wx-pay-1001",
+      currency: "CNY",
+      amountDecimal: "50.00",
+      occurredAt: "2026-08-07T09:05:00Z",
+      rawPayloadSha256: TEST_DIGEST,
+      idempotencyKey: "cb-ref-1001-b-idem",
+    });
+    // Multi-callback overflow (26.50 + 50.00 + 35.00 = 111.50 > 106.00) MUST fail closed
+    expectCode(
+      () =>
+        f.finance.recordPaymentCallback(f.actor, {
+          callbackId: "cb-ref-1001-overflow",
+          legalEntityId: "entity-cn",
+          provider: "wechatpay",
+          providerTransactionId: "wx-ref-1001-overflow",
+          orderId: "ord-1001",
+          callbackType: "refund_settled",
+          parentPaymentReference: "wx-pay-1001",
+          currency: "CNY",
+          amountDecimal: "35.00",
+          occurredAt: "2026-08-07T09:06:00Z",
+          rawPayloadSha256: TEST_DIGEST,
+          idempotencyKey: "cb-ref-1001-overflow-idem",
+        }),
+      "CONFLICT",
+    );
+    f.finance.postJournal(f.actor, {
+      entryId: "jrnl-ref-1001-b",
+      legalEntityId: "entity-cn",
+      currency: "CNY",
+      eventKind: "refund",
+      amountDecimal: "50.00",
+      sourceReference: "wx-ref-1001-b",
+      orderId: "ord-1001",
+      paymentReference: "wx-pay-1001",
+      occurredAt: "2026-08-07T09:07:00Z",
+      ruleVersion: "rule-v2",
+      idempotencyKey: "jrnl-ref-1001-b-idem",
+    });
+
+    // 2. Reversed payment CANNOT be refunded (B87-F03), AND out-of-order payment->refund->reverse(payment) MUST fail closed (B87-P2-01)
+    expectCode(
+      () =>
+        f.finance.reverseJournal(f.reviewer, {
+          entryId: "jrnl-pay-1001-illegal-rev",
+          originalEntryId: "jrnl-pay-1001",
+          reason: "attempt out-of-order payment reversal while refunds are active",
+          occurredAt: "2026-08-08T09:50:00Z",
+          idempotencyKey: "jrnl-pay-1001-illegal-rev-idem",
+        }),
+      "STATE_TRANSITION_INVALID",
+    );
+
+    // Backdated reversal (occurredAt < original.occurredAt) and invalid trialBalance throughPeriod MUST fail closed (B87-P2-04)
+    expectCode(
+      () =>
+        f.finance.reverseJournal(f.reviewer, {
+          entryId: "jrnl-vendor-backdated-rev",
+          originalEntryId: "jrnl-vendor-1001",
+          reason: "attempt backdated reversal before original journal",
+          occurredAt: "2026-08-05T00:00:00Z",
+          idempotencyKey: "jrnl-vendor-backdated-rev-idem",
+        }),
+      "VALIDATION_FAILED",
+    );
+    expectCode(
+      () => f.finance.trialBalance("tenant-a", "entity-cn", "CNY", "2026-13"),
+      "VALIDATION_FAILED",
+    );
+    f.finance.recordPaymentCallback(f.actor, {
+      callbackId: "cb-pay-rev-test",
+      legalEntityId: "entity-cn",
+      provider: "wechatpay",
+      providerTransactionId: "wx-pay-rev-test",
+      orderId: "ord-rev-test",
+      callbackType: "payment_succeeded",
+      currency: "CNY",
+      amountDecimal: "80.00",
+      occurredAt: "2026-08-08T10:00:00Z",
+      rawPayloadSha256: TEST_DIGEST,
+      idempotencyKey: "cb-pay-rev-test-idem",
+    });
+    f.finance.postJournal(f.actor, {
+      entryId: "jrnl-pay-rev-test",
+      legalEntityId: "entity-cn",
+      currency: "CNY",
+      eventKind: "payment",
+      componentAmountsDecimal: {
+        cashNet: "78.00",
+        channelFee: "2.00",
+        netDeferredRevenue: "75.00",
+        taxAmount: "5.00",
+      },
+      sourceReference: "wx-pay-rev-test",
+      orderId: "ord-rev-test",
+      paymentReference: "wx-pay-rev-test",
+      occurredAt: "2026-08-08T10:01:00Z",
+      ruleVersion: "rule-v2",
+      idempotencyKey: "jrnl-pay-rev-test-idem",
+    });
+    const revEntry = f.finance.reverseJournal(f.reviewer, {
+      entryId: "jrnl-pay-rev-test-contra",
+      originalEntryId: "jrnl-pay-rev-test",
+      reason: "gateway voided payment settlement",
+      occurredAt: "2026-08-08T10:05:00Z",
+      idempotencyKey: "jrnl-pay-rev-test-contra-idem",
+    });
+    // Cannot reverse a reversal entry (B87-F06)
+    expectCode(
+      () =>
+        f.finance.reverseJournal(f.reviewer, {
+          entryId: "jrnl-rev-of-rev",
+          originalEntryId: revEntry.entryId,
+          reason: "illegal reversal of reversal",
+          occurredAt: "2026-08-08T10:06:00Z",
+          idempotencyKey: "jrnl-rev-of-rev-idem",
+        }),
+      "STATE_TRANSITION_INVALID",
+    );
+    // Refund callback and refund journal against reversed payment MUST fail closed
+    expectCode(
+      () =>
+        f.finance.recordPaymentCallback(f.actor, {
+          callbackId: "cb-ref-after-rev",
+          legalEntityId: "entity-cn",
+          provider: "wechatpay",
+          providerTransactionId: "wx-ref-after-rev",
+          orderId: "ord-rev-test",
+          callbackType: "refund_settled",
+          parentPaymentReference: "wx-pay-rev-test",
+          currency: "CNY",
+          amountDecimal: "20.00",
+          occurredAt: "2026-08-08T10:10:00Z",
+          rawPayloadSha256: TEST_DIGEST_B,
+          idempotencyKey: "cb-ref-after-rev-idem",
+        }),
+      "STATE_TRANSITION_INVALID",
+    );
+    expectCode(
+      () =>
+        f.finance.postJournal(f.actor, {
+          entryId: "jrnl-ref-after-rev",
+          legalEntityId: "entity-cn",
+          currency: "CNY",
+          eventKind: "refund",
+          amountDecimal: "20.00",
+          sourceReference: "wx-ref-after-rev",
+          orderId: "ord-rev-test",
+          paymentReference: "wx-pay-rev-test",
+          occurredAt: "2026-08-08T10:10:00Z",
+          ruleVersion: "rule-v2",
+          idempotencyKey: "jrnl-ref-after-rev-idem",
+        }),
+      "STATE_TRANSITION_INVALID",
+    );
+
+    // 3. Reversal into soft_closed period 2026-07 requires two-person softCloseApprovals (B87-F06)
+    f.finance.postJournal(f.actor, {
+      entryId: "jrnl-july-soft-1",
+      legalEntityId: "entity-cn",
+      currency: "CNY",
+      eventKind: "fee",
+      amountDecimal: "3.00",
+      sourceReference: "july-soft-fee-1",
+      occurredAt: "2026-07-15T10:00:00Z",
+      softCloseApprovals: ["cfo-1", "controller-2"],
+      ruleVersion: "rule-v2",
+      idempotencyKey: "jrnl-july-soft-1-idem",
+    });
+    expectCode(
+      () =>
+        f.finance.reverseJournal(f.reviewer, {
+          entryId: "jrnl-july-soft-1-rev-noapp",
+          originalEntryId: "jrnl-july-soft-1",
+          reason: "missing soft-close approvals",
+          occurredAt: "2026-07-16T10:00:00Z",
+          idempotencyKey: "jrnl-july-soft-1-rev-noapp-idem",
+        }),
+      "VALIDATION_FAILED",
+    );
+    const softRev = f.finance.reverseJournal(f.reviewer, {
+      entryId: "jrnl-july-soft-1-rev-ok",
+      originalEntryId: "jrnl-july-soft-1",
+      reason: "approved soft-close reversal",
+      occurredAt: "2026-07-16T10:00:00Z",
+      softCloseApprovals: ["cfo-1", "controller-2"],
+      idempotencyKey: "jrnl-july-soft-1-rev-ok-idem",
+    });
+    assert.equal(softRev.period, "2026-07");
+
+    // 4. Destructive chart upgrade deleting existing accounts or mutating normalSide MUST fail closed (B87-F06)
+    expectCode(
+      () =>
+        f.finance.configureLedger(f.reviewer, {
+          legalEntityId: "entity-cn",
+          currency: "CNY",
+          chartVersion: "chart-v3-destructive",
+          accounts: fullAccounts.slice(0, 3),
+          postingRules: [
+            { eventKind: "credit", version: "rule-v3", debitAccount: "1001", creditAccount: "2202", effectiveFrom: "2026-01-01T00:00:00Z", effectiveUntil: null },
+          ],
+          idempotencyKey: "b87-v3-destructive",
+        }),
+      "POLICY_BLOCKED",
+    );
+    // Unauthorized purpose MUST fail closed
+    expectCode(
+      () =>
+        f.finance.mutatePostedJournal(
+          { ...f.reviewer, purpose: "marketing" },
+          "jrnl-pay-1001",
+        ),
+      "AUTHORIZATION_REQUIRED",
+    );
+  });
+
+  await t.test("B87-R05 large-scale ledger benchmark: 1,200 balanced postings + trial balance under bounded latency", () => {
+    const startedMs = performance.now();
+    let addedMinor = 0;
+    for (let i = 1; i <= 1_200; i += 1) {
+      const amountMinor = 100 + (i % 97);
+      addedMinor += amountMinor;
+      f.finance.postJournal(f.actor, {
+        entryId: `perf-entry-${i}`,
+        legalEntityId: "entity-cn",
+        currency: "CNY",
+        eventKind: i % 2 === 0 ? "credit" : "gift",
+        amountMinor,
+        sourceReference: `perf-src-${i}`,
+        orderId: `perf-ord-${Math.ceil(i / 4)}`,
+        occurredAt: "2026-08-20T12:00:00Z",
+        ruleVersion: "rule-v2",
+        idempotencyKey: `perf-idem-${i}`,
+      });
+    }
+    const tb = f.finance.trialBalance("tenant-a", "entity-cn", "CNY");
+    const elapsedMs = performance.now() - startedMs;
+    assert.equal(tb.balanced, true);
+    assert.equal(tb.debitMinor, tb.creditMinor);
+    assert.ok(Number(tb.debitMinor) > addedMinor);
+    assert.ok(elapsedMs < 30_000, `1,200 postings + trialBalance took ${elapsedMs.toFixed(1)}ms (> 30000ms)`);
+  });
+
   f.repository.close();
 });
 

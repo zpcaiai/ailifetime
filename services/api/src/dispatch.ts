@@ -205,6 +205,20 @@ export async function dispatchCapability(
     });
   }
   const input = jsonObject(inputValue ?? {}, "input") as Record<string, CapabilityJsonValue>;
+  if (batchId === "B16") {
+    throw new DomainError(
+      "AUTH_FORBIDDEN",
+      "B16 video/audio/caption render pipeline is server-managed; use /v1/media/b16/render-jobs",
+    );
+  }
+  if (batchId === "B87") {
+    assertNotB87ReservedLedgerNamespace(
+      input.sourceType,
+      input.lines,
+      typeof input.journalId === "string" ? input.journalId : undefined,
+      typeof input.reversedTransactionId === "string" ? input.reversedTransactionId : undefined,
+    );
+  }
   return registry.execute(runtime, batchId, { actor: context, idempotencyKey, input });
 }
 
@@ -433,6 +447,9 @@ export async function dispatchCommand(
       if (!Array.isArray(input.lines)) {
         throw new DomainError("VALIDATION_FAILED", "input.lines must be an array");
       }
+      const sourceType = string(input.sourceType, "input.sourceType", 128);
+      const transactionId =
+        input.transactionId === undefined ? undefined : string(input.transactionId, "input.transactionId", 128);
       const lines = input.lines.map((lineValue, index) => {
         const line = object(lineValue, `input.lines[${index}]`);
         return {
@@ -447,15 +464,19 @@ export async function dispatchCommand(
           ...(line.memo === undefined ? {} : { memo: string(line.memo, `input.lines[${index}].memo`, 500) }),
         };
       });
+      assertNotB87ReservedLedgerNamespace(
+        sourceType,
+        lines,
+        transactionId,
+        typeof input.reversedTransactionId === "string" ? input.reversedTransactionId : undefined,
+      );
       return runtime.postLedgerTransaction(context, {
-        sourceType: string(input.sourceType, "input.sourceType", 128),
+        sourceType,
         sourceId: string(input.sourceId, "input.sourceId", 128),
         description: string(input.description, "input.description", 500),
         lines,
         idempotencyKey,
-        ...(input.transactionId === undefined
-          ? {}
-          : { transactionId: string(input.transactionId, "input.transactionId", 128) }),
+        ...(transactionId === undefined ? {} : { transactionId }),
         ...(input.occurredAt === undefined ? {} : { occurredAt: string(input.occurredAt, "input.occurredAt", 64) }),
         ...(input.reversedTransactionId === undefined
           ? {}
@@ -599,16 +620,28 @@ export async function dispatchQuery(
         ...(input.limit === undefined ? {} : { limit: integer(input.limit, "input.limit", 1, 200) }),
         ...(input.cursor === undefined ? {} : { cursor: string(input.cursor, "input.cursor", 128) }),
       });
-    case "ledger.get":
-      return runtime.getLedgerTransaction(context, string(input.transactionId, "input.transactionId", 128));
-    case "ledger.balance":
+    case "ledger.get": {
+      const transactionId = string(input.transactionId, "input.transactionId", 128);
+      if (transactionId.trim().toLowerCase().startsWith("b87tx_")) {
+        throw new DomainError("AUTH_FORBIDDEN", "B87 subledger transactions must be read via /v1/finance/b87/journals");
+      }
+      return runtime.getLedgerTransaction(context, transactionId);
+    }
+    case "ledger.balance": {
+      const accountCode = string(input.accountCode, "input.accountCode", 80);
+      if (accountCode.trim().toLowerCase().startsWith("b87.")) {
+        throw new DomainError("AUTH_FORBIDDEN", "B87 subledger balances must be read via /v1/finance/b87/balances");
+      }
       return runtime.getAccountBalance(
         context,
-        string(input.accountCode, "input.accountCode", 80),
+        accountCode,
         string(input.currency, "input.currency", 3),
       );
-    case "ledger.trialBalance":
-      return runtime.getTrialBalance(context);
+    }
+    case "ledger.trialBalance": {
+      const rows = await runtime.getTrialBalance(context);
+      return rows.filter((row) => !row.accountCode.trim().toLowerCase().startsWith("b87."));
+    }
     case "inbox.get":
       return runtime.getInboxEvent(context, string(input.eventId, "input.eventId", 128));
     case "outbox.list":
@@ -655,8 +688,62 @@ export async function dispatchQuery(
   }
 }
 
+function assertNotB87ReservedLedgerNamespace(
+  sourceTypeValue: unknown,
+  linesValue: unknown,
+  transactionIdValue?: string,
+  reversedTransactionIdValue?: string,
+): void {
+  if (typeof sourceTypeValue === "string" && sourceTypeValue.trim().toLowerCase().startsWith("b87.")) {
+    throw new DomainError(
+      "AUTH_FORBIDDEN",
+      "B87 subledger namespace ('b87.*') is server-managed; use /v1/finance/b87",
+    );
+  }
+  if (
+    typeof transactionIdValue === "string" &&
+    transactionIdValue.trim().toLowerCase().startsWith("b87tx_")
+  ) {
+    throw new DomainError(
+      "AUTH_FORBIDDEN",
+      "B87 subledger transaction IDs ('b87tx_*') are server-managed; use /v1/finance/b87",
+    );
+  }
+  if (
+    typeof reversedTransactionIdValue === "string" &&
+    reversedTransactionIdValue.trim().toLowerCase().startsWith("b87tx_")
+  ) {
+    throw new DomainError(
+      "AUTH_FORBIDDEN",
+      "B87 subledger transaction IDs ('b87tx_*') cannot be reversed via generic ledger endpoints; use /v1/finance/b87",
+    );
+  }
+  if (Array.isArray(linesValue)) {
+    for (const entry of linesValue) {
+      if (entry !== null && typeof entry === "object" && !Array.isArray(entry)) {
+        const code = (entry as Record<string, unknown>).accountCode;
+        if (typeof code === "string" && code.trim().toLowerCase().startsWith("b87.")) {
+          throw new DomainError(
+            "AUTH_FORBIDDEN",
+            "B87 subledger account codes ('b87.*') are server-managed; use /v1/finance/b87",
+          );
+        }
+      }
+    }
+  }
+}
+
 function callerMutableCollection(value: unknown): string {
   const collection = string(value, "input.collection", 80);
+  if (collection.startsWith("finance.b87-")) {
+    throw new DomainError("AUTH_FORBIDDEN", "B87 double-entry subledger state is server-managed; use /v1/finance/b87");
+  }
+  if (collection.startsWith("media.b16-")) {
+    throw new DomainError(
+      "AUTH_FORBIDDEN",
+      "B16 video/audio/caption pipeline state is server-managed; use /v1/media/b16",
+    );
+  }
   if (collection.startsWith("media.quality-") || collection.startsWith("media.qsample.")) {
     throw new DomainError("AUTH_FORBIDDEN", "Quality state is server-managed");
   }
@@ -680,6 +767,15 @@ function callerMutableCollection(value: unknown): string {
 
 function callerReadableCollection(value: unknown): string {
   const collection = string(value, "input.collection", 80);
+  if (collection.startsWith("finance.b87-")) {
+    throw new DomainError("AUTH_FORBIDDEN", "Use the governed B87 double-entry subledger API (/v1/finance/b87)");
+  }
+  if (collection.startsWith("media.b16-") || collection === "media.video-render-commands") {
+    throw new DomainError(
+      "AUTH_FORBIDDEN",
+      "Use the governed B16 video/audio/caption pipeline API (/v1/media/b16)",
+    );
+  }
   if ((collection.startsWith("media.quality-") && collection !== "media.quality-decisions") || collection.startsWith("media.qsample.")) {
     throw new DomainError("AUTH_FORBIDDEN", "Use the minimized quality operations API");
   }

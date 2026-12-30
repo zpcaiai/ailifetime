@@ -71,6 +71,8 @@ import {
 import { handlePartnerSettlementRequest } from "./partner-settlement-api.js";
 import { handleGenerationJobRequest } from "./generation-job-api.js";
 import { handleB15QualityGateRequest } from "./b15-quality-gate-api.js";
+import { handleB16VideoPipelineRequest } from "./b16-video-pipeline-api.js";
+import { handleB87DoubleEntryLedgerRequest } from "./b87-double-entry-ledger-api.js";
 import { TimelineDeliveryService } from "./timeline-delivery.js";
 import type { TimelinePhotoQualityService } from "./timeline-photo-quality.js";
 import {PhotoQualityGovernance,qualityHuman} from "./photo-quality-governance.js";
@@ -1333,6 +1335,51 @@ async function handleRequest(
           }
         }
         sendJson(response, handledB15.status, { data: handledB15.data, meta: { requestId } });
+        return;
+      }
+    }
+
+    if (path === "/v1/media/b16" || path.startsWith("/v1/media/b16/")) {
+      const b16Context = await authenticate(options, request, requestId, "age_transformation");
+      const b16IdempotencyKey = method === "POST" ? requireIdempotencyKey(request) : undefined;
+      const handledB16 = await handleB16VideoPipelineRequest({
+        method,
+        path,
+        url,
+        context: b16Context,
+        ...(b16IdempotencyKey === undefined ? {} : { idempotencyKey: b16IdempotencyKey }),
+        readBody: () => readJsonBody(request, bodyLimit),
+        runtime: options.runtime,
+        ...(options.clock === undefined ? {} : { now: options.clock }),
+      });
+      if (handledB16 !== undefined) {
+        response.setHeader("cache-control", "private, no-store");
+        if (handledB16.headers !== undefined) {
+          for (const [headerName, headerVal] of Object.entries(handledB16.headers)) {
+            response.setHeader(headerName, headerVal);
+          }
+        }
+        sendJson(response, handledB16.status, { data: handledB16.data, meta: { requestId } });
+        return;
+      }
+    }
+
+    if (path === "/v1/finance/b87" || path.startsWith("/v1/finance/b87/")) {
+      const b87Context = await authenticate(options, request, requestId, "finance_operations");
+      const b87IdempotencyKey = method === "POST" ? requireIdempotencyKey(request) : undefined;
+      const handledB87 = await handleB87DoubleEntryLedgerRequest({
+        method,
+        path,
+        url,
+        context: b87Context,
+        ...(b87IdempotencyKey === undefined ? {} : { idempotencyKey: b87IdempotencyKey }),
+        readBody: () => readJsonBody(request, bodyLimit),
+        runtime: options.runtime,
+        ...(options.clock === undefined ? {} : { now: options.clock }),
+      });
+      if (handledB87 !== undefined) {
+        response.setHeader("cache-control", "private, no-store");
+        sendJson(response, handledB87.status, { data: handledB87.data, meta: { requestId } });
         return;
       }
     }
