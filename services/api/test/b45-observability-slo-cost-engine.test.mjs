@@ -8,6 +8,7 @@ import {
   evaluateB45CapacityAndSafeDegradationPlan,
   evaluateB45ServiceSloAndErrorBudget,
   validateAndScrubB45TelemetryEnvelope,
+  validateB45HttpsRunbookUrl,
 } from "../dist/b45-observability-slo-cost-engine.js";
 
 test("B45-R01, Constraint 1 & Negative Case 2: unified correlation IDs, zero-sensitive-payload firewall (photos, prompts, B23 dialogues, PANs), and high-cardinality tag explosion containment", () => {
@@ -139,6 +140,66 @@ test("B45-R01, Constraint 1 & Negative Case 2: unified correlation IDs, zero-sen
       err.code === "PROCESSING_RESTRICTED" &&
       err.details?.reasonCode === "SENSITIVE_TELEMETRY_PAYMENT_PAN_FORBIDDEN",
   );
+
+  // P0-3: Reject RFC 2397 parameterized data URIs, SVG utf8 data URIs, prefixed base64 chunks, and compound sensitive keys
+  for (const badMedia of [
+    "data:image/jpeg;charset=utf-8;base64,/9j/4AAQSkZJRgABAQAAAQABAAD/",
+    "data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg'></svg>",
+    `img_b64:${"A".repeat(130)}==`,
+  ]) {
+    assert.throws(
+      () =>
+        validateAndScrubB45TelemetryEnvelope({
+          signalKind: "log",
+          journey: "upload",
+          operationName: "photo.upload",
+          occurredAtIso: "2027-01-05T08:00:00.000Z",
+          correlation: baseCorr,
+          outcome: "ok",
+          durationMs: 50,
+          attributes: { payloadHint: badMedia },
+        }),
+      (err) =>
+        err.code === "PROCESSING_RESTRICTED" &&
+        err.details?.reasonCode === "SENSITIVE_TELEMETRY_MEDIA_FORBIDDEN",
+    );
+  }
+
+  for (const compoundKey of [
+    "llmPrompt",
+    "generationPrompt",
+    "dialogueTurn",
+    "transcript",
+    "futureSelfMessage",
+    "imageBase64",
+    "cardCvv",
+    "apiKey",
+    "clientSecret",
+    "authorization",
+  ]) {
+    assert.throws(
+      () =>
+        validateAndScrubB45TelemetryEnvelope({
+          signalKind: "log",
+          journey: "generation",
+          operationName: "gen.step",
+          occurredAtIso: "2027-01-05T08:00:00.000Z",
+          correlation: baseCorr,
+          outcome: "ok",
+          durationMs: 40,
+          attributes: { [compoundKey]: "redacted_candidate" },
+        }),
+      (err) =>
+        err.code === "PROCESSING_RESTRICTED" &&
+        err.details?.reasonCode === "SENSITIVE_TELEMETRY_PAYLOAD_FORBIDDEN",
+    );
+  }
+
+  // Reject runbook URLs carrying query strings or embedded credentials
+  assert.throws(
+    () => validateB45HttpsRunbookUrl("https://runbooks.internal.ltm/b45/gen?token=secret123"),
+    (err) => err.code === "VALIDATION_FAILED",
+  );
 });
 
 test("B45-R02, B45-R03 & Negative Case 3: all 8 journeys SLI/SLO evaluation, silent quality drop with normal latency burning error budget, and 8-panel unified dashboard", () => {
@@ -237,6 +298,22 @@ test("B45-R02, B45-R03 & Negative Case 3: all 8 journeys SLI/SLO evaluation, sil
   assert.equal(dashboard.refunds.refundRateBps, 300);
   assert.equal(dashboard.costPerGeneration.avgCostPerGenerationMinor, 145);
   assert.equal(dashboard.settlementAnomalies.anomalyStatus, "attention_required");
+
+  // P0-1: Zero-revenue or loss-making cost runs report genuine negative gross margin (-10000 bps), never fake +50%
+  const lossDashboard = buildB45UnifiedOperationsDashboard({
+    generatedAtIso: "2027-01-05T08:30:00.000Z",
+    tenantId: "tenant_alpha",
+    partnerScopeId: null,
+    sloEvaluations: evals,
+    providerCallStats: [],
+    openB15QualityRemediationsCount: 0,
+    openB17SafetyCircuitsCount: 0,
+    queueStats: { queuedJobsCount: 0, oldestQueuedAgeSeconds: 0, deadLetterCount: 0, maxSafeQueueDepth: 1000 },
+    commerceRefundStats: { totalPaidOrdersCount: 0, refundCount: 0, refundAmountMinor: 0, grossRevenueMinor: 0 },
+    generationCostStats: { completedGenerationsCount: 50, totalGenerationCostMinor: 7_500, dailyBudgetMinor: 100_000 },
+    settlementAnomalyStats: { unreconciledSettlementsCount: 0, totalCostDriftMinor: 0, partnerAnomalyCount: 0 },
+  });
+  assert.equal(lossDashboard.costPerGeneration.estimatedGrossMarginBps, -10_000);
 });
 
 test("B45-R04, B45-R05 & Constraint 3: alert dedup/suppression/escalation with mandatory runbook & recent change binding, and 6-domain capacity degradation preserving safety/consent/AI labels", () => {
@@ -288,6 +365,31 @@ test("B45-R04, B45-R05 & Constraint 3: alert dedup/suppression/escalation with m
     (err) =>
       err.code === "PROCESSING_RESTRICTED" &&
       err.details?.reasonCode === "HIGH_PRIORITY_ALERT_MISSING_RUNBOOK_OR_RECENT_CHANGE",
+  );
+
+  // P1-1: Explicit runbookId belonging to a mismatched journey fails closed
+  assert.throws(
+    () =>
+      evaluateB45AlertRoutingAndSuppression({
+        tenantId: "tenant_alpha",
+        evaluatedAtIso: "2027-01-05T08:30:00.000Z",
+        candidates: [
+          {
+            candidateId: "cand_wrong_rb_journey",
+            journey: "payment",
+            alertCode: "PAYMENT_FAST_BURN",
+            severity: "sev0_critical",
+            sampleCount: 50,
+            runbookId: "rb_dl",
+            summary: "Payment gateway fast burn with wrong download runbook",
+          },
+        ],
+        runbooksById: runbooks,
+        recentDeployments: deployments,
+      }),
+    (err) =>
+      err.code === "PROCESSING_RESTRICTED" &&
+      err.details?.reasonCode === "RUNBOOK_JOURNEY_MISMATCH",
   );
 
   const routed = evaluateB45AlertRoutingAndSuppression({

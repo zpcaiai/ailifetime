@@ -137,15 +137,109 @@ const PROHIBITED_SENSITIVE_FIELD_NORMALIZED = new Set<string>([
   "accesstoken",
   "refreshtoken",
   "idtoken",
+  "apikey",
+  "clientsecret",
+  "authorization",
+  "cookie",
+  "setcookie",
+  "password",
+  "passcode",
+  "transcript",
+]);
+
+// Compound sensitive stems/substrings checked across camelCase / snake_case / kebab-case keys (P0-3)
+const PROHIBITED_SENSITIVE_KEY_SUBSTRINGS: readonly string[] = Object.freeze([
+  "prompt",
+  "dialogue",
+  "transcript",
+  "conversation",
+  "futureletter",
+  "letterbody",
+  "futureselfmessage",
+  "privatejournal",
+  "rawimage",
+  "rawphoto",
+  "rawface",
+  "faceimage",
+  "originalimage",
+  "originalphoto",
+  "portrait",
+  "photobuffer",
+  "imagebuffer",
+  "base64",
+  "datauri",
+  "embedding",
+  "biometric",
+  "voicetemplate",
+  "rawaudio",
+  "cardnumber",
+  "primaryaccount",
+  "cardcvv",
+  "cardcvc",
+  "cardexpiry",
+  "securitycode",
+  "paymentsecret",
+  "paymenttoken",
+  "bankaccount",
+  "routingnumber",
+  "privatekey",
+  "stripesecret",
+  "webhooksecret",
+  "clientsecret",
+  "apikey",
+  "bearertoken",
+  "accesstoken",
+  "refreshtoken",
+  "idtoken",
   "password",
   "passcode",
 ]);
 
-const INLINE_MEDIA_DATA_URI_RE = /data:(?:image|video|audio|application\/octet-stream)[a-z0-9.+/-]*;base64,/i;
+const PROHIBITED_SENSITIVE_EXACT_TOKENS = new Set<string>([
+  "pan",
+  "cvv",
+  "cvc",
+  "cvv2",
+  "pin",
+  "iban",
+  "secret",
+  "authorization",
+  "cookie",
+  "turntext",
+  "dialogueturn",
+  "b23turn",
+]);
+
+function isProhibitedSensitiveKeyName(rawKey: string): boolean {
+  const norm = rawKey.replace(/[^a-zA-Z0-9]/g, "").toLowerCase();
+  if (PROHIBITED_SENSITIVE_FIELD_NORMALIZED.has(norm)) return true;
+  for (const sub of PROHIBITED_SENSITIVE_KEY_SUBSTRINGS) {
+    if (norm.includes(sub)) return true;
+  }
+  const tokens = rawKey
+    .replace(/([a-z0-9])([A-Z])/g, "$1_$2")
+    .split(/[^a-zA-Z0-9]+/)
+    .filter((t) => t.length > 0)
+    .map((t) => t.toLowerCase());
+  if (tokens.some((t) => PROHIBITED_SENSITIVE_EXACT_TOKENS.has(t))) {
+    return true;
+  }
+  if (
+    tokens.includes("turn") &&
+    (tokens.includes("dialogue") || tokens.includes("b23") || tokens.includes("chat") || tokens.includes("text"))
+  ) {
+    return true;
+  }
+  return false;
+}
+
+// RFC 2397 media/binary data URIs (with or without ;charset=..., ;name=..., ;utf8, or ;base64,) + unanchored base64/base64url binary chunks (P0-3)
+const INLINE_MEDIA_DATA_URI_RE =
+  /data:\s*(?:(?:image|video|audio|application\/octet-stream|multipart)\/[a-z0-9.+-]+(?:\s*;\s*[a-z0-9._+-]+(?:=[^;,\s]+)?)*\s*,|[^,\s]{0,120};\s*base64\s*,)/i;
 const PEM_KEY_BLOCK_RE = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/i;
 const SECRET_TOKEN_VALUE_RE =
-  /\b(?:sk_live_[A-Za-z0-9]{12,}|rk_live_[A-Za-z0-9]{12,}|whsec_[A-Za-z0-9]{12,}|ltm_at_[A-Za-z0-9_-]{20,}|Bearer\s+[A-Za-z0-9._~+/-]{16,})\b/;
-const BASE64_BLOB_RE = /^[A-Za-z0-9+/]{160,}={0,2}$/;
+  /\b(?:sk_live_[A-Za-z0-9]{12,}|sk_test_[A-Za-z0-9]{12,}|rk_live_[A-Za-z0-9]{12,}|whsec_[A-Za-z0-9]{12,}|ltm_at_[A-Za-z0-9_-]{20,}|Bearer\s+[A-Za-z0-9._~+/-]{16,})\b/i;
+const UNANCHORED_BASE64_BLOB_RE = /[A-Za-z0-9+/_-]{120,}={0,2}/;
 const CANDIDATE_CARD_DIGITS_RE = /(?<![A-Za-z0-9])(?:\d[ -]?){12,18}\d(?![A-Za-z0-9])/g;
 
 const FORBIDDEN_UNSAFE_DEGRADATION_KEYS = new Set<string>([
@@ -554,8 +648,7 @@ export function assertB45ClosedObjectKeys(
         { details: { reasonCode: "UNSAFE_DEGRADATION_FIELD_FORBIDDEN", field: key } },
       );
     }
-    const norm = key.replace(/[^a-zA-Z0-9]/g, "").toLowerCase();
-    if (PROHIBITED_SENSITIVE_FIELD_NORMALIZED.has(norm)) {
+    if (isProhibitedSensitiveKeyName(key)) {
       throw new DomainError(
         "PROCESSING_RESTRICTED",
         `B45 Constraint 1 violation in ${contextLabel}: prohibited sensitive payload field '${key}' (raw photos, prompts, dialogues, or payment secrets cannot be logged)`,
@@ -707,7 +800,7 @@ export function assertB45NoSensitiveTelemetryContent(
   }
   if (typeof value === "string") {
     const trimmed = value.trim();
-    if (INLINE_MEDIA_DATA_URI_RE.test(trimmed) || BASE64_BLOB_RE.test(trimmed)) {
+    if (INLINE_MEDIA_DATA_URI_RE.test(trimmed) || UNANCHORED_BASE64_BLOB_RE.test(trimmed)) {
       throw new DomainError(
         "PROCESSING_RESTRICTED",
         `B45 Constraint 1: ${contextLabel} embeds inline media data URI or base64 binary payload`,
@@ -747,8 +840,7 @@ export function assertB45NoSensitiveTelemetryContent(
   }
   if (value !== null && typeof value === "object") {
     for (const [k, v] of Object.entries(value)) {
-      const norm = k.replace(/[^a-zA-Z0-9]/g, "").toLowerCase();
-      if (PROHIBITED_SENSITIVE_FIELD_NORMALIZED.has(norm)) {
+      if (isProhibitedSensitiveKeyName(k)) {
         throw new DomainError(
           "PROCESSING_RESTRICTED",
           `B45 Constraint 1: ${contextLabel} contains prohibited sensitive field '${k}'`,
@@ -763,16 +855,30 @@ export function assertB45NoSensitiveTelemetryContent(
   }
 }
 
-function scrubFreeTextSummary(raw: unknown, field: string): string {
-  if (raw === undefined || raw === null) return "";
+export function scrubB45OperationalText(
+  raw: unknown,
+  field: string,
+  options: { readonly minLength?: number; readonly maxLength?: number } = {},
+): string {
+  if (raw === undefined || raw === null) {
+    if ((options.minLength ?? 0) > 0) {
+      throw new DomainError("VALIDATION_FAILED", `${field} is required`);
+    }
+    return "";
+  }
   if (typeof raw !== "string") {
     throw new DomainError("VALIDATION_FAILED", `${field} must be a string`);
   }
   const trimmed = raw.trim();
-  if (trimmed.length > 280) {
+  const minLen = options.minLength ?? 0;
+  const maxLen = options.maxLength ?? 280;
+  if (trimmed.length < minLen) {
+    throw new DomainError("VALIDATION_FAILED", `${field} must be at least ${minLen} chars`);
+  }
+  if (trimmed.length > maxLen) {
     throw new DomainError(
       "PROCESSING_RESTRICTED",
-      `B45 Constraint 1: ${field} exceeds 280-char operational summary limit (never log full prompts or conversations)`,
+      `B45 Constraint 1: ${field} exceeds ${maxLen}-char operational summary limit (never log full prompts or conversations)`,
       {
         httpStatus: 422,
         details: { reasonCode: "OVERSIZED_UNBOUNDED_TEXT_LOG_FORBIDDEN", field },
@@ -783,8 +889,26 @@ function scrubFreeTextSummary(raw: unknown, field: string): string {
     throw new DomainError("VALIDATION_FAILED", `${field} contains control characters`);
   }
   assertB45NoSensitiveTelemetryContent(trimmed, field);
-  // Redact accidental email addresses in short operational error summaries
   return trimmed.replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, "[REDACTED_EMAIL]");
+}
+
+export function validateB45HttpsRunbookUrl(raw: unknown, field = "runbookUrl"): string {
+  if (typeof raw !== "string") {
+    throw new DomainError("VALIDATION_FAILED", `${field} must be a string`);
+  }
+  const trimmed = raw.trim();
+  if (trimmed.length > 256 || !/^https:\/\/[A-Za-z0-9.-]+(?::\d{1,5})?(?:\/[A-Za-z0-9._~:/-]*)?$/.test(trimmed)) {
+    throw new DomainError(
+      "VALIDATION_FAILED",
+      `${field} must be a clean https:// runbook URL without query strings, fragments, or embedded credentials`,
+    );
+  }
+  assertB45NoSensitiveTelemetryContent(trimmed, field);
+  return trimmed;
+}
+
+function scrubFreeTextSummary(raw: unknown, field: string): string {
+  return scrubB45OperationalText(raw, field, { maxLength: 280 });
 }
 
 /**
@@ -1316,8 +1440,13 @@ export function buildB45UnifiedOperationsDashboard(
   const netRevenueMinor = Math.max(0, grossRevenueMinor - refundAmountMinor);
   const estimatedGrossMarginBps =
     netRevenueMinor > 0
-      ? Math.round(((netRevenueMinor - totalGenCostMinor) / netRevenueMinor) * 10_000)
-      : 0;
+      ? Math.max(
+          -10_000,
+          Math.round(((netRevenueMinor - totalGenCostMinor) / netRevenueMinor) * 10_000),
+        )
+      : totalGenCostMinor > 0
+        ? -10_000
+        : 0;
   const dailyBudgetMinor = Math.max(1, Math.trunc(input.generationCostStats.dailyBudgetMinor));
   const budgetUtilizationBps = Math.round((totalGenCostMinor / dailyBudgetMinor) * 10_000);
 
@@ -1463,14 +1592,34 @@ export function evaluateB45AlertRoutingAndSuppression(params: {
     const isHighPriority =
       cand.severity === "sev0_critical" || cand.severity === "sev1_high";
 
-    const resolvedRunbook =
-      (cand.runbookId ? params.runbooksById[cand.runbookId] : undefined) ??
-      Object.values(params.runbooksById).find((rb) => rb.journey === journey) ??
-      null;
+    let resolvedRunbook: B45RunbookDescriptor | null = null;
+    if (cand.runbookId !== undefined && cand.runbookId !== null) {
+      const explicitRb = params.runbooksById[cand.runbookId] ?? null;
+      if (explicitRb !== null && explicitRb.journey !== journey) {
+        throw new DomainError(
+          "PROCESSING_RESTRICTED",
+          `B45-R04 violation: runbook '${explicitRb.runbookId}' belongs to journey '${explicitRb.journey}', not alert journey '${journey}'`,
+          {
+            httpStatus: 422,
+            details: {
+              reasonCode: "RUNBOOK_JOURNEY_MISMATCH",
+              runbookId: explicitRb.runbookId,
+              runbookJourney: explicitRb.journey,
+              alertJourney: journey,
+            },
+          },
+        );
+      }
+      resolvedRunbook = explicitRb;
+    } else {
+      resolvedRunbook =
+        Object.values(params.runbooksById).find((rb) => rb.journey === journey) ?? null;
+    }
 
     if (isHighPriority) {
       if (
         !resolvedRunbook ||
+        resolvedRunbook.journey !== journey ||
         !resolvedRunbook.runbookUrl.startsWith("https://") ||
         latestDeployment === null
       ) {
