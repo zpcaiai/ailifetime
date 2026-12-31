@@ -24,12 +24,16 @@ test("B35 PG17 FORCE RLS: session intake, cross-tenant isolation, staff confirma
     assert.equal(r.relrowsecurity, true);
     assert.equal(r.relforcerowsecurity, true);
   }
-  await adminPool.query(`GRANT SELECT, INSERT, UPDATE, DELETE ON b35_studio_sessions, b35_studio_configs TO b15_test_runtime;`);
+  const runtimeRole = decodeURIComponent(new URL(runtimeUrl).username);
+  assert.match(runtimeRole, /^[A-Za-z_][A-Za-z0-9_]*$/);
+  await adminPool.query(`GRANT USAGE ON SCHEMA public TO "${runtimeRole}";`);
+  await adminPool.query(`GRANT SELECT, INSERT, UPDATE, DELETE ON b35_studio_sessions, b35_studio_configs TO "${runtimeRole}";`);
 
   const rlsPool = new Pool({ connectionString: runtimeUrl });
   const svc = new B35StudioPortalKioskService(rlsPool, "b35-pg17-secret");
   t.after(async () => {
     await rlsPool.end();
+    await adminPool.query("DROP TABLE IF EXISTS b35_studio_configs, b35_studio_sessions CASCADE;");
     await adminPool.end();
   });
 

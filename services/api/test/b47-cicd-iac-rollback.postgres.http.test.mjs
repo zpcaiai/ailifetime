@@ -34,12 +34,15 @@ test("B47 PG17 FORCE RLS + Live HTTP E2E: CI/CD gates, IaC drift, migrations, B4
     assert.equal(row.relrowsecurity, true);
     assert.equal(row.relforcerowsecurity, true);
   }
+  const runtimeRole = decodeURIComponent(new URL(runtimeUrl).username);
+  assert.match(runtimeRole, /^[A-Za-z_][A-Za-z0-9_]*$/);
+  await adminPool.query(`GRANT USAGE ON SCHEMA public TO "${runtimeRole}";`);
   await adminPool.query(`
     GRANT SELECT, INSERT, UPDATE, DELETE ON
       b47_release_candidates,
       b47_migration_gates,
       b47_rollout_events
-    TO b15_test_runtime;
+    TO "${runtimeRole}";
   `);
 
   const rlsPool = new Pool({ connectionString: runtimeUrl });
@@ -68,6 +71,7 @@ test("B47 PG17 FORCE RLS + Live HTTP E2E: CI/CD gates, IaC drift, migrations, B4
   t.after(async () => {
     server.close();
     await rlsPool.end();
+    await adminPool.query("DROP TABLE IF EXISTS b47_rollout_events, b47_migration_gates, b47_release_candidates CASCADE;");
     await adminPool.end();
   });
 

@@ -52,13 +52,16 @@ test("B29 PG17 FORCE RLS + Live HTTP E2E: full lifecycle, tenant isolation, and 
     assert.equal(row.relforcerowsecurity, true, `${row.relname} must enable FORCE RLS`);
   }
 
+  const runtimeRole = decodeURIComponent(new URL(runtimeUrl).username);
+  assert.match(runtimeRole, /^[A-Za-z_][A-Za-z0-9_]*$/);
+  await pool.query(`GRANT USAGE ON SCHEMA public TO "${runtimeRole}";`);
   await pool.query(`
     GRANT SELECT, INSERT, UPDATE, DELETE ON
       b29_fulfillment_orders,
       b29_vendor_webhook_events,
       b29_vendor_deletion_receipts,
       b29_quality_resolutions
-    TO b15_test_runtime;
+    TO "${runtimeRole}";
   `);
 
   const rlsPool = new Pool({ connectionString: runtimeUrl });
@@ -96,6 +99,9 @@ test("B29 PG17 FORCE RLS + Live HTTP E2E: full lifecycle, tenant isolation, and 
   t.after(async () => {
     server.close();
     await rlsPool.end();
+    await pool.query(
+      "DROP TABLE IF EXISTS b29_quality_resolutions, b29_vendor_deletion_receipts, b29_vendor_webhook_events, b29_fulfillment_orders CASCADE;",
+    );
     await pool.end();
   });
 
