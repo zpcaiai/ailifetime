@@ -93,6 +93,7 @@ import {
 } from "./b24-annual-archive-rituals-api.js";
 import { handleB44PrivacySecurityComplianceRequest } from "./b44-privacy-security-compliance-api.js";
 import { handleB45ObservabilitySloCostRequest } from "./b45-observability-slo-cost-api.js";
+import { handleB46BackupDrIncidentDeletionRequest } from "./b46-backup-dr-incident-deletion-api.js";
 import { handleB28OrdersDigitalDeliveryRequest } from "./b28-orders-digital-delivery-api.js";
 import { handleB87DoubleEntryLedgerRequest } from "./b87-double-entry-ledger-api.js";
 import { TimelineDeliveryService } from "./timeline-delivery.js";
@@ -1849,6 +1850,36 @@ async function handleRequest(
           {
             "cache-control": "private, no-store, must-revalidate",
             ...(handledB45.headers ?? {}),
+          },
+        );
+        return;
+      }
+    }
+
+    if (path === "/v1/operations/b46" || path.startsWith("/v1/operations/b46/")) {
+      const b46Context = await authenticate(options, request, requestId, "product_operation");
+      const b46IdempotencyKey = headerValue(request, "idempotency-key")?.trim();
+      const handledB46 = await handleB46BackupDrIncidentDeletionRequest({
+        method,
+        path,
+        url,
+        context: b46Context,
+        ...(b46IdempotencyKey === undefined ? {} : { idempotencyKey: b46IdempotencyKey }),
+        readBody: () => readJsonBody(request, bodyLimit),
+        runtime: options.runtime,
+        ...(options.appEnvironment === undefined
+          ? {}
+          : { appEnvironment: options.appEnvironment }),
+        ...(options.clock === undefined ? {} : { now: options.clock }),
+      });
+      if (handledB46 !== undefined) {
+        sendJsonWithHeaders(
+          response,
+          handledB46.status,
+          { data: handledB46.data, meta: { requestId } },
+          {
+            "cache-control": "private, no-store, must-revalidate",
+            ...(handledB46.headers ?? {}),
           },
         );
         return;

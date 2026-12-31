@@ -685,6 +685,7 @@ export async function dispatchQuery(
           !ev.aggregateType.startsWith("compliance.b44-") &&
           !ev.aggregateType.startsWith("observability.b45-") &&
           !ev.aggregateType.startsWith("commerce.b28-") &&
+          !ev.aggregateType.startsWith("recovery.b46-") &&
           ev.aggregateType !== "commerce.orders" &&
           !ev.aggregateType.endsWith("-tenant-secrets") &&
           !ev.aggregateType.endsWith("-keyring"),
@@ -855,6 +856,12 @@ function callerMutableCollection(value: unknown): string {
       "B28 orders, delivery assets, artifact vault, and remedies are server-managed; use /v1/commerce/b28",
     );
   }
+  if (collection.startsWith("recovery.b46-")) {
+    throw new DomainError(
+      "AUTH_FORBIDDEN",
+      "B46 backup keyring, snapshots, incidents, forensic copies, tombstones, and emergency switches are server-managed; use /v1/operations/b46",
+    );
+  }
   if (collection.startsWith("media.quality-") || collection.startsWith("media.qsample.")) {
     throw new DomainError("AUTH_FORBIDDEN", "Quality state is server-managed");
   }
@@ -963,6 +970,12 @@ function callerReadableCollection(value: unknown): string {
     throw new DomainError(
       "AUTH_FORBIDDEN",
       "Use the governed B28 orders, digital delivery, and licensing API (/v1/commerce/b28)",
+    );
+  }
+  if (collection.startsWith("recovery.b46-")) {
+    throw new DomainError(
+      "AUTH_FORBIDDEN",
+      "Use the governed B46 backup, DR, incident response, and deletion proof API (/v1/operations/b46)",
     );
   }
   if ((collection.startsWith("media.quality-") && collection !== "media.quality-decisions") || collection.startsWith("media.qsample.")) {
