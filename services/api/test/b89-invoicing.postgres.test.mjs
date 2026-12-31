@@ -23,14 +23,18 @@ test("B89 PG17 FORCE RLS: isolated entity sequences, idempotent issuance, cross-
     assert.equal(r.relrowsecurity, true);
     assert.equal(r.relforcerowsecurity, true);
   }
+  const runtimeRole = decodeURIComponent(new URL(runtimeUrl).username);
+  assert.match(runtimeRole, /^[A-Za-z_][A-Za-z0-9_]*$/);
+  await adminPool.query(`GRANT USAGE ON SCHEMA public TO "${runtimeRole}";`);
   await adminPool.query(
-    `GRANT SELECT, INSERT, UPDATE, DELETE ON b89_tax_profiles, b89_invoice_sequences, b89_invoice_documents TO b15_test_runtime;`,
+    `GRANT SELECT, INSERT, UPDATE, DELETE ON b89_tax_profiles, b89_invoice_sequences, b89_invoice_documents TO "${runtimeRole}";`,
   );
 
   const rlsPool = new Pool({ connectionString: runtimeUrl });
   const svc = new B89InvoicingService(rlsPool);
   t.after(async () => {
     await rlsPool.end();
+    await adminPool.query("DROP TABLE IF EXISTS b89_invoice_documents, b89_invoice_sequences, b89_tax_profiles CASCADE;");
     await adminPool.end();
   });
 

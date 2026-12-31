@@ -24,12 +24,16 @@ test("B88 PG17 FORCE RLS: idempotent import, cross-tenant isolation, matching & 
     assert.equal(r.relrowsecurity, true);
     assert.equal(r.relforcerowsecurity, true);
   }
-  await adminPool.query(`GRANT SELECT, INSERT, UPDATE, DELETE ON b88_statements, b88_reconciliation_cases TO b15_test_runtime;`);
+  const runtimeRole = decodeURIComponent(new URL(runtimeUrl).username);
+  assert.match(runtimeRole, /^[A-Za-z_][A-Za-z0-9_]*$/);
+  await adminPool.query(`GRANT USAGE ON SCHEMA public TO "${runtimeRole}";`);
+  await adminPool.query(`GRANT SELECT, INSERT, UPDATE, DELETE ON b88_statements, b88_reconciliation_cases TO "${runtimeRole}";`);
 
   const rlsPool = new Pool({ connectionString: runtimeUrl });
   const svc = new B88ReconciliationService(rlsPool);
   t.after(async () => {
     await rlsPool.end();
+    await adminPool.query("DROP TABLE IF EXISTS b88_reconciliation_cases, b88_statements CASCADE;");
     await adminPool.end();
   });
 

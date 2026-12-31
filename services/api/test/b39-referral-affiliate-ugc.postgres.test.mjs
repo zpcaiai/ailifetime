@@ -24,12 +24,16 @@ test("B39 PG17 FORCE RLS: referral isolation, identity hiding, reward issuance &
     assert.equal(r.relrowsecurity, true);
     assert.equal(r.relforcerowsecurity, true);
   }
-  await adminPool.query(`GRANT SELECT, INSERT, UPDATE, DELETE ON b39_referrals, b39_reward_ledger TO b15_test_runtime;`);
+  const runtimeRole = decodeURIComponent(new URL(runtimeUrl).username);
+  assert.match(runtimeRole, /^[A-Za-z_][A-Za-z0-9_]*$/);
+  await adminPool.query(`GRANT USAGE ON SCHEMA public TO "${runtimeRole}";`);
+  await adminPool.query(`GRANT SELECT, INSERT, UPDATE, DELETE ON b39_referrals, b39_reward_ledger TO "${runtimeRole}";`);
 
   const rlsPool = new Pool({ connectionString: runtimeUrl });
   const svc = new B39ReferralAffiliateUgcService(rlsPool, "b39-pg17-secret");
   t.after(async () => {
     await rlsPool.end();
+    await adminPool.query("DROP TABLE IF EXISTS b39_reward_ledger, b39_referrals CASCADE;");
     await adminPool.end();
   });
 
