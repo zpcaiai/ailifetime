@@ -87,7 +87,14 @@ import {
 } from "./b21-child-safeguards-api.js";
 import { handleB22FutureSelfNarrativeRequest } from "./b22-future-self-narrative-api.js";
 import { handleB23FutureSelfDialogueRequest } from "./b23-future-self-dialogue-api.js";
+import {
+  handleB24AnnualArchiveRitualsRequest,
+  handleB24PublicUnsubscribeRequest,
+} from "./b24-annual-archive-rituals-api.js";
 import { handleB44PrivacySecurityComplianceRequest } from "./b44-privacy-security-compliance-api.js";
+import { handleB45ObservabilitySloCostRequest } from "./b45-observability-slo-cost-api.js";
+import { handleB46BackupDrIncidentDeletionRequest } from "./b46-backup-dr-incident-deletion-api.js";
+import { handleB28OrdersDigitalDeliveryRequest } from "./b28-orders-digital-delivery-api.js";
 import { handleB87DoubleEntryLedgerRequest } from "./b87-double-entry-ledger-api.js";
 import { TimelineDeliveryService } from "./timeline-delivery.js";
 import type { TimelinePhotoQualityService } from "./timeline-photo-quality.js";
@@ -1112,6 +1119,51 @@ async function handleRequest(
       if (handledMedia) return;
     }
 
+    if (path === "/v1/commerce/b28" || path.startsWith("/v1/commerce/b28/")) {
+      const b28Context = await authenticate(options, request, requestId, "commerce");
+      const b28IdempotencyKey = headerValue(request, "idempotency-key")?.trim();
+      const b28CommerceRepo = resolveCommerceRepository(
+        options,
+        fallbackCommerceRepository,
+        b28Context.tenantId,
+      );
+      const handledB28 = await handleB28OrdersDigitalDeliveryRequest({
+        method,
+        path,
+        url,
+        context: b28Context,
+        ...(b28IdempotencyKey === undefined ? {} : { idempotencyKey: b28IdempotencyKey }),
+        readBody: () => readJsonBody(request, bodyLimit),
+        runtime: options.runtime,
+        commerceRepository: b28CommerceRepo,
+        ...(options.paymentAdapter === undefined
+          ? {}
+          : { paymentAdapter: options.paymentAdapter }),
+        ...(options.paymentWebhookSecret === undefined
+          ? {}
+          : {
+              paymentWebhookSecret: options.paymentWebhookSecret,
+              giftPepperSecret: options.paymentWebhookSecret,
+            }),
+        ...(options.appEnvironment === undefined
+          ? {}
+          : { appEnvironment: options.appEnvironment }),
+        ...(options.clock === undefined ? {} : { now: options.clock }),
+      });
+      if (handledB28 !== undefined) {
+        sendJsonWithHeaders(
+          response,
+          handledB28.status,
+          { data: handledB28.data, meta: { requestId } },
+          {
+            "cache-control": "private, no-store, must-revalidate",
+            ...(handledB28.headers ?? {}),
+          },
+        );
+        return;
+      }
+    }
+
     if (path.startsWith("/v1/commerce/")) {
       let commerceContext: ActorContext;
       let preReadBody: unknown;
@@ -1698,6 +1750,58 @@ async function handleRequest(
       }
     }
 
+    if (path === "/v1/public/rituals/b24/unsubscribe") {
+      assertServerResolvedContext(request);
+      response.setHeader("cache-control", "private, no-store, must-revalidate");
+      response.setHeader("x-robots-tag", "noindex, nofollow, noarchive, nosnippet");
+      const viewerKey = `ip:${request.socket.remoteAddress ?? "loopback"}`;
+      const handledPubB24 = await handleB24PublicUnsubscribeRequest({
+        method,
+        path,
+        url,
+        viewerKey,
+        readBody: () => readJsonBody(request, bodyLimit),
+        runtime: options.runtime,
+        ...(options.clock === undefined ? {} : { now: options.clock }),
+      });
+      if (handledPubB24 !== undefined) {
+        sendJsonWithHeaders(
+          response,
+          handledPubB24.status,
+          { data: handledPubB24.data, meta: { requestId } },
+          handledPubB24.headers,
+        );
+        return;
+      }
+    }
+
+    if (path === "/v1/rituals/b24" || path.startsWith("/v1/rituals/b24/")) {
+      const b24Context = await authenticate(options, request, requestId, "annual_archive");
+      const b24IdempotencyKey = headerValue(request, "idempotency-key")?.trim();
+      const handledB24 = await handleB24AnnualArchiveRitualsRequest({
+        method,
+        path,
+        url,
+        context: b24Context,
+        ...(b24IdempotencyKey === undefined ? {} : { idempotencyKey: b24IdempotencyKey }),
+        readBody: () => readJsonBody(request, bodyLimit),
+        runtime: options.runtime,
+        ...(options.clock === undefined ? {} : { now: options.clock }),
+      });
+      if (handledB24 !== undefined) {
+        sendJsonWithHeaders(
+          response,
+          handledB24.status,
+          { data: handledB24.data, meta: { requestId } },
+          {
+            "cache-control": "private, no-store, must-revalidate",
+            ...(handledB24.headers ?? {}),
+          },
+        );
+        return;
+      }
+    }
+
     if (path === "/v1/compliance/b44" || path.startsWith("/v1/compliance/b44/")) {
       const b44Context = await authenticate(options, request, requestId, "compliance_audit");
       const b44IdempotencyKey = headerValue(request, "idempotency-key")?.trim();
@@ -1719,6 +1823,63 @@ async function handleRequest(
           {
             "cache-control": "private, no-store, must-revalidate",
             ...(handledB44.headers ?? {}),
+          },
+        );
+        return;
+      }
+    }
+
+    if (path === "/v1/observability/b45" || path.startsWith("/v1/observability/b45/")) {
+      const b45Context = await authenticate(options, request, requestId, "product_operation");
+      const b45IdempotencyKey = headerValue(request, "idempotency-key")?.trim();
+      const handledB45 = await handleB45ObservabilitySloCostRequest({
+        method,
+        path,
+        url,
+        context: b45Context,
+        ...(b45IdempotencyKey === undefined ? {} : { idempotencyKey: b45IdempotencyKey }),
+        readBody: () => readJsonBody(request, bodyLimit),
+        runtime: options.runtime,
+        ...(options.clock === undefined ? {} : { now: options.clock }),
+      });
+      if (handledB45 !== undefined) {
+        sendJsonWithHeaders(
+          response,
+          handledB45.status,
+          { data: handledB45.data, meta: { requestId } },
+          {
+            "cache-control": "private, no-store, must-revalidate",
+            ...(handledB45.headers ?? {}),
+          },
+        );
+        return;
+      }
+    }
+
+    if (path === "/v1/operations/b46" || path.startsWith("/v1/operations/b46/")) {
+      const b46Context = await authenticate(options, request, requestId, "product_operation");
+      const b46IdempotencyKey = headerValue(request, "idempotency-key")?.trim();
+      const handledB46 = await handleB46BackupDrIncidentDeletionRequest({
+        method,
+        path,
+        url,
+        context: b46Context,
+        ...(b46IdempotencyKey === undefined ? {} : { idempotencyKey: b46IdempotencyKey }),
+        readBody: () => readJsonBody(request, bodyLimit),
+        runtime: options.runtime,
+        ...(options.appEnvironment === undefined
+          ? {}
+          : { appEnvironment: options.appEnvironment }),
+        ...(options.clock === undefined ? {} : { now: options.clock }),
+      });
+      if (handledB46 !== undefined) {
+        sendJsonWithHeaders(
+          response,
+          handledB46.status,
+          { data: handledB46.data, meta: { requestId } },
+          {
+            "cache-control": "private, no-store, must-revalidate",
+            ...(handledB46.headers ?? {}),
           },
         );
         return;
