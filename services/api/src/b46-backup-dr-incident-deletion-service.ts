@@ -1314,15 +1314,43 @@ export class B46BackupDrIncidentDeletionService {
       switchState,
     });
 
+    // Data-minimization guard: actively exclude already-tombstoned users/assets/shares from brand-new snapshots
+    const activeTombstones = await this.collectAllActiveTombstones(input.sys);
+    const tsUsers = new Set<string>();
+    const tsParticipants = new Set<string>();
+    const tsAssets = new Set<string>();
+    for (const ts of activeTombstones) {
+      if (Date.parse(ts.requestedAt) > Date.parse(input.nowIso)) continue;
+      for (const u of ts.targetUserIds) tsUsers.add(u);
+      for (const p of ts.targetParticipantIds) tsParticipants.add(p);
+      for (const a of ts.targetAssetIds) tsAssets.add(a);
+    }
+    const filteredUsers = [...userMap.values()].filter(
+      (u) => !tsUsers.has(u.userId) && !u.participantIds.some((p) => tsParticipants.has(p)),
+    );
+    const filteredObjects = [...objectMap.values()].filter(
+      (o) =>
+        !tsAssets.has(o.assetId) &&
+        !tsUsers.has(o.ownerActorId) &&
+        !o.participantIds.some((p) => tsParticipants.has(p)),
+    );
+    const filteredShares = [...shareMap.values()].map((s) =>
+      tsUsers.has(s.ownerActorId) ||
+      s.participantIds.some((p) => tsParticipants.has(p)) ||
+      s.assetIds.some((a) => tsAssets.has(a))
+        ? { ...s, status: "revoked" as const }
+        : s,
+    );
+
     return Object.freeze({
       snapshotId: input.snapshotId,
       tenantId: input.sys.tenantId,
       catalogId: input.catalog.catalogId,
       catalogDigestSha256: input.catalog.catalogDigestSha256,
       capturedAtIso: input.nowIso,
-      users: Object.freeze([...userMap.values()]),
-      objects: Object.freeze([...objectMap.values()]),
-      shares: Object.freeze([...shareMap.values()]),
+      users: Object.freeze(filteredUsers),
+      objects: Object.freeze(filteredObjects),
+      shares: Object.freeze(filteredShares),
       consents: Object.freeze([...consentMap.values()]),
       workflowStats,
       ledgerBalances: Object.freeze(ledgerBalances),
@@ -2538,6 +2566,13 @@ export class B46BackupDrIncidentDeletionService {
           throw new DomainError("RESOURCE_NOT_FOUND", `Incident '${incidentId}' was not found`);
         }
         const incident = incEnv.data as unknown as B46IncidentRecord;
+        if (incident.state === "closed") {
+          throw new DomainError(
+            "VERSION_CONFLICT",
+            `Incident '${incidentId}' is already closed; new forensic copies cannot be attached`,
+            { details: { reasonCode: "INCIDENT_ALREADY_CLOSED" } },
+          );
+        }
 
         const forensicCopyId =
           obj.forensicCopyId === undefined

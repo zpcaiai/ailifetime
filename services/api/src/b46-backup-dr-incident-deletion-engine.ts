@@ -1941,6 +1941,38 @@ export function verifyAndBuildB46VendorDeletionReceipt(input: {
       ].sort()
     : [];
 
+  if (
+    input.tombstone.requiredVendorIds.length > 0 &&
+    !input.tombstone.requiredVendorIds.includes(vendorId)
+  ) {
+    throw new DomainError(
+      "PROCESSING_RESTRICTED",
+      `Vendor '${vendorId}' is not an expected subprocessor on tombstone '${input.tombstone.tombstoneId}'`,
+      { httpStatus: 422, details: { reasonCode: "UNEXPECTED_VENDOR_FOR_TOMBSTONE", vendorId } },
+    );
+  }
+  if (
+    input.tombstone.targetAssetIds.length > 0 &&
+    !input.tombstone.targetAssetIds.every((id) => deletedAssetIds.includes(id))
+  ) {
+    throw new DomainError(
+      "PROCESSING_RESTRICTED",
+      "Vendor deletion receipt does not cover all tombstoned targetAssetIds",
+      { httpStatus: 422, details: { reasonCode: "INCOMPLETE_VENDOR_DELETION_COVERAGE" } },
+    );
+  }
+  if (
+    input.tombstone.targetAssetIds.length === 0 &&
+    input.tombstone.targetParticipantIds.length > 0 &&
+    !input.tombstone.targetParticipantIds.every((id) => deletedParticipantIds.includes(id))
+  ) {
+    throw new DomainError(
+      "PROCESSING_RESTRICTED",
+      "Vendor deletion receipt does not cover all tombstoned targetParticipantIds",
+      { httpStatus: 422, details: { reasonCode: "INCOMPLETE_VENDOR_DELETION_COVERAGE" } },
+    );
+  }
+
   if (Date.parse(vendorOccurredAt) < Date.parse(input.tombstone.requestedAt) - 5_000) {
     throw new DomainError(
       "PROCESSING_RESTRICTED",

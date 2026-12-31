@@ -792,6 +792,97 @@ test("B46 service executes Negative Case 3 vendor-leak batch share revocation, f
     assert.deepEqual(finalSwitches.disabledProviders, ["vendor_leak_cdn"]);
     assert.equal(finalSwitches.globalShareRevocation.active, true);
     assert.equal(finalSwitches.paymentProtection.active, true);
+
+    // 5. S336R1 Adversarial Audit Hardening Assertions (A1: unexpected vendor / incomplete asset coverage, A2: post-erasure snapshot suppression, A3: closed incident forensic lock)
+    await assert.rejects(
+      () =>
+        svc.captureForensicCopy(
+          adminDay11,
+          "inc_vendor_leak_01",
+          {
+            forensicCopyId: "for_after_close_rej",
+            legalHoldId: "LH-CLOSED-1",
+            legalHoldAuthority: "Privacy Counsel",
+            legalHoldExpiresAtIso: new Date(currentMs + 5 * 86_400_000).toISOString(),
+            destroyAtIso: new Date(currentMs + 2 * 86_400_000).toISOString(),
+            allowedActorIds: ["ops_admin_alpha"],
+            evidenceSummary: { digest: "d".repeat(64) },
+            caseTicketId: "SEC-INC-901",
+            reason: "Attempt forensic attachment after incident closed",
+          },
+          "idem-b46-for-closed-rej",
+        ),
+      (err) => err.code === "VERSION_CONFLICT" && err.details?.reasonCode === "INCIDENT_ALREADY_CLOSED",
+    );
+
+    const incompleteOccurredAt = new Date(currentMs + 2_000).toISOString();
+    const incompleteSig = computeB46VendorReceiptSignatureHmac({
+      vendorSigningSecretHex: vendorSecretHex,
+      tenantId: "tenant_b46_svc",
+      tombstoneId: "ts_asset_del_9",
+      vendorId: "vendor_leak_cdn",
+      deletedAssetIds: [], // missing asset_del_9!
+      deletedParticipantIds: [],
+      purgedObjectCount: 0,
+      vendorOccurredAt: incompleteOccurredAt,
+    });
+    await assert.rejects(
+      () =>
+        svc.recordVendorDeletionReceipt(
+          adminDay11,
+          "ts_asset_del_9",
+          {
+            receiptId: "rcpt_incomplete_rej",
+            vendorId: "vendor_leak_cdn",
+            deletedAssetIds: [],
+            purgedObjectCount: 0,
+            vendorOccurredAt: incompleteOccurredAt,
+            signatureHmacSha256: incompleteSig,
+          },
+          "idem-b46-vrcpt-incomplete",
+        ),
+      (err) =>
+        err.code === "PROCESSING_RESTRICTED" &&
+        err.details?.reasonCode === "INCOMPLETE_VENDOR_DELETION_COVERAGE",
+    );
+
+    // Post-erasure snapshot automatically suppresses already-tombstoned asset_del_9 at capture time!
+    await svc.captureEncryptedBackupSnapshot(
+      adminDay11,
+      {
+        snapshotId: "snap_post_erasure_clean",
+        objects: [
+          {
+            assetId: "asset_del_9",
+            ownerActorId: "cust_1",
+            participantIds: ["cust_1"],
+            classification: "sensitive_facial_media",
+          },
+          {
+            assetId: "asset_fresh_live_10",
+            ownerActorId: "cust_live_10",
+            participantIds: ["cust_live_10"],
+            classification: "business_document",
+          },
+        ],
+        caseTicketId: "OPS-210",
+        reason: "Post-erasure snapshot must exclude tombstoned asset_del_9",
+      },
+      "idem-b46-snap-post-erasure",
+    );
+    const postErasureDrill = await svc.runCleanRoomRestoreDrill(
+      adminDay11,
+      {
+        drillId: "drill_post_erasure_clean",
+        snapshotId: "snap_post_erasure_clean",
+        skipTombstoneReplayForFaultTest: true, // Even WITHOUT replay, asset_del_9 was never packed into post-erasure snapshot!
+        caseTicketId: "OPS-211",
+        reason: "Verify post-erasure snapshot contains zero tombstoned assets",
+      },
+      "idem-b46-drill-post-erasure",
+    );
+    assert.equal(postErasureDrill.value.status, "passed");
+    assert.equal(postErasureDrill.value.restoredCounts.activeObjectsCount, 1);
   } finally {
     await runtime.close();
     rmSync(dir, { recursive: true, force: true });
