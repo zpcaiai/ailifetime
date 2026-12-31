@@ -47,8 +47,11 @@ const SERVER_MANAGED_MUTATION_COLLECTIONS = new Set<string>([
   "media.quality-decisions",
   "media.safety-certificates",
   "security.baselines",
+  "operations.service-objectives",
   "operations.recovery-drills",
   "release.promotions",
+  "family.annual-rituals",
+  "commerce.orders",
   RIGHTS_REQUEST_COLLECTION,
   CONSENT_JOURNEY_RECEIPTS_COLLECTION,
 ]);
@@ -678,7 +681,12 @@ export async function dispatchQuery(
           !ev.aggregateType.startsWith("future-self.b22-") &&
           !ev.aggregateType.startsWith("child-safety.b21-") &&
           !ev.aggregateType.startsWith("future-dialogue.b23-") &&
+          !ev.aggregateType.startsWith("rituals.b24-") &&
           !ev.aggregateType.startsWith("compliance.b44-") &&
+          !ev.aggregateType.startsWith("observability.b45-") &&
+          !ev.aggregateType.startsWith("commerce.b28-") &&
+          !ev.aggregateType.startsWith("recovery.b46-") &&
+          ev.aggregateType !== "commerce.orders" &&
           !ev.aggregateType.endsWith("-tenant-secrets") &&
           !ev.aggregateType.endsWith("-keyring"),
       );
@@ -824,10 +832,34 @@ function callerMutableCollection(value: unknown): string {
       "B23 future-self dialogue sessions, encrypted turns, memory controls, crisis escalations, and minor pilot reviews are server-managed; use /v1/future-dialogue/b23",
     );
   }
+  if (collection.startsWith("rituals.b24-")) {
+    throw new DomainError(
+      "AUTH_FORBIDDEN",
+      "B24 annual archive, ritual subscriptions, billing dedup ledger, and deliverables are server-managed; use /v1/rituals/b24",
+    );
+  }
   if (collection.startsWith("compliance.b44-")) {
     throw new DomainError(
       "AUTH_FORBIDDEN",
       "B44 privacy engineering, security baseline, and compliance control ledgers are server-managed; use /v1/compliance/b44",
+    );
+  }
+  if (collection.startsWith("observability.b45-")) {
+    throw new DomainError(
+      "AUTH_FORBIDDEN",
+      "B45 observability, SLO, alert, and capacity state is server-managed; use /v1/observability/b45",
+    );
+  }
+  if (collection.startsWith("commerce.b28-")) {
+    throw new DomainError(
+      "AUTH_FORBIDDEN",
+      "B28 orders, delivery assets, artifact vault, and remedies are server-managed; use /v1/commerce/b28",
+    );
+  }
+  if (collection.startsWith("recovery.b46-")) {
+    throw new DomainError(
+      "AUTH_FORBIDDEN",
+      "B46 backup keyring, snapshots, incidents, forensic copies, tombstones, and emergency switches are server-managed; use /v1/operations/b46",
     );
   }
   if (collection.startsWith("media.quality-") || collection.startsWith("media.qsample.")) {
@@ -916,10 +948,34 @@ function callerReadableCollection(value: unknown): string {
       "Use the governed B23 future-self dialogue and anthropomorphic interaction safety API (/v1/future-dialogue/b23)",
     );
   }
+  if (collection.startsWith("rituals.b24-")) {
+    throw new DomainError(
+      "AUTH_FORBIDDEN",
+      "Use the governed B24 annual updates, family rituals, and open-format archive API (/v1/rituals/b24)",
+    );
+  }
   if (collection.startsWith("compliance.b44-")) {
     throw new DomainError(
       "AUTH_FORBIDDEN",
       "Use the governed B44 privacy, security baseline, and compliance control API (/v1/compliance/b44)",
+    );
+  }
+  if (collection.startsWith("observability.b45-")) {
+    throw new DomainError(
+      "AUTH_FORBIDDEN",
+      "Use the governed B45 observability, partner-isolated SLO, and FinOps API (/v1/observability/b45)",
+    );
+  }
+  if (collection.startsWith("commerce.b28-") || collection === "commerce.orders") {
+    throw new DomainError(
+      "AUTH_FORBIDDEN",
+      "Use the governed B28 orders, digital delivery, and licensing API (/v1/commerce/b28)",
+    );
+  }
+  if (collection.startsWith("recovery.b46-")) {
+    throw new DomainError(
+      "AUTH_FORBIDDEN",
+      "Use the governed B46 backup, DR, incident response, and deletion proof API (/v1/operations/b46)",
     );
   }
   if ((collection.startsWith("media.quality-") && collection !== "media.quality-decisions") || collection.startsWith("media.qsample.")) {
